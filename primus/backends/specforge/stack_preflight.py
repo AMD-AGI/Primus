@@ -25,7 +25,9 @@ from pathlib import Path
 from typing import Any, Mapping, MutableMapping, Optional
 
 from primus.backends.specforge.argument_builder import (
+    capture_workers,
     flatten_overrides,
+    has_config_layout,
     resolve_specforge_root,
     specforge_mode,
     specforge_train_mode,
@@ -42,7 +44,7 @@ ROCM_STACK_ENV_DEFAULTS = (
 FALSEY = {"0", "false", "no", "off"}
 TRUTHY = {"1", "true", "yes", "on"}
 
-DEFAULT_SGLANG_PIN_PREFIX = "0.5.23"
+DEFAULT_SGLANG_PIN_PREFIX = "1.0.0"
 
 
 def _env_flag(env: Mapping[str, str], name: str) -> Optional[bool]:
@@ -190,8 +192,8 @@ def collect_issues(params: Any, env: Optional[Mapping[str, str]] = None) -> list
             "SpecForge root was not resolved; set SPECFORGE_ROOT or specforge_root "
             "(relative draft configs will not load)"
         )
-    elif not (root / "configs").is_dir():
-        issues.append(f"SpecForge root is missing configs/: {root}")
+    elif not has_config_layout(root):
+        issues.append(f"SpecForge root is missing specforge/config/draft/ or configs/: {root}")
 
     if mode == "capture":
         data_path = capture.get("data_path") or environ.get("CAPTURE_DATA_PATH")
@@ -202,13 +204,30 @@ def collect_issues(params: Any, env: Optional[Mapping[str, str]] = None) -> list
         output_path = capture.get("output_path")
         if not output_path:
             issues.append("capture output_path is required")
-        draft = capture.get("draft_model_config")
+        try:
+            capture_workers(capture, environ)
+        except ValueError as exc:
+            issues.append(str(exc))
+        draft = capture.get("draft")
+        if not capture.get("script") and draft in (None, "", "null"):
+            issues.append("capture requires draft pointing to a canonical YAML preset")
         if draft and root is not None:
             draft_path = Path(str(draft))
             if not draft_path.is_absolute():
                 draft_path = root / draft_path
             if not draft_path.is_file():
                 issues.append(f"draft model config is not a file: {draft_path}")
+            elif not capture.get("script"):
+                from primus.backends.specforge.online_launch import (
+                    canonical_capture_features,
+                )
+
+                try:
+                    canonical_capture_features(draft_path, capture.get("target_model_path"))
+                except (ValueError, OSError) as exc:
+                    issues.append(str(exc))
+        if not capture.get("script") and root and not (root / "scripts/prepare_hidden_states.py").is_file():
+            issues.append(f"Missing scripts/prepare_hidden_states.py under {root}")
         if (
             capture.get("sglang_disable_radix_cache") in FALSEY
             or capture.get("sglang_disable_radix_cache") == "false"

@@ -437,15 +437,18 @@ def patch_mlperf_logging(ctx: PatchContext):
     # --- Wrap evaluate_and_print_results ---
     _orig_eval = megatron_training.evaluate_and_print_results
     _evaluated = set()
+    # Megatron evaluates again after the loop when the last step was an eval step (and after an
+    # early stop). Other benchmarks skip those calls: one eval_accuracy per step, nothing after
+    # run_stop. Flux keeps its behaviour (every call evaluates).
+    _skip_repeats = mlperf_logger.benchmark != "flux1"
 
     def _mlperf_evaluate_and_print_results(*eval_args, **eval_kwargs):
         # evaluate_and_print_results(prefix, fwd, data, model, iteration[4], ...)
         iteration = eval_kwargs.get("iteration", eval_args[4] if len(eval_args) > 4 else 0)
-        if iteration in _evaluated or mlperf_logger.converged:
-            # Megatron evaluates again after the loop when the last step was an eval step (and
-            # after an early stop): one eval_accuracy per step, nothing after run_stop
-            return None
-        _evaluated.add(iteration)
+        if _skip_repeats:
+            if iteration in _evaluated or mlperf_logger.converged:
+                return None
+            _evaluated.add(iteration)
 
         mlperf_logger.on_validation_start(iteration)
 
@@ -560,6 +563,11 @@ def patch_mlperf_logging(ctx: PatchContext):
                     megatron_get_args().train_iters = iteration
                 except Exception:
                     logger.warning("Could not set args.train_iters for early stop")
+            elif tf_loss is not None and iteration >= int(_margs().train_iters):
+                # the image-QA loss metric's last step without the target: the run ends here, as in
+                # the accuracy branch (Megatron's own validation loss, Flux's, keeps its behaviour)
+                log_rank_0(f"[MLPerf] train_iters reached without the target (val_loss={val_loss:.6f})")
+                mlperf_logger.log_run_stop(success=False, global_step=iteration)
             else:
                 if int(os.environ.get("RANK", "0")) == 0:
                     mlperf_logger._start(

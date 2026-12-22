@@ -1,18 +1,19 @@
 #!/usr/bin/env bash
-# setup.sh — Reproduce the Primus JAX/MaxText training environment (v26.10) in a
-# Python venv (no sudo, no docker). Mirrors the v26.10 JAX training Dockerfile,
+# setup.sh — Reproduce the Primus JAX/MaxText training environment (v26.11) in a
+# Python venv (no sudo, no docker). Mirrors the v26.11 JAX training Dockerfile,
 # adapted for bare metal:
-#   * ROCm from pip TheRock wheels (`rocm-sdk-*` 10.3.0a20261109, a nightly on
-#     nightly.repo.amd.com), same delivery as the image
+#   * ROCm from pip TheRock wheels (`rocm-sdk-*` 10.3.0rc0, the release
+#     candidate on rc.repo.amd.com), same delivery as the image
 #   * builds/checkouts on a big disk (home quota is usually tiny)
 #   * GPU arch auto-detected (gfx942 and/or gfx950); apt/sudo steps skipped
 #   * MaxText's own setup.sh apt/interactive steps skipped (system packages are
 #     a one-time root action, documented in the guide's Section 2)
 #   * TensorFlow (2.21 CPU) is built from source in the default flow (matching
-#     the v26.10 image); RCCL is not — the image uses the ROCm SDK copy
-#   * JAX 0.12.0 + jax_rocm10_{pjrt,plugin} 0.12.0+rocm10.3.0a20261109 from the
-#     ROCm nightly index
-#   * Primus-Turbo (JAX) built from source for MaxText's grouped-GEMM MoE path,
+#     the v26.11 image); RCCL is not — the image uses the ROCm SDK copy
+#   * JAX 0.12.1 from PyPI + jax_rocm10_{pjrt,plugin} 0.12.1+rocm10.3.0rc0 built
+#     from source (ROCm/jax + ROCm/xla at the image's commits), as in the image
+#   * UCX + OpenMPI built into PRIMUS_JAX_BASE, then Primus-Turbo (JAX) built
+#     from source with rocSHMEM for MaxText's grouped-GEMM MoE and DeepEP paths,
 #     as in the image
 #
 # Usage:
@@ -33,32 +34,41 @@ die()  { echo -e "\033[1;31m[setup][ERROR] $*\033[0m" >&2; exit 1; }
 # shellcheck disable=SC1091
 reload_env() { source "$SCRIPT_DIR/env.sh"; }
 
-# ---- pinned versions / commits (from Dockerfile.jax-v26.10) ----
-# ROCm: TheRock pip wheels. Since v26.8 the image takes a ROCm nightly (v26.10: a
-# 10.3 nightly), so the SDK comes from nightly.repo.amd.com.
-# Nightly indexes are pruned; see the README if this pin stops resolving.
-# See: https://nightly.repo.amd.com/rocm/core/whl-next/rocm/
-ROCM_INDEX="https://nightly.repo.amd.com/rocm/core/whl-next/"
-THE_ROCK_VERSION="10.3.0a20261109"
+# ---- pinned versions / commits (from Dockerfile.jax-v26.11) ----
+# ROCm: TheRock pip wheels. v26.8-v26.10 took ROCm nightlies; v26.11 takes the
+# ROCm 10.3.0rc0 release-candidate build from rc.repo.amd.com.
+# See: https://rc.repo.amd.com/rocm/whl-next/rocm/
+ROCM_INDEX_URL="https://rc.repo.amd.com/rocm/whl-next"
+THE_ROCK_VERSION="10.3.0rc0"
 
-# JAX + ROCm PJRT/plugin (jax_rocm10_*), from the ROCm nightly jax index.
-JAX_VERSION="0.12.0"
-JAX_ROCM_VERSION="0.12.0+rocm10.3.0a20261109"
-JAX_ROCM_INDEX="https://nightly.repo.amd.com/rocm/jax/whl-next/"
+# JAX from PyPI; the ROCm PJRT/plugin pair (jax_rocm10_*) is built from source,
+# as the image does since v26.11: ROCm/jax and ROCm/xla at the commits below
+# (both the rocm-jaxlib-v0.12.1 branch tips; JAX's MODULE.bazel pins that XLA),
+# with JAX's wsl_vmm_large_allocations.patch applied to the XLA checkout.
+# JAX_ROCM_VERSION is the version the built wheels carry (0.12.1 plus
+# +rocm${THE_ROCK_VERSION}).
+JAX_VERSION="0.12.1"
+JAX_ROCM_VERSION="0.12.1+rocm10.3.0rc0"
+JAX_REPO="https://github.com/ROCm/jax.git"
+JAX_COMMIT="164f60f31dd5005bd427c6481406c7c151ab22c7"
+XLA_REPO="https://github.com/ROCm/xla.git"
+XLA_COMMIT="d3283a39b10daf509d62dd16eeb1770ab702bed2"
 
 # TransformerEngine (prebuilt ROCm JAX wheels). Two distributions since v26.8,
 # both from the frameworks-nightlies staging index: the jax flavour and the
-# transformer-engine-rocm10 native core (a manylinux_2_28 wheel). The v26.10
-# wheels are built against the same ROCm 10.3 nightly as the SDK.
+# transformer-engine-rocm10 native core (a manylinux_2_28 wheel). No TE build
+# for ROCm 10.3.0rc0 is published yet, so the image (and this) takes the newest
+# 10.3-line nightly. Nightly indexes are pruned; see the README if this pin
+# stops resolving.
 # See: https://rocm.frameworks-nightlies.amd.com/whl-multi-arch-staging/transformer-engine-rocm-jax/
-TE_VERSION="2.21.0.dev0+rocm10.3.0a20261109.4c7ed18"
-TE_INDEX="https://rocm.frameworks-nightlies.amd.com/whl-multi-arch-staging/"
+TE_VERSION="2.21.0.dev0+rocm10.3.0a20261203.ce0c960"
+TE_INDEX_URL="https://rocm.frameworks-nightlies.amd.com/whl-multi-arch-staging"
 # From-source TransformerEngine (the optional `te_source` stage, used on hosts
 # whose glibc is older than the wheels need). The commit is the one the wheel's
 # local label names; the label carries only the abbreviated id, so that is what
 # is checked out until the full commit id is pinned here.
 TE_REPO="https://github.com/ROCm/TransformerEngine.git"
-TE_SOURCE_COMMIT="${TE_SOURCE_COMMIT:-4c7ed18}"
+TE_SOURCE_COMMIT="${TE_SOURCE_COMMIT:-ce0c960}"
 
 # TensorFlow (CPU) built from source — replaces the stock PyPI wheel, whose
 # bundled LLVM collides with ROCm's libLLVM in Grain workers (SIGSEGV on
@@ -71,38 +81,51 @@ TF_BRANCH="upstream-v2.21.0"
 TF_LLVM_SHA256="3f986184ee126677dbd77edb16d6b82c057ec869fefd7a9871979941e52e837a"
 BAZELISK_VERSION="v1.29.0"
 
-# RCCL. Not built since v26.7: the pip ROCm SDK ships RCCL (2.32.3 in the v26.10
+# RCCL. Not built since v26.7: the pip ROCm SDK ships RCCL (2.32.7 in the v26.11
 # image), and the image uses that copy, so the `rccl` stage is not in
 # DEFAULT_STAGES. These pins remain only for the optional stage, which reproduces
 # the v26.6 behaviour of overriding the SDK copy from rocm-systems.
 RCCL_REPO="https://github.com/ROCm/rocm-systems.git"
 RCCL_COMMIT="9e5e4084a4b8e1e86551b0eb054725c62354a926"
 
-# MaxText (ROCm fork)
+# MaxText (ROCm fork). The image pins a commit on `rocm-main` and, since that
+# branch is force-pushed, fetches the exact commit before checking it out; so
+# does this.
 MAXTEXT_REPO="https://github.com/ROCm/maxtext.git"
-MAXTEXT_BRANCH="${MAXTEXT_BRANCH:-release/v26.10}"
+MAXTEXT_COMMIT="${MAXTEXT_COMMIT:-57de8f3d78df8b1ec1226fe4203a7ac68cb316cc}"
 # Which MaxText requirements set to install. The reference Docker image runs
 # MaxText's setup.sh with defaults (DEVICE=tpu), which — on ROCm — pulls the
 # framework-agnostic deps WITHOUT any CUDA packages. Override to `cuda12` only
 # if you specifically need that set.
 MAXTEXT_DEVICE="${MAXTEXT_DEVICE:-tpu}"
 
-# Primus. This is the commit Dockerfile.jax-v26.10 pins (2026-11-16, on
-# `release/v26.10`); the commit is used rather than the branch so the install
-# keeps matching the image. `release/v26.10` has moved since (cherry-picks for
-# the PyTorch backends, diffusion recipes and config defaults); export
-# PRIMUS_COMMIT=release/v26.10 to take them.
+# Primus. This is the commit Dockerfile.jax-v26.11 pins (on `release/v26.11`);
+# the commit is used rather than the branch so the install keeps matching the
+# image. `release/v26.11` has moved since (through 233e054b, 2026-12-12: MLPerf
+# and DLRM fixes and the perf catalog); export PRIMUS_COMMIT=release/v26.11 to
+# take them.
 PRIMUS_REPO="https://github.com/AMD-AGI/Primus.git"
-PRIMUS_COMMIT="${PRIMUS_COMMIT:-31128a29033de9da05f93ffdffe159f94fe90ce1}"
+PRIMUS_COMMIT="${PRIMUS_COMMIT:-b19432de537ccf3370dfc4a4b2adca3ff7017a90}"
+
+# UCX + OpenMPI, built from the release tarballs into PRIMUS_JAX_BASE (the
+# prefixes are in env.sh). Since v26.11 the image builds Primus-Turbo against
+# this OpenMPI: rocSHMEM, which internode DeepEP needs, is compiled in only when
+# MPI_HOME is set.
+UCX_VERSION="1.18.0"
+MPI_VERSION="4.1.6"
 
 # Primus-Turbo (JAX): grouped GEMM for dropless MoE in MaxText
 # (use_turbo_grouped_gemm: true) -- hipBLASLt on gfx942, FlyDSL and hipBLASLt on
-# gfx950. The image builds the branch below (its checkout is fe9229ef); export
-# PRIMUS_TURBO_BRANCH=fe9229efc1caea65665f74402578d30ff7af88f8 to reproduce it
-# exactly. flydsl is Primus-Turbo's only extra dependency (inert on gfx942).
+# gfx950 -- and DeepEP expert parallelism (use_turbo_deepep_dispatch: true).
+# The image pins a commit on `main` and fetches it exactly; so does this. flydsl
+# is Primus-Turbo's only extra dependency (inert on gfx942).
+# PRIMUS_TURBO_REQUIRE_ROCSHMEM=1 stops the install if rocSHMEM did not get
+# compiled in, as the image's build does; export 0 to accept a build without it
+# (internode DeepEP is then unavailable; DeepEP inside a node does not need it).
 PRIMUS_TURBO_REPO="https://github.com/AMD-AGI/Primus-Turbo.git"
-PRIMUS_TURBO_BRANCH="${PRIMUS_TURBO_BRANCH:-feat/jax-grouped-gemm-flydsl-hipblaslt}"
+PRIMUS_TURBO_COMMIT="${PRIMUS_TURBO_COMMIT:-fb5bd77a28d297d646ff6921595f4cf9c1a84fb8}"
 FLYDSL_VERSION="0.3.4.1"
+PRIMUS_TURBO_REQUIRE_ROCSHMEM="${PRIMUS_TURBO_REQUIRE_ROCSHMEM:-1}"
 
 PIP="python -m pip"
 UVPIP="python -m uv pip"
@@ -182,7 +205,7 @@ stage_rocm() {
     reload_env
     # v26.7: ROCm comes from TheRock pip wheels (same as the JAX image), not a
     # tarball. Device wheels match the host arch detected in env.sh.
-    log "Installing ROCm SDK ${THE_ROCK_VERSION} from $ROCM_INDEX (arch: $PYTORCH_ROCM_ARCH)"
+    log "Installing ROCm SDK ${THE_ROCK_VERSION} from $ROCM_INDEX_URL (arch: $PYTORCH_ROCM_ARCH)"
     local _arch arch_args=()
     local _arches; IFS=';' read -ra _arches <<< "$PYTORCH_ROCM_ARCH"
     for _arch in "${_arches[@]}"; do
@@ -192,7 +215,7 @@ stage_rocm() {
     [ ${#arch_args[@]} -gt 0 ] || die "no GPU arch resolved; export PYTORCH_ROCM_ARCH (e.g. gfx942;gfx950)"
 
     $PIP install \
-        --index-url "$ROCM_INDEX" \
+        --index-url "$ROCM_INDEX_URL" \
         --pre \
         "rocm==${THE_ROCK_VERSION}" \
         rocm-bootstrap \
@@ -202,26 +225,101 @@ stage_rocm() {
         "${arch_args[@]}"
     log "Running rocm-sdk init"
     rocm-sdk init
+    # The image's workaround: rocm-sdk-core and rocm-sdk-devel both ship
+    # libamd_comgr.so.3, and loading both copies registers LLVM's static
+    # constructors twice (SIGABRT). Point the core copy at the devel one.
+    local _site
+    _site="$(python -c 'import sysconfig; print(sysconfig.get_paths()["platlib"])')"
+    ln -sf "$_site/_rocm_sdk_devel/lib/libamd_comgr.so.3" "$_site/_rocm_sdk_core/lib/libamd_comgr.so.3" \
+        || die "could not link libamd_comgr.so.3 into _rocm_sdk_core"
     reload_env
     [ -n "${ROCM_PATH:-}" ] || die "ROCM_PATH not resolved after rocm-sdk init"
     log "ROCM_PATH=$ROCM_PATH"
     ( "$ROCM_PATH/bin/hipcc" --version || hipcc --version ) 2>/dev/null || log "hipcc not found yet; re-source env.sh"
 }
 
+# bazelisk into PRIMUS_JAX_BASE/bin (used by the jax and tf_source builds).
+ensure_bazelisk() {
+    local bz="$PRIMUS_JAX_BASE/bin/bazel"
+    mkdir -p "$PRIMUS_JAX_BASE/bin"
+    if [ ! -x "$bz" ]; then
+        log "Fetching bazelisk $BAZELISK_VERSION -> $bz"
+        wget -O "$bz" "https://github.com/bazelbuild/bazelisk/releases/download/${BAZELISK_VERSION}/bazelisk-linux-amd64" \
+            || die "bazelisk download failed"
+        chmod +x "$bz"
+    fi
+    export PATH="$PRIMUS_JAX_BASE/bin:$PATH"
+}
+
 stage_jax() {
     reload_env
-    log "Installing JAX ${JAX_VERSION} + ROCm PJRT/plugin ${JAX_ROCM_VERSION} (rocm10 wheels)"
+    log "Installing JAX ${JAX_VERSION} + ROCm PJRT/plugin ${JAX_ROCM_VERSION} (rocm10 wheels, built from source)"
     # Note: JAX and related libraries need to be installed BEFORE TE and AFTER
     # MaxText (whose setup.sh pulls in a stock jax/tensorflow we override here).
-    # jax/jaxlib come from PyPI; the jax_rocm10_* plugin pair comes from the ROCm
-    # jax index. jaxlib (since 0.11.1) knows the rocm10 plugin names, so the in-place
-    # rename v26.7 applied is no longer needed (the Dockerfile dropped it too).
+    # jax/jaxlib come from PyPI; the jax_rocm10_* plugin pair is built from
+    # ROCm/jax + ROCm/xla as in the image's jax_builder stage. The wheels are kept
+    # in PRIMUS_JAX_BASE/wheels/jax, so re-running this stage reinstalls them
+    # without rebuilding (delete that directory to force a rebuild).
+    local wheels="$PRIMUS_JAX_BASE/wheels/jax"
+    if ls "$wheels"/jax_rocm*_pjrt-*.whl "$wheels"/jax_rocm*_plugin-*.whl >/dev/null 2>&1; then
+        log "Reusing the jax_rocm10_* wheels in $wheels"
+    else
+        build_jax_rocm_wheels "$wheels"
+    fi
+    # Not a check the image makes, so it only warns: the wheels should carry
+    # the version the image's do.
+    ls "$wheels"/jax_rocm*_pjrt-"${JAX_ROCM_VERSION}"-*.whl "$wheels"/jax_rocm*_plugin-"${JAX_ROCM_VERSION}"-*.whl >/dev/null 2>&1 \
+        || log "WARNING: the jax_rocm10_* wheels in $wheels are not versioned ${JAX_ROCM_VERSION} (the image's are)"
     $PIP install "jax==${JAX_VERSION}" "jaxlib==${JAX_VERSION}" scipy==1.16
-    $PIP install --index-url "$JAX_ROCM_INDEX" --pre \
-        "jax_rocm10_pjrt==${JAX_ROCM_VERSION}" \
-        "jax_rocm10_plugin==${JAX_ROCM_VERSION}"
+    $PIP install "$wheels"/jax_rocm*_pjrt-*.whl "$wheels"/jax_rocm*_plugin-*.whl \
+        || die "installing the built jax_rocm10_* wheels failed"
     python -c "import jax; print('jax', jax.__version__); print('devices:', jax.devices())" || \
         log "WARNING: jax.devices() failed (expected if no GPU is visible on this build host)"
+}
+
+# The image's jax_builder stage: ROCm/jax and ROCm/xla at the pinned commits,
+# JAX's wsl_vmm_large_allocations.patch on XLA, and ROCm/jax's release-wheel
+# flags with the XLA override pointing at that checkout. HEAVY: an XLA build.
+build_jax_rocm_wheels() {  # build_jax_rocm_wheels <outdir>
+    local out="$1" pyver
+    ensure_bazelisk
+    pyver="$(python -c 'import sys; print("%d.%d" % sys.version_info[:2])')"
+    log "Building jax-rocm-plugin + jax-rocm-pjrt from ROCm/jax @ $JAX_COMMIT, ROCm/xla @ $XLA_COMMIT (Python $pyver)"
+    rm -rf "${SRC_DIR:?}/jax" "${SRC_DIR:?}/xla"
+    { git init -q "$SRC_DIR/jax" \
+        && git -C "$SRC_DIR/jax" fetch -q --depth 1 "$JAX_REPO" "$JAX_COMMIT" \
+        && git -C "$SRC_DIR/jax" checkout -q FETCH_HEAD; } \
+        || die "fetching ROCm/jax $JAX_COMMIT failed"
+    { git init -q "$SRC_DIR/xla" \
+        && git -C "$SRC_DIR/xla" fetch -q --depth 1 "$XLA_REPO" "$XLA_COMMIT" \
+        && git -C "$SRC_DIR/xla" checkout -q FETCH_HEAD; } \
+        || die "fetching ROCm/xla $XLA_COMMIT failed"
+    # The image's own check: the XLA built must be the one JAX's MODULE.bazel pins.
+    grep -q "$XLA_COMMIT" "$SRC_DIR/jax/MODULE.bazel" \
+        || die "XLA_COMMIT $XLA_COMMIT is not the XLA pin in $JAX_COMMIT MODULE.bazel"
+    git -C "$SRC_DIR/xla" apply "$SRC_DIR/jax/third_party/xla/wsl_vmm_large_allocations.patch" \
+        || die "applying wsl_vmm_large_allocations.patch to XLA failed"
+    rm -rf "$out"; mkdir -p "$out"
+    # Keep bazel's (large) output tree off the tiny home quota.
+    ( cd "$SRC_DIR/jax" \
+        && python build/build.py build \
+            --wheels=jax-rocm-plugin,jax-rocm-pjrt \
+            --python_version="$pyver" \
+            --bazel_startup_options=--output_user_root="$SRC_DIR/bazel-jax" \
+            --bazel_startup_options=--bazelrc=build/rocm/rocm.bazelrc \
+            --bazel_options=--config=rocm_release_wheel \
+            --bazel_options=--repo_env=ROCM_PATH="$(rocm-sdk path --root)" \
+            --bazel_options=--repo_env=ML_WHEEL_TYPE=release \
+            --bazel_options=--repo_env=ML_WHEEL_VERSION_SUFFIX=+rocm"${THE_ROCK_VERSION}" \
+            --bazel_options=--//jaxlib/tools:jaxlib_git_hash="$(git rev-parse HEAD)" \
+            --bazel_options=--override_repository=xla="$SRC_DIR/xla" \
+            --bazel_options=--override_module=xla="$SRC_DIR/xla" \
+            --verbose \
+            --output_path="$out" ) || die "jax-rocm-plugin / jax-rocm-pjrt build failed"
+    ls -l "$out"
+    # bazel marks its external trees read-only; see stage_tf_source.
+    chmod -R u+w "$SRC_DIR/bazel-jax" 2>/dev/null || true
+    rm -rf "$SRC_DIR/jax" "$SRC_DIR/xla" "$SRC_DIR/bazel-jax" 2>/dev/null || true
 }
 
 stage_te() {
@@ -244,7 +342,7 @@ stage_te() {
     # behind; the image has not shipped it since v26.8.
     $PIP uninstall -y transformer_engine >/dev/null 2>&1 || true
     $PIP install \
-        --index-url "$TE_INDEX" \
+        --index-url "${TE_INDEX_URL}/" \
         --pre \
         --no-build-isolation \
         "transformer_engine_rocm_jax==${TE_VERSION}" \
@@ -272,7 +370,7 @@ for base in {sysconfig.get_paths()[k] for k in ("purelib", "platlib")}:
 PY
 }
 
-# TE locates its native core by distribution name. Dockerfile.jax-v26.10 seds
+# TE locates its native core by distribution name. Dockerfile.jax-v26.11 seds
 # `transformer-engine-rocm10` into that list; wheels since 2.18.0.dev0 already
 # carry it (the image then lists it twice), so only patch when missing.
 patch_te_rocm10_core() {
@@ -303,7 +401,7 @@ stage_te_source() {
     reload_env
     # Build TransformerEngine (JAX) from source, linking against the HOST glibc.
     # Use this instead of `te` on hosts whose glibc is older than the prebuilt
-    # wheel needs (< 2.38, e.g. Ubuntu 22.04). NOTE: this is a heavy build (CK
+    # wheel needs (< 2.28). NOTE: this is a heavy build (CK
     # fused-attention kernels for your arch) — expect ~30-60 min.
     log "Building TransformerEngine (JAX) from source @ $TE_SOURCE_COMMIT"
     # TE 2.17 HipKittens grouped MXFP8 GEMM is compiled only when both gfx942
@@ -336,10 +434,13 @@ stage_te_source() {
 
 stage_maxtext() {
     reload_env
-    log "Installing MaxText @ $MAXTEXT_BRANCH (kept in $MAXTEXT_DIR)"
+    log "Installing MaxText @ $MAXTEXT_COMMIT (kept in $MAXTEXT_DIR)"
     rm -rf "$MAXTEXT_DIR"
     git clone "$MAXTEXT_REPO" "$MAXTEXT_DIR" || die "MaxText clone failed"
-    ( cd "$MAXTEXT_DIR" && git checkout "$MAXTEXT_BRANCH" ) || die "MaxText checkout failed"
+    # As in the image: fetch the exact commit (rocm-main is force-pushed, so a
+    # clone may not contain it); no fallback if it is gone.
+    ( cd "$MAXTEXT_DIR" && git fetch origin "$MAXTEXT_COMMIT" && git checkout "$MAXTEXT_COMMIT" ) \
+        || die "MaxText checkout of $MAXTEXT_COMMIT failed"
 
     # Replicate the Python portion of MaxText's src/dependencies/scripts/setup.sh
     # for MODE=stable, WORKFLOW=pre-training, TF=true (what the image runs).
@@ -387,18 +488,11 @@ stage_tf_source() {
     fi
     log "Building tensorflow-cpu ($TF_BRANCH) from source with bazel (~30-60 min)"
     local bz="$PRIMUS_JAX_BASE/bin/bazel"
-    mkdir -p "$PRIMUS_JAX_BASE/bin"
-    if [ ! -x "$bz" ]; then
-        log "Fetching bazelisk $BAZELISK_VERSION -> $bz"
-        wget -O "$bz" "https://github.com/bazelbuild/bazelisk/releases/download/${BAZELISK_VERSION}/bazelisk-linux-amd64" \
-            || die "bazelisk download failed"
-        chmod +x "$bz"
-    fi
-    export PATH="$PRIMUS_JAX_BASE/bin:$PATH"
+    ensure_bazelisk
     fresh_clone "$TF_REPO" tensorflow-upstream --depth 1 --branch "$TF_BRANCH"
     # The image's own check: TF must still pin the LLVM archive it was built with.
     grep -q "$TF_LLVM_SHA256" "$SRC_DIR/tensorflow-upstream/third_party/xla/third_party/llvm/workspace.bzl" \
-        || die "$TF_BRANCH no longer pins the LLVM archive sha256 $TF_LLVM_SHA256 that Dockerfile.jax-v26.10 checks"
+        || die "$TF_BRANCH no longer pins the LLVM archive sha256 $TF_LLVM_SHA256 that Dockerfile.jax-v26.11 checks"
     local distdir="$SRC_DIR/bazel_distdir"
     fetch_tf_llvm_archive "$SRC_DIR/tensorflow-upstream" "$distdir"
     # Build the wheel for the venv's ACTUAL Python (the reference image uses 3.12;
@@ -567,6 +661,7 @@ stage_primus() {
     rm -rf "$WORKSPACE_DIR/Primus"
     git clone --recurse-submodules "$PRIMUS_REPO" "$WORKSPACE_DIR/Primus" || die "Primus clone failed"
     ( cd "$WORKSPACE_DIR/Primus" \
+        && git fetch origin "$PRIMUS_COMMIT" \
         && git checkout "$PRIMUS_COMMIT" \
         && git submodule update --init third_party/maxtext/ ) || die "Primus checkout failed"
     # Primus' (torch-oriented) requirements.txt is not installed; the JAX runtime
@@ -575,23 +670,86 @@ stage_primus() {
     $PIP uninstall -y dataclasses dataclasses_json || true
 }
 
+stage_ucx() {
+    reload_env
+    # As in the image: UCX from the release tarball, built against the in-venv
+    # ROCm, installed under PRIMUS_JAX_BASE (UCX_INSTALL_DIR, from env.sh).
+    if [ -x "$UCX_INSTALL_DIR/bin/ucx_info" ]; then
+        log "UCX already installed in $UCX_INSTALL_DIR; skipping (remove it to rebuild)"
+        return 0
+    fi
+    [ -n "${ROCM_PATH:-}" ] || die "ROCM_PATH not set; run the 'rocm' stage first"
+    log "Building UCX ${UCX_VERSION} -> $UCX_INSTALL_DIR"
+    local src="$SRC_DIR/ucx-${UCX_VERSION}"
+    rm -rf "$src"; mkdir -p "$src"
+    ( cd "$SRC_DIR" \
+        && wget -O "ucx-${UCX_VERSION}.tar.gz" "https://github.com/openucx/ucx/releases/download/v${UCX_VERSION}/ucx-${UCX_VERSION}.tar.gz" \
+        && tar -zxf "ucx-${UCX_VERSION}.tar.gz" -C "$src" --strip-components=1 \
+        && mkdir -p "$src/build" && cd "$src/build" \
+        && ../configure --prefix="$UCX_INSTALL_DIR" --with-rocm="$ROCM_PATH" \
+        && make -j 16 \
+        && make install ) || die "UCX build failed"
+    rm -rf "$src" "$SRC_DIR/ucx-${UCX_VERSION}.tar.gz"
+}
+
+stage_openmpi() {
+    reload_env
+    # As in the image: OpenMPI from the release tarball with UCX, installed under
+    # PRIMUS_JAX_BASE (MPI_HOME, from env.sh). The turbo stage builds rocSHMEM
+    # against it.
+    if [ -x "$MPI_HOME/bin/mpicc" ]; then
+        log "OpenMPI already installed in $MPI_HOME; skipping (remove it to rebuild)"
+        return 0
+    fi
+    [ -x "$UCX_INSTALL_DIR/bin/ucx_info" ] || die "UCX not found in $UCX_INSTALL_DIR; run the 'ucx' stage first"
+    log "Building OpenMPI ${MPI_VERSION} -> $MPI_HOME"
+    local src="$SRC_DIR/ompi-${MPI_VERSION}"
+    rm -rf "$src"; mkdir -p "$src"
+    ( cd "$SRC_DIR" \
+        && wget -O "openmpi-${MPI_VERSION}.tar.gz" "https://download.open-mpi.org/release/open-mpi/v$(echo "${MPI_VERSION}" | cut -d. -f1-2)/openmpi-${MPI_VERSION}.tar.gz" \
+        && tar -zxf "openmpi-${MPI_VERSION}.tar.gz" -C "$src" --strip-components=1 \
+        && mkdir -p "$src/build" && cd "$src/build" \
+        && ../configure --prefix="$MPI_HOME" --with-ucx="$UCX_INSTALL_DIR" --disable-oshmem --disable-mpi-fortran \
+        && make -j 16 \
+        && make install ) || die "OpenMPI build failed"
+    rm -rf "$src" "$SRC_DIR/openmpi-${MPI_VERSION}.tar.gz"
+}
+
 stage_turbo() {
     reload_env
-    # v26.10: the image builds Primus-Turbo's JAX extension for gfx942 and gfx950
-    # (one image serves both); this does the same. --no-deps keeps the jax/jaxlib
-    # pins; the editable install needs the checkout, so it is kept like Primus.
-    log "Installing Primus-Turbo (JAX) @ $PRIMUS_TURBO_BRANCH (kept in $WORKSPACE_DIR/Primus-Turbo)"
+    # As in the image: Primus-Turbo's JAX extension for gfx942 and gfx950 (one
+    # image serves both), with rocSHMEM for internode DeepEP. --no-deps keeps the
+    # jax/jaxlib pins; the editable install needs the checkout, so it is kept like
+    # Primus. rocSHMEM is compiled in only when Turbo finds librocshmem.a (in
+    # rocm-sdk-devel) and MPI_HOME (the openmpi stage); the static library also
+    # needs libhsakmt at link time, and the host's rdma-core/libionic libraries
+    # (the guide's Section 2.3/2.4) for its GPU-direct backends.
+    [ -x "$MPI_HOME/bin/mpicc" ] \
+        || log "WARNING: OpenMPI not found in $MPI_HOME (run the 'ucx' and 'openmpi' stages); rocSHMEM will not be compiled in"
+    local hsakmt
+    hsakmt="$(find "$(python -c 'import sysconfig; print(sysconfig.get_paths()["platlib"])')" \
+        -name 'libhsakmt*.so*' -o -name 'libhsakmt*.a' 2>/dev/null | head -1)" || true
+    log "MPI_HOME=${MPI_HOME} libhsakmt=${hsakmt}"
+    # The image's own check.
+    [ -n "$hsakmt" ] || die "libhsakmt not found in the venv (rocm-sdk wheels); run the 'rocm' stage first"
+    log "Installing Primus-Turbo (JAX) @ $PRIMUS_TURBO_COMMIT (kept in $WORKSPACE_DIR/Primus-Turbo)"
     rm -rf "$WORKSPACE_DIR/Primus-Turbo"
     git clone --recurse-submodules "$PRIMUS_TURBO_REPO" "$WORKSPACE_DIR/Primus-Turbo" || die "Primus-Turbo clone failed"
     ( cd "$WORKSPACE_DIR/Primus-Turbo" \
-        && git checkout "$PRIMUS_TURBO_BRANCH" \
+        && git fetch origin "$PRIMUS_TURBO_COMMIT" \
+        && git checkout "$PRIMUS_TURBO_COMMIT" \
         && git submodule update --init --recursive \
         && PRIMUS_TURBO_FRAMEWORK=JAX GPU_ARCHS="gfx942;gfx950" MAX_JOBS="$(nproc)" \
+           ROCSHMEM_HOME="$ROCM_PATH" MPI_HOME="$MPI_HOME" \
+           LDFLAGS="-L$(dirname "$hsakmt") -Wl,-rpath,$(dirname "$hsakmt") -Wl,--no-as-needed -lhsakmt -Wl,--as-needed" \
            $PIP install --no-build-isolation --no-deps -e ".[jax]" ) || die "Primus-Turbo build failed"
     $PIP install --no-deps "flydsl==${FLYDSL_VERSION}"
-    # The image's own check.
+    # The image's own checks: the JAX extension imports, and rocSHMEM is compiled
+    # in unless PRIMUS_TURBO_REQUIRE_ROCSHMEM=0.
     python -c "import primus_turbo.jax.lax as l; print('primus_turbo.jax OK')" \
         || die "primus_turbo.jax failed to import"
+    python -c "from primus_turbo.jax._C import deep_ep as d; ok = d.has_rocshmem(); print('primus_turbo rocSHMEM (internode DeepEP):', ok); raise SystemExit(0 if ok or '${PRIMUS_TURBO_REQUIRE_ROCSHMEM}' == '0' else 'rocSHMEM not compiled into Primus-Turbo (set PRIMUS_TURBO_REQUIRE_ROCSHMEM=0 to accept)')" \
+        || die "Primus-Turbo was built without rocSHMEM (see above). Check MPI_HOME and the RDMA libraries of the guide's Section 2.3/2.4, or export PRIMUS_TURBO_REQUIRE_ROCSHMEM=0 to accept a build without internode DeepEP."
 }
 
 stage_jaxreqs() {
@@ -608,7 +766,7 @@ stage_jaxreqs() {
     # maxtext/Primus pull these in transitively at older, CVE-affected versions.
     # jax/jaxlib are re-pinned as a guardrail, as in the image, so nothing in the
     # requirements above can move them off JAX_VERSION.
-    log "Force-upgrading CVE-fix pins from the v26.10 image"
+    log "Force-upgrading CVE-fix pins from the v26.11 image"
     $PIP install --upgrade \
         pillow==13.0.0 \
         starlette==1.3.1 \
@@ -643,15 +801,16 @@ stage_manifest() {
     log "Writing manifest to $WORKSPACE_DIR/.manifest"
     mkdir -p "$WORKSPACE_DIR/.manifest"
     env > "$WORKSPACE_DIR/.manifest/env.txt"
-    echo "Dockerfile.jax-v26.10" > "$WORKSPACE_DIR/.manifest/derived_from"
+    echo "Dockerfile.jax-v26.11" > "$WORKSPACE_DIR/.manifest/derived_from"
     $PIP list > "$WORKSPACE_DIR/.manifest/requirements.txt"
     cp "$SCRIPT_DIR/env.sh" "$WORKSPACE_DIR/.manifest/env.sh"
 }
 
 # Order: pip ROCm -> MaxText -> TF-from-source -> JAX (overrides MaxText)
-# -> TE -> Primus -> Primus-Turbo. JAX/TE stay after MaxText so its setup.sh
-# cannot clobber the ROCm plugin / TE wheels.
-DEFAULT_STAGES=(venv rocm maxtext tf_source jax te primus turbo jaxreqs manifest)
+# -> TE -> Primus -> CVE pins -> UCX -> OpenMPI -> Primus-Turbo. JAX/TE stay
+# after MaxText so its setup.sh cannot clobber the ROCm plugin / TE wheels; the
+# rest is the image's order (Primus-Turbo is built last, against OpenMPI).
+DEFAULT_STAGES=(venv rocm maxtext tf_source jax te primus jaxreqs ucx openmpi turbo manifest)
 
 run_stage() { local s="$1"; local fn="stage_$s"; declare -F "$fn" >/dev/null || die "unknown stage: $s"; "$fn"; }
 

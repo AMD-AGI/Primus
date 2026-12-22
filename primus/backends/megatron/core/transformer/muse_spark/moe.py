@@ -118,6 +118,52 @@ class _FSDP2LayoutBase(MegatronModule):
     """
 
 
+class _RouterBF16x3(torch.autograd.Function):
+    """FP32 router logits of BF16 ``x`` and the FP32 weight on BF16 matrix cores (``muse_spark_router_bf16x3_gemm``):
+    the weight and the FP32 dlogits enter the MMAs as three BF16 pieces each (``router_gemm.split3``), so the
+    products are exact and only the FP32 summation order differs from the FP32 GEMM. The weight gradient is added
+    into the weight's FP32 ``main_grad`` by the kernel that sums it, when there is one (``norm_wgrad_accum``).
+    """
+
+    @staticmethod
+    def forward(ctx, x, weight):
+        from primus.backends.megatron.core.extensions._triton import router_gemm
+
+        shape = x.shape
+        x2 = x.reshape(-1, shape[-1]).contiguous()
+        pieces = router_gemm.split3(weight)
+        ctx.save_for_backward(x2, pieces, weight)
+        return router_gemm.forward_fp32_weight(x2, pieces).view(*shape[:-1], -1)
+
+    @staticmethod
+    def backward(ctx, g):
+        from primus.backends.megatron.core.extensions._triton import router_gemm
+        from primus.backends.megatron.core.transformer.muse_spark.norm_wgrad_accum import (
+            accum_target,
+            hand_over,
+        )
+
+        x2, pieces, weight = ctx.saved_tensors
+        main = accum_target(weight)
+        if main is not None and main.dtype != torch.float32:
+            main = None
+        dx, dw = router_gemm.backward_fp32_weight(g.reshape(-1, g.shape[-1]), x2, pieces, main_grad=main)
+        if main is not None:
+            dw = hand_over(weight)
+        return dx.view(*g.shape[:-1], -1), dw
+
+
+def _router_bf16x3_logits(x, weight, bias):
+    """``_RouterBF16x3`` when its kernels take the operands, else None (the caller's FP32 GEMM runs)."""
+    if not x.is_cuda or hasattr(weight, "device_mesh"):  # CPU, or an FSDP2-sharded weight
+        return None
+    from primus.backends.megatron.core.extensions._triton import router_gemm
+
+    if not router_gemm.supported_fp32_weight(x, weight, bias):
+        return None
+    return _RouterBF16x3.apply(x, weight)
+
+
 class MuseSparkTopKRouter(_FSDP2LayoutBase, _RouterBase):
     """Sigmoid top-k router; logits = linear * ``moe_router_output_multiplier``, computed in
     fp32 (fp64 when ``moe_router_dtype == 'fp64'``; bf16 / unset run fp32, like HF).
@@ -155,6 +201,10 @@ class MuseSparkTopKRouter(_FSDP2LayoutBase, _RouterBase):
             use_primus = _primus_router_args_present()
             if use_primus is not None:
                 self.__dict__["_use_primus_routing"] = use_primus
+        # The top-k sigmoid weights are normalized by Megatron's topk_routing_with_score_function:
+        # s / (sum + 1e-20). HF (norm_topk_prob_eps) and torchtitan's 816B flavor add 1e-15. In fp32
+        # the two agree bit for bit unless the selected scores sum to less than about 5e-8 (every
+        # selected logit below about -17), so the difference is not reproduced.
         if PrimusTopKRouter is not None and not use_primus:
             # skip PrimusTopKRouter in the MRO: the upstream TopKRouter.routing
             return super(PrimusTopKRouter, self).routing(logits, **kwargs)
@@ -168,6 +218,10 @@ class MuseSparkTopKRouter(_FSDP2LayoutBase, _RouterBase):
         # HF: F.linear(x.float(), W.float()) * output_multiplier. Plain torch GEMM
         # (TE's general_gemm finds no algorithm on ROCm for bf16 input x fp32 weight).
         dtype = self._router_dtype()
+        if dtype == torch.float32 and config_flag(self.config, "muse_spark_router_bf16x3_gemm", False):
+            logits = _router_bf16x3_logits(input, self.weight, self.bias)
+            if logits is not None:
+                return logits * self.output_multiplier
         # one .to (a no-op when device and dtype match); a temporary copy under
         # use_cpu_initialization before the caller moves the model (the parameter is kept)
         weight = self.weight.to(device=input.device, dtype=dtype)
@@ -229,7 +283,14 @@ class _PostExpertNormMixin:
                 # for the weight's all-gather (as PrimusGroupedMLP does for fc1 / fc2).
                 output = _run_forward_pre_hooks(norm, output)
                 # one Triton kernel per pass, same roundings as below (eager on CPU)
-                output = post_expert_norm_probs(output, norm.weight, permuted_probs, norm.eps)
+                accum = config_flag(self.config, "muse_spark_norm_wgrad_accum", False)
+                output = post_expert_norm_probs(
+                    output,
+                    norm.weight,
+                    permuted_probs,
+                    norm.eps,
+                    **({"accum_main_grad": True} if accum else {}),
+                )
                 return output, output_bias
             output = norm(output)
         # HF rounding order (MuseSparkTextExperts): the norm output is rounded to the model

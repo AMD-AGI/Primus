@@ -6,7 +6,7 @@ Docker image. It is intended for users who, for policy or operational reasons,
 cannot run containers and need to reproduce the same environment on bare metal.
 
 It is derived from the official JAX training Dockerfile
-([`Dockerfile.jax-v26.10`](https://github.com/AMD-AGI/Primus/blob/main/.github/workflows/docker-release/Dockerfile.jax-v26.10)) and
+([`Dockerfile.jax-v26.11`](https://github.com/AMD-AGI/Primus/blob/main/.github/workflows/docker-release/Dockerfile.jax-v26.11)) and
 installs the same components and versions. Wherever possible, everything is
 installed **inside a Python virtual environment and without `sudo`**. The only
 steps that require root are a small set of OS-level system libraries (installed
@@ -16,10 +16,10 @@ training.
 > **Looking for the PyTorch/Megatron/TorchTitan stack instead?** See
 > [bare-metal-installation.md](bare-metal-installation.md). This document is the
 > JAX **MaxText** counterpart. It is leaner than the PyTorch stack — no Flash
-> Attention / AITER / FBGEMM / rocSHMEM builds — but v26.10 still compiles
-> **TensorFlow (CPU) from source** and Primus-Turbo's JAX extension (and
-> TransformerEngine from source on hosts with glibc < 2.28), so it is not
-> build-free.
+> Attention / AITER / FBGEMM builds — but v26.11 still compiles the **ROCm JAX
+> plugin pair (with XLA)** and **TensorFlow (CPU)** from source, UCX and OpenMPI,
+> and Primus-Turbo's JAX extension with rocSHMEM (and TransformerEngine from
+> source on hosts with glibc < 2.28), so it is not build-free.
 
 > **Python 3.12+ required.** MaxText requires Python ≥ 3.12 (the reference image
 > is built on Ubuntu 24.04). Unlike the PyTorch recipe, Python 3.10 is **not**
@@ -34,11 +34,12 @@ training.
 > training exited right after JAX initialised the GPUs. Check your host with
 > `ldd --version`.
 
-> **v26.10 takes ROCm from a nightly.** The image pins ROCm `10.3.0a20261109` from
-> `nightly.repo.amd.com` and TransformerEngine `2.21.0.dev0` (built against the
-> same ROCm nightly) from the frameworks-nightlies staging index. Nightly indexes are pruned, so these pins
-> can stop resolving; the release Dockerfile is the reference for a replacement
-> set.
+> **v26.11 takes ROCm from a release candidate.** The image pins ROCm `10.3.0rc0`
+> from `rc.repo.amd.com`. No TransformerEngine build for 10.3.0rc0 is published
+> yet, so it takes the newest 10.3-line TE nightly (`2.21.0.dev0`, built against
+> ROCm `10.3.0a20261203`) from the frameworks-nightlies staging index. Nightly
+> indexes are pruned, so the TE pin can stop resolving; the release Dockerfile is
+> the reference for a replacement.
 >
 > **`setup.sh` still guards this:** its `te` stage reads the host glibc and only
 > falls back to the from-source build below 2.28, so `bash setup.sh` works on both
@@ -52,11 +53,12 @@ If you just want the environment built for you, use the helper scripts in
 [tools/installation-jax/](https://github.com/AMD-AGI/Primus/tree/main/tools/installation-jax).
 They automate everything in Section 3 (Python venv) of this guide — venv
 creation, the ROCm pip SDK, MaxText and its dependencies, TensorFlow
-(built from source), JAX + ROCm PJRT/plugin, TransformerEngine, Primus
-itself, and Primus-Turbo (JAX) — and provide a single `env.sh` to activate the
-environment before each job. Read the rest of this document if you want to
-understand or customize what they do, or if you need the multi-node networking
-stack (Section 4), which the scripts do not build.
+(built from source), JAX + the ROCm PJRT/plugin (built from source),
+TransformerEngine, Primus itself, UCX + OpenMPI (Section 4), and Primus-Turbo
+(JAX) — and provide a single `env.sh` to activate the environment before each
+job. Read the rest of this document if you want to understand or customize what
+they do. The system packages of Section 2, including the RDMA/AINIC libraries,
+still need root and are not installed by the scripts.
 
 There are two files:
 
@@ -126,18 +128,20 @@ Stages are idempotent and re-runnable, so if a step fails you can fix the cause
 and re-run just that stage. On failure the script stops immediately and prints
 which stage failed.
 
-Default stages (v26.10):
+Default stages (v26.11):
 
 ```
-venv → rocm → maxtext → tf_source → jax → te → primus → turbo → jaxreqs → manifest
+venv → rocm → maxtext → tf_source → jax → te → primus → jaxreqs → ucx → openmpi → turbo → manifest
 ```
 
-This mirrors the v26.10 image, which **builds TensorFlow (2.21 CPU) from source**
-(`tf_source`). That is the heavy one: the bazel build takes roughly 15–60 min
-depending on core count (about 13 min on 120 cores). The image also builds
-Primus-Turbo's JAX extension (`turbo`, Section 3.10). RCCL is not rebuilt — the
-pip ROCm SDK ships RCCL 2.32.3 and the image uses it as-is, so `rccl` is an
-optional stage (Section 3.11).
+This mirrors the v26.11 image, which **builds the ROCm JAX PJRT/plugin pair from
+source** (`jax`, Section 3.6) and **TensorFlow (2.21 CPU) from source**
+(`tf_source`). Both are heavy bazel builds: the JAX one compiles XLA, and the TF
+one takes roughly 15–60 min depending on core count (about 13 min on 120 cores).
+The image also builds UCX and OpenMPI (`ucx`, `openmpi`, Section 4) and then
+Primus-Turbo's JAX extension with rocSHMEM against that OpenMPI (`turbo`,
+Section 3.10). RCCL is not rebuilt — the pip ROCm SDK ships RCCL 2.32.7 and the
+image uses it as-is, so `rccl` is an optional stage (Section 3.11).
 Lighter/alternative stages:
 
 - `tf_cpu_fix` — pip `tensorflow-cpu` instead of the `tf_source` bazel build.
@@ -151,8 +155,15 @@ Lighter/alternative stages:
 # Ubuntu 22.04 is covered by the prebuilt TE wheel, so plain `bash setup.sh`
 # works there. If you also want to skip the heavy tf_source bazel build, swap
 # in the lighter tf_cpu_fix:
-bash setup.sh venv rocm maxtext tf_cpu_fix jax te primus turbo jaxreqs manifest
+bash setup.sh venv rocm maxtext tf_cpu_fix jax te primus jaxreqs ucx openmpi turbo manifest
 ```
+
+> **The `turbo` stage requires rocSHMEM by default, as the image's build does.**
+> rocSHMEM needs the OpenMPI from the `openmpi` stage and the RDMA libraries of
+> Sections 2.3 and 2.4. On a host without them, export
+> `PRIMUS_TURBO_REQUIRE_ROCSHMEM=0` (the image's own switch) to accept a build
+> without it: internode DeepEP is then unavailable, while DeepEP inside a node and
+> the grouped GEMM still work.
 
 ### Use the environment for a training job
 
@@ -192,16 +203,17 @@ from container runs — it is root-owned and the logger cannot write into it.
 - **System (`apt`) packages** (Section 2): skipped — they need root. A C++
   compiler (`g++`/`make`), `git`, and the build basics must already be present,
   along with the small extra set MaxText expects (`numactl`, `curl`, `lsb-release`, …).
-- **Multi-node networking** (Section 4: UCX, OpenMPI, AINIC): not built.
-  Single-node training works without them; follow Section 4 manually if you need
-  distributed-over-RDMA.
+  The RDMA libraries (Section 2.3) and AMD AINIC `libionic` (Section 2.4) are
+  `apt` packages too; the default `turbo` stage needs them for rocSHMEM (see the
+  note above). UCX and OpenMPI (Section 4) *are* built by the scripts.
 - **gcsfuse**: only needed to mount Google Cloud Storage buckets for data. Not
   required for synthetic-data or local-data runs.
 
 The scripts also adapt a few host-specific details beyond the Dockerfile (the
 Python part of MaxText's `setup.sh` is run directly to skip its `apt`/interactive
 steps, the ROCm/MaxText/Primus checkouts are collapsed onto a single
-`MAXTEXT_PATH`, and installs go through `pip` rather than `uv`). See
+`MAXTEXT_PATH`, UCX and OpenMPI install under `PRIMUS_JAX_BASE`, and installs go
+through `pip` rather than `uv`). See
 [tools/installation-jax/README.md](https://github.com/AMD-AGI/Primus/blob/main/tools/installation-jax/README.md)
 for the full rationale.
 
@@ -210,17 +222,17 @@ for the full rationale.
 ## 0. The key idea: ROCm comes from pip, not from a system install
 
 This build **does not require a system-wide ROCm installation**. ROCm is
-delivered as **TheRock pip wheels** (`rocm-sdk-devel` 10.3.0a20261109 from
-`nightly.repo.amd.com/rocm/core/whl-next` in v26.10) that land inside the virtual
+delivered as **TheRock pip wheels** (`rocm-sdk-devel` 10.3.0rc0 from
+`rc.repo.amd.com/rocm/whl-next` in v26.11) that land inside the virtual
 environment — no `/opt/rocm`, no root:
 
 - `rocm`, `rocm-sdk-core`, `rocm-sdk-devel`, `rocm-sdk-libraries` and the
   per-arch `rocm-sdk-device-gfx*` packages provide the ROCm toolchain (HIP,
   hipBLASLt, compilers, headers, libraries) **inside the venv**. `ROCM_PATH`
   points at `_rocm_sdk_devel`.
-- `jax` + `jaxlib` 0.12.0 plus `jax_rocm10_pjrt` / `jax_rocm10_plugin`
-  `0.12.0+rocm10.3.0a20261109` from the **ROCm nightly JAX index** provide
-  GPU-accelerated JAX.
+- `jax` + `jaxlib` 0.12.1 plus `jax_rocm10_pjrt` / `jax_rocm10_plugin`
+  `0.12.1+rocm10.3.0rc0`, **built from source** against that in-venv ROCm as the
+  image does (Section 3.6), provide GPU-accelerated JAX.
 
 > RCCL comes from this ROCm tree as shipped; the image does not override it (see
 > Section 3.11 if you need the from-source build).
@@ -247,32 +259,33 @@ The complete environment is composed of the following layers:
 | Kernel / hardware       | AMD GPU driver (amdgpu KMD), GPU device access                    | OS / admin                | Yes (one-time, by admin)  |
 | OS libraries            | Build toolchain + runtime libs (`g++`, `git`, `numactl`, RDMA, …) | `apt`                     | Yes (one-time)            |
 | ROCm user-space         | TheRock `rocm-sdk-*` (HIP, hipBLASLt, compilers, libs)           | pip wheels (venv)         | No (venv)           |
-| Deep learning framework | JAX (`jax`, `jaxlib`) + ROCm `jax_rocm10_pjrt` / `jax_rocm10_plugin`| pip (upstream + nightly.repo.amd.com) | No (venv)             |
+| Deep learning framework | JAX (`jax`, `jaxlib`) + ROCm `jax_rocm10_pjrt` / `jax_rocm10_plugin`| pip (upstream) + build from source (bazel) | No (venv)  |
 | Accelerated kernels     | TransformerEngine (JAX) — prebuilt ROCm wheel (or from source)   | pip (staging index) / build | No (venv)               |
 | Training framework      | MaxText (ROCm fork) + its Python deps                             | git + pip (`uv`)          | No (venv)                 |
 | Collectives fix         | `tensorflow-cpu` 2.21 (built from source; no bundled NCCL/LLVM)   | build from source (bazel) | No (venv)                 |
 | Collectives lib         | RCCL (from the pip ROCm SDK; optional source rebuild)            | pip wheels / build        | No (venv)                 |
-| Multi-node comms        | UCX, OpenMPI, AMD AINIC (libionic)                                | build from source / apt   | Mostly no (AINIC needs root) |
+| Multi-node comms        | UCX, OpenMPI, RDMA libraries, AMD AINIC (libionic)                | build from source / apt   | Mostly no (RDMA/AINIC need root) |
 | Primus                  | Primus + `third_party/maxtext` submodule                         | git + pip                 | No (venv)                 |
-| MoE grouped GEMM        | Primus-Turbo (JAX extension) + `flydsl`                          | build from source / pip   | No (venv)                 |
+| MoE grouped GEMM, DeepEP | Primus-Turbo (JAX extension, with rocSHMEM) + `flydsl`          | build from source / pip   | No (venv)                 |
 
 
 ### 1.1 Version requirements (pins and host prerequisites)
 
-These are the exact versions the v26.10 reference `Dockerfile` pins. The install
+These are the exact versions the v26.11 reference `Dockerfile` pins. The install
 scripts use the same pins; change one and you may have to change the others.
 
 | Component                         | Pinned version / source                                                 | Notes |
 | --------------------------------- | ----------------------------------------------------------------------- | ----- |
-| ROCm (TheRock pip wheels)         | `rocm-sdk-*==10.3.0a20261109`                                           | Nightly, from `nightly.repo.amd.com/rocm/core/whl-next`. |
-| JAX / jaxlib                      | `0.12.0`                                                                | Upstream PyPI. |
-| ROCm PJRT / plugin                | `jax_rocm10_pjrt` / `jax_rocm10_plugin` `0.12.0+rocm10.3.0a20261109`    | From `nightly.repo.amd.com/rocm/jax/whl-next`. |
-| TransformerEngine (JAX)           | `transformer_engine_rocm_jax` + `transformer-engine-rocm10` `2.21.0.dev0+rocm10.3.0a20261109.4c7ed18` | From the frameworks-nightlies staging index. Prebuilt wheel needs **glibc ≥ 2.28**; else `te_source` (commit `4c7ed18`). |
+| ROCm (TheRock pip wheels)         | `rocm-sdk-*==10.3.0rc0`                                                 | Release candidate, from `rc.repo.amd.com/rocm/whl-next`. |
+| JAX / jaxlib                      | `0.12.1`                                                                | Upstream PyPI. |
+| ROCm PJRT / plugin                | `jax_rocm10_pjrt` / `jax_rocm10_plugin` `0.12.1+rocm10.3.0rc0`          | Built from source: ROCm/jax `164f60f31dd5005bd427c6481406c7c151ab22c7` and ROCm/xla `d3283a39b10daf509d62dd16eeb1770ab702bed2` (the XLA that JAX's `MODULE.bazel` pins), plus JAX's `wsl_vmm_large_allocations.patch` on XLA. |
+| TransformerEngine (JAX)           | `transformer_engine_rocm_jax` + `transformer-engine-rocm10` `2.21.0.dev0+rocm10.3.0a20261203.ce0c960` | From the frameworks-nightlies staging index (no 10.3.0rc0 TE build is published yet). Prebuilt wheel needs **glibc ≥ 2.28**; else `te_source` (commit `ce0c960`). |
 | TensorFlow (CPU, from source)     | ROCm `tensorflow-upstream` branch `upstream-v2.21.0`                    | Built with bazelisk `v1.29.0` and Bazel's hermetic toolchain. The image checks that the branch pins LLVM archive sha256 `3f986184…`. |
 | RCCL (optional, from source)      | `rocm-systems` @ `9e5e4084a4b8e1e86551b0eb054725c62354a926`            | Only for the optional `rccl` stage. Needs host `clang-18`/`lld-18`. |
-| MaxText (ROCm fork)               | `release/v26.10`                                                         | MaxText for ROCm fork matching the image, installed with its TensorFlow extras (`TF=true`). |
-| Primus                            | `31128a29033de9da05f93ffdffe159f94fe90ce1` (on `release/v26.10`)         | The commit the image clones (`PRIMUS_COMMIT`). |
-| Primus-Turbo (JAX)                | branch `feat/jax-grouped-gemm-flydsl-hipblaslt` (the image built `fe9229ef`) + `flydsl==0.3.4.1` | Built from source for gfx942 and gfx950, `--no-deps`. MaxText's grouped GEMM for dropless MoE. |
+| MaxText (ROCm fork)               | `57de8f3d78df8b1ec1226fe4203a7ac68cb316cc` (on `rocm-main`)              | The commit the image fetches (`MAXTEXT_COMMIT`), installed with its TensorFlow extras (`TF=true`). |
+| Primus                            | `b19432de537ccf3370dfc4a4b2adca3ff7017a90` (on `release/v26.11`)         | The commit the image clones (`PRIMUS_COMMIT`). |
+| UCX / OpenMPI                     | `1.18.0` / `4.1.6`                                                      | Built from the release tarballs (UCX with ROCm, OpenMPI with UCX). |
+| Primus-Turbo (JAX)                | `fb5bd77a28d297d646ff6921595f4cf9c1a84fb8` (on `main`) + `flydsl==0.3.4.1` | Built from source for gfx942 and gfx950, `--no-deps`, with rocSHMEM. MaxText's grouped GEMM for dropless MoE and DeepEP expert parallelism. |
 | scipy                             | `1.16`                                                                  | |
 | Build front-end                   | `cmake 3.31.6`, `ninja 1.11.1.3`, `wheel 0.46.2`, `packaging 25.0`, `setuptools 80.10.2`, `msgpack 1.2.3`, `urllib3 2.8.0` | Plus `uv` (used by MaxText's dep install). |
 | TE deps                           | `pybind11 3.0.4`, `importlib-metadata 8.7.1`, `pydantic 2.13.4`, `flax 0.12.10` | |
@@ -300,16 +313,18 @@ ROCm you additionally need:
 - **RCCL** (AMD's collective library) — shipped in the pip ROCm SDK; Section 3.11
   covers the optional source rebuild. This is what MaxText's collectives run over.
 - **AMD AINIC / RDMA stack** (`libibverbs`, `rdma-core`, `libionic`) — for
-  high-performance networking on AMD Pensando NICs.
+  high-performance networking on AMD Pensando NICs, and for Primus-Turbo's
+  rocSHMEM (below).
 - Correct GPU/NIC device permissions and (often) hugepages / `ulimit -l unlimited`.
-- **UCX + OpenMPI** (Section 4) — **optional for MaxText**; carried over from the
-  reference image for MPI-launched / other JAX workloads. MaxText itself does not
-  use them (see the note in Section 4).
+- **UCX + OpenMPI** (Section 4) — MaxText does not launch through them, but since
+  v26.11 Primus-Turbo is built against this OpenMPI (see the note in Section 4).
 
-> Unlike the PyTorch stack, the JAX MaxText image does **not** build rocSHMEM, and
 > MaxText does not launch via `mpirun`. JAX forms its process group through the
 > **JAX distributed coordinator** (`JAX_COORDINATOR_IP`, which Primus sets from
-> `MASTER_ADDR`) and runs collectives over **RCCL**.
+> `MASTER_ADDR`) and runs collectives over **RCCL**. Since v26.11 the image
+> compiles **rocSHMEM** into Primus-Turbo (from the `rocm-sdk-devel` wheel and
+> OpenMPI) for DeepEP expert parallelism across nodes
+> (`use_turbo_deepep_dispatch: true`); DeepEP inside a node does not need it.
 
 ---
 
@@ -465,13 +480,13 @@ export DEBUG_HIP_DYNAMIC_QUEUES=0
 
 ### 3.4 Install ROCm from TheRock pip wheels
 
-This step replaces a system ROCm install. v26.10 uses **pip `rocm-sdk-*` wheels**
-(the `10.3.0a20261109` nightly)—no `/opt/rocm`, no root.
+This step replaces a system ROCm install. v26.11 uses **pip `rocm-sdk-*` wheels**
+(the `10.3.0rc0` release candidate)—no `/opt/rocm`, no root.
 
 ```bash
-THE_ROCK_VERSION=10.3.0a20261109
+THE_ROCK_VERSION=10.3.0rc0
 python -m pip install \
-    --index-url https://nightly.repo.amd.com/rocm/core/whl-next/ --pre \
+    --index-url https://rc.repo.amd.com/rocm/whl-next --pre \
     rocm==${THE_ROCK_VERSION} \
     rocm-bootstrap \
     rocm-sdk-core==${THE_ROCK_VERSION} \
@@ -481,6 +496,12 @@ python -m pip install \
     rocm-sdk-device-gfx950==${THE_ROCK_VERSION}
 
 rocm-sdk init
+
+# The image's workaround: rocm-sdk-core and rocm-sdk-devel both ship
+# libamd_comgr.so.3, and loading both copies aborts (LLVM static constructors
+# registered twice). Point the core copy at the devel one:
+SITE=$(python -c 'import sysconfig; print(sysconfig.get_paths()["platlib"])')
+ln -sf $SITE/_rocm_sdk_devel/lib/libamd_comgr.so.3 $SITE/_rocm_sdk_core/lib/libamd_comgr.so.3
 ```
 
 > Install only the `rocm-sdk-device-gfx*` package matching your GPU for a smaller
@@ -505,6 +526,9 @@ export HIP_DEVICE_LIB_PATH=$ROCM_PATH/lib/llvm/amdgcn/bitcode
 export PATH="$ROCM_PATH/bin:$HIP_CLANG_PATH:$PATH"
 export LIBRARY_PATH="$HIP_LIB_PATH:$ROCM_PATH/lib:$ROCM_PATH/lib64"
 export CPATH=$HIP_INCLUDE_PATH
+# hipcub in ROCm >= 10.3.0a20261125 needs libhipcxx, shipped under include/hipccl
+# (the image sets this; Primus-Turbo's build fails without it):
+export CPLUS_INCLUDE_PATH=$ROCM_PATH/include/hipccl
 export PKG_CONFIG_PATH="$ROCM_PATH/lib/pkgconfig"
 # Runtime (match the image): do not prepend ROCM_PATH to LD_LIBRARY_PATH.
 export LD_LIBRARY_PATH=""
@@ -521,22 +545,54 @@ hipcc --version
 > **Order matters.** The subsections below are numbered for reference,
 > but the correct install order is: **MaxText deps (§3.8) → TensorFlow from
 > source (§3.9) → ROCm JAX/PJRT/plugin (§3.6, right here) → TransformerEngine
-> (§3.7) → Primus and Primus-Turbo (§3.10) → RCCL from source (§3.11)**. MaxText's `setup.sh`
+> (§3.7) → Primus (§3.10) → UCX and OpenMPI (§4) → Primus-Turbo (§3.10)**, and
+> the optional RCCL source build (§3.11) last. MaxText's `setup.sh`
 > pulls in a stock `jax`/`tensorflow`, so the ROCm JAX must be installed *after*
 > MaxText (to override it) and *before* TE (or a later step overwrites
 > `jaxlib`). The automated `setup.sh` enforces this ordering for you.
 
-MaxText install is in Section 3.8 (deps) below; the JAX packages are:
+MaxText install is in Section 3.8 (deps) below. `jax` and `jaxlib` come from
+PyPI. Since v26.11 the image **builds the ROCm PJRT/plugin pair from source**
+instead of installing it from an index: ROCm/jax and ROCm/xla at pinned commits
+(both on the `rocm-jaxlib-v0.12.1` branch; the XLA commit is the one JAX's
+`MODULE.bazel` pins), with JAX's `wsl_vmm_large_allocations.patch` applied to
+XLA, using ROCm/jax's release-wheel flags. Do the same; it is a long bazel build
+of XLA, so budget time and memory for it (lower `MAX_JOBS` on small hosts).
+bazelisk is fetched as in Section 3.9.
 
 ```bash
-JAX_VERSION=0.12.0
-JAX_ROCM_VERSION=0.12.0+rocm10.3.0a20261109
+JAX_VERSION=0.12.1
+JAX_COMMIT=164f60f31dd5005bd427c6481406c7c151ab22c7
+XLA_COMMIT=d3283a39b10daf509d62dd16eeb1770ab702bed2
+
+git init -q jax && git -C jax fetch -q --depth 1 https://github.com/ROCm/jax.git $JAX_COMMIT \
+    && git -C jax checkout -q FETCH_HEAD
+git init -q xla && git -C xla fetch -q --depth 1 https://github.com/ROCm/xla.git $XLA_COMMIT \
+    && git -C xla checkout -q FETCH_HEAD
+
+# The image's check: the XLA built must be the one JAX's MODULE.bazel pins.
+grep -q $XLA_COMMIT jax/MODULE.bazel
+git -C xla apply ../jax/third_party/xla/wsl_vmm_large_allocations.patch
+
+cd jax
+python build/build.py build \
+    --wheels=jax-rocm-plugin,jax-rocm-pjrt \
+    --python_version=3.12 \
+    --bazel_startup_options=--output_user_root=/tmp/primus-jax-build/bazel-jax \
+    --bazel_startup_options=--bazelrc=build/rocm/rocm.bazelrc \
+    --bazel_options=--config=rocm_release_wheel \
+    --bazel_options=--repo_env=ROCM_PATH=$(rocm-sdk path --root) \
+    --bazel_options=--repo_env=ML_WHEEL_TYPE=release \
+    --bazel_options=--repo_env=ML_WHEEL_VERSION_SUFFIX=+rocm10.3.0rc0 \
+    --bazel_options=--//jaxlib/tools:jaxlib_git_hash=$(git rev-parse HEAD) \
+    --bazel_options=--override_repository=xla=$PWD/../xla \
+    --bazel_options=--override_module=xla=$PWD/../xla \
+    --verbose \
+    --output_path=$PWD/../jax-wheels
+cd ..
 
 pip install jax==${JAX_VERSION} jaxlib==${JAX_VERSION} scipy==1.16
-
-pip install --index-url https://nightly.repo.amd.com/rocm/jax/whl-next/ --pre \
-    jax_rocm10_pjrt==${JAX_ROCM_VERSION} \
-    jax_rocm10_plugin==${JAX_ROCM_VERSION}
+pip install jax-wheels/*.whl    # jax_rocm10_pjrt / jax_rocm10_plugin 0.12.1+rocm10.3.0rc0
 ```
 
 jaxlib (since 0.11.1) knows the `jax_rocm10_*` plugin names, so the in-place rename that
@@ -550,7 +606,7 @@ the JAX flavour and the `transformer-engine-rocm10` native core. The
 `transformer_engine` meta package v26.7 also installed is gone.
 
 ```bash
-TE_VERSION=2.21.0.dev0+rocm10.3.0a20261109.4c7ed18
+TE_VERSION=2.21.0.dev0+rocm10.3.0a20261203.ce0c960
 
 pip install \
     pybind11==3.0.4 \
@@ -590,7 +646,7 @@ automated `te` stage applies it only when the name is missing.
 > export NVTE_ROCM_ARCH="gfx942;gfx950" CMAKE_BUILD_PARALLEL_LEVEL=${MAX_JOBS}
 > git clone --recursive https://github.com/ROCm/TransformerEngine.git
 > cd TransformerEngine
-> git checkout 4c7ed18   # commit the TE_VERSION local label refers to
+> git checkout ce0c960   # commit the TE_VERSION local label refers to
 > git submodule update --init --recursive
 > python3 setup.py bdist_wheel && pip install dist/*.whl
 > cd ..
@@ -609,14 +665,17 @@ the one-time root action from Section 2, and the venv already exists).
 `release/v26.8` made the TensorFlow, TFDS, seqio, and JetStream extras opt-in;
 `TF=true` (`--with-tf` below) is what the image uses.
 
-> **MaxText `release/v26.10`.** Override `MAXTEXT_BRANCH` only if you deliberately
-> need to pin a different MaxText release.
+> **MaxText `57de8f3d`, on `rocm-main`.** The image pins this commit and fetches
+> it exactly, because `rocm-main` is force-pushed and a plain clone may no longer
+> contain it. Override `MAXTEXT_COMMIT` for `setup.sh` only if you deliberately
+> need a different MaxText revision.
 
 ```bash
 cd ~/primus-jax-env   # or your $WORKSPACE_DIR
 git clone https://github.com/ROCm/maxtext.git
 cd maxtext
-git checkout release/v26.10   # matches the v26.10 image
+git fetch origin 57de8f3d78df8b1ec1226fe4203a7ac68cb316cc
+git checkout 57de8f3d78df8b1ec1226fe4203a7ac68cb316cc   # the commit Dockerfile.jax-v26.11 pins
 
 # MaxText installs its deps with uv. The default (tpu) requirements set contains
 # the framework-agnostic Python deps WITHOUT any CUDA packages, which is what the
@@ -690,43 +749,24 @@ cd ..
 
 ### 3.10 Install Primus and Primus-Turbo
 
-The v26.10 image clones Primus at commit `31128a29` on `release/v26.10`. Check
-out the same commit. `release/v26.10` has gained cherry-picks since the image
-was built (through `c1d8c130`, 2026-11-18: PyTorch-backend checkpointing, FP8
-and recipe changes, diffusion recipe fixes and config defaults); to
-take them, check out `release/v26.10` instead (`export
-PRIMUS_COMMIT=release/v26.10` for `setup.sh`).
+The v26.11 image clones Primus at commit `b19432de` on `release/v26.11` (the
+build commit). Check out the same commit to match the image. `release/v26.11`
+has gained cherry-picks since the image was built (through `233e054b`,
+2026-12-12: MLPerf and DLRM fixes and the perf catalog); to take them, check out
+`release/v26.11` instead, which is recommended (`export
+PRIMUS_COMMIT=release/v26.11` for `setup.sh`).
 
 ```bash
 cd ~/primus-jax-env   # or your $WORKSPACE_DIR
 git clone --recurse-submodules https://github.com/AMD-AGI/Primus.git
 cd Primus
-git checkout 31128a29033de9da05f93ffdffe159f94fe90ce1   # the commit Dockerfile.jax-v26.10 pins
+git fetch origin b19432de537ccf3370dfc4a4b2adca3ff7017a90
+git checkout b19432de537ccf3370dfc4a4b2adca3ff7017a90   # the commit Dockerfile.jax-v26.11 pins
 git submodule update --init third_party/maxtext/
 
 # The JAX path does not install Primus' torch-oriented requirements.txt.
 # Remove stale dataclasses backports that conflict on modern Python:
 pip uninstall -y dataclasses dataclasses_json
-cd ..
-```
-
-New in v26.10, the image builds **Primus-Turbo's JAX extension**, which provides
-MaxText's grouped GEMM for dropless MoE (`use_turbo_grouped_gemm: true`):
-hipBLASLt on gfx942, FlyDSL and hipBLASLt on gfx950. It is built for both
-architectures and installed with `--no-deps` so the JAX pins stay; `flydsl` is
-its only extra dependency (inert on gfx942). The image's checkout of the branch
-is `fe9229ef`; check that commit out instead to reproduce it exactly.
-
-```bash
-git clone --recurse-submodules https://github.com/AMD-AGI/Primus-Turbo.git
-cd Primus-Turbo
-git checkout feat/jax-grouped-gemm-flydsl-hipblaslt
-git submodule update --init --recursive
-PRIMUS_TURBO_FRAMEWORK=JAX GPU_ARCHS="gfx942;gfx950" MAX_JOBS=$(nproc) \
-    pip install --no-build-isolation --no-deps -e ".[jax]"
-pip install --no-deps flydsl==0.3.4.1
-python -c "import primus_turbo.jax.lax as l; print('primus_turbo.jax OK')"
-cd ../Primus
 ```
 
 Then Primus' JAX requirements and the image's CVE-fix pins:
@@ -742,11 +782,12 @@ pip install --upgrade \
     httplib2==0.32.0 aiohttp==3.14.4 urllib3==2.8.0 virtualenv==21.14.13 \
     filelock==4.2.4 black==26.10.1 msgpack==1.2.3 setuptools==80.10.2 \
     flax==0.12.10 keras==3.15.0 nltk==3.10.4 oauthlib==4.0.1 \
-    jax==0.12.0 jaxlib==0.12.0
+    jax==0.12.1 jaxlib==0.12.1
+cd ..
 ```
 
 > The image runs this last step with `uv pip install --upgrade`, which re-resolves
-> *every* installed package, so the v26.10 image ends up with newer numpy (2.5.5),
+> *every* installed package, so the v26.11 image ends up with newer numpy (2.5.5),
 > scipy (1.18.1), and protobuf (7.x). pip's `--upgrade` only touches the packages
 > named, so a bare-metal install keeps MaxText's own pins. This is the largest
 > difference between the two package sets; training was unaffected when this was
@@ -756,6 +797,44 @@ If you already have a local Primus checkout (e.g. this repository), you can skip
 the clone and just run the `git submodule update`, `pip uninstall`, and
 `pip install -r requirements-jax.txt` steps from its root.
 
+The image then builds **Primus-Turbo's JAX extension**, which provides MaxText's
+grouped GEMM for dropless MoE (`use_turbo_grouped_gemm: true`) — hipBLASLt on
+gfx942, FlyDSL and hipBLASLt on gfx950 — and, new in v26.11, DeepEP expert
+parallelism (`use_turbo_deepep_dispatch: true`). It is built for both
+architectures and installed with `--no-deps` so the JAX pins stay; `flydsl` is
+its only extra dependency (inert on gfx942).
+
+Since v26.11 it is built **after UCX and OpenMPI (Section 4)**, with rocSHMEM:
+Primus-Turbo compiles rocSHMEM in, for DeepEP across nodes, only when it finds
+both `librocshmem.a` (in the `rocm-sdk-devel` wheel) and `MPI_HOME`. The static
+library also needs `libhsakmt` (from the ROCm wheels) on the link line, and the
+RDMA libraries of Sections 2.3 and 2.4 (`libibverbs`, `libmlx5`, `libionic`).
+The image's build stops if rocSHMEM did not get compiled in; set
+`PRIMUS_TURBO_REQUIRE_ROCSHMEM=0` to accept a build without it (DeepEP inside a
+node does not need rocSHMEM).
+
+```bash
+export MPI_HOME=$HOME/primus-jax-env/ompi/install   # the OpenMPI prefix of Section 4.2
+HSAKMT=$(find "$(python -c 'import sysconfig; print(sysconfig.get_paths()["platlib"])')" \
+    -name 'libhsakmt*.so*' -o -name 'libhsakmt*.a' | head -1)
+test -n "$HSAKMT"
+
+git clone --recurse-submodules https://github.com/AMD-AGI/Primus-Turbo.git
+cd Primus-Turbo
+git fetch origin fb5bd77a28d297d646ff6921595f4cf9c1a84fb8
+git checkout fb5bd77a28d297d646ff6921595f4cf9c1a84fb8   # the commit Dockerfile.jax-v26.11 pins
+git submodule update --init --recursive
+PRIMUS_TURBO_FRAMEWORK=JAX GPU_ARCHS="gfx942;gfx950" MAX_JOBS=$(nproc) \
+    ROCSHMEM_HOME=$ROCM_PATH MPI_HOME=$MPI_HOME \
+    LDFLAGS="-L$(dirname $HSAKMT) -Wl,-rpath,$(dirname $HSAKMT) -Wl,--no-as-needed -lhsakmt -Wl,--as-needed" \
+    pip install --no-build-isolation --no-deps -e ".[jax]"
+pip install --no-deps flydsl==0.3.4.1
+python -c "import primus_turbo.jax.lax as l; print('primus_turbo.jax OK')"
+# The image's check that rocSHMEM is compiled in (internode DeepEP):
+python -c "from primus_turbo.jax._C import deep_ep as d; print('rocSHMEM:', d.has_rocshmem())"
+cd ..
+```
+
 > **Which MaxText does Primus run?** At launch, Primus resolves the MaxText
 > backend from the `MAXTEXT_PATH` environment variable, falling back to its own
 > `third_party/maxtext` submodule. Set `MAXTEXT_PATH` to the checkout you
@@ -764,8 +843,8 @@ the clone and just run the `git submodule update`, `pip uninstall`, and
 
 ### 3.11 Build RCCL from source (optional, into the ROCm tree)
 
-> **Not needed for v26.10.** The pip ROCm SDK ships RCCL 2.32.3, which is what
-> `rocm/jax-training:maxtext-v26.10` uses, so skip this section unless you are
+> **Not needed for v26.11.** The pip ROCm SDK ships RCCL 2.32.7, which is what
+> `rocm/jax-training:maxtext-v26.11` uses, so skip this section unless you are
 > reproducing v26.6 or your fabric needs the `rocm-systems` net-ib fix
 > (ROCM-27881).
 
@@ -789,18 +868,21 @@ cd ../../..
 
 ## 4. Multi-node communication stack (UCX, OpenMPI)
 
-These are only needed for **multi-node distributed** training. They build from
-source and install into user-writable prefixes (no root needed, except the AINIC
-`.deb` already handled in Section 2.4).
+These build from source and install into user-writable prefixes (no root
+needed, except the RDMA and AINIC packages already handled in Sections 2.3 and
+2.4). The automated `ucx` and `openmpi` stages do this, into
+`$PRIMUS_JAX_BASE/ucx/install` and `$PRIMUS_JAX_BASE/ompi/install`.
 
-> **Does JAX MaxText actually need UCX/OpenMPI?** For MaxText itself, **no** — JAX
-> forms its process group through the **JAX distributed coordinator**
+> **Does JAX MaxText need UCX/OpenMPI?** MaxText does not launch through them —
+> JAX forms its process group through the **JAX distributed coordinator**
 > (`JAX_COORDINATOR_IP`/`JAX_COORDINATOR_PORT`, which Primus sets from
 > `MASTER_ADDR`/`MASTER_PORT`) and runs collectives over **RCCL**; there is no
-> `mpirun` launch and no rocSHMEM. UCX/OpenMPI are carried over from the shared
-> reference image (used by MPI-launched / other JAX-based workloads) and are
-> installed here only for parity. **You can skip Section 4 entirely for
-> single- and multi-node MaxText pretraining.**
+> `mpirun` launch. But since v26.11 the image builds **Primus-Turbo against this
+> OpenMPI** (`MPI_HOME`), which is what compiles rocSHMEM, and so internode
+> DeepEP, into it (Section 3.10). Build this section **before Primus-Turbo**. If
+> you skip it, build Primus-Turbo with `PRIMUS_TURBO_REQUIRE_ROCSHMEM=0`:
+> internode DeepEP is then unavailable, and the rest of MaxText pretraining is
+> unaffected.
 
 > **Multi-node: make all local GPUs visible to each process.** On each node,
 > every rank/process must see all local GPUs, otherwise JAX enumerates only a
@@ -825,11 +907,11 @@ mkdir -p ucx-${UCX_VERSION}
 tar -zxf ucx-${UCX_VERSION}.tar.gz -C ucx-${UCX_VERSION} --strip-components=1
 cd ucx-${UCX_VERSION}
 mkdir build && cd build
-../configure --prefix=$HOME/primus-jax-env/ucx-${UCX_VERSION}/install --with-rocm=${ROCM_PATH}
+../configure --prefix=$HOME/primus-jax-env/ucx/install --with-rocm=${ROCM_PATH}
 make -j 16 && make install
 cd ../..
 
-export UCX_INSTALL_DIR=$HOME/primus-jax-env/ucx-${UCX_VERSION}/install
+export UCX_INSTALL_DIR=$HOME/primus-jax-env/ucx/install
 ```
 
 ### 4.2 OpenMPI
@@ -842,17 +924,19 @@ tar -zxf openmpi-${MPI_VERSION}.tar.gz -C ompi-${MPI_VERSION} --strip-components
 cd ompi-${MPI_VERSION}
 mkdir build && cd build
 # Install to a user-writable prefix instead of /opt to avoid sudo
-../configure --prefix=$HOME/primus-jax-env/openmpi --with-ucx=${UCX_INSTALL_DIR} \
+../configure --prefix=$HOME/primus-jax-env/ompi/install --with-ucx=${UCX_INSTALL_DIR} \
     --disable-oshmem --disable-mpi-fortran
 make -j 16 && make install
 cd ../..
 
-export PATH="$HOME/primus-jax-env/openmpi/bin:${PATH}"
-export LD_LIBRARY_PATH="$HOME/primus-jax-env/openmpi/lib:${LD_LIBRARY_PATH}"
+export MPI_HOME=$HOME/primus-jax-env/ompi/install   # Primus-Turbo builds rocSHMEM against it
 ```
 
-> The Dockerfile installs OpenMPI under `/workspace`. The `$HOME/...` prefixes
-> above keep it unprivileged.
+> The Dockerfile installs UCX under `/workspace/ucx-<version>` and OpenMPI under
+> `/ompi-<version>`, and sets `UCX_INSTALL_DIR` and `MPI_HOME` to them; it puts
+> neither on `PATH` or `LD_LIBRARY_PATH`. The `$HOME/...` prefixes above keep it
+> unprivileged. Add `$MPI_HOME/bin` to `PATH` only if you launch other workloads
+> with `mpirun`.
 
 ---
 
@@ -883,12 +967,17 @@ export HIP_CLANG_PATH=$ROCM_PATH/llvm/bin
 export HIP_INCLUDE_PATH=$ROCM_PATH/include
 export HIP_LIB_PATH=$ROCM_PATH/lib
 export HIP_DEVICE_LIB_PATH=$ROCM_PATH/lib/llvm/amdgcn/bitcode
-export PATH="$ROCM_PATH/bin:$HIP_CLANG_PATH:$HOME/primus-jax-env/openmpi/bin:$PATH"
-# The image blanks LD_LIBRARY_PATH so TE + JAX use RPATH. OpenMPI still needs its lib.
-export LD_LIBRARY_PATH="$HOME/primus-jax-env/openmpi/lib"
+export PATH="$ROCM_PATH/bin:$HIP_CLANG_PATH:$PATH"
+# The image blanks LD_LIBRARY_PATH so TE + JAX use RPATH.
+export LD_LIBRARY_PATH=""
 export LIBRARY_PATH="$HIP_LIB_PATH:$ROCM_PATH/lib64"
 export CPATH=$HIP_INCLUDE_PATH
+export CPLUS_INCLUDE_PATH=$ROCM_PATH/include/hipccl
 export PKG_CONFIG_PATH="$ROCM_PATH/lib/pkgconfig"
+
+# UCX + OpenMPI (Section 4), as the image's UCX_INSTALL_DIR / MPI_HOME
+export UCX_INSTALL_DIR=$HOME/primus-jax-env/ucx/install
+export MPI_HOME=$HOME/primus-jax-env/ompi/install
 
 # Point Primus at the MaxText checkout whose deps we installed
 export MAXTEXT_PATH=$HOME/primus-jax-env/maxtext
@@ -971,25 +1060,26 @@ running on bare metal with everything installed in your environment.
 - **Hugging Face access**: for gated models/tokenizers, export your token
   (`export HF_TOKEN=hf_xxx` and/or `huggingface-cli login`).
 - **Install order is load-bearing**: MaxText → TensorFlow (from source)
-  → ROCm JAX/PJRT/plugin → TransformerEngine → Primus → Primus-Turbo. MaxText's
-  `setup.sh` pulls in a stock `jax`/`tensorflow`, so the ROCm JAX must be
-  installed *after* MaxText (to override it) and *before* TE (or `jaxlib` gets
-  clobbered). The automated `setup.sh` stage order enforces this.
+  → ROCm JAX/PJRT/plugin → TransformerEngine → Primus → UCX/OpenMPI →
+  Primus-Turbo. MaxText's `setup.sh` pulls in a stock `jax`/`tensorflow`, so the
+  ROCm JAX must be installed *after* MaxText (to override it) and *before* TE (or
+  `jaxlib` gets clobbered), and Primus-Turbo must come after OpenMPI or rocSHMEM
+  is compiled out. The automated `setup.sh` stage order enforces this.
 - **RDMA / multi-node limits**: high-performance networking typically requires
   `ulimit -l unlimited` and possibly hugepages, configured in
   `/etc/security/limits.conf` (admin help). Verify NICs with `ibv_devinfo` /
   `ibstat`. JAX uses the distributed coordinator (`JAX_COORDINATOR_IP` /
   `JAX_COORDINATOR_PORT`), which Primus sets from `MASTER_ADDR` / `MASTER_PORT`.
-- **Version drift**: the ROCm SDK wheels, the JAX/PJRT/plugin versions, the
-  TransformerEngine wheel, the TensorFlow source revision, and the MaxText
-  branch are all pinned to one release (see the table in Section 1.1). v26.10
-  pins a ROCm nightly, which makes this more likely than usual. If you
-  change one, you may need to update the others. The Docker image is the
-  authoritative, tested combination — match its `Dockerfile` ARGs when in doubt.
-- **Automated scripts**: the manual steps in Section 3 are automated by
+- **Version drift**: the ROCm SDK wheels, the JAX version and the ROCm/jax and
+  ROCm/xla commits, the TransformerEngine wheel, the TensorFlow source revision,
+  and the MaxText, Primus and Primus-Turbo commits are all pinned to one release
+  (see the table in Section 1.1). v26.11 pins a TransformerEngine nightly, and
+  nightly indexes are pruned. If you change one, you may need to update the
+  others. The Docker image is the authoritative, tested combination — match its
+  `Dockerfile` ARGs when in doubt.
+- **Automated scripts**: the manual steps in Sections 3 and 4 are automated by
   [tools/installation-jax/](https://github.com/AMD-AGI/Primus/tree/main/tools/installation-jax)
-  (see *Quick path* above). The multi-node networking stack in Section 4 is still
-  manual.
+  (see *Quick path* above). The system packages of Section 2 still need root.
 
 ---
 
@@ -1004,9 +1094,9 @@ multi-node components:
 | ROCm (pip SDK), JAX + PJRT/plugin, TransformerEngine (JAX) | Core MaxText training (install these) |
 | MaxText + its deps, TensorFlow (from source)            | Core MaxText training (install these) |
 | Primus + `third_party/maxtext`                         | Running MaxText via Primus          |
-| Primus-Turbo (JAX) + `flydsl`                          | MoE configs with `use_turbo_grouped_gemm: true` (as in the image) |
+| Primus-Turbo (JAX) + `flydsl`                          | MoE configs with `use_turbo_grouped_gemm: true` or `use_turbo_deepep_dispatch: true` (as in the image) |
 | gcsfuse                                                | Reading data from GCS buckets only  |
-| UCX, OpenMPI, AINIC                                     | Multi-node distributed training     |
+| UCX, OpenMPI, RDMA libraries, AINIC                     | Multi-node distributed training, and Primus-Turbo's rocSHMEM (internode DeepEP; build them before Primus-Turbo) |
 
 
 Install the core rows first, validate with Section 6, then add the optional

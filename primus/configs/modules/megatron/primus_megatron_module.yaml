@@ -92,10 +92,6 @@ patch_moe_overlap: false
 
 # perf
 pp_warmup: false # set to true to decrease iter-1 time when using pp
-# With check_for_nan_in_loss_and_grad and rerun_mode disabled: read the NaN / Inf checks of
-# the step's losses and grad buckets with one host sync before the optimizer step, instead
-# of one sync per check. A NaN / Inf still raises the same error before the update.
-defer_nan_check: false
 # Per-step logging without NCCL barriers/broadcasts or device-wide syncs: the interval
 # timer's barrier and the single-node log forwarding run on a gloo group, the interval
 # timer syncs the compute stream only, and training_log's zero accumulators need no host
@@ -128,6 +124,14 @@ ddp_head_bucket_ramp: 1.4
 # the next forward's pre-hooks. Refused with overlap_param_gather_with_optimizer_step,
 # warmup_train_steps > 0, qk_clip and reuse_grad_buf_for_mxfp8_param_ag.
 ddp_param_gather_after_optimizer: 0
+# With ddp_param_gather_after_optimizer: step the params of the first N bucket groups
+# of each model chunk (dense and expert groups counted separately) first, dispatch their all-gathers, then step the rest. Helps when the first forward's
+# param all-gathers are exposed right after the optimizer step. Needs
+# ddp_param_gather_after_optimizer -1 or >= N and the precision-aware optimizer (it writes
+# the model params itself) with Transformer Engine FusedAdam as the inner optimizer (the
+# only one supported); refused with optimizer_cpu_offload and a capturable optimizer
+# step. 0 = off; negative values are refused.
+optimizer_head_first: 0
 
 # tool
 dump_pp_data: false
@@ -154,6 +158,22 @@ dataloader_concurrent_worker_start: false
 # Energon data order (WorkerConfig.seed_offset) for the training set only;
 # validation always uses 0. 0 is Energon's default and the previous behaviour.
 energon_seed_offset: 0
+
+# ===== MoE token dedup / co-activation expert placement =====
+# (ported from ROCm/Megatron-LM PR #165 / #166; all-to-all dispatcher only, i.e.
+# moe_token_dispatcher_type: alltoall with use_turbo_deepep: false, dropless routing)
+# Send one All-to-All row per unique (token, destination EP rank) instead of one per
+# (token, expert); the combine direction is deduplicated the same way. No-op at EP=1.
+moe_token_dedup: false
+# Apply the routing weights in the dedup combine's reduce kernel instead of inside the
+# experts (which then run with unit weights). Numerically equivalent; off by default.
+moe_token_dedup_weighted_combine: false
+# Path to a placement JSON ({"num_experts": N, "default": [perm], "layers": {"<n>": [perm]}})
+# that reorders which global expert lives on which EP rank, built offline from a route
+# capture (CMOE_CAPTURE=1) by tools/moe_expert_placement/build_expert_placement.py.
+# Checkpoints stay keyed by global expert id; use no_load_optim: true when resuming a
+# checkpoint that was saved under a different placement.
+moe_expert_placement: null
 
 # Control the force load balancing type for the MoE router.
 # If set to "even", the router will force the load balancing to be even.
@@ -199,6 +219,11 @@ embedding_rows_grad: false
 # whose gradient is accumulated by the GEMM itself (gradient_accumulation_fusion). Checked bit for
 # bit on one GPU only (DP = EP = 1); keep 0 for multi-GPU runs until it is checked there.
 grad_accum_group: 0
+# Same patch: hold the gradients of small parameters (norm weights, residual gates: up to 64K
+# elements) and add them into main_grad with one launch per backward pass (or before a bucket's
+# reduction) instead of one add per parameter; the same additions and roundings, checked bit for
+# bit against add_ on the first use. No memory cost. Alone or together with grad_accum_group.
+grad_accum_batch_small: false
 
 # ===== MXFP4 Weight De-oscillation =====
 # Snap weight elements whose MXFP4-quantized value oscillates while the fp32

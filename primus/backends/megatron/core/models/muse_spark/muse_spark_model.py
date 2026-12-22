@@ -27,7 +27,9 @@ projector (``self.vision``, ``muse_spark_vision_model.MuseSparkVisionEncoder``);
 the placeholder ids become token 0 before the embedding lookup, and the image features
 replace the image placeholders (``masked_scatter``, batch-major as HF). The training
 ``forward`` takes images too (``pixel_values`` / ``image_grid_thw``, the same merge on the
-first stage); the tower is frozen unless ``muse_spark_vision_trainable``. A model with the tower must load its
+first stage), or their features computed beforehand (``image_features``, from
+:meth:`MuseSparkModel.image_features_for_decoder`: greedy decoding runs the tower once per
+image, not at every step); the tower is frozen unless ``muse_spark_vision_trainable``. A model with the tower must load its
 weights: a load that leaves a ``vision.*`` parameter missing raises (a load-state-dict
 post hook), so the random init is never used as if converted.
 """
@@ -332,6 +334,17 @@ class MuseSparkModel(GPTModel):
         return self.vision.get_image_features(pixel_values, grid_thw)
 
     @torch.no_grad()
+    def image_features_for_decoder(self, pixel_values: torch.Tensor, grid_thw: torch.Tensor):
+        """:meth:`get_image_features` in the dtype the decoder input merges them in (the
+        embedding's), for ``forward(image_features=...)``: the same decoder input as
+        ``forward(pixel_values=..., image_grid_thw=...)`` with the same images, without the tower."""
+        if getattr(self.config, "fp32_residual_connection", False):
+            dtype = torch.float32
+        else:
+            dtype = self.embedding.word_embeddings.weight.dtype
+        return [f.to(dtype) for f in self.get_image_features(pixel_values, grid_thw)]
+
+    @torch.no_grad()
     def embed_with_images(self, input_ids, pixel_values=None, image_grid_thw=None):
         """The decoder input ``[s, b, h]`` of HF ``MuseSparkModel.forward`` with images, for
         inference (no gradient: it runs under ``torch.no_grad()``): the image placeholder ids
@@ -461,11 +474,12 @@ class MuseSparkModel(GPTModel):
             and getattr(cfg, "cuda_graph_impl", None) != "full_iteration"
         )
 
-    def _training_decoder_input(self, input_ids, pixel_values, image_grid_thw):
+    def _training_decoder_input(self, input_ids, pixel_values, image_grid_thw, image_features=None):
         """The decoder input ``[s(/tp), b, h]`` of a training step with images, on the first
         pipeline stage: the embedding of ``input_ids`` (image placeholders looked up as token 0),
         with the image features in place of the placeholders (batch-major, as HF), and gradients
-        through both. Under sequence parallelism the embedding is gathered, merged and scattered
+        through both. ``image_features``: each image's features, computed beforehand
+        (:meth:`image_features_for_decoder`), instead of ``pixel_values`` / ``image_grid_thw``. Under sequence parallelism the embedding is gathered, merged and scattered
         back. Without images, a trainable tower still takes part with zero weight, so its
         gradient buckets reduce. Context parallelism is not supported with images yet."""
         cfg = self.config
@@ -485,7 +499,14 @@ class MuseSparkModel(GPTModel):
         image_mask = input_ids == image_id  # [b, s]
         embeds = self.embedding(input_ids=input_ids.masked_fill(image_mask, 0), position_ids=None)
         n = int(image_mask.sum())
-        if pixel_values is None or n == 0:
+        if pixel_values is not None and n == 0:
+            # the images would be dropped and the step trained on the text alone (HF raises too)
+            raise ValueError(
+                f"Muse Spark: pixel_values for {'some' if image_grid_thw is None else len(image_grid_thw)} "
+                f"image(s) but no image placeholder (token id {image_id}) in the input: check "
+                "muse_spark_image_token_id, the chat template and the truncation"
+            )
+        if pixel_values is None and image_features is None:
             if n:
                 raise ValueError(f"{n} image placeholders but no pixel_values")
             if self.vision_trainable:
@@ -493,10 +514,14 @@ class MuseSparkModel(GPTModel):
                 zero = sum(p.sum() for p in self.vision.parameters() if p.requires_grad) * 0.0
                 embeds = embeds + zero.to(embeds.dtype)
             return embeds
-        if image_grid_thw is None:
-            raise ValueError("Muse Spark images need image_grid_thw (frames, rows, columns in patches)")
-        per_image = self.get_image_features(pixel_values, image_grid_thw)
-        feats = torch.cat(per_image, dim=0)
+        if image_features is not None:
+            if pixel_values is not None:
+                raise ValueError("Muse Spark: pass pixel_values or image_features, not both")
+            feats = torch.cat(list(image_features), dim=0)
+        else:
+            if image_grid_thw is None:
+                raise ValueError("Muse Spark images need image_grid_thw (frames, rows, columns in patches)")
+            feats = torch.cat(self.get_image_features(pixel_values, image_grid_thw), dim=0)
         if feats.shape[0] != n or feats.shape[-1] != embeds.shape[-1]:
             raise ValueError(
                 f"image features {tuple(feats.shape)} do not fit {n} image tokens of width {embeds.shape[-1]}"
@@ -519,19 +544,22 @@ class MuseSparkModel(GPTModel):
             merged = scatter_to_sequence_parallel_region(merged, group=tp_group)
         return merged
 
-    def forward(self, *args, pixel_values=None, image_grid_thw=None, **kwargs):
-        """``GPTModel.forward``; with ``pixel_values`` / ``image_grid_thw`` (or a trainable tower)
-        the first stage's decoder input is the text embedding with the image features merged in
-        (:meth:`_training_decoder_input`). Later pipeline stages ignore them."""
+    def forward(self, *args, pixel_values=None, image_grid_thw=None, image_features=None, **kwargs):
+        """``GPTModel.forward``; with ``pixel_values`` / ``image_grid_thw`` or ``image_features``
+        (or a trainable tower) the first stage's decoder input is the text embedding with the
+        image features merged in (:meth:`_training_decoder_input`). Later pipeline stages ignore
+        them."""
         decoder_given = kwargs.get("decoder_input") is not None or (len(args) > 3 and args[3] is not None)
         if (
             self.pre_process
             and self.vision is not None
             and not decoder_given
-            and (pixel_values is not None or self.vision_trainable)
+            and (pixel_values is not None or image_features is not None or self.vision_trainable)
         ):
             input_ids = args[0] if args else kwargs.get("input_ids")
-            kwargs["decoder_input"] = self._training_decoder_input(input_ids, pixel_values, image_grid_thw)
+            kwargs["decoder_input"] = self._training_decoder_input(
+                input_ids, pixel_values, image_grid_thw, image_features
+            )
         elif pixel_values is not None and self.pre_process and self.vision is None:
             raise RuntimeError(
                 "pixel_values given, but this MuseSparkModel has no vision tower (muse_spark_vision)"

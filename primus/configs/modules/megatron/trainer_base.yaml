@@ -156,6 +156,16 @@ async_save: null
 ckpt_fully_parallel_load: false
 ckpt_assume_constant_structure: false
 dist_ckpt_strictness: assume_ok_unexpected
+# Dataloader state across a resume. Megatron saves each data-parallel rank's
+# dataloader state under `dataloader_save` at every checkpoint (dataloaders with
+# save_state(), e.g. Energon). With `require_dataloader_restore: true` a resumed
+# Energon run restores that state and fails if it is missing or was saved under
+# another data-parallel layout; the key needs `dataloader_save`. Only with the
+# key is the saved state wrapped in a topology envelope (without it the state is
+# the plain Energon state). All segments of a job need the key: a state saved
+# without it cannot be restored with it.
+dataloader_save: null # str
+require_dataloader_restore: false
 
 # distributed arguments
 overlap_p2p_comm: true
@@ -235,6 +245,16 @@ overlap_moe_expert_parallel_comm: false
 
 train_iters: null
 eval_iters: 32
+# Evaluation batch shape; null uses global_batch_size / micro_batch_size.
+# eval_global_batch_size must be divisible by eval_micro_batch_size x data-parallel size
+# (Megatron checks this at startup).
+# With dataloader_type: cyclic the shuffled validation order depends on the
+# microbatch size, so a different eval_micro_batch_size can read other samples.
+# An eval_micro_batch_size different from micro_batch_size is rejected at startup
+# with turbo_sync_free_moe_stage >= 2, tp_comm_overlap or cuda_graph_impl local /
+# transformer_engine (their buffers are sized from micro_batch_size at init).
+eval_global_batch_size: null # int
+eval_micro_batch_size: null # int
 full_validation: false
 multiple_validation_sets: false
 eval_interval: 2000

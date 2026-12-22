@@ -21,8 +21,11 @@ if [[ -n "${TRAIN_EPOCHS:-}" ]]; then
     export PRIMUS_TRAIN_ITERS
 fi
 if [[ -n "${EVAL_INTERVAL_SAMPLES:-}" ]]; then
-    # the nearest whole step, half up: 3,456 samples are 27 steps at GBS 128, 14 at GBS 256
-    export PRIMUS_EVAL_INTERVAL=$(((2 * EVAL_INTERVAL_SAMPLES + GBS) / (2 * GBS)))
+    # the nearest whole step, half up: 3,456 samples are 27 steps at GBS 128, 14 at GBS 256; at
+    # least 1 (fewer samples than half a batch: every step; 0 would turn the evaluation off)
+    PRIMUS_EVAL_INTERVAL=$(((2 * EVAL_INTERVAL_SAMPLES + GBS) / (2 * GBS)))
+    ((PRIMUS_EVAL_INTERVAL >= 1)) || PRIMUS_EVAL_INTERVAL=1
+    export PRIMUS_EVAL_INTERVAL
 fi
 case "${QUALITY_METRIC:-accuracy}" in
     accuracy)

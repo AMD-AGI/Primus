@@ -42,7 +42,10 @@ from megatron.core.tensor_parallel.random import (
 from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.spec_utils import ModuleSpec, build_module
 from megatron.core.transformer.transformer_config import TransformerConfig
-from megatron.core.transformer.utils import ensure_metadata_has_dp_cp_group
+from megatron.core.transformer.utils import (
+    ensure_metadata_has_dp_cp_group,
+    sharded_state_dict_default,
+)
 from primus_turbo.pytorch.ops.moe.fused_mega_moe import (
     GLUActivation,
     fused_mega_moe_stage1,
@@ -418,6 +421,8 @@ class PrimusTurboMegaMoELayer(MegatronModule):
 
         self.hidden_size = config.hidden_size
         self.intermediate_size = config.moe_ffn_hidden_size
+        # the experts run at moe_latent_size when it is set; the router and shared experts stay at hidden_size
+        self.expert_hidden_size = config.moe_latent_size or self.hidden_size
 
         # router owns all routing logic
         self.router = mega_moe_router(submodules.router)(
@@ -432,12 +437,46 @@ class PrimusTurboMegaMoELayer(MegatronModule):
             ),
         )
 
+        precision = mega_moe_precision()
+        if config.moe_latent_size and precision == "mxfp8":
+            raise NotImplementedError(
+                "MegaMoE runs moe_latent_size with bf16 experts only (turbo_mega_moe_precision: bf16)"
+            )
+        # Megatron's MoELayer latent projections, shared by every expert (moe_layer.py)
+        if config.moe_latent_size:
+            from megatron.core.extensions.transformer_engine import TELinear
+
+            self.fc1_latent_proj = TELinear(
+                config.hidden_size,
+                config.moe_latent_size,
+                parallel_mode="duplicated",
+                config=config,
+                init_method=config.init_method,
+                bias=config.add_bias_linear,
+                skip_bias_add=False,
+                skip_weight_param_allocation=False,
+                is_expert=False,
+                name=(name + ".fc1_latent_proj") if name is not None else None,
+            )
+            self.fc2_latent_proj = TELinear(
+                config.moe_latent_size,
+                config.hidden_size,
+                parallel_mode="duplicated",
+                config=config,
+                init_method=config.output_layer_init_method,
+                bias=config.add_bias_linear,
+                skip_bias_add=False,
+                skip_weight_param_allocation=False,
+                is_expert=False,
+                name=(name + ".fc2_latent_proj") if name is not None else None,
+            )
+
         # separate w1/w2 modules give DDP overlap boundaries
-        experts_cls = MegaMoEFP8Experts if mega_moe_precision() == "mxfp8" else MegaMoEExperts
+        experts_cls = MegaMoEFP8Experts if precision == "mxfp8" else MegaMoEExperts
         self.experts = experts_cls(
             config,
             self.experts_per_rank,
-            self.hidden_size,
+            self.expert_hidden_size,
             self.intermediate_size,
             self.ep_group,
         )
@@ -516,16 +555,29 @@ class PrimusTurboMegaMoELayer(MegatronModule):
         # dense -> sparse top-k
         topk_weights, topk_idx = probs.topk(self.router.topk, dim=-1)
 
-        x = hidden_states.reshape(-1, self.hidden_size).to(torch.bfloat16)
+        x = hidden_states.reshape(-1, self.hidden_size)
+        if self.config.moe_latent_size:
+            x, _ = self.fc1_latent_proj(x)
         y = self.experts(
-            x,
+            x.to(torch.bfloat16),
             topk_idx,
             topk_weights.to(torch.float32),
         )
+        y = self.postprocess(y)
         y = y.reshape(in_shape).to(hidden_states.dtype)
         if self.shared_experts is not None:
             y = y + self.shared_experts(hidden_states)
         return y, None
+
+    def postprocess(self, output: torch.Tensor) -> torch.Tensor:
+        """Lift the combined ``[T, moe_latent_size]`` expert output back to ``hidden_size``.
+
+        ``MoELayer.postprocess`` (``moe_layer.py``) without the dispatcher combine, which the op does,
+        and the shared experts, which ``forward`` adds.
+        """
+        if self.config.moe_latent_size:
+            output, _ = self.fc2_latent_proj(output)
+        return output
 
     def sharded_state_dict(
         self,
@@ -556,8 +608,15 @@ class PrimusTurboMegaMoELayer(MegatronModule):
                     replica_id=expert_replica_id,
                     prepend_axis_num=prepend_axis_num,
                 )
-        # router + shared expert: delegate to their own sharded_state_dict
+        # router, latent projections, shared expert: delegate to their own sharded_state_dict
         sharded_sd.update(self.router.sharded_state_dict(f"{prefix}router.", sharded_offsets, metadata))
+        if self.config.moe_latent_size:
+            for module_name in ("fc1_latent_proj", "fc2_latent_proj"):
+                sharded_sd.update(
+                    sharded_state_dict_default(
+                        getattr(self, module_name), f"{prefix}{module_name}.", sharded_offsets, metadata
+                    )
+                )
         if self.shared_experts is not None:
             sharded_sd.update(
                 self.shared_experts.sharded_state_dict(f"{prefix}shared_experts.", sharded_offsets, metadata)
