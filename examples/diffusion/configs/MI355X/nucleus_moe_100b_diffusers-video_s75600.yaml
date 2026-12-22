@@ -9,9 +9,8 @@ platform:
 # Nucleus-Image MoE 100B proxy (moe100b, random init) on synthetic video latents of 75600 tokens per clip: the data of one node of a 4-stage
 # pipeline (one node per stage, EP8 inside the node; the pipeline slice engine is a separate change). A clip is the latent [16, 21, 90, 160] (21 frames; 75600 tokens
 # after the 2 x 2 packing, F x H/2 x W/2 = 21 x 45 x 80 with the 3D frame / height / width RoPE) and 512 text tokens of width 3584.
-# This file holds the model, the data, EP8 and the token-choice router. Pipeline-stage selection and context parallelism are not set in this
-# file (sp_size is 1). Not validated on a GPU at this size.
-# At sp_size 1 this length does not fit one node (context parallelism is required at this length).
+# This file holds the model, the data, EP8 x context-parallel 8 (Ulysses; EP8 = CP8 = the node) and the token-choice router. Pipeline-stage
+# selection is not set in this file. Not validated on a GPU at this size.
 # The perf policy here is conservative (fp32 all-gather); a GPU memory screen sets primus_diffusion_parallel.bf16_all_gather: blocks explicitly
 # and records it, since the memory model assumes bf16 gathered weights.
 # That screen needs no change to the router_dtype: float32 below: router_dtype does not apply to the token-choice router.
@@ -46,7 +45,7 @@ modules:
         type: constant
 
       parallelism:
-        sp_size: 1
+        sp_size: 8
         ep_size: 8
 
       primus_diffusion_moe:
