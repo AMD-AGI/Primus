@@ -19,10 +19,16 @@ WHAT (NO diffusers / AutoModel fork):
   with checkpointing off. Sharding, mixed precision and ``reshard_after_forward``
   are upstream's. If upstream adds a FLUX sidecar it becomes the base, and this
   can be deleted once it checkpoints both lists itself.
+
+  With ``primus_perf.flux_fsdp_copy_engine_gather`` set (``copy`` or ``symm``),
+  the sidecar gives every FSDP module the copy-engine weight all-gather once
+  upstream has applied ``fully_shard`` (``copy_engine_gather.install``). With
+  the key off nothing about the sidecar changes.
 """
 from __future__ import annotations
 
 from primus.backends.automodel.distributed import sidecar
+from primus.backends.automodel.models.flux import copy_engine_gather
 
 _LOG_PREFIX = "[PrimusFluxAC]"
 _FLUX_MODEL_NAME = "FluxTransformer2DModel"
@@ -31,7 +37,25 @@ _FLUX_BLOCK_ATTRS = ("transformer_blocks", "single_transformer_blocks")
 
 
 def _build(base):
-    return sidecar.block_checkpointing(base, block_attrs=_FLUX_BLOCK_ATTRS, log_prefix=_LOG_PREFIX)
+    sidecar_cls = sidecar.block_checkpointing(base, block_attrs=_FLUX_BLOCK_ATTRS, log_prefix=_LOG_PREFIX)
+    try:
+        gather_impl = copy_engine_gather.configured_impl()
+    except ValueError as exc:
+        # run_patches swallows an Exception raised by a patch and trains on without it, here without the
+        # block-checkpointing sidecar. A misspelt value must stop the run, so escalate to SystemExit.
+        raise SystemExit(f"{_LOG_PREFIX} {exc}") from exc
+    if gather_impl is not None:
+        gather_prefixes = copy_engine_gather.configured_prefixes()
+
+        class PrimusFluxCopyEngineGather(sidecar_cls):
+            def parallelize(self, model, mesh_context, /):
+                parallelized = super().parallelize(model, mesh_context)
+                target = model if parallelized is None else parallelized
+                copy_engine_gather.install(target, gather_impl, gather_prefixes)
+                return parallelized
+
+        sidecar_cls = PrimusFluxCopyEngineGather
+    return sidecar_cls
 
 
 def install() -> bool:
