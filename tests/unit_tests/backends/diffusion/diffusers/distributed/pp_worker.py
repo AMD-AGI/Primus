@@ -8,7 +8,7 @@
 by default (the unit tests); ``--device cuda`` (``python -m ...pp_worker``) runs the same cases on nccl / RCCL with fp32
 and TF32 off, which is the GPU smoke (24 of the 25 cases passed on 2 and 4 MI355X GPUs in an earlier revision of this branch; the uneven-split case ``pp4_uneven`` was not run on a GPU; real model sizes and the shipped example configs are not yet validated on GPU).
 
-``run(rank, world, port, case, result_dir, device="cpu")``. The reference (``_reference``) is the plain ``DiffusersEngine`` on the whole
+``run(rank, world, init_file, case, result_dir, device="cpu")``. The reference (``_reference``) is the plain ``DiffusersEngine`` on the whole
 model in one process: for every data-parallel rank ``d`` it feeds the same micro-batches (distinct latents and text per
 micro-batch and per ``d``) with the noise generator ``seed + d`` that the loop would use, accumulating
 ``loss / (dp * M)``. The pipeline run (``PipelineEngine``, FSDP2 per stage) must give the same loss of every step, the
@@ -19,7 +19,6 @@ the same final weights. Cases are ``CASES``; the others are the named functions 
 import argparse
 import contextlib
 import os
-import socket
 import sys
 import tempfile
 import time
@@ -67,19 +66,24 @@ GPU_SMOKE = [
 ]  # fmt: skip
 
 
-def run(rank, world, port, case, result_dir, device="cpu"):
+def run(rank, world, init_file, case, result_dir, device="cpu"):
     global _DEVICE
     _DEVICE = device
-    os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port))
     if device == "cuda":
         torch.cuda.set_device(rank)
         # fp32 means fp32: no TF32 in matmuls or convolutions (the CPU tolerances are the gates)
         torch.backends.cuda.matmul.allow_tf32 = False
         torch.backends.cudnn.allow_tf32 = False
         torch.set_float32_matmul_precision("highest")
-        dist.init_process_group("nccl", rank=rank, world_size=world, device_id=torch.device("cuda", rank))
+        dist.init_process_group(
+            "nccl",
+            rank=rank,
+            world_size=world,
+            device_id=torch.device("cuda", rank),
+            init_method=f"file://{init_file}",
+        )
     else:
-        dist.init_process_group("gloo", rank=rank, world_size=world)
+        dist.init_process_group("gloo", rank=rank, world_size=world, init_method=f"file://{init_file}")
     try:
         from primus.backends.diffusion.diffusers import components
         from primus.backends.diffusion.diffusers.distributed.state import (
@@ -1061,10 +1065,13 @@ def _trainer_case(rank, world, result_dir, multi_shape=False):
 SPAWN_TIMEOUT_S = 420  # the slowest case runs in well under 100 s on the capped CPU container
 
 
-def _free_port():
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
+def _rendezvous_file():
+    """A fresh, empty file for ``init_method="file://..."``. The ranks meet through it, so no TCP port is chosen in
+    advance: a port taken with bind(0) and closed again can be claimed by a test running in parallel before rank 0
+    binds it."""
+    fd, path = tempfile.mkstemp(prefix="pg_rendezvous_")
+    os.close(fd)
+    return path
 
 
 def spawn_case(case, world, root=None, device="cpu", timeout_s=SPAWN_TIMEOUT_S):
@@ -1075,7 +1082,7 @@ def spawn_case(case, world, root=None, device="cpu", timeout_s=SPAWN_TIMEOUT_S):
     if root is None:
         with tempfile.TemporaryDirectory() as d:
             return spawn_case(case, world, d, device, timeout_s)
-    ctx = mp.spawn(run, args=(world, _free_port(), case, root, device), nprocs=world, join=False)
+    ctx = mp.spawn(run, args=(world, _rendezvous_file(), case, root, device), nprocs=world, join=False)
     deadline = time.monotonic() + timeout_s
     try:
         while not ctx.join(timeout=2.0):
