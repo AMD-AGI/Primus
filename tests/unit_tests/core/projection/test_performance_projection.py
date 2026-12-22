@@ -22,7 +22,8 @@ exercise here (no GPU / torch.distributed required):
   * ``_compute_micro_batches``;
   * per-layer-type timing extraction + IO-layer folding;
   * ``_limit_layers_for_projection`` / ``_calculate_single_node_config``
-    benchmark config reduction.
+    benchmark config reduction;
+  * ``_apply_profiling_overrides`` bench-model config edits.
 """
 
 from __future__ import annotations
@@ -36,6 +37,7 @@ pytest.importorskip("primus.core.projection.performance_projection.projection")
 from primus.core.projection.performance_projection.projection import (  # noqa: E402
     _BYTES_PER_GB,
     _add_io_layer_timings,
+    _apply_profiling_overrides,
     _calculate_min_gpus,
     _calculate_single_node_config,
     _compute_ep_mlp_scale,
@@ -541,6 +543,18 @@ def test_ep_mlp_scale_unity_when_experts_per_rank_preserved():
 
 def test_ep_mlp_scale_unity_fallback_without_expert_counts():
     assert _compute_ep_mlp_scale(SimpleNamespace(), benchmark_ep=8, original_ep=16) == 1.0
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# _apply_profiling_overrides (bench-model config edits)
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+def test_profiling_overrides_build_the_bench_model_without_a_checkpoint():
+    cfg = SimpleNamespace(load="/ckpt/run", pretrained_checkpoint="/ckpt/base")
+    _apply_profiling_overrides(cfg)
+    assert cfg.load is None
+    assert cfg.pretrained_checkpoint is None
 
 
 # ─────────────────────────────────────────────────────────────────────────────

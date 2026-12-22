@@ -30,7 +30,7 @@ Projection reads the `framework` field of your experiment's `pre_trainer` module
 | `maxtext` (or `jax`) | `model_name`, `ici_*` / `dcn_*` mesh axes, `per_device_batch_size`, `remat_policy`, `quantization` | Yes | Yes |
 | `torchrec_dlrm` | DLRM arguments | Yes | Yes |
 
-Benchmark-anchored projection runs the real trainer on one node to measure a representative layer, then scales that measurement analytically. Everything downstream of the measurement — pipeline scheduling, communication modeling, node-count scaling — is identical across backends, so the only thing a backend has to supply is the measurement itself.
+Benchmark-anchored projection runs the real trainer on one node to measure a representative layer, then scales that measurement analytically. Everything downstream of the measurement — pipeline scheduling, communication modeling, node-count scaling — is identical across backends, so the only thing a backend has to supply is the measurement itself. The benchmark model keeps its random initial weights: `load` and `pretrained_checkpoint` are cleared, since a checkpoint does not fit the trimmed layer stack.
 
 Megatron, TorchTitan and DLRM all share one harness, because they share torch: the projection builds the real model, walks to the layer it wants, and times it with CUDA events while reading the caching allocator. A backend joins that harness by saying where its layers live and what shape their forward wants — TorchTitan's blocks take `[batch, seq, hidden]` and a rope table where Megatron's take `[seq, batch, hidden]` and a mask, and that is most of the difference between them.
 
