@@ -11,7 +11,6 @@ trim, expert FSDP, FSDP2) and the last hook allocates and fills the sharded stag
 the same stage built the other way (the meta model materialised in full first, then the hooks)."""
 
 import os
-import socket
 import sys
 import tempfile
 import time
@@ -51,9 +50,8 @@ def _cls_config(spec):
     return PrimusWanTransformer, {"arch": dict(tm.WAN_CONFIG, num_layers=WAN_ARCH_LAYERS), "seed": SEED}
 
 
-def run(rank, world, port, case, device="cpu"):
-    os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port))
-    dist.init_process_group("gloo", rank=rank, world_size=world)
+def run(rank, world, init_file, case, device="cpu"):
+    dist.init_process_group("gloo", rank=rank, world_size=world, init_method=f"file://{init_file}")
     try:
         from primus.backends.diffusion.diffusers import components
         from primus.backends.diffusion.diffusers.distributed.state import (
@@ -161,17 +159,20 @@ def _case(rank, world, spec):
 # ------------------------------------------------------------------------------------------------ driver
 
 
-def _free_port():
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
+def _rendezvous_file():
+    """A fresh, empty file for ``init_method="file://..."``. The ranks meet through it, so no TCP port is chosen in
+    advance: a port taken with bind(0) and closed again can be claimed by a test running in parallel before rank 0
+    binds it."""
+    fd, path = tempfile.mkstemp(prefix="pg_rendezvous_")
+    os.close(fd)
+    return path
 
 
 def spawn_case(case, timeout_s=600):
     import torch.multiprocessing as mp
 
     world = CASES[case]["world"]
-    ctx = mp.spawn(run, args=(world, _free_port(), case), nprocs=world, join=False)
+    ctx = mp.spawn(run, args=(world, _rendezvous_file(), case), nprocs=world, join=False)
     deadline = time.monotonic() + timeout_s
     try:
         while not ctx.join(timeout=2.0):
