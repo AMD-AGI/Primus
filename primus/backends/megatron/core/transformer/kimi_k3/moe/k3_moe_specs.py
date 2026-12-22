@@ -95,11 +95,12 @@ def build_stable_latent_moe_spec(
     # which is what makes mlp.py skip moe_latent_size. Their width is
     # moe_shared_expert_intermediate_size == moe_intermediate_size *
     # num_shared_experts (modeling_kimi_linear.py).
+    shared_linears = provider.k3_linears("mlp")
     shared_experts_spec = ModuleSpec(
         module=SharedExpertMLP,
         submodules=MLPSubmodules(
-            linear_fc1=provider.column_parallel_linear(),
-            linear_fc2=provider.row_parallel_linear(),
+            linear_fc1=shared_linears.column_parallel_linear(),
+            linear_fc2=shared_linears.row_parallel_linear(),
             activation_func=provider.k3_mlp_activation_func(),
         ),
     )

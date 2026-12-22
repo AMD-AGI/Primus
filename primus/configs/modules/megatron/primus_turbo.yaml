@@ -87,6 +87,13 @@ use_turbo_gemm: false
 # alone, e.g. true with gradient_accumulation_fusion: false keeps the BF16 linears (an LM head on hipBLASLt) on their
 # separate add.
 turbo_gemm_wgrad_accum_fusion: null
+# Kimi K3 only: groups of linears that stay on the TE linears while use_turbo_gemm moves the rest to Turbo's GEMMs.
+# "attn" = the KDA and MLA projections, "mlp" = the dense layer's MLP and the shared experts (MTP's eh_proj and the
+# latent projections are in neither group; the MTP layer's own attention and MLP follow the groups). With
+# fp8_recipe: mxfp8 on gfx1250 TE's autocast is off, so these run BF16;
+# where TE's MXFP8 recipe runs, they run TE MXFP8 instead. A list or a comma-separated string; null / empty keeps
+# every K3 linear on Turbo.
+turbo_gemm_k3_bf16_linears: null
 # Fuse the dense SwiGLU MLP chain (fc1 + GLU + fc2) into Primus-Turbo's
 # FlyDSL MXFP4 dense MLP op. Analog of turbo_fused_grouped_gemm for G=1.
 # Default off; Llama-3.1-8B opts in from the experiment YAML.
@@ -110,6 +117,12 @@ turbo_grouped_gemm_wgrad_accum_fusion: null
 # combine gradient before un-permute's backward, instead of their topk-times larger permuted
 # copies. Bit-identical. Requires turbo_fused_grouped_gemm and use_turbo_deepep.
 turbo_fp8_permute: false
+# With more than one micro-batch per step, the FP8 grouped experts quantize their weights once per step into a
+# row-wise and a column-wise copy that stay resident until the step ends (about twice the experts' size in FP8).
+# false skips that cache: the grouped GEMM quantizes the bf16 weights itself on every micro-batch, as with one
+# micro-batch per step. That costs one more quantization of both copies per micro-batch and layer and saves the
+# resident copies. Same scaling recipe, same wgrad accumulation. Only the FP8 grouped experts read it.
+turbo_grouped_gemm_cache_quantized_weights: true
 # let Turbo grouped GEMMs consume non-aligned expert token counts directly,
 # without TE Fp8Padding/Fp8Unpadding
 turbo_grouped_gemm_without_padding: false
