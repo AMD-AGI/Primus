@@ -15,7 +15,7 @@ from primus.backends.automodel import options
 from primus.backends.automodel.patches._conditions import transformer_is
 from primus.core.patches import PatchContext, register_patch
 
-options.declare("primus_wan", "ac_keep_self_attention", "ac_keep_ffn_up", "ac_keep_qkv")
+options.declare("primus_wan", "ac_keep_self_attention", "ac_keep_ffn_up", "ac_keep_qkv", "ac_wrap_blocks")
 options.declare("primus_perf", "wan_ac_keep_ffn_down_fused")
 
 
