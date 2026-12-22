@@ -4,6 +4,8 @@
 # See LICENSE for license information.
 ###############################################################################
 
+import pytest
+
 from primus.core.projection import param_counts
 from primus.core.projection.training_config import (
     ModelConfig,
@@ -83,3 +85,68 @@ def test_lora_params_count_one_adapter_per_targeted_linear():
 
 def test_lora_params_is_none_without_lora():
     assert param_counts.lora_params(_config()) is None
+
+
+def _lora_parallel_config(tp, pp, ep, etp, pattern, grouped_gemm, shared=160):
+    model = ModelConfig(
+        num_layers=len(pattern),
+        hidden_size=128,
+        ffn_hidden_size=384,
+        moe_ffn_hidden_size=96,
+        moe_shared_expert_intermediate_size=shared,
+        padded_vocab_size=512,
+        num_attention_heads=8,
+        kv_channels=16,
+        num_query_groups=4,
+        swiglu=True,
+        num_experts=8,
+        moe_pattern=[int(c) for c in pattern],
+        moe_grouped_gemm=grouped_gemm,
+        lora_dim=16,
+        lora_target_modules=list(param_counts.LORA_TARGET_MODULES),
+    )
+    return TrainingConfig(
+        model_config=model,
+        runtime_config=RuntimeConfig(global_batch_size=8, micro_batch_size=1, sequence_length=128),
+        model_parallel_config=ModelParallelConfig(
+            tensor_model_parallel_size=tp,
+            pipeline_model_parallel_size=pp,
+            expert_model_parallel_size=ep,
+            expert_tensor_parallel_size=etp,
+        ),
+    )
+
+
+# Adapter parameters on the most loaded rank. Sequential-MLP values were counted on
+# Megatron-LM 4b4acac9a models (local spec, shared experts) wrapped by
+# primus.backends.megatron.peft.LoRA, built on CPU with gloo, one process per rank.
+# Grouped-GEMM experts need TE's grouped linear, which does not build on CPU; those
+# values are hand-derived from peft's construction, dim * (in + out) per wrapped linear:
+#   attention   qkv 16*(128+256) + proj 16*(128+128)      = 10240, / TP
+#   dense MLP   fc1 16*(128+768) + fc2 16*(384+128)       = 22528, / TP
+#   expert MLP  fc1 16*(128+192) + fc2 16*(96+128)        =  8704, / ETP, once per layer
+#   shared MLP  fc1 16*(128+320) + fc2 16*(160+128)       = 11776, / TP (not an expert)
+_LORA_CASES = [
+    # tp, pp, ep, etp, pattern, grouped, shared, expected
+    pytest.param(2, 1, 2, 1, "1111", False, 160, 183296, id="seq-tp2-ep2-etp1"),
+    pytest.param(2, 1, 1, 2, "1111", False, 160, 183296, id="seq-tp2-etp2"),
+    pytest.param(1, 1, 4, 1, "1111", False, 160, 157696, id="seq-ep4"),
+    pytest.param(1, 1, 2, 2, "1010", False, 160, 144384, id="seq-etp2-over-tp1-mixed"),
+    pytest.param(2, 2, 1, 2, "0111", False, 160, 91648, id="seq-tp2-pp2-mixed"),
+    pytest.param(1, 2, 2, 1, "01111111", False, 160, 227328, id="seq-pp2-first-dense"),
+    pytest.param(2, 2, 1, 1, "0000", False, 160, 32768, id="dense-tp2-pp2"),
+    pytest.param(1, 4, 1, 1, "01110111", False, 160, 183296, id="seq-pp4"),
+    pytest.param(2, 1, 2, 1, "1111", False, 0, 159744, id="seq-no-shared"),
+    # 4 * (10240/2 + 8704/1 + 11776/2)
+    pytest.param(2, 1, 2, 1, "1111", True, 160, 78848, id="grouped-tp2-etp1"),
+    # 4 * (10240 + 8704 + 11776)
+    pytest.param(1, 1, 4, 1, "1111", True, 160, 122880, id="grouped-ep4"),
+    # 4 * (10240 + 8704/2)
+    pytest.param(1, 1, 2, 2, "1111", True, 0, 58368, id="grouped-etp2-no-shared"),
+]
+
+
+@pytest.mark.parametrize("tp, pp, ep, etp, pattern, grouped, shared, expected", _LORA_CASES)
+def test_lora_params_match_the_adapters_peft_builds(tp, pp, ep, etp, pattern, grouped, shared, expected):
+    tc = _lora_parallel_config(tp, pp, ep, etp, pattern, grouped, shared)
+    assert param_counts.lora_params(tc) == expected
