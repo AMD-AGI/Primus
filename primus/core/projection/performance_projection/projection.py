@@ -4454,7 +4454,7 @@ def _get_parameter_memory(training_config, pp_rank: int) -> float:
     param_profiler.layers = layers
     num_params = param_profiler.estimated_num_params(pp_rank * mp_group)
 
-    return num_params * bytes_per_param / _BYTES_PER_GB
+    return param_counts.param_optimizer_bytes(training_config, num_params, bytes_per_param) / _BYTES_PER_GB
 
 
 # FSDP2 runs every layer slower in training than in the isolated layer benchmark,

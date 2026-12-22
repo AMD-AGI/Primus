@@ -144,11 +144,9 @@ def project_from_config(
     activation_memory = model_profiler.estimated_activation_memory(batch_size, seq_len)
     num_bytes_per_param = model_profiler.get_num_bytes_per_param()
     lora_params = param_counts.lora_params(training_config)
-    if lora_params is None:
-        param_optimizer_bytes = int(num_params * num_bytes_per_param)
-    else:
-        # Frozen base weights hold only their bf16 copy; gradients and optimizer state are the adapters'.
-        param_optimizer_bytes = int(num_params * 2 + lora_params * num_bytes_per_param)
+    param_optimizer_bytes = int(
+        param_counts.param_optimizer_bytes(training_config, num_params, num_bytes_per_param)
+    )
     total_bytes = int(param_optimizer_bytes + activation_memory)
 
     if verbose:

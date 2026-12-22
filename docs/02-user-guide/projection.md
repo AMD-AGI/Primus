@@ -79,7 +79,7 @@ Adjust `--config` to your experiment YAML. Memory estimation is analytical; the 
 
 The tool walks a hierarchical profiler structure aligned with the model (embeddings, dense and MoE layers, output head, loss) and aggregates per-component contributions.
 
-With Megatron SFT LoRA (`lora.enabled: true`), the base weights are counted as frozen bf16 weights, and gradients and optimizer state only for the adapters. The adapter parameter count is estimated from `lora.dim` and the `linear_qkv`, `linear_proj`, `linear_fc1` and `linear_fc2` entries of `lora.target_modules`; other target modules are not counted and the summary prints a warning. With LoRA, benchmark mode does not auto-enable Primus Turbo grouped GEMM for MLA or DeepEP configs, since LoRA cannot wrap its expert linears.
+With Megatron SFT LoRA (`lora.enabled: true`), the base weights are counted as frozen bf16 weights, and gradients and optimizer state only for the adapters. The adapter parameter count is estimated from `lora.dim` and the `linear_qkv`, `linear_proj`, `linear_fc1` and `linear_fc2` entries of `lora.target_modules`; other target modules are not counted and the summary prints a warning. The per-rank parameter memory of `projection performance` follows the same accounting; its optimizer-step and gradient all-reduce times still assume every parameter is trained. With LoRA, benchmark mode does not auto-enable Primus Turbo grouped GEMM for MLA or DeepEP configs, since LoRA cannot wrap its expert linears.
 
 ### How to interpret results
 

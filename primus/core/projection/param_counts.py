@@ -125,6 +125,18 @@ def lora_params(training_config) -> Optional[int]:
     return int(layers * attn + dense_layers * mlp(ffn, tp) + moe_layers * moe)
 
 
+def param_optimizer_bytes(training_config, num_params, bytes_per_param: float) -> float:
+    """Weights, gradients and optimizer state of ``num_params`` model parameters on one rank.
+
+    With LoRA the frozen base weights hold only their bf16 copy and the adapters pay
+    ``bytes_per_param`` each.
+    """
+    adapters = lora_params(training_config)
+    if adapters is None:
+        return num_params * bytes_per_param
+    return num_params * 2 + adapters * bytes_per_param
+
+
 def optimizer_params(training_config, dp: int) -> int:
     """Parameters one rank's optimizer steps: its shard of each group under the distributed optimizer."""
     p = local_params(training_config)
