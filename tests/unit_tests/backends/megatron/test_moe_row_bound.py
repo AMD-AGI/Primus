@@ -1,0 +1,113 @@
+###############################################################################
+# Copyright (c) 2026, Advanced Micro Devices, Inc. All rights reserved.
+#
+# See LICENSE for license information.
+###############################################################################
+
+"""The row-bounded stage-2 permute / unpermute (``_triton/moe_row_bound.py``) against Turbo's own
+``moe_permute`` / ``moe_unpermute``: bit-identical on the received rows, forward and backward, FP8 cast or
+not, whatever the rows past them hold."""
+
+import pytest
+import torch
+
+from tests.utils import skip_if_no_cuda
+
+skip_if_no_cuda()
+
+from primus_turbo.pytorch.core.backend import BackendType  # noqa: E402  isort:skip
+import primus_turbo.pytorch as turbo  # noqa: E402  isort:skip
+
+from primus.backends.megatron.core.extensions._triton.moe_row_bound import (  # noqa: E402  isort:skip
+    row_bounded_permute,
+    row_bounded_unpermute,
+)
+
+H, TOPK, E_ALL, E_LOC, PAD = 384, 4, 32, 4, 16
+
+
+def _bits(t):
+    t = getattr(t, "_data", t)
+    return t.view({1: torch.uint8, 2: torch.int16, 4: torch.int32}[t.element_size()])
+
+
+def _map_entries(row_id_map, recv):
+    # count, then the first `count` destinations and top-k positions; the other slots are scratch
+    m = row_id_map[:recv].cpu()
+    out = []
+    for row in m.tolist():
+        c = row[2 * E_LOC]
+        out.append((c, row[:c], row[E_LOC : E_LOC + c]))
+    return out
+
+
+def _inputs(worst, recv, tail):
+    g = torch.Generator(device="cuda").manual_seed(1)
+    top = torch.rand(recv, E_ALL, device="cuda", generator=g).topk(TOPK, dim=1).indices
+    local = torch.where(top < E_LOC, top, torch.full_like(top, -1))
+    none = (local < 0).all(1)
+    local[none, 0] = torch.randint(0, E_LOC, (int(none.sum()),), device="cuda", generator=g)
+    idx = torch.full((worst, TOPK), -1, dtype=torch.int64, device="cuda")
+    idx[:recv] = local
+    probs = torch.zeros(worst, TOPK, device="cuda")
+    probs[:recv] = torch.rand(recv, TOPK, device="cuda", generator=g) * (local >= 0)
+    x = torch.randn(worst, H, dtype=torch.bfloat16, device="cuda", generator=g)
+    gy = torch.randn(worst, H, dtype=torch.bfloat16, device="cuda", generator=g)
+    x[recv:], gy[recv:] = tail, tail
+    return idx, probs, x, gy
+
+
+def _chain(bounded, idx, probs, x, gy, fp8, y_seed=2):
+    q, gq = (torch.float8_e4m3fn, torch.float8_e5m2) if fp8 else (None, None)
+    xi, pi = x.clone().requires_grad_(), probs.clone().requires_grad_()
+    if bounded:
+        permuted, rmap, tpe, bound, pprobs = row_bounded_permute(
+            xi, idx, pi, num_local_experts=E_LOC, num_topk=TOPK, pad_multiple=PAD, num_permuted_tokens=-1,
+            quantize_dtype=q)
+    else:
+        permuted, rmap, tpe, _, _, pprobs = turbo.ops.moe_permute(
+            xi, topk_indices=idx, num_local_experts=E_LOC, num_topk=TOPK, pad_multiple=PAD, num_permuted_tokens=-1,
+            probs=pi, probs_layout="topk", backend=BackendType.TURBO, quantize_dtype=q)
+    g = torch.Generator(device="cuda").manual_seed(y_seed)
+    y = torch.randn(permuted.shape[0], H, dtype=torch.bfloat16, device="cuda", generator=g).requires_grad_()
+    if bounded:
+        out = row_bounded_unpermute(y, rmap, bound, restore_shape=x.shape, num_local_experts=E_LOC, num_topk=TOPK,
+                                    pad_multiple=PAD, grad_quantize_dtype=gq)
+    else:
+        out = turbo.ops.moe_unpermute(y, rmap, restore_shape=x.shape, num_local_experts=E_LOC, pad_multiple=PAD,
+                                      backend=BackendType.TURBO, grad_quantize_dtype=gq)[0]
+    (gperm,) = torch.autograd.grad(out, y, gy)
+    gp_in = torch.randn(permuted.shape[0], H, dtype=torch.bfloat16, device="cuda", generator=g)
+    gpp = torch.randn(permuted.shape[0], device="cuda", generator=g)
+    gx, gp = torch.autograd.grad([permuted, pprobs], [xi, pi], [gp_in, gpp])
+    return dict(permuted=permuted, rmap=rmap, tpe=tpe, pprobs=pprobs, out=out, gperm=gperm, gx=gx, gp=gp)
+
+
+@pytest.mark.parametrize("fp8", [True, False])
+@pytest.mark.parametrize("tail", [0.0, 1e4, float("nan")])
+def test_bit_identical_on_received_rows(fp8, tail):
+    worst, recv = 1024, 389
+    idx, probs, x, gy = _inputs(worst, recv, 0.0)
+    ref = _chain(False, idx, probs, x, gy, fp8)
+    _, _, xt, gyt = _inputs(worst, recv, tail)
+    new = _chain(True, idx, probs, xt, gyt, fp8)
+
+    assert torch.equal(_bits(new["permuted"]), _bits(ref["permuted"]))
+    assert torch.equal(_bits(new["gperm"]), _bits(ref["gperm"]))
+    if fp8:
+        assert torch.equal(new["permuted"]._scale_inv, ref["permuted"]._scale_inv)
+        assert torch.equal(new["gperm"]._scale_inv, ref["gperm"]._scale_inv)
+    assert torch.equal(new["tpe"], ref["tpe"])
+    assert torch.equal(_bits(new["pprobs"]), _bits(ref["pprobs"]))
+    assert _map_entries(new["rmap"], recv) == _map_entries(ref["rmap"], recv)
+    for k in ("out", "gx", "gp"):
+        assert torch.equal(_bits(new[k][:recv]), _bits(ref[k][:recv])), k
+        assert torch.isfinite(new[k][:recv].float()).all(), k
+
+
+def test_all_rows_received():
+    worst = recv = 256
+    idx, probs, x, gy = _inputs(worst, recv, 0.0)
+    ref, new = _chain(False, idx, probs, x, gy, True), _chain(True, idx, probs, x, gy, True)
+    assert torch.equal(_bits(new["permuted"]), _bits(ref["permuted"]))
+    assert torch.equal(_bits(new["gx"]), _bits(ref["gx"]))
