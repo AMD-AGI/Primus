@@ -145,10 +145,8 @@ def test_the_sample_mean_refuses_losses_megatron_scales_by_tokens(extra):
     )
 
 
-def _cp_worker(rank, world, port, average, out):
-    torch.distributed.init_process_group(
-        "gloo", init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=world
-    )
+def _cp_worker(rank, world, init_method, average, out):
+    torch.distributed.init_process_group("gloo", init_method=init_method, rank=rank, world_size=world)
     try:
         x, mask = _batch()
         w = torch.tensor(0.7, requires_grad=True)
@@ -168,18 +166,16 @@ def _cp_worker(rank, world, port, average, out):
 
 
 @pytest.mark.parametrize("average", ["token", "sample"])
-def test_context_parallel_gives_the_same_gradient(average):
-    import socket
-
+def test_context_parallel_gives_the_same_gradient(average, tmp_path):
     import torch.multiprocessing as mp
 
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        port = s.getsockname()[1]
+    # a file store, not a TCP port: a port picked here and released before the workers bind it can
+    # be taken by another test's process meanwhile (EADDRINUSE in the distributed pass)
+    init_method = (tmp_path / "store").as_uri()
     # a spawned manager: after other tests (Inductor's compile workers) the default start method can be
     # fork, with CUDA and threads up in this process, and a forked manager then hangs
     out = mp.get_context("spawn").Manager().dict()
-    mp.spawn(_cp_worker, args=(2, port, average, out), nprocs=2, join=True)
+    mp.spawn(_cp_worker, args=(2, init_method, average, out), nprocs=2, join=True)
     _, g_ref, _ = _value_and_grad(average, 8, *_batch())
     x, mask = _batch()
     for rank in range(2):

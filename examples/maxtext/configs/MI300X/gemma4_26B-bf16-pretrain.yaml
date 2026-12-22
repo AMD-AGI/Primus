@@ -31,6 +31,11 @@ modules:
 
       # data
       dataset_type: "synthetic"
+      # Benchmark unpacked rows (one sequence per row, full causal attention), comparable across GPUs,
+      # releases and other stacks. With packing: true the synthetic pipeline splits each row into
+      # 2..max_segments_per_seq random segments and attention runs per segment (THD): a lighter workload
+      # that depends on that arbitrary split. Real datasets keep packing: true (pre_trainer.yaml).
+      packing: false
       hf_access_token: ${HF_TOKEN:""}
 
       # checkpoint
