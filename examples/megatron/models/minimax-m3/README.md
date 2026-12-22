@@ -552,13 +552,18 @@ hipBLASLt commit and ROCm version), so other builds and shapes fall back to its 
 own tuning flow (`PRIMUS_HIPBLASLT_TUNING=1`, see `examples/README.md`) the launcher sets no default.
 
 The directory also has the file of hipBLASLt 702906f4c (ROCm 10.4.0a20261215),
-`hipblaslt_tuning/minimax_m3-gfx1250-hipblaslt_702906f4c-rocm_10.4.0a20261215.txt`: 25 rows, the shapes
+`hipblaslt_tuning/minimax_m3-gfx1250-hipblaslt_702906f4c-rocm_10.4.0a20261215.txt`: 28 rows, the shapes
 of the file above for which a kernel other than that build's own choice is at least 3% faster when the
-GEMM is benchmarked alone. On an image with that build Primus uses it in place of the launcher's default
-(`hipblaslt_tuning_match_build`, `docs/03-configuration-reference/megatron-parameters.md`), and the log
-line `[Patch:megatron.env.hipblaslt_tuning_match_build]` names it. One GPU, 4 layers, GBS 8, against
-hipBLASLt's own choice, in tokens/s/GPU: MiniMax-M3 105,007 -> 108,013 (+2.9%) in BF16 and 122,376 ->
-125,308 (+2.4%) in MXFP8, MiniMax-M3.1-Flash 102,059 -> 105,830 (+3.7%) and 118,058 -> 122,426 (+3.7%).
+GEMM is benchmarked alone. Three of them are output-layer GEMMs at 200064 (the input and the weight
+gradient at MBS 1, the weight gradient at MBS 2), benchmarked at that width with the candidates of the
+200192 search, whose timing columns they keep; for the output layer's other GEMMs at 200064 none of those
+candidates reached 3%. On an image with that build Primus uses the file in place of the launcher's
+default (`hipblaslt_tuning_match_build`, `docs/03-configuration-reference/megatron-parameters.md`), and
+the log line `[Patch:megatron.env.hipblaslt_tuning_match_build]` names it. One GPU, 4 layers, GBS 8,
+against hipBLASLt's own choice, in tokens/s/GPU: MiniMax-M3 on mock data 105,007 -> 108,013 (+2.9%) in
+BF16 and 122,376 -> 125,308 (+2.4%) in MXFP8; MiniMax-M3.1-Flash with the output layer 200064 wide (mock
+data with `--vocab_size 200063`) 102,554 -> 106,291 (+3.6%) and 118,977 -> 122,990 (+3.4%), against
+104,700 and 120,982 without the three 200064 rows.
 
 The file was made by logging the GEMMs of a short one-GPU run with `HIPBLASLT_LOG_MASK=32`, once
 without and once with `--gradient_accumulation_fusion True`, and searching them with
