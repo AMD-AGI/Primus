@@ -27,7 +27,10 @@ from megatron.core.transformer.moe.router import TopKRouter
 from megatron.core.utils import unwrap_model
 
 from primus.backends.megatron.peft.base import PEFT
-from primus.backends.megatron.peft.fused_lora import can_use_fused_lora
+from primus.backends.megatron.peft.fused_lora import (
+    FUSED_LORA_STATS,
+    fused_lora_static_reason,
+)
 from primus.backends.megatron.peft.lora_layers import (
     FusedLoRALinear,
     LinearAdapter,
@@ -187,18 +190,31 @@ class LoRA(PEFT, ModuleMatcher):
             )
             if isinstance(module, TopKRouter):
                 return LoRATopKRouter(module, adapter)
+            audit_note = ""
             if enable_op_fuser:
                 wrapped = TEFusedLoRALinear(module, adapter)
-            elif self.use_fused_lora and can_use_fused_lora(
-                adapter,
-                is_expert=is_expert,
-                tp_size=parallel_state.get_tensor_model_parallel_world_size(),
-            ):
-                wrapped = FusedLoRALinear(module, adapter)
+                if self.use_fused_lora:
+                    audit_note = " (static fallback: te_op_fuser)"
+                    FUSED_LORA_STATS.register_static_fallback("te_op_fuser")
+            elif self.use_fused_lora:
+                static_reason = fused_lora_static_reason(
+                    adapter,
+                    is_expert=is_expert,
+                    tp_size=parallel_state.get_tensor_model_parallel_world_size(),
+                )
+                if static_reason is None:
+                    wrapped = FusedLoRALinear(module, adapter)
+                    FUSED_LORA_STATS.register(id(wrapped), full_name)
+                    audit_note = " (static-eligible; the runtime path is reported once after the first forward)"
+                else:
+                    wrapped = LoRALinear(module, adapter)
+                    audit_note = f" (static fallback: {static_reason})"
+                    FUSED_LORA_STATS.register_static_fallback(static_reason)
             else:
                 wrapped = LoRALinear(module, adapter)
-            # Startup audit: one line per wrapped layer, so the log shows how many took the fused path.
-            logging.info(f"[LoRA-AUDIT] {full_name} -> {type(wrapped).__name__}")
+            # Startup audit: one line per wrapped layer.  NOTE: for ``FusedLoRALinear`` this is the *static* decision only;
+            # the runtime fused/fallback breakdown is logged once after the first forward (see FusedLoRAStats).
+            logging.info(f"[LoRA-AUDIT] {full_name}{audit_note} -> {type(wrapped).__name__}")
             return wrapped
         return module
 

@@ -25,8 +25,11 @@ from megatron.core.transformer.moe.moe_utils import apply_random_logits
 
 from primus.backends.megatron.peft.adapter_wrapper import AdapterWrapper
 from primus.backends.megatron.peft.fused_lora import (
+    FUSED_LORA_STATS,
     fused_lora_apply,
+    fused_lora_path,
     fused_lora_supported_at_runtime,
+    fused_lora_unsupported_reason,
 )
 
 # Try to import bitsandbytes for quantization support
@@ -89,8 +92,11 @@ class FusedLoRALinear(LoRALinear):
         linear_output, bias, layernorm_output = self.base_linear_forward(x, *args, **kwargs)
         if not self._adapter_enabled:
             return linear_output, bias
-        if fused_lora_supported_at_runtime(self.adapter, layernorm_output, linear_output):
+        reason = fused_lora_unsupported_reason(self.adapter, layernorm_output, linear_output)
+        if reason is None:
+            FUSED_LORA_STATS.note(id(self), fused_lora_path(self.adapter, layernorm_output))
             return fused_lora_apply(self.adapter, layernorm_output, linear_output), bias
+        FUSED_LORA_STATS.note(id(self), "fallback:" + reason)
         adapter_output = self.adapter(layernorm_output.contiguous())
         adapter_output = adapter_output.reshape(linear_output.shape)
         return linear_output + adapter_output, bias
