@@ -105,6 +105,11 @@ turbo_fused_grouped_gemm: false
 # gfx1250, it applies where Primus-Turbo's accumulate gate admits the main_grad (fp32, or bf16 from a
 # Primus-Turbo whose gate takes out_dtype, AMD-AGI/Primus-Turbo#735); other main_grads keep the separate add.
 turbo_grouped_gemm_wgrad_accum_fusion: null
+# Run the fused grouped MLP's two expert wgrad GEMMs (FP8 tensorwise, accumulating into main_grad) in the
+# combined-1F1B mlp node's backward_dw instead of its backward, so DeepEP's dispatch-backward starts after
+# the dgrad. Same GEMM calls, same order, same DDP hooks: bitwise-identical gradients. Requires
+# turbo_fused_grouped_gemm and overlap_moe_expert_parallel_comm; other recipes keep today's order.
+turbo_fused_grouped_gemm_delay_wgrad: false
 # Hand the fused grouped MLP its input and output gradient already in FP8 (tensorwise current
 # scaling only): the DeepEP dispatcher quantizes the dispatched tokens before permute, and the
 # combine gradient before un-permute's backward, instead of their topk-times larger permuted

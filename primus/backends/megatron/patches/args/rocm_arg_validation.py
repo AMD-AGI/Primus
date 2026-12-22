@@ -310,6 +310,13 @@ def validate_args_on_rocm(args):
 
         validate_pipeline_prefetch(args)
 
+    if getattr(args, "turbo_fused_grouped_gemm_delay_wgrad", False):
+        from primus.backends.megatron.patches.moe_patches.deferred_expert_wgrad_patches import (
+            validate_turbo_fused_grouped_gemm_delay_wgrad,
+        )
+
+        validate_turbo_fused_grouped_gemm_delay_wgrad(args)
+
     # Primus-Turbo auto-tuning
     use_turbo_autotune = getattr(args, "use_turbo_autotune", False)
     if use_turbo_autotune:
