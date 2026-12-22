@@ -203,20 +203,70 @@ def _permute_quantized(tokens, row_id_map, bound, num_permuted, num_local_expert
     return permuted, permuted_probs
 
 
+class PermutePreprocess:
+    """Turbo's TURBO permute preprocessing issued ahead of the permute, with its row count on the host.
+
+    ``permute_preprocess_ahead`` runs Turbo's ``permute_preprocessing`` kernel on the current stream (the stream
+    the dispatch was issued on), copies its padded per-expert counts to pinned host memory and records an event;
+    the host sums them. ``take`` waits on that event only, so the host never waits for the work queued
+    on the compute stream; Turbo's preprocess reads the same sum with ``.item()``."""
+
+    def __init__(self, topk_indices, num_local_experts, num_topk, pad_multiple, probs_topk_stride):
+        self.stream = torch.cuda.current_stream()
+        self.topk_indices = topk_indices
+        self.args = (num_local_experts, num_topk, pad_multiple, probs_topk_stride)
+        self.row_id_map, self.tokens_per_expert, _, self.num_dispatched_tokens = (
+            torch.ops.primus_turbo_cpp_extension.permute_preprocessing(
+                topk_indices, num_local_experts, num_topk, pad_multiple, -1, probs_topk_stride)
+        )
+        self.host_counts = torch.empty(self.tokens_per_expert.shape, dtype=self.tokens_per_expert.dtype,
+                                       pin_memory=True)
+        self.host_counts.copy_(self.tokens_per_expert, non_blocking=True)
+        self.ready = torch.cuda.Event()
+        self.ready.record(self.stream)
+
+    def take(self, topk_indices, num_local_experts, num_topk, pad_multiple, probs_topk_stride):
+        """(row_id_map, tokens_per_expert, num_dispatched_tokens, num_permuted) for the current stream."""
+        assert topk_indices is self.topk_indices, "preprocessed for another permute"
+        assert (num_local_experts, num_topk, pad_multiple, probs_topk_stride) == self.args
+        self.ready.synchronize()
+        stream = torch.cuda.current_stream()
+        if stream != self.stream:
+            stream.wait_event(self.ready)
+            for t in (self.row_id_map, self.tokens_per_expert, self.num_dispatched_tokens):
+                t.record_stream(stream)
+        return self.row_id_map, self.tokens_per_expert, self.num_dispatched_tokens, int(self.host_counts.sum())
+
+
+def permute_preprocess_ahead(topk_indices: torch.Tensor, *, num_local_experts: int, num_topk: int,
+                             pad_multiple: int) -> Optional[PermutePreprocess]:
+    """Issue ``row_bounded_permute``'s preprocessing now, on the current stream (``preprocessed=`` takes it);
+    None when there is nothing to preprocess (Turbo's own zero-row path then runs)."""
+    if topk_indices.shape[0] == 0:
+        return None
+    return PermutePreprocess(topk_indices, num_local_experts, num_topk, pad_multiple, num_topk)
+
+
 class _RowBoundedPermute(torch.autograd.Function):
     """Turbo's ``_MoEPermute`` (TURBO backend, top-k indices and probs) that also returns the received-row
     count; backward is Turbo's, an unpermute bounded by that count."""
 
     @staticmethod
     def forward(ctx, tokens, topk_indices, probs, num_local_experts, num_topk, pad_multiple, num_permuted_tokens,
-                quantize_dtype):
+                quantize_dtype, preprocessed):
         ctx.set_materialize_grads(False)
         num_dispatched, hidden_size = int(tokens.shape[0]), int(tokens.shape[-1])
         probs_topk_stride = num_topk
-        (row_id_map, tokens_per_expert, _, bound, num_permuted, backend_probs, backend_stride, _) = (
-            moe_permute_process_impl(BackendType.TURBO, None, topk_indices, num_dispatched, num_local_experts,
-                                     num_topk, pad_multiple, num_permuted_tokens, probs, probs_topk_stride)
-        )
+        if preprocessed is not None:
+            assert num_permuted_tokens < 0, "a preprocessed permute counts its own rows"
+            row_id_map, tokens_per_expert, bound, num_permuted = preprocessed.take(
+                topk_indices, num_local_experts, num_topk, pad_multiple, probs_topk_stride)
+            backend_probs, backend_stride = probs, probs_topk_stride
+        else:
+            (row_id_map, tokens_per_expert, _, bound, num_permuted, backend_probs, backend_stride, _) = (
+                moe_permute_process_impl(BackendType.TURBO, None, topk_indices, num_dispatched, num_local_experts,
+                                         num_topk, pad_multiple, num_permuted_tokens, probs, probs_topk_stride)
+            )
         if quantize_dtype is not None:
             permuted, permuted_probs = _permute_quantized(
                 tokens, row_id_map, bound, num_permuted, num_local_experts, pad_multiple, backend_probs,
@@ -247,7 +297,7 @@ class _RowBoundedPermute(torch.autograd.Function):
             grad_permuted, row_id_map, bound, ctx.num_dispatched, ctx.num_local_experts, ctx.probs_topk_stride,
             grad_permuted_probs, ctx.probs_topk_stride if grad_permuted_probs is not None else 0,
         )
-        return grad_tokens, None, grad_probs, None, None, None, None, None
+        return grad_tokens, None, grad_probs, None, None, None, None, None, None
 
 
 class _RowBoundedUnpermute(torch.autograd.Function):
@@ -289,14 +339,18 @@ class _RowBoundedUnpermute(torch.autograd.Function):
 
 def row_bounded_permute(tokens: torch.Tensor, topk_indices: torch.Tensor, probs: torch.Tensor, *,
                         num_local_experts: int, num_topk: int, pad_multiple: int, num_permuted_tokens: int,
-                        quantize_dtype: Optional[torch.dtype] = None):
+                        quantize_dtype: Optional[torch.dtype] = None,
+                        preprocessed: Optional[PermutePreprocess] = None):
     """``turbo.ops.moe_permute(tokens, topk_indices=..., probs=..., probs_layout="topk",
     backend=BackendType.TURBO, quantize_dtype=...)`` with the FP8 cast bounded by the received rows.
+
+    ``preprocessed``: ``permute_preprocess_ahead(topk_indices, ...)`` issued earlier; the permute then waits on
+    its event for the row count instead of reading it with a sync of the current stream.
 
     Returns (permuted, row_id_map, tokens_per_expert, bound, permuted_probs); ``bound`` is the device
     count of received rows that ``row_bounded_unpermute`` takes."""
     return _RowBoundedPermute.apply(tokens, topk_indices, probs, num_local_experts, num_topk, pad_multiple,
-                                    num_permuted_tokens, quantize_dtype)
+                                    num_permuted_tokens, quantize_dtype, preprocessed)
 
 
 def row_bounded_unpermute(permuted: torch.Tensor, row_id_map: torch.Tensor, bound: torch.Tensor, *,
@@ -309,4 +363,7 @@ def row_bounded_unpermute(permuted: torch.Tensor, row_id_map: torch.Tensor, boun
                                       num_topk, pad_multiple, grad_quantize_dtype)
 
 
-__all__ = ["quantize_rows_fp8_tensorwise", "row_bounded_permute", "row_bounded_unpermute", "unpermute_rows"]
+__all__ = [
+    "PermutePreprocess", "permute_preprocess_ahead", "quantize_rows_fp8_tensorwise", "row_bounded_permute",
+    "row_bounded_unpermute", "unpermute_rows",
+]
