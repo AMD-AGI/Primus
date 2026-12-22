@@ -279,6 +279,65 @@ def _reset_optimizer_state(optimizer):
     _log("Reset optimizer step counters")
 
 
+# The per-bucket-group state Megatron's overlapped grad reduce calibrates on its first batch.
+_CALIBRATION_ATTRIBUTES = (
+    "is_first_batch",
+    "golden_per_param_grad_ready_counts",
+    "per_param_grad_ready_counts",
+)
+
+
+def _reset_ddp_grad_ready_calibration(models):
+    """Put each DDP bucket group back into the uncalibrated state a run without warmup starts in.
+
+    Megatron's gradient buffers learn, on their first batch, how many times each parameter
+    registers a ready gradient; from the second batch on they issue a bucket's reduce-scatter
+    only when that golden count is reached again. Warmup steps are batches like any other, so
+    they consume the calibration, and the golden counts end up describing a synthetic step
+    rather than the first real one. If the real step then registers a different number of
+    times, the bucket either fires early (the next registration finds a collective already in
+    flight) or never reaches the golden count and its reduce-scatter is never issued.
+
+    Any outstanding collective is drained first: its handle belongs to a synthetic step whose
+    gradients have been discarded, and leaving it in flight would hand the first real step a
+    bucket that is busy for reasons it cannot see. The drain also clears ``param_gather_dispatched``
+    as ``finish_grad_sync`` does.
+
+    A bucket group that lacks the calibration attributes raises: a Megatron change that renamed
+    them would otherwise turn this reset into a silent no-op, and the first real step would run
+    on the warmup's counts again. Model chunks without bucket groups (not DDP-wrapped, e.g.
+    FSDP2) have nothing to reset and are left alone.
+
+    Returns the number of bucket groups reset.
+    """
+    drained = groups_reset = 0
+    for m in models:
+        groups = list(getattr(m, "bucket_groups", [])) + list(getattr(m, "expert_parallel_bucket_groups", []))
+        for group in groups:
+            missing = [name for name in _CALIBRATION_ATTRIBUTES if not hasattr(group, name)]
+            if missing:
+                raise RuntimeError(
+                    f"{type(group).__name__} has no {missing}: the DDP grad-ready calibration the "
+                    "warmup consumed cannot be reset. The Megatron version changed these "
+                    "attributes; update _reset_ddp_grad_ready_calibration."
+                )
+            handle = getattr(group, "grad_reduce_handle", None)
+            if handle is not None:
+                handle.wait()
+                group.grad_reduce_handle = None
+                group.param_gather_dispatched = False
+                drained += 1
+            group.is_first_batch = True
+            group.golden_per_param_grad_ready_counts = {}
+            group.per_param_grad_ready_counts = {}
+            groups_reset += 1
+    _log(
+        f"Reset DDP grad-ready calibration on {groups_reset} bucket groups "
+        f"({drained} outstanding collectives drained)"
+    )
+    return groups_reset
+
+
 @register_patch(
     "megatron.training.mlperf_warmup",
     backend="megatron",
@@ -487,6 +546,9 @@ def patch_mlperf_warmup(ctx: PatchContext):
             optimizer.zero_grad(set_to_none=True)
         except TypeError:
             optimizer.zero_grad()
+
+        # ---- 11b. Undo the DDP grad-ready calibration the warmup steps consumed ----
+        _reset_ddp_grad_ready_calibration(models)
 
         # ---- 12. Reset counters ----
         megatron_args.consumed_train_samples = 0

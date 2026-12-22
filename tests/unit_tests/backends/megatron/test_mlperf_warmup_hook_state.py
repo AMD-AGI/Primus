@@ -9,7 +9,8 @@
 The warmup runs the full ``train_step`` on synthetic data and then undoes it. These tests drive
 the installed hook with a fake ``train_step`` that behaves like Megatron's where it matters
 here (the optimizer step reads the learning rate in the param groups, then the scheduler
-advances) and check the state the first real step starts from. Everything runs on the CPU against fakes: no Megatron import, no GPU.
+advances; every step is a batch for the DDP bucket groups) and check the state the first
+real step starts from. Everything runs on the CPU against fakes: no Megatron import, no GPU.
 """
 
 import sys
@@ -78,20 +79,36 @@ class _Optimizer:
         pass
 
 
-class _Model(torch.nn.Module):
+class _BucketGroup:
+    """The attributes of Megatron's ``_ParamAndGradBucketGroup`` the calibration lives in."""
+
     def __init__(self):
+        self.is_first_batch = True
+        self.golden_per_param_grad_ready_counts = {}
+        self.per_param_grad_ready_counts = {}
+        self.grad_reduce_handle = None
+        self.waited = 0
+
+    def wait(self):
+        self.waited += 1
+
+
+class _Model(torch.nn.Module):
+    def __init__(self, groups):
         super().__init__()
         self.linear = torch.nn.Linear(2, 2)
+        self.bucket_groups = groups
+        self.expert_parallel_bucket_groups = []
 
 
 LOG = []
 
 
-def _run_hook(monkeypatch):
+def _run_hook(monkeypatch, groups=(), model=None):
     """Run the hook through its warmup and the first real step; return what each step saw."""
     optimizer = _Optimizer()
     scheduler = _LinearWarmupScheduler(optimizer.optimizer)
-    model = _Model()
+    model = _Model(list(groups)) if model is None else model
     seen = []
 
     def inner_train_step(forward_step_func, data_iterator, model, optimizer, sched, config, fwdbwd, **kw):
@@ -100,8 +117,16 @@ def _run_hook(monkeypatch):
             {
                 "data": "real" if data_iterator == "real" else "synthetic",
                 "lr": group["lr"],
+                "bucket_state": [
+                    (g.is_first_batch, dict(g.golden_per_param_grad_ready_counts)) for g in groups
+                ],
             }
         )
+        # the step was a batch: it calibrates the counts, and its reduce-scatter is in flight
+        for g in groups:
+            g.is_first_batch = False
+            g.golden_per_param_grad_ready_counts = {"p": 2}
+            g.grad_reduce_handle = g if data_iterator != "real" else None
         sched.step(SAMPLES_PER_STEP)
         return "result"
 
@@ -184,3 +209,79 @@ def test_the_logged_lrs_list_each_distinct_group_value_in_order():
     )
     assert wp._param_group_lrs(optimizer) == [0.25, 0.5]
     assert wp._param_group_lrs(optimizer.optimizer) == [0.25, 0.5]  # a bare torch optimizer, as in FSDP2
+
+
+def test_first_real_step_calibrates_the_grad_ready_counts_afresh(monkeypatch):
+    groups = [_BucketGroup(), _BucketGroup()]
+    _, seen, _, _, _ = _run_hook(monkeypatch, groups)
+
+    real_step = seen[-1]
+    assert real_step["data"] == "real"
+    # the real step starts every bucket group as an unwarmed run would: uncalibrated, nothing in flight
+    assert real_step["bucket_state"] == [(True, {}), (True, {})]
+    assert all(g.waited == 1 for g in groups)  # the warmup's outstanding reduce-scatter was drained, once
+    assert all(g.grad_reduce_handle is None for g in groups)
+
+
+def test_the_hook_resets_the_calibration_once_after_the_warmup_and_tolerates_models_without_groups(
+    monkeypatch,
+):
+    """A model that is not DDP-wrapped has no bucket groups; the hook still calls the reset, once."""
+    calls = []
+    real_reset = wp._reset_ddp_grad_ready_calibration
+    monkeypatch.setattr(
+        wp,
+        "_reset_ddp_grad_ready_calibration",
+        lambda models: calls.append(list(models)) or real_reset(models),
+    )
+
+    result, seen, _, _, _ = _run_hook(monkeypatch, model=torch.nn.Linear(2, 2))
+
+    assert result == "result" and [s["data"] for s in seen] == ["synthetic", "synthetic", "real"]
+    assert len(calls) == 1 and len(calls[0]) == 1 and isinstance(calls[0][0], torch.nn.Linear)
+
+
+class TestResetDdpGradReadyCalibration:
+    def test_resets_dense_and_expert_groups_and_counts_them(self):
+        dense, expert = _BucketGroup(), _BucketGroup()
+        for g in (dense, expert):
+            g.is_first_batch = False
+            g.golden_per_param_grad_ready_counts = {"p": 3}
+            g.per_param_grad_ready_counts = {"p": 1}
+        model = _Model([dense])
+        model.expert_parallel_bucket_groups = [expert]
+
+        assert wp._reset_ddp_grad_ready_calibration([model]) == 2
+        for g in (dense, expert):
+            assert g.is_first_batch is True
+            assert g.golden_per_param_grad_ready_counts == {} and g.per_param_grad_ready_counts == {}
+
+    def test_drains_an_outstanding_collective_before_resetting(self):
+        group = _BucketGroup()
+        group.grad_reduce_handle = group
+        wp._reset_ddp_grad_ready_calibration([_Model([group])])
+        assert group.waited == 1 and group.grad_reduce_handle is None
+
+    def test_models_that_are_not_ddp_wrapped_are_left_alone(self):
+        assert wp._reset_ddp_grad_ready_calibration([torch.nn.Linear(2, 2)]) == 0
+
+    @pytest.mark.parametrize("attribute", ["bucket_groups", "expert_parallel_bucket_groups"])
+    @pytest.mark.parametrize(
+        "missing", ["is_first_batch", "golden_per_param_grad_ready_counts", "per_param_grad_ready_counts"]
+    )
+    def test_a_group_without_the_calibration_state_is_an_error_not_a_skip(self, attribute, missing):
+        """A renamed attribute must not turn the reset into a silent no-op."""
+        group = _BucketGroup()
+        delattr(group, missing)
+        model = _Model([])
+        setattr(model, attribute, [group])
+        with pytest.raises(RuntimeError, match=missing):
+            wp._reset_ddp_grad_ready_calibration([model])
+
+    def test_the_drain_also_clears_param_gather_dispatched(self):
+        """As finish_grad_sync does when it waits the handle."""
+        group = _BucketGroup()
+        group.grad_reduce_handle = group
+        group.param_gather_dispatched = True
+        wp._reset_ddp_grad_ready_calibration([_Model([group])])
+        assert group.param_gather_dispatched is False
