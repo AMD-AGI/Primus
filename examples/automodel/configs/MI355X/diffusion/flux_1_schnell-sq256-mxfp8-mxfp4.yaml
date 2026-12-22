@@ -1,0 +1,73 @@
+# FLUX.1-schnell T2I pretrain, AutoModel backend, MX linear. This config reads SYNTHETIC data, generated in
+# process, so a run needs no dataset. The `sq256` in the name is the resolution, 256 by 256 pixels.
+#
+# What it runs: `primus_turbo.mx_linear` swaps each eligible linear layer for the MX linear. Its forward GEMM
+# runs in MXFP8 and its two backward GEMMs in MXFP4, all on Primus-Turbo's FlyDSL kernels. Layers that fail
+# AutoModel's own check, or whose sides are not multiples of 256, stay in BF16.
+#
+# Operating point: a latent of 32 by 32, 256 text tokens, micro-batch 32 on 8 GPUs, a global batch of 256
+# with no gradient accumulation. Activation checkpointing is off and compilation is on.
+#
+# The `env:` block fixes the settings that never change for this recipe: FlyDSL as the GEMM library,
+# autotuning off so that repeated runs agree, and strict dispatch so that a GEMM FlyDSL cannot run is an
+# error, not a silent fallback. A value in the block wins over the shell's, so the report path, which differs
+# per run, goes on the launch line.
+#
+# Launch (inside the Primus container, 8 GPUs). PRIMUS_TURBO_DISPATCH_REPORT writes, per rank, the library
+# that served each GEMM shape and why:
+#   USE_HIPBLASLT=1 TORCH_BLAS_PREFER_HIPBLASLT=1 HIP_FORCE_DEV_KERNARG=1 GPU_MAX_HW_QUEUES=6 \
+#   GPUS_PER_NODE=8 PRIMUS_TURBO_DISPATCH_REPORT=./output/dispatch-{rank}.json \
+#   bash ./runner/primus-cli direct -- train pretrain \
+#       --config examples/automodel/configs/MI355X/diffusion/flux_1_schnell-sq256-mxfp8-mxfp4.yaml
+#
+# A THROUGHPUT config only: its samples are synthetic, so never use it for a convergence or
+# golden-loss run.
+work_group: ${PRIMUS_TEAM:amd}
+user_name: ${PRIMUS_USER:root}
+exp_name: ${PRIMUS_EXP_NAME:flux_1_schnell-sq256-mxfp8-mxfp4}
+workspace: ${PRIMUS_WORKSPACE:./output}
+
+env:
+  PRIMUS_TURBO_GEMM_BACKEND: "fp8:flydsl,fp4:flydsl"
+  PRIMUS_TURBO_AUTO_TUNE: "0"
+  PRIMUS_TURBO_STRICT_DISPATCH: "1"
+
+modules:
+  pre_trainer:
+    framework: automodel
+    config: flux_synth_pre_trainer.yaml
+    model: flux_1_schnell.yaml
+
+    overrides:
+      step_scheduler:
+        max_steps: 25
+        local_batch_size: 32
+        global_batch_size: 256
+      data:
+        dataloader:
+          # The latent is the resolution divided by 8.
+          latent_h: 32
+          latent_w: 32
+          text_seq_len: 256
+      fsdp:
+        activation_checkpointing: false
+      checkpoint:
+        enabled: false
+      flow_matching:
+        adapter_kwargs:
+          use_guidance_embeds: false
+      primus_turbo:
+        mx_linear: true
+      primus_train:
+        defer_host_sync: true
+        fast_grad_clip: true
+      # Off: the fused GELU and the fused q/k norm with RoPE compute from stock BF16 linears or from fused
+      # q, k and v, which the converted layers are not, and the single-stream adaLN fusion needs the fused
+      # GELU.
+      primus_perf:
+        flux_single_block_fresh_outputs: true
+        flux_fused_gelu: false
+        flux_fused_adaln: false
+        flux_fused_qk_norm_rope: false
+        # On: it acts on the gated residual and the norms, which the converted layers leave in BF16.
+        flux_fused_adaln_dual: true
