@@ -252,8 +252,13 @@ def write_trial_yaml(arch: ArchitectureRecord, cfg: TrialConfig, out_dir: Path, 
     # 5) memory levers ----------------------------------------------------
     if cfg.recompute_granularity in ("selective", "full"):
         overrides["recompute_granularity"] = cfg.recompute_granularity
-        overrides["recompute_method"] = overrides.get("recompute_method", "block")
-        overrides["recompute_num_layers"] = cfg.recompute_num_layers or 1
+        if cfg.recompute_granularity == "full":
+            overrides["recompute_method"] = overrides.get("recompute_method", "block")
+            overrides["recompute_num_layers"] = cfg.recompute_num_layers or 1
+        else:
+            # Megatron requires both to be None for selective recompute.
+            overrides["recompute_method"] = None
+            overrides["recompute_num_layers"] = None
         # Some workload yamls (DeepSeek V3) ship a more granular
         # ``recompute_layer_ids`` (a comma-separated string of layer
         # indices) which Primus's arg parser then asserts must be a real

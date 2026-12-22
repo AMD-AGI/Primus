@@ -24,6 +24,8 @@ two projections).  These tests verify:
      the outer one.
   8. The simulate-mode memory cap is checked against the projected total
      for every recompute mode.
+  9. Selective-recompute trial YAMLs carry no ``recompute_method`` or
+     ``recompute_num_layers``; full-recompute trials keep them.
 """
 
 from __future__ import annotations
@@ -34,6 +36,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import yaml
 
 # Skip the whole module if the tuning-agent isn't importable in this env
 # (e.g. running unit_tests against the outer Primus alone without the
@@ -471,6 +474,46 @@ def test_memory_cap_uses_raw_projection(tmp_path, monkeypatch, recompute, projec
     assert result.memory_per_gpu_gb_adjusted == projected_gb
     if not legal:
         assert f"memory {projected_gb:.1f} GB > cap 259.2 GB" in result.reason
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# write_trial_yaml recompute fields
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    "recompute, method, num_layers",
+    [("selective", None, None), ("full", "block", 4)],
+)
+def test_write_trial_yaml_recompute_fields(tmp_path, recompute, method, num_layers):
+    """Selective trials clear the workload's recompute_method/num_layers; full keeps block/N."""
+    workload = tmp_path / "workload.yaml"
+    workload.write_text(
+        yaml.safe_dump(
+            {
+                "modules": {
+                    "pre_trainer": {
+                        "overrides": {
+                            "recompute_granularity": "full",
+                            "recompute_method": "block",
+                            "recompute_num_layers": 32,
+                        }
+                    }
+                }
+            }
+        )
+    )
+    arch = _make_arch()
+    arch.workload_path = str(workload)
+    cfg = _make_trial_cfg()
+    cfg.recompute_granularity = recompute
+    cfg.recompute_num_layers = 4
+
+    out = ev_mod.write_trial_yaml(arch, cfg, tmp_path / "trials", "rc")
+    overrides = yaml.safe_load(out.read_text())["modules"]["pre_trainer"]["overrides"]
+    assert overrides["recompute_granularity"] == recompute
+    assert overrides["recompute_method"] == method
+    assert overrides["recompute_num_layers"] == num_layers
 
 
 def test_parse_metrics_collects_op_gap_markers():
