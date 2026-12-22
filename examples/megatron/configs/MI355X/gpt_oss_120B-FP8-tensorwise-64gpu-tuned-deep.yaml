@@ -4,9 +4,8 @@
 # with the training loss within the reference's seed-to-seed spread in every window; peak memory
 # 246.4 GiB per GPU.
 #
-# Every key below is defined in this tree: expert_grad_reduce_fp8, expert_fp8_gather_release_u8,
-# turbo_sync_free_moe_stage 2 over the received rows, the fused residual norm and router-gradient merge
-# on the combined-1F1B path, turbo_fused_grouped_gemm_delay_wgrad and turbo_gemm_wgrad_accum_fusion.
+# Every key below is a Primus option in this tree or a Megatron argument at the pinned Megatron
+# (cuda_graph_impl, cuda_graph_modules).
 #
 # What each setting does:
 #   PP 1 (no pipeline), micro-batch 4, no recompute. The deferred output-layer weight gradient, the
@@ -22,8 +21,8 @@
 #   queues and 16 collective CTAs and channels per communicator.
 #   The FP8 output layer (turbo_fp8_output_layer) is not used: it made the loss drift from the
 #   reference at two seeds.
-# The env block repeats the parents' (a config's env is not inherited through extends) and adds the
-# queue and collective settings: the measured runs had all of them.
+# The env block lists every variable the measured runs had: the parents' (which this tree's runtime
+# also inherits through extends) and the queue and collective settings.
 extends:
   - gpt_oss_120B-FP8-tensorwise-64gpu-tuned.yaml
 env:

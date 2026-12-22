@@ -207,9 +207,14 @@ def _kernels():
     return _KERNELS
 
 
+# The fused kernels' smallest block: their per-block loads are vectors of at least this width.
+FUSED_MIN_BLOCK = 16
+
+
 def fused(block: int) -> bool:
-    """Whether the GPU path uses the fused kernels (a power-of-two block); else the reference."""
-    return block >= 16 and block & (block - 1) == 0
+    """Whether the GPU path uses the fused kernels (a power-of-two block of at least
+    FUSED_MIN_BLOCK); else the reference."""
+    return block >= FUSED_MIN_BLOCK and block & (block - 1) == 0
 
 
 def quantize_fused(grad: torch.Tensor, send: torch.Tensor, size: int, chunk: int, dtype, block: int) -> None:
@@ -280,6 +285,7 @@ def reduce_scatter_fp8(
     assert shard.numel() == chunk
     soff = scale_offset(chunk)
     record = record_bytes(chunk, block)
+    divisor = size if average else 1
 
     def quantize_unfused(send):
         """The PyTorch reference, destination by destination (the CPU path and odd blocks)."""
@@ -294,14 +300,14 @@ def reduce_scatter_fp8(
 
     def dequantize(recv):
         if recv.is_cuda and fused(block):
-            sum_fused(recv, shard, size, chunk, dtype, block, size if average else 1)
+            sum_fused(recv, shard, size, chunk, dtype, block, divisor)
             return
         dequantize_sum_into(
             shard,
             recv[:, :chunk].view(dtype),
             recv[:, soff:].view(torch.float32),
             block,
-            size if average else 1,
+            divisor,
         )
 
     if not grad.is_cuda:
@@ -446,12 +452,13 @@ def make_start_grad_sync(original):
             )
         STATE.dispatches += 1
         handle = handles[0] if len(handles) == 1 else _Handles(handles)
+        # As the other start_grad_sync replacements (the copy-engine one) do.
+        self.grad_reduce_dispatched = True
         if self.ddp_config.overlap_grad_reduce:
             self.grad_reduce_handle = handle
         else:
             handle.wait()
             self.grad_reduce_handle = None
-        return None
 
     start_grad_sync.__wrapped__ = original
     start_grad_sync.__name__ = "start_grad_sync"

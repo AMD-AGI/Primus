@@ -40,7 +40,7 @@ def validate_turbo_fused_grouped_gemm_delay_wgrad(args) -> None:
             raise ValueError(f"{option}=True requires {required}=True.")
     # These schedules run the layer plan without mlp.backward_dw; Megatron-FSDP's grad hooks are not
     # the DDP hooks this option holds back.
-    for refused in ("patch_zero_bubble", "patch_primus_pipeline", "use_megatron_fsdp"):
+    for refused in ("patch_zero_bubble", "patch_primus_pipeline", "use_megatron_fsdp", "use_torch_fsdp2"):
         if getattr(args, refused, False):
             raise ValueError(f"{option}=True does not support {refused}=True.")
 

@@ -8,13 +8,14 @@
 # The deferred output-layer weight gradient, the forward prefix and the early expert gather need
 # two pipeline stages and are off; the 8-bit expert gather stays on.
 # Measured on 64 GPUs in one allocation, median of steps 3-50: 3627.1 ms per step against 4033.2 ms
-# for the PP2 benchmark config with this change's two options and two queue pairs (+11.2 % tokens
-# per second per GPU, MFU 0.536 -> 0.596). Against the tuned config about +7.6 %: an estimate across
+# for the PP2 benchmark config with defer_output_wgrad_compute, expert_fp8_param_gather and two
+# queue pairs (+11.2 % tokens per second per GPU, MFU 0.536 -> 0.596). Against the tuned config about +7.6 %: an estimate across
 # allocations, since the tuned config's four settings take 3.2 % off that baseline.
 # Trade-offs: those of the tuned config (no per-bucket NaN check of the gradients, no logged
 # gradient norm), the recomputed layers, and about 6 GiB of free memory per GPU.
-# The env block repeats the tuned config's: a config's env is not inherited through extends (so the
-# benchmark config's expandable segments are not set here either, as measured).
+# The env block repeats the tuned config's. The measurement ran on a Primus whose env was not
+# inherited through extends, so it ran without the benchmark config's expandable segments; this
+# tree's runtime applies an extended preset's env too, so they are on here.
 extends:
   - gpt_oss_120B-FP8-tensorwise-64gpu-tuned.yaml
 env:

@@ -79,7 +79,7 @@ def validate_output_wgrad_deferral(args):
     problems = [
         text
         for bad, text in (
-            (getattr(args, "pipeline_model_parallel_size", 1) < 2, "at least two pipeline stages"),
+            ((getattr(args, "pipeline_model_parallel_size", 1) or 1) < 2, "at least two pipeline stages"),
             (
                 any(
                     getattr(args, name, False)
@@ -94,7 +94,7 @@ def validate_output_wgrad_deferral(args):
                         "use_torch_fsdp2",
                     )
                 )
-                or getattr(args, "cuda_graph_impl", "none") != "none",
+                or getattr(args, "cuda_graph_impl", "none") not in (None, "none"),
                 "eager, non-interleaved Megatron DDP training",
             ),
             (

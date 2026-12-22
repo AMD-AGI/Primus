@@ -1,5 +1,6 @@
 # GPT-OSS-120B FP8 tensorwise on 64 MI355X, tuned: the benchmark config plus
-# - this change's two options: the deferred output-layer weight gradient and the 8-bit expert gather;
+# - the deferred output-layer weight gradient (defer_output_wgrad_compute) and the 8-bit expert
+#   gather (expert_fp8_param_gather);
 # - two queue pairs per connection in the collective library;
 # - four settings Primus already has, each measured against the config above it at 64 GPUs:
 #   the expert weight gradient accumulated inside the grouped GEMM (-1.6 % step), no host

@@ -18,17 +18,21 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from megatron.core.num_microbatches_calculator import (
+
+if not torch.cuda.is_available():
+    pytest.skip("requires a GPU (Primus-Turbo's fused grouped MLP)", allow_module_level=True)
+
+from megatron.core.num_microbatches_calculator import (  # noqa: E402
     reconfigure_num_microbatches_calculator,
 )
-from megatron.training import global_vars
-from primus_turbo.pytorch.core.utils import is_gfx950
+from megatron.training import global_vars  # noqa: E402
+from primus_turbo.pytorch.core.utils import is_gfx950  # noqa: E402
 
-import primus.backends.megatron.core.transformer.experts as experts_mod
-from primus.backends.megatron.core.extensions.primus_turbo import (
+import primus.backends.megatron.core.transformer.experts as experts_mod  # noqa: E402
+from primus.backends.megatron.core.extensions.primus_turbo import (  # noqa: E402
     primus_turbo_fp8_autocast,
 )
-from primus.backends.megatron.patches.moe_patches import (
+from primus.backends.megatron.patches.moe_patches import (  # noqa: E402
     deferred_expert_wgrad_patches as patch_mod,
 )
 from tests.unit_tests.megatron.moe.test_fused_grouped_gemm import (  # noqa: F401

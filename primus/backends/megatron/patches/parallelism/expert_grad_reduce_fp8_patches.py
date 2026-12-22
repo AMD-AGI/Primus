@@ -6,7 +6,8 @@
 
 """``expert_grad_reduce_fp8``: reduce-scatter the expert gradients as FP8 bytes, summed in FP32.
 
-Off by default; when the option is off nothing here is installed. See
+Off by default; when the option is off nothing is installed, unless an earlier training in this
+process turned it on (it is then switched off). See
 ``core/distributed/expert_grad_reduce_fp8.py`` for what it does. Only the expert bucket groups
 take the 8-bit path; dense bucket groups, ``finish_grad_sync`` and the optimizer's shard views are
 unchanged.
@@ -46,8 +47,10 @@ def validate_expert_grad_reduce_fp8(args):
         for bad, text in (
             (not getattr(args, "num_experts", None), "a model with experts"),
             (
-                (getattr(args, "expert_model_parallel_size", 1) or 1) < 2,
-                "expert_model_parallel_size >= 2 (with 1, Megatron keeps the experts in the dense buckets)",
+                (getattr(args, "expert_model_parallel_size", 1) or 1) < 2
+                and not getattr(args, "expert_grad_reduce_fp8_all_buckets", False),
+                "expert_model_parallel_size >= 2 (with 1, Megatron keeps the experts in the dense buckets; "
+                "expert_grad_reduce_fp8_all_buckets is the tests' way to take them on the 8-bit path)",
             ),
             (not getattr(args, "use_distributed_optimizer", False), "the distributed optimizer"),
             (getattr(args, "num_distributed_optimizer_instances", 1) != 1, "one optimizer instance"),

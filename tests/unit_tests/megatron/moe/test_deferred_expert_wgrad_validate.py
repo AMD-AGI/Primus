@@ -32,7 +32,9 @@ def test_a_missing_requirement_is_refused(missing):
         patch_mod.validate_turbo_fused_grouped_gemm_delay_wgrad(SimpleNamespace(**{**_OK, missing: False}))
 
 
-@pytest.mark.parametrize("refused", ["patch_zero_bubble", "patch_primus_pipeline", "use_megatron_fsdp"])
+@pytest.mark.parametrize(
+    "refused", ["patch_zero_bubble", "patch_primus_pipeline", "use_megatron_fsdp", "use_torch_fsdp2"]
+)
 def test_schedules_without_backward_dw_and_fsdp_are_refused(refused):
     with pytest.raises(ValueError, match=f"does not support {refused}=True"):
         patch_mod.validate_turbo_fused_grouped_gemm_delay_wgrad(SimpleNamespace(**{**_OK, refused: True}))

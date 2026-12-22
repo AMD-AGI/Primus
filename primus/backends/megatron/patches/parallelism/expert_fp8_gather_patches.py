@@ -103,7 +103,8 @@ def validate_expert_fp8_gather(args):
                 "no first_last_layers_bf16 (an expert layer run in BFloat16 reads the whole BFloat16 weights)",
             ),
             (
-                os.getenv("MEGATRON_PARAM_GATHER_BACKEND", "").strip() != ""
+                # nccl, disabled or unset select the native all-gather; rccl_sdma is the copy engine
+                os.getenv("MEGATRON_PARAM_GATHER_BACKEND", "").strip().lower() == "rccl_sdma"
                 or os.getenv("ENABLE_SDMA_ALLGATHER", "0") == "1",
                 "the native all-gather (no copy-engine parameter gather backend)",
             ),

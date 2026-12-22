@@ -38,9 +38,7 @@ from primus_turbo.pytorch.kernels.moe.moe_permute_impl import (
 
 # Turbo's grouped-GEMM operands are K-padded to this multiple (``_QUANT_PAD_ALIGN`` in Turbo's moe_permute).
 _K_ALIGN = 128
-# Launch configs of the measured runs. Both were among the configs of a block/warp sweep on MI355X at the
-# GPT-OSS-120B shapes (H 2880, top-k 4, 16 local experts, 131072 and 262144 worst-case rows with about 42 %
-# received), each checked bitwise against Turbo and timed per call with CUDA events.
+# Launch configs tuned on MI355X at GPT-OSS-120B shapes (H 2880, top-k 4); re-tune for other shapes.
 _CAST_BLOCK_M, _CAST_BLOCK_K, _CAST_WARPS = 8, 2048, 2
 _UNPERM_BLOCK_T, _UNPERM_BLOCK_H, _UNPERM_WARPS = 8, 512, 2
 
@@ -139,7 +137,8 @@ def unpermute_rows(permuted: torch.Tensor, row_id_map: torch.Tensor, bound: torc
                    probs_topk_stride: int = 0, block_t: int = _UNPERM_BLOCK_T, block_h: int = _UNPERM_BLOCK_H,
                    num_warps: int = _UNPERM_WARPS):
     """Turbo's TURBO-backend unpermute (``moe_unpermute_impl``, no merging probs) over the rows below the
-    device count ``bound``; the rows from ``bound`` on are left unwritten. ``max_k`` bounds a token's
+    device count ``bound``; the output's rows from ``bound`` on are left unwritten, and the probs output,
+    when returned, is zero past ``bound``. ``max_k`` bounds a token's
     destinations (the top-k it was dispatched with)."""
     permuted = permuted.contiguous()
     h = int(permuted.shape[-1])
