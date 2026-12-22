@@ -28,7 +28,7 @@ _LOG = logging.getLogger(__name__)
 #: Every model name the in-tree packages register, listed statically so that a plugin cannot take one of them
 #: even when its in-tree package fails to import (non-strict mode). A test checks it against the registry
 #: after a strict ``load_all``; add a name here when an in-tree model registers one.
-IN_TREE_NAMES = ("flux", "qwen_image", "wan", "wan2_2_a14b")
+IN_TREE_NAMES = ("flux", "flux2", "mochi", "qwen_image", "wan", "wan2_2_a14b")
 
 #: ``{model package: import error}`` of the models skipped by the last non-strict ``load_all``.
 FAILED: dict = {}
