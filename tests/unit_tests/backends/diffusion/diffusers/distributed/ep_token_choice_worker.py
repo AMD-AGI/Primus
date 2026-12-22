@@ -19,7 +19,6 @@ cases, runs the real ``apply_expert_fsdp`` + ``fully_shard`` path. Compared at e
 import argparse
 import json
 import os
-import socket
 import sys
 import tempfile
 import time
@@ -390,7 +389,7 @@ class _PM:
     ep_rank = 0
 
 
-def run(rank, world, port, case, result_dir, device="cpu"):
+def run(rank, world, init_file, case, result_dir, device="cpu"):
     set_device(device)
     if CASES.get(case, {}).get("backend") == "grouped_mm":
         if device != "cpu":
@@ -398,8 +397,7 @@ def run(rank, world, port, case, result_dir, device="cpu"):
                 "the grouped_mm cases use the CPU stand-in of Turbo; the real op is checked by the grouped_mm script"
             )
         tc.turbo_grouped_gemm = fake_turbo_grouped_gemm  # the spawned process has no Turbo
-    os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port))
-    init_process_group(rank, world, device)
+    init_process_group(rank, world, device, init_file)
     if CASES.get(case, {}).get("mutant"):
         # a mutant must be caught: an exception (a check, or a collective that no longer matches) is the pass; reaching the end is not
         try:
@@ -419,7 +417,7 @@ def run(rank, world, port, case, result_dir, device="cpu"):
         dist.destroy_process_group()
 
 
-def init_process_group(rank, world, device):
+def init_process_group(rank, world, device, init_file):
     """gloo on the host, nccl (RCCL on ROCm) with one device per rank on ``cuda`` (fp32 without TF32, so a GPU run is held to the same
     tolerance as the gloo run)."""
     if device == "cuda":
@@ -427,9 +425,15 @@ def init_process_group(rank, world, device):
         torch.backends.cuda.matmul.allow_tf32 = False
         torch.backends.cudnn.allow_tf32 = False
         torch.set_float32_matmul_precision("highest")
-        dist.init_process_group("nccl", rank=rank, world_size=world, device_id=torch.device("cuda", rank))
+        dist.init_process_group(
+            "nccl",
+            rank=rank,
+            world_size=world,
+            device_id=torch.device("cuda", rank),
+            init_method=f"file://{init_file}",
+        )
     else:
-        dist.init_process_group("gloo", rank=rank, world_size=world)
+        dist.init_process_group("gloo", rank=rank, world_size=world, init_method=f"file://{init_file}")
 
 
 def _case(rank, world, case, result_dir):
@@ -780,10 +784,13 @@ def _reshard_case(rank, world, case, result_dir):
 # ------------------------------------------------------------------------------------------------ spawn
 
 
-def _free_port():
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
+def _rendezvous_file():
+    """A fresh, empty file for ``init_method="file://..."``. The ranks meet through it, so no TCP port is chosen in
+    advance: a port taken with bind(0) and closed again can be claimed by a test running in parallel before rank 0
+    binds it."""
+    fd, path = tempfile.mkstemp(prefix="pg_rendezvous_")
+    os.close(fd)
+    return path
 
 
 def spawn_case(case, root=None, timeout_s=300, device="cpu"):
@@ -793,7 +800,10 @@ def spawn_case(case, root=None, timeout_s=300, device="cpu"):
         with tempfile.TemporaryDirectory() as d:
             return spawn_case(case, d, timeout_s, device)
     ctx = mp.spawn(
-        run, args=(case_world(case), _free_port(), case, root, device), nprocs=case_world(case), join=False
+        run,
+        args=(case_world(case), _rendezvous_file(), case, root, device),
+        nprocs=case_world(case),
+        join=False,
     )
     deadline = time.monotonic() + timeout_s
     try:
