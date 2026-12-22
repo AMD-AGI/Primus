@@ -49,17 +49,18 @@ from primus.backends.megatron.peft.utils import (
 
 logger = logging.getLogger(__name__)
 
-_FUSED_LORA_IGNORED_WARNED = False
+_WARNED: set = set()
 
 
-def _warn_fused_lora_ignored_once() -> None:
-    global _FUSED_LORA_IGNORED_WARNED
-    if not _FUSED_LORA_IGNORED_WARNED:
-        _FUSED_LORA_IGNORED_WARNED = True
-        logger.warning(
-            "lora.use_fused_lora is ignored for layers that use the Transformer Engine op fuser "
-            "(use_transformer_engine_op_fuser): they keep TEFusedLoRALinear."
-        )
+def _warn_once(key: str, msg: str) -> None:
+    """Log ``msg`` through this module's logger the first time ``key`` is seen.
+
+    Mirrors ``fused_lora._warn_once``; both keep their own registry so a message
+    is attributed to the module that raises it.
+    """
+    if key not in _WARNED:
+        _WARNED.add(key)
+        logger.warning(msg)
 
 
 try:
@@ -205,7 +206,11 @@ class LoRA(PEFT, ModuleMatcher):
                 return LoRATopKRouter(module, adapter)
             if enable_op_fuser:
                 if self.use_fused_lora:
-                    _warn_fused_lora_ignored_once()
+                    _warn_once(
+                        "te_op_fuser",
+                        "lora.use_fused_lora is ignored for layers that use the Transformer Engine "
+                        "op fuser (use_transformer_engine_op_fuser): they keep TEFusedLoRALinear.",
+                    )
                     FUSED_LORA_STATS.register_static_fallback("te_op_fuser")
                 return TEFusedLoRALinear(module, adapter)
             if not self.use_fused_lora:

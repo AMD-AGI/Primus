@@ -86,7 +86,7 @@ def env(monkeypatch):
     monkeypatch.setattr(lora_mod, "get_adapter_attributes_from_linear", lambda m, is_expert=False: attrs)
     monkeypatch.setattr(lora_mod, "is_expert_linear", lambda name: state.expert)
     monkeypatch.setattr(lora_mod.parallel_state, "get_tensor_model_parallel_world_size", lambda: state.tp)
-    monkeypatch.setattr(lora_mod, "_FUSED_LORA_IGNORED_WARNED", False)
+    monkeypatch.setattr(lora_mod, "_WARNED", set())
     yield state
     FUSED_LORA_STATS.reset()
 
