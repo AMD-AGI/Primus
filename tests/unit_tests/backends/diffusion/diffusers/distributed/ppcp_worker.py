@@ -34,7 +34,6 @@ import argparse
 import json
 import math
 import os
-import socket
 import sys
 import tempfile
 import time
@@ -570,14 +569,13 @@ def _refuse_case(rank, spec, case, root, measured):
 # ------------------------------------------------------------------------------------------------ process entry
 
 
-def run(rank, world, port, case, root):
+def run(rank, world, init_file, case, root):
     spec = CASES[case]
-    os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port))
     torch.set_num_threads(1)
     torch.accelerator.device_count = (
         lambda: 1
     )  # CPU: diffusers' enable_parallelism picks a device index with it
-    dist.init_process_group("gloo", rank=rank, world_size=world)
+    dist.init_process_group("gloo", rank=rank, world_size=world, init_method=f"file://{init_file}")
     try:
         from primus.backends.diffusion.diffusers import components, models
         from primus.backends.diffusion.diffusers.distributed.state import (
@@ -614,10 +612,13 @@ def run(rank, world, port, case, root):
         dist.destroy_process_group()
 
 
-def _free_port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+def _rendezvous_file():
+    """A fresh, empty file for ``init_method="file://..."``. The ranks meet through it, so no TCP port is chosen in
+    advance: a port taken with bind(0) and closed again can be claimed by a test running in parallel before rank 0
+    binds it."""
+    fd, path = tempfile.mkstemp(prefix="pg_rendezvous_")
+    os.close(fd)
+    return path
 
 
 def spawn_case(case, root=None, timeout_s=600):
@@ -628,7 +629,7 @@ def spawn_case(case, root=None, timeout_s=600):
     own = root is None
     root = tempfile.mkdtemp() if own else root
     world = CASES[case]["world"]
-    ctx = mp.spawn(run, args=(world, _free_port(), case, root), nprocs=world, join=False)
+    ctx = mp.spawn(run, args=(world, _rendezvous_file(), case, root), nprocs=world, join=False)
     deadline = time.monotonic() + timeout_s
     try:
         while not ctx.join(timeout=2.0):
