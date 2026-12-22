@@ -104,6 +104,8 @@ Requirements (enforced at startup):
 - All stages require `--enable_primus_turbo True`.
 - Stages `2` and `3` require Turbo grouped GEMM and are therefore **incompatible with `--moe_use_legacy_grouped_gemm True`**.
 
+At stage `2`, DeepEP allocates the dispatched buffer for the worst case (every token of the EP group), with the received rows first and empty rows after them. The Turbo DeepEP dispatcher (`PrimusTurboDeepEPTokenDispatcher`) then bounds the memory-bound work around the expert MLP by the received-row count that the permute preprocessing keeps on the device, without a host sync: the FP8 tensorwise cast of the dispatched tokens under `turbo_fp8_permute` (and of the combine gradient in backward), and the unpermute in both passes (`primus/backends/megatron/core/extensions/_triton/moe_row_bound.py`). The permuted, unpermuted and gradient values on the received rows are bit-identical to Turbo's own path; rows past them are left unwritten, since the grouped GEMM and DeepEP's combine never read them. Buffers keep their worst-case size. Stage `3` keeps Turbo's path.
+
 Practical guidance from the run scripts:
 
 - **MI355X:** `--turbo_sync_free_moe_stage 1` (compatible with the default legacy grouped GEMM path, since stage 1 does not enable Turbo grouped GEMM).
