@@ -53,10 +53,9 @@ from primus.backends.megatron.core.transformer.v4_attention_kernels import (  # 
 #
 # * Fast tier — toy ``head_dim=64`` / ``H ∈ {4, 8}`` / ``S=64`` shapes
 #   that exercise every code path in the kernel (in-kernel SWA mask,
-#   caller-supplied additive_mask, MQA/MHA, sink) in milliseconds. Run
-#   on every ``pytest`` invocation.
+#   caller-supplied additive_mask, MQA/MHA, sink) in milliseconds.
 #
-# * Release tier (``pytest.mark.slow``) — production V4 dimensions
+# * Release tier — production V4 dimensions
 #   (``head_dim=512``, real ``H``, real ``swa_window``) calibrated so
 #   the eager fp32 reference fits MI355X HBM. The release tier is the
 #   plan-4 G28 gate that empirically confirms kernel correctness at the
@@ -65,30 +64,13 @@ from primus.backends.megatron.core.transformer.v4_attention_kernels import (  # 
 #   memory below ~1 GiB per test even for the MHA layout.
 #
 # The full ``S=4096`` smoke is owned by G30 (P27 smoke gate); these
-# unit tests intentionally stay below that to keep the per-test cost
-# in the ``-m slow`` budget.
+# unit tests intentionally stay below that to keep the per-test cost low.
 _BASE_SHAPES = [
     # (variant, B, H, S, head_dim, swa_window)
     ("v4_flash_small", 1, 8, 64, 64, 32),
     ("v4_pro_small", 1, 4, 64, 64, 32),
-    pytest.param(
-        "v4_flash_release",
-        1,
-        64,
-        1024,
-        512,
-        128,
-        marks=pytest.mark.slow,
-    ),
-    pytest.param(
-        "v4_pro_release",
-        1,
-        128,
-        512,
-        512,
-        128,
-        marks=pytest.mark.slow,
-    ),
+    ("v4_flash_release", 1, 64, 1024, 512, 128),
+    ("v4_pro_release", 1, 128, 512, 512, 128),
 ]
 _DTYPES = [torch.float32, torch.bfloat16]
 _SINK_MODES = [True, False]

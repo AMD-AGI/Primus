@@ -15,8 +15,7 @@ bit-for-bit-equivalent FWD and BWD at two tiers:
 * fast tier -- `B=2, S=64, K=4` exercising every code path (3 slices,
   2 sigmoid, 1 softmax, scale + base, eps); parametrised over `K ∈ {1,
   2, 4, 8}`;
-* release tier -- `B=1, S=4096, K=4` bf16 (V4-Flash production shape),
-  behind ``pytest.mark.slow``.
+* release tier -- `B=1, S=4096, K=4` bf16 (V4-Flash production shape).
 
 Composed end-to-end ``HyperMixer.compute_weights`` parity at K=4 (the
 load-bearing test: routing through the public API matches the Triton
@@ -205,7 +204,6 @@ class TestG40HyperMixerParity:
 class TestG40ReleaseTier:
     """V4-Flash production shape: ``B=1, S=4096, K=4``, bf16."""
 
-    @pytest.mark.slow
     def test_v4_flash_fwd_bwd_parity(self):
         K = 4
         out_dtype = torch.bfloat16

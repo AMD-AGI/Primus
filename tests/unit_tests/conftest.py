@@ -47,10 +47,7 @@ def pytest_addoption(parser):
         "--run-slow",
         action="store_true",
         default=False,
-        help=(
-            "run tests marked with @pytest.mark.slow (e.g. plan-4 release-tier "
-            "shape gates at head_dim=512). Default: skip slow tests."
-        ),
+        help="run tests marked with @pytest.mark.slow. Default: skip slow tests.",
     )
     parser.addoption(
         "--dist-only",
@@ -85,11 +82,7 @@ def pytest_configure(config):
     # Register custom markers used by the primus test suite.
     config.addinivalue_line(
         "markers",
-        (
-            "slow: marks tests as slow (release-tier shape gates that exercise "
-            "production V4 dims at head_dim=512). Skipped by default; opt in "
-            "with --run-slow or '-m slow'."
-        ),
+        "slow: marks tests as slow. Skipped by default; opt in with --run-slow or '-m slow'.",
     )
 
 

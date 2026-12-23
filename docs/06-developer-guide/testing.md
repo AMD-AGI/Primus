@@ -97,7 +97,7 @@ the **`@pytest.mark.weekly`** marker (registered in `tests/conftest.py`):
 
 | Tier | Trigger | Model E2E | Unit tests |
 | --- | --- | --- | --- |
-| slim | pull request, push to `main`/tags | `-m "not weekly"` | default (slow gates skipped) |
+| slim | pull request, push to `main`/tags | `-m "not weekly"` | default (`@pytest.mark.slow` tests skipped) |
 | full | `schedule` cron (Sat 18:00 UTC), or `workflow_dispatch` with `full_tests=true` | no filter | `--run-slow` |
 
 The workflow derives every test step's arguments from a single `PRIMUS_CI_FULL`

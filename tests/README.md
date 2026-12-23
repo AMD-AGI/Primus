@@ -67,7 +67,7 @@ or deferred to the weekend:
 # What PR CI runs
 pytest tests/trainer/test_megatron_trainer.py -m "not weekly" -s
 
-# The weekend tier: full matrix, plus the slow unit-test shape gates
+# The weekend tier: full matrix, plus the unit tests marked slow
 pytest tests/trainer/test_megatron_trainer.py -s
 pytest tests/unit_tests/ --run-slow -s
 ```
