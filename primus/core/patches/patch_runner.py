@@ -44,6 +44,20 @@ def _parse_enabled_patches_from_env() -> Optional[List[str]]:
 # -----------------------------------------------------------------------------
 
 
+# Outcome of each run_patches() call, keyed "<backend>/<phase>". Kept because a
+# gate being SET is not the same as its patch having APPLIED: a patch that
+# raised is logged and the run carries on, so a config recorded from the gates
+# alone reports a fusion as on when it never installed. Anything recording what
+# a run actually did -- run tracking, a benchmark's provenance -- needs the
+# difference. Written on every call, so the last call for a phase wins.
+_RESULTS: Dict[str, Dict[str, List[str]]] = {}
+
+
+def patch_results() -> Dict[str, Dict[str, List[str]]]:
+    """Applied and failed patch ids per ``"<backend>/<phase>"``, as a copy."""
+    return {key: {kind: list(ids) for kind, ids in value.items()} for key, value in _RESULTS.items()}
+
+
 def run_patches(
     *,
     backend: str,
@@ -110,6 +124,7 @@ def run_patches(
 
     applied_count = 0
     applied_ids: List[str] = []
+    failed_ids: List[str] = []
 
     for patch in patches:
         # log_rank_0(f"[Patch] Applying patch: {patch.id} (priority={patch.priority}) {patch}")
@@ -129,17 +144,26 @@ def run_patches(
             applied_ids.append(patch.id)
             log_rank_0(f"[Patch] ✓ Applied: {patch.id} (priority={patch.priority})")
         except ImportError as e:
+            failed_ids.append(patch.id)
             error_rank_0(
                 f"[Patch] ✗ Patch '{patch.id}' failed due to missing dependency: {e}\n{traceback.format_exc()}"
             )
             if stop_on_error:
                 raise
         except Exception as e:
+            failed_ids.append(patch.id)
             error_rank_0(f"[Patch] ✗ Patch '{patch.id}' failed: {e}")
             if stop_on_error:
                 raise
 
     total_patches = len(patches)
+    # Not under dry-run. applied_ids counts a dry run's patches as applied so
+    # the log can say what WOULD happen, but recording that here would report
+    # patches as installed when nothing was -- the exact confusion these results
+    # exist to prevent. Skipping the write also leaves a previous real run's
+    # record intact rather than clobbering it with a simulation.
+    if not dry_run:
+        _RESULTS[f"{backend}/{phase}"] = {"applied": list(applied_ids), "failed": list(failed_ids)}
     log_rank_0(
         f"[Patch] Applied {applied_count}/{total_patches} patches for {backend}/{phase}: " f"{applied_ids}"
     )

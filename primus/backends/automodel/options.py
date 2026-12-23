@@ -30,6 +30,7 @@ conditions can be evaluated, and unit tests can run, without importing either.
 """
 from __future__ import annotations
 
+import copy
 from types import SimpleNamespace
 from typing import Any, Mapping, Optional
 
@@ -89,6 +90,20 @@ def undeclared() -> list:
         else:
             unknown.extend(f"{name}.{key}" for key in sorted(_sections[name] or {}) if key not in keys)
     return unknown
+
+
+def sections() -> dict:
+    """Every loaded ``primus_*`` section, as a copy.
+
+    For callers that record the whole resolved feature-gate surface rather than
+    reading named keys -- run tracking, and anything else that has to answer
+    "what was this run actually configured with". A copy, so a caller cannot
+    mutate the settings the rest of the process reads.
+    """
+    # Deep, not shallow. get() walks dotted paths, so a nested mapping is a
+    # supported shape here -- and a shallow copy would hand the caller the same
+    # inner dicts the rest of the process reads, which is not the promise above.
+    return copy.deepcopy(_sections)
 
 
 def get(path: str, default: Any = None) -> Any:
