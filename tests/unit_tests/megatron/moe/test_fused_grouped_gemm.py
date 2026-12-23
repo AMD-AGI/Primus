@@ -58,10 +58,13 @@ except ImportError:  # renamed in Megatron-core 0.17
 # `grouped_mlp_fp8` routes both recipes through `grouped_gemm_fp8_glu_impl` /
 # `grouped_gemm_fp8_dglu_impl`, which assert `is_gfx950()`. On gfx942 the fused
 # path is unreachable, so there is nothing to compare against.
-pytestmark = pytest.mark.skipif(
-    not (torch.cuda.is_available() and is_gfx950()),
-    reason="turbo_fused_grouped_gemm requires gfx950 (MI350X/MI355X)",
-)
+pytestmark = [
+    pytest.mark.gpus(1),
+    pytest.mark.skipif(
+        not (torch.cuda.is_available() and is_gfx950()),
+        reason="turbo_fused_grouped_gemm requires gfx950 (MI350X/MI355X)",
+    ),
+]
 
 PrimusGroupedMLP = experts_mod.PrimusGroupedMLP
 
@@ -89,9 +92,6 @@ _SNR_FUSED_VS_UNFUSED_DB = {
     "dw2": 26.0,
     "dprobs": 40.0,
 }
-
-
-pytestmark = pytest.mark.gpus(1)
 
 
 def _make_args(*, fused: bool) -> SimpleNamespace:
