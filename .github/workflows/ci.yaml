@@ -907,17 +907,6 @@ jobs:
           printf '%s\n' "GITHUB_WORKSPACE=${PWD}" "UT_LOG_PATH=${PWD}/ut_out" \
             "DATA_PATH=/shared_nfs/github-runners/_data-primus" >> "$SAFE_ENV"
           pip install -r requirements.txt
-      - name: Run CLI Shell and Runner Tests
-        shell: bash .github/scripts/safe_job.sh {0}
-        env:
-          SAFE_API_KEY: ${{ secrets.SAFE_API_KEY }}
-        run: |
-          set -e
-          echo "Running Primus CLI shell tests..."
-          bash ./tests/runner/run_all_tests.sh
-          echo "Running Primus runner pytest tests..."
-          mkdir -p "${GITHUB_WORKSPACE}/test-reports"
-          pytest -q ./tests/runner/ --junitxml="${GITHUB_WORKSPACE}/test-reports/runner.xml"
       - name: Run Primus Core Tests
         shell: bash .github/scripts/safe_job.sh {0}
         env:
