@@ -11,10 +11,11 @@ WHY:
   intermediates through memory. One pass over the packed QKV does the same work.
 
 WHAT (no diffusers fork, no kernel in Primus):
-  Wraps ``WanAttnProcessor.__call__``. Self-attention calls on packed QKV (fused projections), bf16, with a RoPE pair
-  go through Primus-Turbo's ``qk_rmsnorm_rope_across_heads``; every other call (cross attention, I2V, unpacked
-  projections, other dtypes) keeps the stock path. The fused QKV projection runs as the module does, so a projection
-  routed through ``primus_automodel::kept_linear`` stays kept.
+  Wraps ``WanAttnProcessor.__call__``. Self-attention calls on packed QKV (fused projections), bf16 GPU tensors,
+  with a RoPE pair go through Primus-Turbo's ``qk_rmsnorm_rope_across_heads``, which takes GPU tensors only; every
+  other call (cross attention, I2V, unpacked projections, other dtypes, CPU tensors) keeps the stock path. The
+  fused QKV projection runs as the module does, so a projection routed through ``primus_automodel::kept_linear``
+  stays kept.
 
   Any head count and RoPE head dimension the op supports qualifies (see its documentation): an even head dimension,
   and at most 16384 channels for q (heads x head dimension); a larger layout runs the stock processor. The op
@@ -54,11 +55,6 @@ def is_enabled() -> bool:
     return options.flag("primus_perf.wan_fused_qk_norm_rope")
 
 
-def _on_gpu(tensor) -> bool:
-    """The Turbo op runs on GPU tensors only; a CPU call keeps the stock processor."""
-    return tensor.is_cuda
-
-
 def _eligible(attn, hidden_states, encoder_hidden_states, rotary_emb) -> bool:
     import torch
 
@@ -78,7 +74,7 @@ def _eligible(attn, hidden_states, encoder_hidden_states, rotary_emb) -> bool:
         and not getattr(attn, "is_cross_attention", True)
         and getattr(attn, "add_k_proj", None) is None
         and hidden_states.dtype == torch.bfloat16
-        and _on_gpu(hidden_states)
+        and hidden_states.is_cuda  # the Turbo op takes GPU tensors only; a CPU call keeps the stock processor
         and hidden_states.dim() == 3
         and head_dim > 0
         and head_dim % 2 == 0  # interleaved RoPE pairs
