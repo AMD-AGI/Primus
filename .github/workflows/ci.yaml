@@ -494,6 +494,7 @@ jobs:
           pip install -r requirements.txt
           IN
       - name: Set UT_LOG_PATH
+        id: setup # the last step before the tests
         run: |
           ts="$(date +%Y%m%d-%H%M%S)"
           commit_id="${GITHUB_SHA::7}"
@@ -521,6 +522,8 @@ jobs:
           pytest -q ./tests/runner/ --junitxml="${GITHUB_WORKSPACE}/test-reports/runner.xml"
           IN
       - name: Run Primus Core Tests
+        # A full run goes on past a failed test step, so one failure does not hide the rest.
+        if: ${{ success() || (failure() && env.PRIMUS_CI_FULL == '1' && steps.setup.outcome == 'success') }}
         run: |
           # Note: The tests `test_fp8_te_linear` and `test_te_linear` are temporarily skipped due to intermittent failures.
           # Note: `test_limit_layers_moe_with_dense_keeps_two` is temporarily disabled pending a fix to
@@ -622,6 +625,7 @@ jobs:
             echo "**Test tier:** slim — one model E2E per architecture (\`-m 'not weekly'\`); the siblings run in the weekend scheduled build." >> "$GITHUB_STEP_SUMMARY"
           fi
       - name: Run Primus Model Tests -- Megatron-LM
+        if: ${{ success() || (failure() && env.PRIMUS_CI_FULL == '1' && steps.setup.outcome == 'success') }}
         env:
           HF_TOKEN: ${{secrets.HF_TOKEN}}
         run: |
@@ -656,6 +660,7 @@ jobs:
             --junitxml="${GITHUB_WORKSPACE}/test-reports/megatron-e2e.xml"
           IN
       - name: Run Primus Model Tests -- TorchTitan
+        if: ${{ success() || (failure() && env.PRIMUS_CI_FULL == '1' && steps.setup.outcome == 'success') }}
         env:
           HF_TOKEN: ${{secrets.HF_TOKEN}}
         run: |
@@ -970,7 +975,7 @@ jobs:
           printf '[run]\nparallel = true\nsource = primus\nsigterm = true\n' > .coveragerc_e2e
           printf '%s\n' "COVERAGE_PROCESS_START=${PWD}/.coveragerc_e2e" "COVERAGE_FILE=${PWD}/.coverage_e2e" >> "$SAFE_ENV"
       - name: Run Primus Model Tests -- Megatron-LM
-        if: env.RUN_MEGATRON_E2E == '1'
+        if: ${{ env.RUN_MEGATRON_E2E == '1' && (success() || (failure() && env.PRIMUS_CI_FULL == '1' && steps.gpu.outcome == 'success')) }}
         shell: bash .github/scripts/safe_job.sh {0}
         env:
           SAFE_API_KEY: ${{ secrets.SAFE_API_KEY }}
@@ -994,7 +999,7 @@ jobs:
             --deselect tests/trainer/test_megatron_trainer.py::TestMegatronTrainer::test_zebra_mamba_1B_hybrid \
             --junitxml="${GITHUB_WORKSPACE}/test-reports/megatron-e2e.xml"
       - name: Run Primus Model Tests -- TorchTitan
-        if: env.RUN_TORCHTITAN_E2E == '1'
+        if: ${{ env.RUN_TORCHTITAN_E2E == '1' && (success() || (failure() && env.PRIMUS_CI_FULL == '1' && steps.gpu.outcome == 'success')) }}
         shell: bash .github/scripts/safe_job.sh {0}
         env:
           SAFE_API_KEY: ${{ secrets.SAFE_API_KEY }}
