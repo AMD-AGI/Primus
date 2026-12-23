@@ -54,7 +54,8 @@ STOCK_FORWARD_ATTR = "_primus_stock_forward"
 KEPT_OPS = ("primus_turbo::ffn_down_gated_residual.default",)
 # Kept ops that are safe from Inductor's buffer reuse in a compiled Wan block (see ``apply_keeping_self_attention``),
 # one ``namespace::name`` per op. The op's output is the block's residual output, which the compiled block returns.
-# Checked on GPU on a Wan block with Inductor's reuse on (``test_keep_policy_inductor_reuse.py``).
+# Checked on GPU on Wan blocks with Inductor's reuse on, narrow and at a Wan model's width, including that the output
+# leaves the compiled forward (``test_keep_policy_inductor_reuse.py``).
 REUSE_SAFE_OPS = ("primus_turbo::ffn_down_gated_residual",)
 
 # ``pinned_source.digest`` of the diffusers ``WanTransformerBlock.forward`` this re-implements
