@@ -113,7 +113,10 @@ def _op_path_parts(path: str) -> List[str]:
 
 
 def _op_name(path: str) -> Tuple[str, ...]:
-    """``(namespace, name)`` of an op name in either form, without its overload."""
+    """``(namespace, name)`` of an op name in either form, without its overload.
+
+    Reuse-safe declarations match on this, so a declaration covers every overload of the op, including one added
+    later."""
     return tuple(_op_path_parts(path)[:2])
 
 
@@ -375,10 +378,16 @@ def make_keep_self_attention_context_fn(helpers: Any, extra_ops: Sequence[str] =
 
 # Inductor options under which a compiled block cannot overwrite a tensor the keep policy holds.
 KEEP_SAFE_INDUCTOR_OPTIONS = {"inplace_buffers": False, "allow_buffer_reuse": False}
+# whether _keep_safe_compile has logged, so the line appears at the first block it compiles, not at every block
+_keep_safe_compile_logged = False
 
 
 def _keep_safe_compile(self: Any, *args: Any, **kwargs: Any) -> None:
-    """``nn.Module.compile`` with ``KEEP_SAFE_INDUCTOR_OPTIONS`` added (see ``compile_keeping_outputs_intact``)."""
+    """``nn.Module.compile`` with ``KEEP_SAFE_INDUCTOR_OPTIONS`` added (see ``compile_keeping_outputs_intact``).
+
+    Logs once per process, when it first adds the options: a run whose blocks should compile keep-safe and that
+    lacks the line compiled them some other way (for example a wrapper compiled from outside)."""
+    global _keep_safe_compile_logged
     if kwargs.get("backend", "inductor") == "inductor":
         options = dict(kwargs.get("options") or {})
         mode = kwargs.pop("mode", None)
@@ -387,6 +396,14 @@ def _keep_safe_compile(self: Any, *args: Any, **kwargs: Any) -> None:
 
             options = {**torch._inductor.list_mode_options(mode), **options}
         kwargs["options"] = {**options, **KEEP_SAFE_INDUCTOR_OPTIONS}
+        if not _keep_safe_compile_logged:
+            _keep_safe_compile_logged = True
+            logger.info(
+                "compiling %s, and each later block that keeps an op not declared safe from buffer reuse, with "
+                "Inductor options %s (logged once)",
+                type(self).__name__,
+                KEEP_SAFE_INDUCTOR_OPTIONS,
+            )
     type(self).compile(self, *args, **kwargs)
 
 
@@ -441,12 +458,16 @@ def apply_keeping_self_attention(
     buffer reuse may overwrite while the policy still holds it: for a kept projection whose bias is added
     outside the op, the recompute then adds the bias twice. Whether that can happen depends on the block around
     the op, not on the op, so the code that builds the block declares it: ``reuse_safe_ops`` names the kept ops
-    (``"namespace::name"``, one entry per op) whose output, in these blocks, the backward saves or the block
-    returns. Pass in ``extra_ops`` only the ops the blocks actually call. If any of them is not declared safe,
-    each wrapped block compiles with both reuses off (``compile_keeping_outputs_intact``), so a kept op nobody
-    vouched for is protected by default; when every one is, the blocks compile with Inductor's settings.
-    Declarations for ops that are not kept are ignored. The self-attention outputs need no declaration: the
-    attention backward saves them. Other compiled code keeps Inductor's settings either way.
+    (``"namespace::name"``, one entry per op, which covers all its overloads) whose output, in these blocks, the
+    backward saves or the block returns. Pass in ``extra_ops`` only the ops the blocks actually call. If any of
+    them is not declared safe, each wrapped block compiles with both reuses off
+    (``compile_keeping_outputs_intact``), so a kept op nobody vouched for is protected by default; when every
+    one is, the blocks compile with Inductor's settings. Declarations for ops that are not kept are ignored. The
+    self-attention outputs need no declaration: the attention backward saves them. Other compiled code keeps
+    Inductor's settings either way.
+
+    Upstream issue: https://github.com/pytorch/pytorch/issues/201158. Remove the keep-safe compile once the torch
+    version in use has the fix.
     """
     from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import (
         CheckpointImpl,
@@ -494,8 +515,9 @@ def apply_keeping_self_attention(
             "%s %s",
             log_prefix,
             (
-                f"{', '.join(exposed)} not declared safe from buffer reuse, so the wrapped blocks compile with "
-                "Inductor's in-place and buffer reuse off, the process-wide config unchanged"
+                f"{', '.join(exposed)} not declared safe from buffer reuse, so compile() on the wrapped blocks "
+                "will turn Inductor's in-place and buffer reuse off for them (logged when the first one compiles), "
+                "the process-wide config unchanged"
                 if exposed
                 else "Inductor's settings unchanged for the wrapped blocks (every kept op is declared safe from "
                 "buffer reuse)"

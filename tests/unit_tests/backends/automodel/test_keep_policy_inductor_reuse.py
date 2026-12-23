@@ -16,16 +16,22 @@ WHY THIS TEST EXISTS:
   block with both reuses off. The GPU tests check the gradients for an in-place case, a buffer-reuse case and
   a consumed scale output, each with a canary that compiles the same block without the fix and must get
   different gradients (so the test cannot pass vacuously on an Inductor that stops reusing). The fix applies
-  unless every kept op is declared safe (``reuse_safe_ops``), and each declaration is checked here on a real Wan
-  block with Inductor's reuse on: gradients bit-identical, the kept ops run once. The CPU tests check the compile
-  options, that keeps declared safe and plain full and selective AC leave Inductor's settings alone, and that the
-  instance compile survives a deep copy.
+  unless every kept op is declared safe (``reuse_safe_ops``), and each declaration is checked here on real Wan
+  blocks, narrow and at a Wan model's width, with Inductor's reuse on: gradients bit-identical, the kept ops run
+  once, and every output of a declared kept op leaves the compiled forward (what makes it safe at any shape).
+  An undeclared kept op on a Wan block shows both checks biting: its output stays inside the compiled forward, and
+  without the fix its gradients deviate from the same blocks compiled without checkpointing by well more than
+  rounding. The CPU tests check the compile options, that AutoModel's per-layer compile passes them (and the hook
+  logs once), that keeps declared safe and plain full and selective AC leave Inductor's settings alone, and that
+  the instance compile survives a deep copy.
 
 Needs torch and AutoModel's activation-checkpointing module; the gradient tests need a GPU, the Wan block test
 diffusers too, and its fused FFN-down case Primus-Turbo.
 """
 
 import copy
+import math
+import operator
 
 import pytest
 
@@ -224,6 +230,36 @@ def test_keep_safe_compile_survives_a_deep_copy(monkeypatch):
     assert kwargs["options"] == ac.KEEP_SAFE_INDUCTOR_OPTIONS
 
 
+@pytest.mark.parametrize("declared", [False, True], ids=["undeclared", "declared_safe"])
+def test_automodels_per_layer_compile_passes_the_keep_safe_options(monkeypatch, caplog, declared):
+    """AutoModel's per-layer compile (``_apply_per_layer_compile``, run after sharding when compile is on) unwraps
+    each plain checkpoint wrapper and calls ``compile()`` on the block inside: with an undeclared kept op the
+    keep-safe options reach torch.compile for every block and the hook logs once; with every kept op declared safe,
+    no options and no line. torch.compile is mocked, nothing compiles."""
+    parallelizer = pytest.importorskip("nemo_automodel.components.distributed.parallelizer")
+    # leaves DTensor alone
+    monkeypatch.setattr(parallelizer, "_patch_dtensor_spec_hash_for_symint", lambda: None)
+    monkeypatch.setattr(ac, "_keep_safe_compile_logged", False)
+    model = _Model()
+    ac.apply_keeping_self_attention(
+        helpers,
+        model,
+        ("blocks",),
+        log_prefix="[test]",
+        extra_ops=KEPT_OPS,
+        reuse_safe_ops=SAFE if declared else (),
+    )
+    compiled = []
+    monkeypatch.setattr(torch, "compile", lambda fn, **kw: compiled.append((fn, kw)) or fn)
+    with caplog.at_level("INFO", logger=ac.__name__):
+        parallelizer._apply_per_layer_compile(model)
+    assert [fn.__self__ for fn, _ in compiled] == [block._checkpoint_wrapped_module for block in model.blocks]
+    for _, kwargs in compiled:
+        assert kwargs.get("options") == (None if declared else ac.KEEP_SAFE_INDUCTOR_OPTIONS)
+    logged = [r for r in caplog.records if "logged once" in r.getMessage()]
+    assert len(logged) == (0 if declared else 1)
+
+
 @pytest.mark.parametrize("value", ["full", "selective"])
 def test_plain_full_and_selective_ac_leave_inductor_alone(reuse_on, monkeypatch, value):
     model = _Model()
@@ -311,18 +347,22 @@ def test_a_compiled_block_hands_back_the_kept_output_it_computed(monkeypatch, va
 
 
 class _WanBlocks(nn.Module):
-    """Two diffusers Wan blocks under ``blocks``, with the fused self-attention QKV (``attn1.to_qkv``) and the QK
+    """Diffusers Wan blocks under ``blocks``, with the fused self-attention QKV (``attn1.to_qkv``) and the QK
     RMSNorm across heads, as the Wan models train."""
 
-    def __init__(self):
+    def __init__(self, dim, ffn_dim, heads, count):
         super().__init__()
         from diffusers.models.transformers.transformer_wan import WanTransformerBlock
 
         self.blocks = nn.ModuleList(
             WanTransformerBlock(
-                dim=128, ffn_dim=512, num_heads=2, qk_norm="rms_norm_across_heads", cross_attn_norm=True
+                dim=dim,
+                ffn_dim=ffn_dim,
+                num_heads=heads,
+                qk_norm="rms_norm_across_heads",
+                cross_attn_norm=True,
             )
-            for _ in range(2)
+            for _ in range(count)
         )
         for block in self.blocks:
             block.attn1.fuse_projections()
@@ -353,26 +393,91 @@ def _same_grads(got, want):
     )
 
 
+def _deviation(got, want):
+    """The largest relative difference between paired gradients: the norm of the difference over the norm of the
+    reference, per gradient."""
+    worst = 0.0
+    for g, w in zip(got, want):
+        if g is None or w is None:
+            if g is not None or w is not None:
+                return math.inf
+            continue
+        g, w = g.float(), w.float()
+        worst = max(worst, ((g - w).norm() / w.norm().clamp_min(torch.finfo(torch.float32).tiny)).item())
+    return worst
+
+
+# Every element of a bf16 gradient one unit in the last place off moves it by at most this, relative to its norm.
+# The canary must deviate by well more: rounding differences between two compiles stay far below it.
+BF16_LAST_BIT = 2.0**-7
+
+
+def _view_base(node):
+    """The graph value ``node`` is a view of (``node`` itself when it is not a view)."""
+    while node.op == "call_function":
+        source = node.args[0] if node.target is operator.getitem else node
+        if not getattr(source.target, "is_view", False):  # an OpOverload that returns a view of its input
+            break
+        node = source.args[0]
+    return node
+
+
+def _kept_outputs_leaving(graph, names):
+    """Per call, in a graph Inductor compiles, of an op in ``names`` (``(namespace, name)``): whether each of its
+    tensor outputs leaves the graph, as an output or a view of one. For a forward graph the outputs are what the
+    block returns and what its backward saves; a buffer that leaves the graph is not one Inductor can write a later
+    kernel into or hand to a later allocation, so a kept output that leaves is safe from both reuses."""
+    output = next(node for node in graph.nodes if node.op == "output")
+    leaving = set()
+    torch.fx.node.map_arg(output.args, lambda node: leaving.add(_view_base(node)))
+    calls = []
+    for node in graph.nodes:
+        if node.op != "call_function" or not isinstance(node.target, torch._ops.OpOverload):
+            continue
+        if ac._op_name(node.target.name()) not in names:
+            continue
+        returns = node.target._schema.returns
+        if len(returns) == 1:
+            values = [node]
+        else:  # a tuple: its outputs are the getitems, and one nothing reads has none
+            by_index = {user.args[1]: user for user in node.users if user.target is operator.getitem}
+            values = [
+                by_index.get(i) for i, r in enumerate(returns) if isinstance(r.type, torch._C.TensorType)
+            ]
+        calls.append((node.target.name(), [value in leaving for value in values]))
+    return calls
+
+
 # Kept ops, as the Wan parallelizer routes them, on top of the self-attention the policy always keeps.
-WAN_CASES = [
+KEPT_CASES = [
     "attention",
     "kept_linear",
     "ffn_down_fused",
     "kept_linear+ffn_down_fused",
     "undeclared_biasless_up",
 ]
+# (dim, ffn_dim, heads, blocks): two narrow blocks, and one block at a Wan model's width for the declared-safe keeps,
+# since Inductor's reuse decisions depend on the shapes
+NARROW, WIDE = (128, 512, 2, 2), (1536, 8960, 12, 1)
+WAN_CASES = [(kept, NARROW) for kept in KEPT_CASES] + [
+    (kept, WIDE) for kept in KEPT_CASES if kept != "undeclared_biasless_up"
+]
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
-@pytest.mark.parametrize("kept", WAN_CASES)
-def test_a_wan_block_with_reuse_on_hands_back_the_kept_outputs(monkeypatch, kept):
+@pytest.mark.parametrize("kept,shape", WAN_CASES, ids=[f"{k}-{s[0]}x{s[2]}" for k, s in WAN_CASES])
+def test_a_wan_block_with_reuse_on_hands_back_the_kept_outputs(monkeypatch, kept, shape):
     """Backs each ``REUSE_SAFE_OPS`` declaration: inner-compiled Wan blocks under the keep policy, with Inductor's
     in-place and buffer reuse on, give gradients bit-identical to the same blocks compiled without checkpointing,
     in as many graphs, and the routed linears run once per step. Declared-safe keeps compile with Inductor's
-    settings; an undeclared kept op makes the blocks compile keep-safe (its reference compiles with the same
-    options, which change Inductor's code enough to move a last bit), and its canary (the same blocks without the
-    fix) shows that this block does get its kept output overwritten."""
+    settings, and every output of a kept op leaves the compiled forward (returned, or saved for the backward),
+    which is what the declaration claims and holds at any shape. An undeclared kept op makes the blocks compile
+    keep-safe (its reference compiles with the same options, which change Inductor's code enough to move a last
+    bit); its kept output stays inside the compiled forward, and its canary, the same blocks without the fix,
+    deviates from blocks compiled with the same options without checkpointing by well more than rounding, so this
+    block does get its kept output overwritten."""
     pytest.importorskip("diffusers")
+    import torch._functorch.config as functorch_config
     from diffusers.models.transformers.transformer_wan import WanTransformerBlock
     from torch._dynamo.utils import counters
 
@@ -398,44 +503,60 @@ def test_a_wan_block_with_reuse_on_hands_back_the_kept_outputs(monkeypatch, kept
         return stock_linear(*args)
 
     monkeypatch.setattr(kept_linear, "_linear", counted_linear)
+    extra_ops, safe = (), ()
+    if "kept_linear" in kept:
+        extra_ops, safe = kept_linear.KEPT_LINEAR_OPS, kept_linear.REUSE_SAFE_OPS
+    if "ffn_down_fused" in kept:
+        extra_ops, safe = extra_ops + ffn_down_fused.KEPT_OPS, safe + ffn_down_fused.REUSE_SAFE_OPS
+    if kept == "undeclared_biasless_up":
+        extra_ops = KEPT_OPS
+    # every compiled graph goes through the check of the kept outputs; no cached graph skips it
+    names, seen = {ac._op_name(op) for op in extra_ops}, []
+    monkeypatch.setattr(inductor_config, "fx_graph_cache", False)
+    monkeypatch.setattr(functorch_config, "enable_autograd_cache", False, raising=False)
+    monkeypatch.setattr(
+        inductor_config,
+        "post_grad_custom_post_pass",
+        lambda graph: seen.extend(_kept_outputs_leaving(graph, names)),
+    )
 
+    dim, _, heads, count = shape
     torch.manual_seed(0)
-    reference = _WanBlocks().to("cuda", torch.bfloat16)
-    B, S, T, D = 2, 256, 32, 128
+    reference = _WanBlocks(*shape).to("cuda", torch.bfloat16)
+    B, S, T = 2, 256, 32
     gen = torch.Generator(device="cuda").manual_seed(1)
     hidden, enc, temb = (
-        torch.randn(shape, generator=gen, device="cuda").to(torch.bfloat16)
-        for shape in ((B, S, D), (B, T, D), (B, 6, D))
+        torch.randn(size, generator=gen, device="cuda").to(torch.bfloat16)
+        for size in ((B, S, dim), (B, T, dim), (B, 6, dim))
     )
-    rot = tuple(torch.randn((1, S, 1, D // 2), generator=gen, device="cuda") for _ in range(2))
+    rot = tuple(torch.randn((1, S, 1, dim // heads), generator=gen, device="cuda") for _ in range(2))
 
-    def run(checkpointed, canary=False):
+    def run(checkpointed, keep_safe=True):
+        """``keep_safe=False`` compiles every block with Inductor's options, as the canary (checkpointed) and its
+        reference (not checkpointed)."""
         torch._dynamo.reset()
         counters.clear()
-        model = _WanBlocks().to("cuda", torch.bfloat16)
+        seen.clear()
+        model = _WanBlocks(*shape).to("cuda", torch.bfloat16)
         model.load_state_dict(reference.state_dict())
-        extra_ops, safe = (), ()
         if "kept_linear" in kept:
-            assert kept_linear.install(model, ffn_up=True, qkv=True, log_prefix="[test]") == 4
-            extra_ops, safe = kept_linear.KEPT_LINEAR_OPS, kept_linear.REUSE_SAFE_OPS
-        if "ffn_down_fused" in kept:
-            extra_ops, safe = extra_ops + ffn_down_fused.KEPT_OPS, safe + ffn_down_fused.REUSE_SAFE_OPS
+            assert kept_linear.install(model, ffn_up=True, qkv=True, log_prefix="[test]") == 2 * count
         if kept == "undeclared_biasless_up":
             for block in model.blocks:
                 _biasless_up(block)
-            extra_ops = KEPT_OPS
         if checkpointed:
             ac.apply_keeping_self_attention(
                 helpers, model, ("blocks",), log_prefix="[test]", extra_ops=extra_ops, reuse_safe_ops=safe
             )
-        elif kept == "undeclared_biasless_up":  # the reference compiles with the keep-safe options too
+        elif kept == "undeclared_biasless_up" and keep_safe:
+            # the reference compiles with the keep-safe options too
             for block in model.blocks:
                 ac.compile_keeping_outputs_intact(block)
-        keep_safe = _keep_safe(model)
+        compiled_keep_safe = _keep_safe(model)
         for block in model.blocks:
             inner = getattr(block, "_checkpoint_wrapped_module", block)
-            # as AutoModel's per-layer compile does for plain wrappers; the canary skips the instance compile
-            (type(inner).compile.__get__(inner) if canary else inner.compile)()
+            # as AutoModel's per-layer compile does for plain wrappers; keep_safe=False skips the instance compile
+            (inner.compile if keep_safe else type(inner).compile.__get__(inner))()
         linear_calls["n"] = 0
         h, e, t = (v.clone().requires_grad_(True) for v in (hidden, enc, temb))
         for p in model.parameters():
@@ -443,33 +564,44 @@ def test_a_wan_block_with_reuse_on_hands_back_the_kept_outputs(monkeypatch, kept
         model(h, e, t, rot).float().square().sum().backward()
         grads = [h.grad, e.grad, t.grad] + [p.grad for p in model.parameters()]
         stats = (counters["stats"]["unique_graphs"], sum(counters["graph_break"].values()), linear_calls["n"])
-        return grads, stats, keep_safe
+        return grads, stats, compiled_keep_safe, list(seen)
 
+    canary_deviation = None
     try:
-        want, want_stats, _ = run(False)
-        again, _, _ = run(False)
-        got, got_stats, keep_safe = run(True)
-        canary_wrong = None
+        want, want_stats, _, _ = run(False)
+        again = run(False)[0]
+        got, got_stats, keep_safe, kept_calls = run(True)
         if kept == "undeclared_biasless_up":
+            plain = run(False, keep_safe=False)[0]
             try:
-                canary_wrong = not _same_grads(run(True, canary=True)[0], want)
-            except RuntimeError as e:
-                canary_wrong = "has been mutated" in str(e)
-                if not canary_wrong:
+                canary_deviation = _deviation(run(True, keep_safe=False)[0], plain)
+            except RuntimeError as e:  # an extern kernel's write trips SAC's mutation check
+                if "has been mutated" not in str(e):
                     raise
+                canary_deviation = math.inf
     finally:
         torch._dynamo.reset()
     assert _same_grads(again, want), "the reference is not deterministic"
     assert _same_grads(got, want)
     assert got_stats == want_stats, "(graphs, graph breaks, routed-linear calls) differ from no checkpointing"
+    if extra_ops:
+        assert kept_calls, "no kept op in the compiled graphs, so the check of their outputs saw nothing"
     if kept == "undeclared_biasless_up":
-        assert keep_safe == [True, True]
-        assert canary_wrong, (
-            "canary: without the fix this Wan block's gradients are right too, so Inductor no longer overwrites "
-            "the kept output here; find a block that still triggers it"
+        assert keep_safe == [True] * count
+        assert not all(all(leaving) for _, leaving in kept_calls), (
+            "the undeclared kept op's outputs all leave the compiled forward here, so this block no longer shows "
+            "the check catching an exposed output"
+        )
+        assert canary_deviation > 4 * BF16_LAST_BIT, (
+            f"canary: without the fix this Wan block's gradients deviate by {canary_deviation:.3g} relative, not "
+            "well above rounding, so Inductor no longer overwrites the kept output here; find a block that still "
+            "triggers it"
         )
     else:
-        assert keep_safe == [False, False], "declared-safe keeps must compile with Inductor's settings"
+        assert keep_safe == [False] * count, "declared-safe keeps must compile with Inductor's settings"
+        assert all(
+            all(leaving) for _, leaving in kept_calls
+        ), f"a declared-safe kept op's output stays inside the compiled forward: {kept_calls}"
 
 
 @pytest.mark.parametrize("form", ["::", "."])
