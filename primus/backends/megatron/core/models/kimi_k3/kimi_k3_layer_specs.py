@@ -171,7 +171,8 @@ def _build_kda_spec(*, config: KimiK3TransformerConfig, provider: KimiK3SpecProv
     :class:`KimiDeltaAttention` records it without acting on it.
     """
     del config
-    column = provider.column_parallel_linear()
+    linears = provider.k3_linears("attn")
+    column = linears.column_parallel_linear()
     return ModuleSpec(
         module=KimiDeltaAttention,
         params={"attn_mask_type": AttnMaskType.causal},
@@ -186,7 +187,7 @@ def _build_kda_spec(*, config: KimiK3TransformerConfig, provider: KimiK3SpecProv
             # out_norm stays at the KimiGatedRMSNorm default: the head-wise
             # norm and the sigmoid output gate have to share one fp32 region
             # to match fla's fused kernel, which no Megatron norm does.
-            o_proj=provider.row_parallel_linear(),
+            o_proj=linears.row_parallel_linear(),
         ),
     )
 
@@ -206,7 +207,9 @@ def _build_full_attention_spec(
         get_kimi_k3_mla_attention_spec,
     )
 
-    return get_kimi_k3_mla_attention_spec(config=config, backend=provider, attn_mask_type=AttnMaskType.causal)
+    return get_kimi_k3_mla_attention_spec(
+        config=config, backend=provider.k3_linears("attn"), attn_mask_type=AttnMaskType.causal
+    )
 
 
 def _build_dense_mlp_spec(*, config: KimiK3TransformerConfig, provider: KimiK3SpecProvider) -> ModuleSpec:
@@ -217,11 +220,12 @@ def _build_dense_mlp_spec(*, config: KimiK3TransformerConfig, provider: KimiK3Sp
     wants, and the ``activation_func`` slot is where ``situ`` goes.
     """
     del config
+    linears = provider.k3_linears("mlp")
     return ModuleSpec(
         module=MLP,
         submodules=MLPSubmodules(
-            linear_fc1=provider.column_parallel_linear(),
-            linear_fc2=provider.row_parallel_linear(),
+            linear_fc1=linears.column_parallel_linear(),
+            linear_fc2=linears.row_parallel_linear(),
             activation_func=provider.k3_mlp_activation_func(),
         ),
     )

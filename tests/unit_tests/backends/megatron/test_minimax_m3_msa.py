@@ -442,7 +442,40 @@ def test_msa_triton_fusions_are_opt_in():
     )
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="TE specs need a GPU")
+@pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="the patch imports the MSA modules, which need a GPU"
+)
+@pytest.mark.parametrize("gfx1250", [True, False])
+def test_patch_takes_the_index_projection_switch_from_the_args(monkeypatch, gfx1250):
+    from types import SimpleNamespace
+
+    import primus.core.utils.gpu_arch as gpu_arch
+    from primus.backends.megatron.patches import minimax_m3_patches as patches
+    from primus.core.patches import PatchContext
+
+    def apply(**args):
+        ctx = PatchContext(
+            backend="megatron",
+            phase="before_train",
+            extra={"module_config": SimpleNamespace(params=SimpleNamespace(**args))},
+        )
+        patches.patch_minimax_sparse_attention(ctx)
+        return patches._BF16_INDEX_PROJECTIONS
+
+    monkeypatch.setattr(gpu_arch, "is_gfx1250", lambda: gfx1250)
+    monkeypatch.setattr(
+        patches, "is_patched", lambda *a, **k: True
+    )  # the switch is set before the specs are wrapped
+    monkeypatch.setattr(patches, "_BF16_INDEX_PROJECTIONS", not gfx1250)
+    mxfp8 = dict(fp8="e4m3", fp8_recipe="mxfp8", enable_primus_turbo=True, use_turbo_gemm=True)
+    for other in ({**mxfp8, "fp8_recipe": "blockwise"}, {}):  # {}: a BF16 run
+        assert apply(**mxfp8) is gfx1250  # each of them follows an MXFP8 run in the same process
+        assert apply(**other) is False
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="imports TransformerEngine's linear, which needs a GPU"
+)
 def test_index_projections_are_te_linear_where_turbo_quantizes_mxfp8(monkeypatch):
     import dataclasses
 

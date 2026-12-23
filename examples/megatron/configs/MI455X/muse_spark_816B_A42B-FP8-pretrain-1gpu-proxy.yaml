@@ -6,8 +6,8 @@
 # LM head and the dense linears stay BF16.
 #
 # Measured on this proxy (ms per step, steady state; BF16 sibling ~247):
-#   - everything FP8, without the BF16 config's env (not inherited through `extends`):  ~301
-#   - with the env repeated below, so the fused HIP Adam runs:                           ~274
+#   - everything FP8, without the BF16 config's env:                                     ~301
+#   - with that env, so the fused HIP Adam runs:                                         ~274
 #   - te_precision_config_file keeps the dense linears (attention QKV / output, MoE latent
 #     projections) in BF16: hipBLASLt's FP8 GEMMs for these shapes on gfx1250 (MT64x64x128
 #     tiles) are slower than its BF16 ones:                                            ~260
@@ -24,8 +24,8 @@
 extends:
   - muse_spark_816B_A42B-BF16-pretrain-1gpu-proxy.yaml
 
-# Repeated from the BF16 config: the runtime reads `env:` from the launched file alone, so it
-# is not inherited through `extends`. Without it the fused HIP Adam (clip + BF16 writeback) is
+# Also in the BF16 config, whose `env:` is inherited through `extends` key by key (its other
+# switches apply here too). Without these the fused HIP Adam (clip + BF16 writeback) is
 # skipped and the step pays the separate Adam, clip-scale and parameter-copy passes.
 env:
   PRIMUS_FUSED_ADAM_CLIP: "1"
