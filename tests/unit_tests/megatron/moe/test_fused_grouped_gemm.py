@@ -91,6 +91,9 @@ _SNR_FUSED_VS_UNFUSED_DB = {
 }
 
 
+pytestmark = pytest.mark.gpus(1)
+
+
 def _make_args(*, fused: bool) -> SimpleNamespace:
     """The ``get_args()`` namespace the Turbo grouped-MLP stack reads.
 

@@ -57,6 +57,9 @@ _SEQ = 256
 _BATCH = 2
 
 
+pytestmark = pytest.mark.gpus(1)
+
+
 def _build_attention(deterministic_mode=False) -> PrimusTurboLocalAttention:
     """The production module, wired the way Megatron's attention.py wires it."""
     set_args(argparse.Namespace(enable_turbo_attention_float8=False, deterministic_mode=deterministic_mode))

@@ -42,6 +42,8 @@ import torch
 from megatron.core.transformer.enums import AttnMaskType
 from megatron.core.transformer.spec_utils import ModuleSpec
 
+pytestmark = pytest.mark.gpus(1)
+
 # ---------------------------------------------------------------------------
 # G18 — submodules surface
 # ---------------------------------------------------------------------------

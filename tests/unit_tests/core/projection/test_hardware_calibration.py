@@ -74,6 +74,9 @@ SEQ = 2048
 NUM_EXPERTS = 8
 
 
+pytestmark = pytest.mark.gpus(1)
+
+
 def _training_config(moe: bool = False, tp: int = 1) -> TrainingConfig:
     model = dict(
         num_layers=2,

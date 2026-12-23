@@ -34,8 +34,9 @@ if _XDIST_WORKER:
 # covers this process if torch read its config before this line ran.
 os.environ.setdefault("TORCHINDUCTOR_COMPILE_THREADS", "1")
 
-# A test module that starts processes, opens a process group or reaches past one
-# GPU runs in the --dist-only pass, not one per xdist worker.
+# A test module that uses the GPU and starts processes, opens a process group or reaches past one GPU
+# runs in the --dist-only pass, not one per xdist worker, unless its gpus(n) marker says otherwise.
+_USES_GPU = re.compile(r"cuda|device_count\(\)")
 _MULTI_PROCESS = re.compile(
     r"torchrun|torch\.distributed\.run|mp\.spawn|multiprocessing|subprocess|MultiProcessTestCase"
     r"|init_process_group|device_count\(\)|cuda:[1-9]|MASTER_PORT"
@@ -53,7 +54,7 @@ def pytest_addoption(parser):
         "--dist-only",
         action="store_true",
         default=False,
-        help="run only the multi-process tests, which xdist workers skip",
+        help="run only the multi-process GPU tests, which xdist workers skip",
     )
 
 
@@ -84,6 +85,7 @@ def pytest_configure(config):
         "markers",
         "slow: marks tests as slow. Skipped by default; opt in with --run-slow or '-m slow'.",
     )
+    config.addinivalue_line("markers", "gpus(n): needs n GPUs; 2 or more run in the --dist-only pass")
 
 
 @pytest.fixture(autouse=True)
@@ -115,16 +117,22 @@ def _compile_in_process():
 
 @functools.lru_cache(maxsize=None)
 def _is_multi_process(path):
-    return bool(_MULTI_PROCESS.search(Path(path).read_text(errors="replace")))
+    text = Path(path).read_text(errors="replace")
+    return bool(_USES_GPU.search(text) and _MULTI_PROCESS.search(text))
+
+
+def _needs_dist_pass(item):
+    marker = item.get_closest_marker("gpus")
+    return marker.args[0] > 1 if marker else _is_multi_process(str(item.path))
 
 
 def pytest_collection_modifyitems(config, items):
-    # xdist workers take the single-process tests and --dist-only the rest, so
+    # xdist workers take what one GPU is enough for and --dist-only the rest, so
     # the two passes together report every test once.
     if _XDIST_WORKER or config.getoption("--dist-only", default=False):
         kept, dropped = [], []
         for item in items:
-            (kept if _is_multi_process(str(item.path)) != bool(_XDIST_WORKER) else dropped).append(item)
+            (kept if _needs_dist_pass(item) != bool(_XDIST_WORKER) else dropped).append(item)
         config.hook.pytest_deselected(items=dropped)
         items[:] = kept
 

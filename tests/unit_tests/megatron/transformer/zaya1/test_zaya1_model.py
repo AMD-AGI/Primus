@@ -35,6 +35,8 @@ from primus.backends.megatron.core.models.zaya1.zaya1_transformer_config import 
 from primus.core.utils import logger as primus_logger
 from primus.core.utils.import_utils import get_model_provider
 
+pytestmark = pytest.mark.gpus(1)
+
 
 def _ensure_logger() -> None:
     if primus_logger._logger is not None:

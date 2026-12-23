@@ -27,6 +27,9 @@ MOD = (
 )
 
 
+pytestmark = pytest.mark.gpus(1)
+
+
 def _load():
     spec = importlib.util.spec_from_file_location("muse_spark_post_expert_norm", MOD)
     mod = importlib.util.module_from_spec(spec)
