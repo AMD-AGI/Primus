@@ -137,7 +137,6 @@ class TestG42ForwardParity:
         torch.testing.assert_close(probs_t, probs_e, atol=1e-5, rtol=1e-5)
         torch.testing.assert_close(rmap_t, rmap_e)
 
-    @pytest.mark.slow
     @pytest.mark.parametrize("score_function", ["softmax", "sigmoid", "sqrtsoftplus"])
     def test_release_tier_fwd_eager_parity(self, score_function):
         # V4-Flash production widths: E=256, K=6 (non-power-of-2 topk).

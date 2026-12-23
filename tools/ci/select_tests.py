@@ -15,9 +15,9 @@ under-select.
 
     git diff --name-only "$BASE" HEAD | python tools/ci/select_tests.py
 
-Unit tests are deliberately NOT selected/narrowed here: the whole suite only
-takes ~5 minutes (vs. each E2E suite's tens of minutes), so narrowing risked
-under-selection for little wall-clock gain. ci.yaml always runs it in full.
+Unit tests are deliberately NOT selected/narrowed here: most of their time goes to
+the Megatron ones, which most changes need anyway, so narrowing would risk
+under-selection for little wall-clock gain. ci.yaml always runs the whole suite.
 """
 
 import re

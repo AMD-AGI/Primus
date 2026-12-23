@@ -19,7 +19,7 @@ BWD, at two tiers:
   ``{fp32, fp16, bf16}`` and ``rotary_dim ∈ {0, 4, 8, 16}``;
 * release tier — Q shape (``B=1, S=4096, H=64, head_dim=512, rd=64``)
   and K shape (``B=1, S=4096, H=1, head_dim=64, rd=64``) mirroring the
-  V4-Flash EP=8 proxy widths, behind ``pytest.mark.slow``.
+  V4-Flash EP=8 proxy widths.
 
 `gradcheck` is run at the fast tier in fp32 to catch any analytic-VJP
 bug in the BWD kernel; the FWD has a clean closed form so its forward
@@ -275,11 +275,10 @@ class TestG38BackwardParity:
 class TestG38ReleaseTier:
     """V4-Flash EP=8 widths: Q (H=64, head_dim=512, rd=64) and K (H=1).
 
-    Marked ``slow``; bf16 only (the production dtype).  FWD + BWD parity
+    bf16 only (the production dtype).  FWD + BWD parity
     within the elementwise attention tolerance from plan-5 P32.
     """
 
-    @pytest.mark.slow
     @pytest.mark.parametrize(
         "spec",
         [

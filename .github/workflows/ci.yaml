@@ -534,8 +534,7 @@ jobs:
           set -e
           echo "Running Primus Core tests..."
           mkdir -p "${GITHUB_WORKSPACE}/test-reports"
-          # Weekend full run also takes the @pytest.mark.slow release-tier shape
-          # gates (they self-skip off MI355X).
+          # Weekend full run also takes the @pytest.mark.slow tests.
           TIER_ARGS=()
           [[ "${PRIMUS_CI_FULL:-0}" == "1" ]] && TIER_ARGS=(--run-slow)
           # The full run keeps going past a failure so one failure does not hide the rest.

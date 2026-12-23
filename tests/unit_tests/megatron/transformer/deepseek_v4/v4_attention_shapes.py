@@ -17,7 +17,7 @@ Each variant exposes three sequence-length tiers:
 
 * ``small`` (S=128) — fast CI tier; runs in milliseconds on CPU
 * ``medium`` (S=512) — moderate tier; runs in seconds on a single GPU
-* ``large`` (S=4096) — release tier; gated behind ``pytest.mark.slow``
+* ``large`` (S=4096) — release tier
 
 Each shape is parametrised by the ``compress_ratio`` of the layer
 under test (``0`` dense + SWA + sink, ``128`` HCA, ``4`` CSA). Pool
