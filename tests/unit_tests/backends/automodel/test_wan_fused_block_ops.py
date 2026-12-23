@@ -16,6 +16,7 @@ WHAT THESE ARE DEFENDING:
     ordinary bias still gets the column sums of the output gradient;
   - on a Primus-Turbo without the ops each switch declines with a warning and leaves diffusers' code in place, and
     with the ops each installs over the diffusers code it re-implements;
+  - with the fused QK-norm wrapper installed, a CPU attention call runs diffusers' processor, not the GPU-only op;
   - the fused QK-norm / RoPE processor matches diffusers' processor (GPU only: the Turbo op).
 """
 
@@ -85,23 +86,14 @@ def _attn(heads=40, channels=5120, fused=True, cross=False):
 
 
 class TestQkNormRopeEligibility:
-    @pytest.fixture(autouse=True)
-    def _gpu_inputs(self, monkeypatch):
-        """These checks build CPU tensors; count them as GPU inputs, except where a test says otherwise."""
-        from primus.backends.automodel.models.wan import fused_qk_norm_rope as f
-
-        self._real_on_gpu = f._on_gpu
-        monkeypatch.setattr(f, "_on_gpu", lambda tensor: True)
-
-    def test_a_cpu_input_keeps_the_stock_path(self, monkeypatch):
+    def test_a_cpu_input_keeps_the_stock_path(self):
         """The Turbo op takes GPU tensors only, so a CPU call (bf16 included) keeps the stock processor."""
         from primus.backends.automodel.models.wan import fused_qk_norm_rope as f
 
-        # The production guard, not a stand-in, so a guard that accepted CPU tensors would fail here.
-        monkeypatch.setattr(f, "_on_gpu", self._real_on_gpu)
         hidden, rope = self._args()
-        assert not hidden.is_cuda
-        assert not f._eligible(_attn(), hidden, None, rope)
+        assert f._eligible(_attn(), hidden, None, rope)  # the GPU stand-in qualifies
+        cpu = torch.zeros(tuple(hidden.shape), dtype=hidden.dtype)
+        assert not f._eligible(_attn(), cpu, None, rope)
 
     def test_an_identity_norm_is_declined_not_raised(self):
         from primus.backends.automodel.models.wan import fused_qk_norm_rope as f
@@ -112,7 +104,11 @@ class TestQkNormRopeEligibility:
         assert not f._eligible(attn, hidden, None, rope)
 
     def _args(self, seq=6, dtype=torch.bfloat16, channels=5120, head_dim=128):
-        hidden = torch.zeros(2, seq, channels, dtype=dtype)
+        """A stand-in for GPU hidden states (the check reads only their dtype, device, rank and shape) and a RoPE
+        pair."""
+        hidden = SimpleNamespace(
+            dtype=dtype, is_cuda=True, shape=torch.Size((2, seq, channels)), dim=lambda: 3
+        )
         rope = (torch.zeros(1, seq, 1, head_dim), torch.zeros(1, seq, 1, head_dim))
         return hidden, rope
 
@@ -355,6 +351,40 @@ class TestTurboOps:
         forward = wan_classes.block.forward
         assert switches["ac_keep_ffn_down_fused"]() is True
         assert wan_classes.block.forward is forward and wan_classes.ffn.in_use()
+
+    @pytest.mark.skipif(
+        not _diffusers_matches_the_pins(), reason="diffusers is not the code the switches pin"
+    )
+    def test_a_cpu_attention_call_keeps_the_stock_processor(self, wan_classes, monkeypatch, set_option):
+        """With the wrapper installed and the option on, a bf16 Wan self-attention call on CPU tensors runs
+        diffusers' processor: the Turbo op takes GPU tensors only, and this stand-in raises if it is called.
+        """
+        from diffusers.models.transformers import transformer_wan as tw
+
+        from primus.backends.automodel.models.wan import fused_qk_norm_rope
+
+        ops = _fake_turbo(monkeypatch, "qk_rmsnorm_rope_across_heads")
+
+        def gpu_only(*args, **kwargs):
+            raise RuntimeError("qk_rmsnorm_rope_across_heads takes GPU tensors only")
+
+        ops.qk_rmsnorm_rope_across_heads = gpu_only
+        torch.manual_seed(0)
+        attn = tw.WanAttention(dim=256, heads=2, dim_head=128, eps=1e-6, processor=tw.WanAttnProcessor())
+        attn.fuse_projections()
+        attn = attn.to(torch.bfloat16)
+        seq = 8
+        hidden = torch.randn(2, seq, 256, dtype=torch.bfloat16)
+        angles = torch.randn(seq, 64)
+        rope = tuple(
+            t.repeat_interleave(2, dim=-1).view(1, seq, 1, 128) for t in (angles.cos(), angles.sin())
+        )
+        with torch.no_grad():
+            stock = attn(hidden, None, None, rope)
+            set_option("primus_perf.wan_fused_qk_norm_rope", True)
+            assert fused_qk_norm_rope.install() is True
+            out = attn(hidden, None, None, rope)
+        assert torch.equal(out, stock)
 
 
 def _rope(seq, head_dim=128):
