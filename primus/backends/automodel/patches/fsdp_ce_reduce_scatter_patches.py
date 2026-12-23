@@ -5,12 +5,16 @@
 ###############################################################################
 """Register FSDP2 reduce-scatters on RCCL's copy engines.
 
-Gated on ``primus_perf.fsdp_ce_reduce_scatter`` for runs that shard with FSDP2; on DDP or
-Megatron-FSDP the setting warns and is not applied. See ``distributed/ce_reduce_scatter.py``.
+Gated on ``primus_perf.fsdp_ce_reduce_scatter`` for runs that shard with FSDP2 without pipeline
+parallelism; on DDP or Megatron-FSDP, or with ``fsdp.pp_size`` above 1, the setting warns and is not
+applied. See ``distributed/ce_reduce_scatter.py``.
 """
 
 from primus.backends.automodel import options
-from primus.backends.automodel.patches._conditions import shards_with_fsdp2
+from primus.backends.automodel.patches._conditions import (
+    pipeline_parallel,
+    shards_with_fsdp2,
+)
 from primus.core.patches import PatchContext, register_patch
 
 options.declare(
@@ -28,6 +32,9 @@ def _enabled(ctx: PatchContext) -> bool:
         return False
     if not shards_with_fsdp2(ctx):
         ce_common.warn_without_fsdp2(ce_reduce_scatter.SPEC)
+        return False
+    if pipeline_parallel(ctx):
+        ce_common.warn_with_pipeline_parallel(ce_reduce_scatter.SPEC)
         return False
     return True
 

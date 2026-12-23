@@ -79,6 +79,8 @@ SPEC = ce_common.CopyEngineCollective(
 )
 # Calls compared with RCCL's reduce-scatter so far, in this process.
 _checked = [0]
+# How many calls to compare (fsdp_ce_reduce_scatter_debug_check_calls), read by install().
+_check_calls = [0]
 
 
 def is_enabled() -> bool:
@@ -161,9 +163,11 @@ def _comm_class(check_calls: int):
 
 
 def _attach(root_state, prefixes: list[str], ready: bool) -> None:
-    check_calls = options.integer(f"{_SECTION}.fsdp_ce_reduce_scatter_debug_check_calls", 0)
-    ce_common.attach(SPEC, root_state, prefixes, lambda: _comm_class(check_calls), ready)
+    ce_common.attach(SPEC, root_state, prefixes, lambda: _comm_class(_check_calls[0]), ready)
 
 
 def install() -> bool:
+    """Read the debug-check count, so that a malformed value fails while the trainer is built rather
+    than at the first forward, then install (``ce_common.install``)."""
+    _check_calls[0] = options.integer(f"{_SECTION}.fsdp_ce_reduce_scatter_debug_check_calls", 0)
     return ce_common.install(SPEC, _attach)

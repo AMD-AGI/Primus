@@ -112,6 +112,15 @@ def warn_without_fsdp2(spec: CopyEngineCollective) -> None:
     )
 
 
+def warn_with_pipeline_parallel(spec: CopyEngineCollective) -> None:
+    logger.warning(
+        "[%s] %s does not support pipeline parallelism (fsdp.pp_size above 1): its ranks vote at the first "
+        "forward, which pipeline stages reach at different times; not applied.",
+        spec.tag,
+        spec.setting,
+    )
+
+
 def pin_symm_mem_pools() -> None:
     """Keep the symmetric-memory pools alive at exit: destroying them after the communicators aborts."""
     from torch.distributed import _symmetric_memory as symm_mem
@@ -133,7 +142,11 @@ def _register_pool_pinning() -> None:
 
 
 def all_ranks(ok: bool) -> bool:
-    """Whether ``ok`` holds on every rank: an all-reduce over the default process group."""
+    """Whether ``ok`` holds on every rank: an all-reduce over the default process group.
+
+    Every rank of the job must call it at the same point. Pipeline stages reach their first forward at
+    different times, so the patches decline under pipeline parallelism.
+    """
     import torch
     import torch.distributed as dist
 

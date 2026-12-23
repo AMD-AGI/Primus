@@ -83,3 +83,9 @@ def shards_with_fsdp2(ctx: PatchContext) -> bool:
     if get_param(ctx, "ddp", None) is not None:
         return False
     return not megatron_fsdp.is_megatron_fsdp_backend(get_param(ctx, "fsdp.backend", None))
+
+
+def pipeline_parallel(ctx: PatchContext) -> bool:
+    """Whether the recipe splits the model into pipeline stages (``fsdp.pp_size`` above 1)."""
+    pp_size = as_automodel_reads_it(get_param(ctx, "fsdp.pp_size", 1))
+    return isinstance(pp_size, int) and pp_size > 1

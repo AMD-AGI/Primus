@@ -9,9 +9,11 @@ Unit tests for the copy-engine FSDP2 collectives (``distributed/ce_*.py``), on t
 
 WHAT THESE ARE DEFENDING:
   The copy-engine all-gather and reduce-scatter must refuse to install without the kernel, the torch
-  release and the environment RCCL reads at start-up, and read their module prefixes as written.
+  release and the environment RCCL reads at start-up, and read their module prefixes as written; the
+  reduce-scatter reads its debug-check count at install, so that a malformed value fails there.
   Both hook FSDP2's internals, so their patches must also decline, with a warning, on runs that
-  shard with DDP or Megatron-FSDP. They must refuse torch 2.14, where FSDP2's backward all-gathers
+  shard with DDP or Megatron-FSDP, and under pipeline parallelism, whose stages would not reach the
+  vote at the first forward together. They must refuse torch 2.14, where FSDP2's backward all-gathers
   hang, and 2.15 pre-releases, which may lack the fix. A rank that declines must still install the
   hook, which runs only at the root's first lazy init and passes the prefixes, so that it votes: no
   rank attaches unless every rank is ready, has read its units and has rendezvoused. Where a
@@ -25,7 +27,9 @@ WHAT THESE ARE DEFENDING:
   buffer again only when it grows, order every call after the previous one's use of that buffer, and
   compare only the process's first n calls with RCCL's, keeping its own result. The collectives
   themselves need several GPUs and are not run here: the comm runs with ``dist``, ``symm_mem`` and
-  the CUDA stream calls replaced.
+  the CUDA stream calls replaced. The FSDP2 internals the attaching reads (the root's lazy init at
+  the first forward, the units' states, their parameter groups, process groups and comm setters)
+  are also read from torch's own ``fully_shard``, on one CPU rank with gloo.
 """
 
 import contextlib
@@ -71,6 +75,7 @@ class TestCopyEngineConditions:
     def test_applies_to_fsdp2(self, module_name, flag, set_option):
         set_option(flag, True)
         assert _condition(module_name)(_ctx(fsdp={})) is True
+        assert _condition(module_name)(_ctx(fsdp={"pp_size": 1})) is True
         assert _condition(module_name)(_ctx()) is True
 
     @pytest.mark.parametrize("module_name,flag", CE_PATCHES)
@@ -87,6 +92,16 @@ class TestCopyEngineConditions:
         with caplog.at_level("WARNING"):
             assert _condition(module_name)(_ctx(**sections)) is False
         assert any(f"{flag} needs FSDP2" in r.getMessage() for r in caplog.records)
+
+    @pytest.mark.parametrize("module_name,flag", CE_PATCHES)
+    @pytest.mark.parametrize("pp_size", [2, "2"])
+    def test_declines_under_pipeline_parallelism_naming_the_setting(
+        self, module_name, flag, pp_size, set_option, caplog
+    ):
+        set_option(flag, True)
+        with caplog.at_level("WARNING"):
+            assert _condition(module_name)(_ctx(fsdp={"pp_size": pp_size})) is False
+        assert any(f"{flag} does not support pipeline parallelism" in r.getMessage() for r in caplog.records)
 
 
 class TestCopyEngineHelpers:
@@ -200,13 +215,15 @@ class TestCopyEngineHelpers:
 
 @pytest.fixture
 def installable(monkeypatch):
-    """Requirements met on any CPU host; install()'s patching of FSDP2 and its exit hook undone afterwards."""
+    """Requirements met on any CPU host; install()'s patching of FSDP2, its exit hook and the debug-check
+    count it reads undone afterwards."""
     import torch
     from torch.distributed.fsdp._fully_shard._fsdp_state import FSDPState
 
-    from primus.backends.automodel.distributed import ce_common
+    from primus.backends.automodel.distributed import ce_common, ce_reduce_scatter
 
     monkeypatch.setattr(ce_common, "_installed", {})
+    monkeypatch.setattr(ce_reduce_scatter, "_check_calls", [0])
     monkeypatch.setattr(ce_common, "_register_pool_pinning", lambda: None)
     monkeypatch.setattr(FSDPState, "_lazy_init", FSDPState._lazy_init)
     monkeypatch.setattr(ce_common, "kernel_supported", lambda: True)
@@ -293,6 +310,27 @@ class TestCopyEngineInstall:
         root = SimpleNamespace(_is_root=True)
         hooked.lazy_init(root)
         assert hooked.attached == [(root, [], False)]
+
+    def test_a_malformed_debug_check_count_fails_at_install(self, hooked, set_option):
+        from primus.backends.automodel.distributed import ce_reduce_scatter
+
+        set_option("primus_perf.fsdp_ce_reduce_scatter_debug_check_calls", "two")
+        with pytest.raises(ValueError, match="fsdp_ce_reduce_scatter_debug_check_calls must be an integer"):
+            ce_reduce_scatter.install()
+        hooked.lazy_init(SimpleNamespace(_is_root=True))
+        assert hooked.attached == []
+
+    def test_the_debug_check_count_is_read_at_install(self, installable, fake_comms, set_option):
+        from primus.backends.automodel.distributed import ce_reduce_scatter
+
+        counts = []
+        installable.setattr(ce_reduce_scatter, "_comm_class", lambda checks: counts.append(checks) or _Comm)
+        set_option("primus_perf.fsdp_ce_reduce_scatter_debug_check_calls", "3")
+        assert ce_reduce_scatter.install() is True
+        set_option("primus_perf.fsdp_ce_reduce_scatter_debug_check_calls", "5")
+        root, _ = _fsdp_tree(2, _Group())
+        ce_reduce_scatter._attach(root, [], True)
+        assert counts == [3]
 
 
 class _Group:
@@ -468,6 +506,71 @@ class TestCopyEngineAttach:
         assert tried == [first, second]
         assert fake_comms.votes == [True, False]
         assert all(getattr(u, kind) is None for u in units)
+
+
+@pytest.fixture
+def real_fsdp2():
+    """A one-rank gloo process group and a CPU model whose blocks and root are ``fully_shard``-ed."""
+    import torch
+    import torch.distributed as dist
+    from torch.distributed.device_mesh import init_device_mesh
+    from torch.distributed.fsdp import fully_shard
+
+    class Model(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.blocks = torch.nn.ModuleList(torch.nn.Linear(4, 4) for _ in range(3))
+            self.head = torch.nn.Linear(4, 4)
+
+        def forward(self, x):
+            for block in self.blocks:
+                x = block(x)
+            return self.head(x)
+
+    if dist.is_initialized():
+        pytest.skip("this process already has a default process group")
+    dist.init_process_group("gloo", store=dist.HashStore(), rank=0, world_size=1)
+    try:
+        mesh = init_device_mesh("cpu", (1,))
+        model = Model()
+        for block in model.blocks:
+            fully_shard(block, mesh=mesh)
+        fully_shard(model, mesh=mesh)
+        yield SimpleNamespace(
+            model=model,
+            root_state=fully_shard.state(model),
+            group=mesh.get_group(),
+            forward=lambda: model(torch.randn(2, 4)),
+        )
+    finally:
+        dist.destroy_process_group()
+
+
+class TestCopyEngineOnRealFSDP2:
+    @pytest.mark.parametrize("module_name", COLLECTIVES)
+    def test_the_hook_attaches_once_at_the_first_forward(self, module_name, installable, real_fsdp2):
+        collective, attached = _collective(module_name), []
+        installable.setattr(
+            collective, "_attach", lambda state, prefixes, ready: attached.append((state, prefixes, ready))
+        )
+        assert collective.install() is True
+        real_fsdp2.forward()
+        real_fsdp2.forward()
+        assert attached == [(real_fsdp2.root_state, [], True)]
+
+    @pytest.mark.parametrize("prefixes,expected", [([], [0, 1, 2]), (["blocks.1"], [1])])
+    @pytest.mark.parametrize("module_name", COLLECTIVES)
+    def test_reads_the_units_their_groups_and_setters(self, module_name, prefixes, expected, real_fsdp2):
+        from primus.backends.automodel.distributed import ce_common
+
+        real_fsdp2.forward()
+        units, not_single_group, unmatched = ce_common._units(
+            _collective(module_name).SPEC, real_fsdp2.root_state, prefixes
+        )
+        blocks = real_fsdp2.model.blocks
+        assert [(name, module) for name, module, _ in units] == [(f"blocks.{i}", blocks[i]) for i in expected]
+        assert all(group is real_fsdp2.group for _, _, group in units)
+        assert not_single_group == [] and unmatched == []
 
 
 class _Stream:
