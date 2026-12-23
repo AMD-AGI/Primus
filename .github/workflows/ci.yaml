@@ -902,6 +902,14 @@ jobs:
           mkdir -p "${CACHE_DIR}"
           touch "${CACHE_DIR}"
           find "$(dirname "${CACHE_DIR}")" -mindepth 1 -maxdepth 1 -mtime +14 -exec rm -rf {} + || true
+          # aiter compiles its modules on first use; start from the ones earlier workloads built.
+          aiter='${{ env.PRIMUS_TURBO_AITER_COMMIT }}'
+          AITER_JIT_CACHE=${CACHE_DIR}/aiter-jit-${aiter:0:12}
+          AITER_JIT="$(python3 -c 'import importlib.util as u; print(u.find_spec("aiter").submodule_search_locations[0])')/jit"
+          mkdir -p "${AITER_JIT_CACHE}"
+          touch /ci/aiter-jit-restored
+          cp -n -p "${AITER_JIT_CACHE}"/*.so "${AITER_JIT}/" 2> /dev/null || true
+          printf '%s\n' "AITER_JIT=${AITER_JIT}" "AITER_JIT_CACHE=${AITER_JIT_CACHE}" >> "$SAFE_ENV"
           printf '%s\n' "TRITON_CACHE_DIR=${CACHE_DIR}/triton" "FLYDSL_RUNTIME_CACHE_DIR=${CACHE_DIR}/flydsl" >> "$SAFE_ENV"
           # E2E tokenizers and HF assets, downloaded by the prepare hooks on first use.
           printf '%s\n' "GITHUB_WORKSPACE=${PWD}" "UT_LOG_PATH=${PWD}/ut_out" \
@@ -1056,6 +1064,19 @@ jobs:
           COVERAGE_FILE=.coverage_all python -m coverage combine --keep "${parts[@]}"
           COVERAGE_FILE=.coverage_all python -m coverage json -o coverage_combined.json
           test -s coverage_combined.json
+      - name: Keep the aiter modules this workload built
+        if: ${{ !cancelled() && steps.gpu.outcome == 'success' }}
+        continue-on-error: true
+        shell: bash .github/scripts/safe_job.sh {0}
+        env:
+          SAFE_API_KEY: ${{ secrets.SAFE_API_KEY }}
+        run: |
+          # Copied under a name of this pod's own, then renamed: other workloads read and write the cache.
+          find "${AITER_JIT}" -maxdepth 1 -name '*.so' -newer /ci/aiter-jit-restored | while read -r so; do
+            name="$(basename "${so}")"
+            echo "Keeping ${name}"
+            cp "${so}" "${AITER_JIT_CACHE}/.${name}.${HOSTNAME}" && mv "${AITER_JIT_CACHE}/.${name}.${HOSTNAME}" "${AITER_JIT_CACHE}/${name}"
+          done
       - name: Fetch test reports and coverage
         if: ${{ !cancelled() && steps.gpu.outcome == 'success' }}
         env:
