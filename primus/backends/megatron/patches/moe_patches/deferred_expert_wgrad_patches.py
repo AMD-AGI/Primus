@@ -96,11 +96,14 @@ def _install() -> None:
     from megatron.core.distributed.distributed_data_parallel import (
         DistributedDataParallel as DDP,
     )
+
     try:
         from megatron.core.models.common.utils import TransformerLayerNode
     except ImportError:
         try:  # older Megatron keeps it with the GPT callables
-            from megatron.core.models.gpt.fine_grained_callables import TransformerLayerNode
+            from megatron.core.models.gpt.fine_grained_callables import (
+                TransformerLayerNode,
+            )
         except ImportError as exc:
             raise ImportError(
                 "turbo_fused_grouped_gemm_delay_wgrad needs Megatron's combined-1F1B TransformerLayerNode, "

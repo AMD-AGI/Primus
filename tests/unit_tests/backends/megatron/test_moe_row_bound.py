@@ -71,20 +71,52 @@ def _chain(bounded, idx, probs, x, gy, fp8, y_seed=2, ahead=False):
     xi, pi = x.clone().requires_grad_(), probs.clone().requires_grad_()
     if bounded:
         permuted, rmap, tpe, bound, pprobs = row_bounded_permute(
-            xi, idx, pi, num_local_experts=E_LOC, num_topk=TOPK, pad_multiple=PAD, num_permuted_tokens=-1,
-            quantize_dtype=q, preprocessed=_ahead(idx) if ahead else None)
+            xi,
+            idx,
+            pi,
+            num_local_experts=E_LOC,
+            num_topk=TOPK,
+            pad_multiple=PAD,
+            num_permuted_tokens=-1,
+            quantize_dtype=q,
+            preprocessed=_ahead(idx) if ahead else None,
+        )
     else:
         permuted, rmap, tpe, _, _, pprobs = turbo.ops.moe_permute(
-            xi, topk_indices=idx, num_local_experts=E_LOC, num_topk=TOPK, pad_multiple=PAD, num_permuted_tokens=-1,
-            probs=pi, probs_layout="topk", backend=BackendType.TURBO, quantize_dtype=q)
+            xi,
+            topk_indices=idx,
+            num_local_experts=E_LOC,
+            num_topk=TOPK,
+            pad_multiple=PAD,
+            num_permuted_tokens=-1,
+            probs=pi,
+            probs_layout="topk",
+            backend=BackendType.TURBO,
+            quantize_dtype=q,
+        )
     g = torch.Generator(device="cuda").manual_seed(y_seed)
     y = torch.randn(permuted.shape[0], H, dtype=torch.bfloat16, device="cuda", generator=g).requires_grad_()
     if bounded:
-        out = row_bounded_unpermute(y, rmap, bound, restore_shape=x.shape, num_local_experts=E_LOC, num_topk=TOPK,
-                                    pad_multiple=PAD, grad_quantize_dtype=gq)
+        out = row_bounded_unpermute(
+            y,
+            rmap,
+            bound,
+            restore_shape=x.shape,
+            num_local_experts=E_LOC,
+            num_topk=TOPK,
+            pad_multiple=PAD,
+            grad_quantize_dtype=gq,
+        )
     else:
-        out = turbo.ops.moe_unpermute(y, rmap, restore_shape=x.shape, num_local_experts=E_LOC, pad_multiple=PAD,
-                                      backend=BackendType.TURBO, grad_quantize_dtype=gq)[0]
+        out = turbo.ops.moe_unpermute(
+            y,
+            rmap,
+            restore_shape=x.shape,
+            num_local_experts=E_LOC,
+            pad_multiple=PAD,
+            backend=BackendType.TURBO,
+            grad_quantize_dtype=gq,
+        )[0]
     (gperm,) = torch.autograd.grad(out, y, gy)
     gp_in = torch.randn(permuted.shape[0], H, dtype=torch.bfloat16, device="cuda", generator=g)
     gpp = torch.randn(permuted.shape[0], device="cuda", generator=g)

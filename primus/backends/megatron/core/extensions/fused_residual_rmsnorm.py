@@ -345,7 +345,9 @@ def _install_c1f1b_callables() -> None:
         return
     original = getattr(gpt_callables, "build_transformer_layer_callables", None)
     if original is None:
-        _log("WARNING: this Megatron has no build_transformer_layer_callables; the combined-1F1B path stays unfused")
+        _log(
+            "WARNING: this Megatron has no build_transformer_layer_callables; the combined-1F1B path stays unfused"
+        )
         return
     if getattr(original, "_primus_fused_residual", False):
         return
@@ -360,7 +362,9 @@ def _install_c1f1b_callables() -> None:
     build_transformer_layer_callables._primus_fused_residual = True
     gpt_callables.build_transformer_layer_callables = build_transformer_layer_callables
     try:  # newer Megatron also re-exports it from the common module, which the MTP wrapper calls
-        from megatron.core.models.common import fine_grained_callables as common_callables
+        from megatron.core.models.common import (
+            fine_grained_callables as common_callables,
+        )
 
         if hasattr(common_callables, "build_transformer_layer_callables"):
             common_callables.build_transformer_layer_callables = build_transformer_layer_callables

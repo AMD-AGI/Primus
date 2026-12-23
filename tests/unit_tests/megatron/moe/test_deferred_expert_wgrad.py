@@ -122,7 +122,11 @@ def test_deferred_wgrad_bitwise(pg_collection, monkeypatch, group_lens_name, num
     group_lens = _GROUP_LENS[group_lens_name]
     config = _build_config("tensorwise")
     reconfigure_num_microbatches_calculator(
-        rank=0, rampup_batch_size=None, global_batch_size=num_microbatches, micro_batch_size=1, data_parallel_size=1
+        rank=0,
+        rampup_batch_size=None,
+        global_batch_size=num_microbatches,
+        micro_batch_size=1,
+        data_parallel_size=1,
     )
     ref = _build(config, pg_collection, monkeypatch)
     new = _build(config, pg_collection, monkeypatch)
@@ -137,7 +141,9 @@ def test_deferred_wgrad_bitwise(pg_collection, monkeypatch, group_lens_name, num
         assert torch.equal(a.weights.main_grad, b.weights.main_grad)
 
     node = _MlpNode(new)
-    with primus_turbo_fp8_autocast(enabled=False, enabled_turbo=True, turbo_quant_config=_quant_config("tensorwise")):
+    with primus_turbo_fp8_autocast(
+        enabled=False, enabled_turbo=True, turbo_quant_config=_quant_config("tensorwise")
+    ):
         for mb in range(num_microbatches):
             x, probs, grad_out, tpe = _make_inputs(group_lens, seed=100 + mb)
             runs = {}
@@ -187,7 +193,9 @@ def test_unarmed_backward_is_todays(pg_collection, monkeypatch):
     keep = _attach_main_grad_and_hooks(ref, [])
     keep += _attach_main_grad_and_hooks(new, fired, new.wgrad_deferral)
     x, probs, grad_out, tpe = _make_inputs(_GROUP_LENS["ragged"], seed=5)
-    with primus_turbo_fp8_autocast(enabled=False, enabled_turbo=True, turbo_quant_config=_quant_config("tensorwise")):
+    with primus_turbo_fp8_autocast(
+        enabled=False, enabled_turbo=True, turbo_quant_config=_quant_config("tensorwise")
+    ):
         for mlp in (ref, new):
             out, _ = mlp(x.clone().requires_grad_(True), tpe, probs.clone().requires_grad_(True))
             out.backward(grad_out)
@@ -208,7 +216,9 @@ def test_backward_without_backward_dw_raises(pg_collection, monkeypatch):
     keep = _attach_main_grad_and_hooks(new, [], new.wgrad_deferral)
     node = _MlpNode(new)
     x, probs, grad_out, tpe = _make_inputs(_GROUP_LENS["aligned"], seed=3)
-    with primus_turbo_fp8_autocast(enabled=False, enabled_turbo=True, turbo_quant_config=_quant_config("tensorwise")):
+    with primus_turbo_fp8_autocast(
+        enabled=False, enabled_turbo=True, turbo_quant_config=_quant_config("tensorwise")
+    ):
         for attempt in range(2):
             node.output, _ = new(x.clone().requires_grad_(True), tpe, probs.clone().requires_grad_(True))
             if attempt == 0:

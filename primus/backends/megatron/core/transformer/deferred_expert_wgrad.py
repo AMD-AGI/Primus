@@ -63,7 +63,9 @@ def _deferred_backward():
         )
     scope = dict(backward.__globals__)
     scope["_grouped_gemm_fp8_variable_k_impl_wrapper"] = _record_wgrad
-    fn = types.FunctionType(backward.__code__, scope, backward.__name__, backward.__defaults__, backward.__closure__)
+    fn = types.FunctionType(
+        backward.__code__, scope, backward.__name__, backward.__defaults__, backward.__closure__
+    )
     fn.__kwdefaults__ = backward.__kwdefaults__
     fn.__qualname__ = backward.__qualname__
     return fn

@@ -78,7 +78,9 @@ def test_the_received_count_goes_from_postprocess_to_combine_once(stubs):
 
 def test_a_preprocessing_issued_for_another_dispatch_is_not_used(stubs):
     d = _dispatcher()
-    d._permute_preprocessed = SimpleNamespace(topk_indices=torch.zeros(8, 4, dtype=torch.int64))  # not the same
+    d._permute_preprocessed = SimpleNamespace(
+        topk_indices=torch.zeros(8, 4, dtype=torch.int64)
+    )  # not the same
     d.dispatch_postprocess(torch.randn(8, 16), torch.rand(8, 4))
     assert stubs["permute"][0]["preprocessed"] is None and d._permute_preprocessed is None
     same = SimpleNamespace(topk_indices=d.deepep_dispatcher.dispatched_indices)

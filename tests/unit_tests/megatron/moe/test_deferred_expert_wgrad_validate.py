@@ -22,7 +22,9 @@ _OK = dict(
 
 
 def test_off_or_complete_passes():
-    patch_mod.validate_turbo_fused_grouped_gemm_delay_wgrad(SimpleNamespace(turbo_fused_grouped_gemm_delay_wgrad=False))
+    patch_mod.validate_turbo_fused_grouped_gemm_delay_wgrad(
+        SimpleNamespace(turbo_fused_grouped_gemm_delay_wgrad=False)
+    )
     patch_mod.validate_turbo_fused_grouped_gemm_delay_wgrad(SimpleNamespace(**_OK))
 
 
