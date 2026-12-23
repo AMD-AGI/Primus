@@ -199,6 +199,15 @@ tuned on. Each row also records the kernel name, and this hipBLASLt (1.5.0) drop
 load when its index names another kernel, so a file from another build falls back to default
 selection rather than running the wrong kernel. Re-tune when `DOCKER_IMAGE` changes.
 
+The directory also has the file of hipBLASLt 702906f4c (ROCm 10.4.0a20261215),
+`hipblaslt_tuning/gpt_oss-gfx1250-hipblaslt_702906f4c-rocm_10.4.0a20261215.txt`: 26 rows, the
+shapes of the file above for which a kernel other than that build's own choice is at least 3%
+faster when the GEMM is benchmarked alone. On an image with that build Primus uses it in place of
+the script's default (`hipblaslt_tuning_match_build`,
+`docs/03-configuration-reference/megatron-parameters.md`), and the log line
+`[Patch:megatron.env.hipblaslt_tuning_match_build]` names it. 20B, one GPU, 4 layers, GBS 8,
+against hipBLASLt's own choice: 160,990 -> 166,920 tokens/s/GPU (+3.7%).
+
 **How the file was made.** Primus' three-stage flow (`examples/README.md`, "HipblasLT Auto Tuning"),
 on 2 GPUs, inside the container (the container launcher does not pass the tuning variables on).
 Stage 1 dumps the shapes; the layer count does not change them. EP2 at MBS 16 gives each expert the
