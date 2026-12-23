@@ -19,9 +19,6 @@ import pytest
 torch = pytest.importorskip("torch")
 
 
-pytestmark = pytest.mark.gpus(1)
-
-
 @pytest.fixture
 def fake_four_ranks():
     """An in-process fake process group of four ranks: DTensors without communication."""

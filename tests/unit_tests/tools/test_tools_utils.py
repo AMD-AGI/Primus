@@ -28,11 +28,13 @@ from primus.tools.utils import (  # noqa: E402
 )
 
 
-def test_is_rank_0_true_without_dist():
+def test_is_rank_0_true_without_dist(monkeypatch):
     # Regression: is_rank_0 used to raise when dist was not initialized, which
     # crashed single-process `primus-cli benchmark gemm`. It must now treat the
     # single-process case as rank 0 (mirroring gather_records' world==1 path).
-    assert not dist.is_initialized()
+    # An earlier test in this process may have left a process group behind.
+    monkeypatch.setattr(dist, "is_initialized", lambda: False)
+    monkeypatch.setattr(dist, "get_rank", lambda: pytest.fail("get_rank called without a process group"))
     assert is_rank_0() is True
 
 

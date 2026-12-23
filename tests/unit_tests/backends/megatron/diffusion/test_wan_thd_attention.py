@@ -37,6 +37,7 @@ from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.transformer.enums import AttnMaskType
 from megatron.core.transformer.spec_utils import build_module
 from megatron.core.transformer.transformer_config import TransformerConfig
+from megatron.training import global_vars
 from megatron.training.global_vars import set_args
 
 from primus.backends.megatron.core.extensions.primus_turbo_local_spec import (
@@ -58,6 +59,12 @@ _BATCH = 2
 
 
 pytestmark = pytest.mark.gpus(1)
+
+
+@pytest.fixture(autouse=True)
+def _restore_global_args(monkeypatch):
+    """The tests set Megatron's global args; do not leave them to the next module."""
+    monkeypatch.setattr(global_vars, "_GLOBAL_ARGS", None)
 
 
 def _build_attention(deterministic_mode=False) -> PrimusTurboLocalAttention:

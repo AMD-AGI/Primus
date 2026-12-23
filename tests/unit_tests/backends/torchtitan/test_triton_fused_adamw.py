@@ -29,9 +29,6 @@ HPARAMS = dict(lr=7.2e-4, betas=(0.9, 0.95), eps=1e-8, weight_decay=0.1)
 SHAPES = [(4096,), (1000, 37), (3, 5), (2048, 4096), (1,)] + [(64, 128)] * 40
 
 
-pytestmark = pytest.mark.gpus(1)
-
-
 def _ctx(enabled: bool) -> PatchContext:
     params = SimpleNamespace(optimizer=SimpleNamespace(use_triton_fused_adam=enabled))
     return PatchContext(

@@ -160,15 +160,24 @@ class TestWrappedGetBatch:
         assert len(warnings) == 1
 
 
-@pytest.fixture
-def upstream_vlm_step(monkeypatch):
+@pytest.fixture(scope="module")
+def upstream_vlm_step():
     bridge_src = Path(__file__).resolve().parents[4] / "third_party" / "Megatron-Bridge" / "src"
-    monkeypatch.syspath_prepend(str(bridge_src))
+    before = set(sys.modules)
     try:
-        import megatron.bridge.training.vlm_step as vlm_step
-    except Exception as e:  # Megatron-Bridge deps (TE, transformers, ...) unavailable
-        pytest.skip(f"megatron.bridge.training.vlm_step not importable: {e}")
-    return vlm_step
+        with pytest.MonkeyPatch.context() as mp:
+            mp.syspath_prepend(str(bridge_src))
+            try:
+                import megatron.bridge.training.vlm_step as vlm_step
+            except Exception as e:  # Megatron-Bridge deps (TE, transformers, ...) unavailable
+                pytest.skip(f"megatron.bridge.training.vlm_step not importable: {e}")
+            yield vlm_step
+    finally:
+        # Even a failed import leaves megatron.bridge behind, and the native checkpoint
+        # conversion tests check that nothing has imported it.
+        for name in set(sys.modules) - before:
+            if name == "megatron.bridge" or name.startswith("megatron.bridge."):
+                del sys.modules[name]
 
 
 class TestUpstreamVlmStep:
