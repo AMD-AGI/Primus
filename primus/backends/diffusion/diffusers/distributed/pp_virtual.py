@@ -309,6 +309,72 @@ def build_virtual_rank(model: Any, pm: Any, cfg: PpConfig) -> Any:
     return model
 
 
+# --------------------------------------------------------------------------------------------- the I / W split's sends
+
+
+def _storage(t: torch.Tensor) -> int:
+    return (t.to_local() if hasattr(t, "to_local") else t).untyped_storage().data_ptr()
+
+
+def unshare_sent_input_grads(stage: Any, chunk_id: int) -> int:
+    """After the input half (``I``) of a backward: give the ``SEND_B`` of ``chunk_id`` its own copy of every input gradient that shares
+    storage with a gradient the stage keeps for the weight half (``W``). Returns the number of copies.
+
+    The runtime retires a ``SEND_B`` only at its ``WAIT_SEND_B`` (in torch's lowered V lists, at the end of the step), and the transport
+    may read the payload at any time before that. Torch's weight half sets ``weight.grad = dw`` without a copy, and the later weight
+    halves and full backwards of the stage add into that tensor in place. Where autograd passed one gradient unchanged to both a stage
+    input and a weight (Wan's ``scale_shift_table + temb.float()`` in a stage of one block, with one sample per micro-batch in fp32),
+    the payload is that tensor: the next micro-batch rewrites a send still in flight, and the previous stage receives a different
+    gradient depending on when the transport reads it.
+    """
+    if stage.is_first:  # no input gradient to send
+        return 0
+    # a KeyError here means torch moved the state of the input half: this copy would no longer happen
+    param_groups, grads = stage.backward_state[chunk_id][1], stage.bwd_cache.get(chunk_id)
+    if not param_groups or not grads:
+        return 0
+    kept = {
+        _storage(g)
+        for group in param_groups
+        for grad_inputs in group.get("grads") or ()
+        for g in grad_inputs or ()
+        if isinstance(g, torch.Tensor)
+    }
+    copies = [isinstance(g, torch.Tensor) and _storage(g) in kept for g in grads]
+    if any(copies):
+        stage.bwd_cache[chunk_id] = tuple(g.clone() if c else g for g, c in zip(grads, copies))
+    return sum(copies)
+
+
+_V_STAGE_CLASS = None
+
+
+def v_stage_class() -> type:
+    """``PipelineStage`` for ``zbv`` and ``dualpipev`` without the deferred-weight-gradient stage: every input half of a backward
+    hands its ``SEND_B`` a payload that the weight half cannot write (:func:`unshare_sent_input_grads`)."""
+    global _V_STAGE_CLASS
+    if _V_STAGE_CLASS is None:
+        from torch.distributed.pipelining import PipelineStage
+
+        class VStage(PipelineStage):
+            def backward_one_chunk(
+                self,
+                bwd_chunk_id: int,
+                loss: Any = None,
+                full_backward: bool = True,
+                last_backward: bool = False,
+            ):
+                out = super().backward_one_chunk(
+                    bwd_chunk_id, loss=loss, full_backward=full_backward, last_backward=last_backward
+                )
+                if not full_backward:
+                    unshare_sent_input_grads(self, bwd_chunk_id)
+                return out
+
+        _V_STAGE_CLASS = VStage
+    return _V_STAGE_CLASS
+
+
 # --------------------------------------------------------------------------------------------- the engine
 
 
@@ -426,8 +492,10 @@ class VirtualPipelineEngine(PipelineEngine):
                 for c, store in zip(self.chunks, self._wgrad_stores)
             ]
         else:
+            # zbv / dualpipev split a backward into I and W: their stages copy an input gradient the W half could write
+            stage_cls = v_stage_class() if self.pp_config.schedule in V_SCHEDULES else PipelineStage
             stages = [
-                PipelineStage(c, c.stage, n, device, group=pm.pp_group, **meta[c.stage]) for c in self.chunks
+                stage_cls(c, c.stage, n, device, group=pm.pp_group, **meta[c.stage]) for c in self.chunks
             ]
         # torch's own defaults for the FSDP look-ahead (max_active_stages 3), the reduce-grad placement and the send budget
         schedule = self._schedule_class()(
