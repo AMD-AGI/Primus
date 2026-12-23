@@ -101,7 +101,9 @@ the **`@pytest.mark.weekly`** marker (registered in `tests/conftest.py`):
 | full | `schedule` cron (Sat 18:00 UTC), or `workflow_dispatch` with `full_tests=true` | no filter | `--run-slow` |
 
 The workflow derives every test step's arguments from a single `PRIMUS_CI_FULL`
-workflow-level env var, so there is one switch to flip.
+workflow-level env var, so there is one switch to flip. A full run also goes on past
+a failed test step of the torch jobs, so a unit-test failure does not skip the model
+E2E tests; the job still fails. A slim run stops at the first failure.
 
 Two kinds of case belong in the weekly tier: extended coverage that is not worth
 a PR's wall clock — secondary architectures, extra precisions, variants of a
