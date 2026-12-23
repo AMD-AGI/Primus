@@ -17,7 +17,8 @@ line by line:
 1. the executed actions of every rank equal torch's lowered list for the schedule: the action sequence torch dispatched (FSDP actions
    included) and, per action, the stage calls made (``forward_one_chunk`` / ``backward_one_chunk`` / ``backward_weight_one_chunk`` of the
    expected stage and micro-batch; the two sub-actions of an ``OVERLAP_F_B`` as a set, they run on two threads in the threaded variant);
-   and each stage's weight gradients land in micro-batch order (from the action list, so a torch change fails loudly);
+   and each stage's weight gradients land in micro-batch order (from the action list, so a torch change fails loudly); and no send's
+   payload changes between the send and its wait (the transport may read it at any time in between);
 2. every parameter of every chunk of every rank has a ``.grad`` after every step in every variant (``v1`` included; a missing one is a
    failure, not a difference of name sets) unless no forward of the plain model reaches it, and the non-empty gradient shards of step 0
    are non-zero; and against ``v1``: the loss of step 0, the micro-batch losses, every parameter-gradient shard of step 0, the token-choice loads, the
@@ -274,6 +275,8 @@ class _Instrument:
         self._seen = {"forward": 0, "backward": 0}  #: hooks passed per thread role since the last ``enable``
         self._lazy = lazy  #: every asynchronous collective completes at its ``wait()`` (``_DeferredWork``)
         self._saved = {}
+        #: ``(step, send)`` of every send whose payload changed between the send and its wait; the payloads as sent, per send
+        self.payload_writes, self._sent = [], {}
 
     # -- thread role
     @staticmethod
@@ -305,6 +308,8 @@ class _Instrument:
             bwd_hook=coord.backward_hook,
             submit=coord.submit,
             wait_pending=coord.wait_pending,
+            send=sched._PendingSendTracker.register,
+            send_wait=sched._PendingSendTracker.wait,
         )
         me, saved = self, self._saved
 
@@ -342,6 +347,28 @@ class _Instrument:
         cls.backward_one_chunk = backward_one_chunk
         cls.backward_weight_one_chunk = backward_weight_one_chunk
         sched._get_profiler_function_name = traced_name
+
+        def send(tracker, key, ops, *args, **kwargs):
+            with me._lock:
+                me._sent[(id(tracker), key)] = [op.tensor.detach().clone() for op in ops]
+            return saved["send"](tracker, key, ops, *args, **kwargs)
+
+        def same_bits(a, b):  # bitwise, so a payload with a NaN equals its own copy
+            return torch.equal(a.detach().reshape(-1).view(torch.uint8), b.reshape(-1).view(torch.uint8))
+
+        def send_wait(tracker, key):
+            pending = tracker._pending.get(key)
+            with me._lock:
+                sent = me._sent.pop((id(tracker), key), None)
+                if pending is not None and sent is not None:
+                    if not all(same_bits(op.tensor, t) for op, t in zip(pending.ops, sent)):
+                        me.payload_writes.append(
+                            (len(me.steps) - 1, "%s %s %s" % (key[0].name, key[1], key[2]))
+                        )
+            return saved["send_wait"](tracker, key)
+
+        sched._PendingSendTracker.register = send
+        sched._PendingSendTracker.wait = send_wait
 
         def a2a(output, input, output_split_sizes=None, input_split_sizes=None, group=None, async_op=False):
             me._emit(
@@ -450,6 +477,7 @@ class _Instrument:
         )
         dist.all_to_all_single = saved["a2a"]
         po.overlap_callback = saved["cb"]
+        sched._PendingSendTracker.register, sched._PendingSendTracker.wait = saved["send"], saved["send_wait"]
         for name in ("enable", "forward_hook", "backward_hook", "submit", "wait_pending"):
             coord.__dict__.pop(name, None)
 
@@ -655,6 +683,7 @@ def _arm(spec, pm, mode, instrument=None, autocast=False):
     if instrument is not None:
         sch = eng._schedule
         rec["steps"] = instrument.steps
+        rec["payload_writes"] = list(instrument.payload_writes)
         rec["expected"] = [repr(a) for a in sch.pipeline_order_with_comms[pm.pp_rank]]
         rec["a2a"] = list(instrument.log)
         rec["trace"] = list(instrument.trace)
@@ -716,6 +745,10 @@ def _actions_findings(v, spec, M, rank_pp):
     bad = dw_order_violations(flat)
     if bad:
         found.append(("dw_order", f"lowered list: {bad}", 0.0))
+    if v["payload_writes"]:
+        found.append(
+            ("payload", f"written while the send was in flight (step, send): {v['payload_writes'][:3]}", 0.0)
+        )
     return found
 
 
