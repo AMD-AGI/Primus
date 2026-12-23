@@ -55,8 +55,10 @@ WHY FULL AC CAN KEEP THE SELF-ATTENTION OUTPUT (apply_keeping_self_attention):
 """
 from __future__ import annotations
 
+import contextlib
+import functools
 import logging
-from typing import Any, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -314,7 +316,7 @@ def make_keep_self_attention_context_fn(
     once: the run is then plain full activation checkpointing.
 
     With ``carry_compile_config``, the recompute runs with the compile config overrides the training thread had
-    when the region was entered.
+    when the region was entered, and the first recompute that needed them says so once in the log.
     """
     from torch.utils.checkpoint import (
         CheckpointPolicy,
@@ -352,58 +354,110 @@ def make_keep_self_attention_context_fn(
         forward_ctx, recompute_ctx = create_selective_checkpoint_contexts(policy)
         if not carry_compile_config:
             return forward_ctx, recompute_ctx
-        return forward_ctx, _with_config_overrides(recompute_ctx, _compile_config_overrides())
+        return forward_ctx, _with_config_overrides(
+            recompute_ctx, _compile_config_overrides(), on_carry=_report_first_carry(state)
+        )
 
     return context_fn
 
 
-# torch.compile's config modules whose user overrides guards may read. Their overrides are ContextVars: set on the
-# training thread (Inductor itself sets some while compiling), unset on the autograd worker thread that runs the
-# checkpoint recompute. A guard that reads one -- tracing a collective reads torch.compiler.config.compile_on_one_rank,
-# which Ulysses CP's exchanges do -- then fails in the recompute, the block recompiles there, and under the policy
-# above the new kernels' autotuning adds ops the forward did not run, which SAC rejects.
+def _report_first_carry(state: dict):
+    """A callback that logs, once per ``context_fn``, the first recompute that carried compile config overrides."""
+
+    def report(count: int) -> None:
+        if not state.get("carry_reported"):
+            state["carry_reported"] = True
+            logger.info(
+                "ac_keep_self_attention: the first recompute on another thread ran with %d compile config "
+                "override(s) of the training thread",
+                count,
+            )
+
+    return report
+
+
+# torch.compile's config modules whose user overrides guards may read. Their overrides are per-thread (ContextVars):
+# set on the training thread (Inductor itself sets some while compiling), unset on the autograd worker thread that
+# runs the checkpoint recompute. A guard that reads one -- tracing a collective reads
+# torch.compiler.config.compile_on_one_rank, which Ulysses CP's exchanges do -- then fails in the recompute, the block
+# recompiles there, and under the policy above the new kernels' autotuning adds ops the forward did not run, which
+# SAC rejects.
+#
+# Private PyTorch API, checked on torch 2.16.0a0 (ROCm builds): each config module's ``_config`` maps a name to an
+# entry whose ``user_override`` is a ContextVar holding ``torch.utils._config_module._UNSET_SENTINEL`` until set, and
+# ``alias`` names the entry an alias stores its value in. On a build whose overrides are plain attributes (shared by
+# every thread) nothing needs carrying, and nothing is.
+#
+# Upstream: https://github.com/pytorch/pytorch/issues/186537. Remove once torch passes the config to the checkpoint
+# recompute.
 _COMPILE_CONFIG_MODULES = ("torch.compiler.config", "torch._dynamo.config", "torch._inductor.config")
 
 
-def _compile_config_overrides() -> list:
-    """``(ContextVar, value)`` for every compile config entry overridden on this thread."""
+def _compile_config_overrides() -> Dict[str, Dict[str, Any]]:
+    """``{module name: {key: value}}`` for every compile config entry overridden on this thread."""
+    import contextvars
     import importlib
 
     from torch.utils._config_module import _UNSET_SENTINEL
 
-    out = []
+    out = {}
     for name in _COMPILE_CONFIG_MODULES:
         try:
             module = importlib.import_module(name)
         except ImportError:
             continue
-        for entry in getattr(module, "_config", {}).values():
+        values = {}
+        for key, entry in getattr(module, "_config", {}).items():
             var = getattr(entry, "user_override", None)
-            if var is None:
+            # An alias stores its value in the entry it points to, which is read there.
+            if not isinstance(var, contextvars.ContextVar) or getattr(entry, "alias", None) is not None:
                 continue
             value = var.get()
             if value is not _UNSET_SENTINEL:
-                out.append((var, value))
+                values[key] = value
+        if values:
+            out[name] = values
     return out
 
 
 class _with_config_overrides:
-    """Enter ``inner`` with the given ContextVar values set, restoring them on exit (the recompute thread)."""
+    """Enter ``inner`` with compile config overrides applied through each config module's ``patch()``.
 
-    def __init__(self, inner: Any, overrides: list) -> None:
-        self.inner, self.overrides, self.tokens = inner, overrides, []
+    Entered on the thread that runs the recompute. Only entries whose value differs on that thread are patched, so on
+    the training thread itself (a backward that runs there) this is just ``inner``. The patches and ``inner`` share
+    one ``ExitStack``: if ``inner.__enter__`` raises, the patches are undone before the error propagates, and on exit
+    ``inner`` exits first, then the patches, even if ``inner.__exit__`` raises. ``on_carry(count)`` is called after a
+    successful enter that patched ``count`` entries.
+    """
+
+    def __init__(self, inner: Any, overrides: Dict[str, Dict[str, Any]], on_carry=None) -> None:
+        self.inner, self.overrides, self.on_carry = inner, overrides, on_carry
+        self._stack: Optional[contextlib.ExitStack] = None
 
     def __enter__(self):
-        self.tokens = [(var, var.set(value)) for var, value in self.overrides if var.get() is not value]
-        return self.inner.__enter__()
+        import importlib
+
+        carried = 0
+        with contextlib.ExitStack() as stack:
+            for name, values in self.overrides.items():
+                module = importlib.import_module(name)
+                changes = {
+                    key: value
+                    for key, value in values.items()
+                    if module._config[key].user_override.get() is not value
+                }
+                if changes:
+                    stack.enter_context(module.patch(changes))
+                    carried += len(changes)
+            result = stack.enter_context(self.inner)
+            self._stack = stack.pop_all()
+        if carried and self.on_carry is not None:
+            self.on_carry(carried)
+        return result
 
     def __exit__(self, *exc):
-        try:
-            return self.inner.__exit__(*exc)
-        finally:
-            for var, token in reversed(self.tokens):
-                var.reset(token)
-            self.tokens = []
+        stack, self._stack = self._stack, None
+        return stack.__exit__(*exc) if stack is not None else False
 
 
 # Inductor tunes a Triton kernel on its first launch (several configs, coordinate-descent tuning): it clones arguments,
@@ -411,51 +465,89 @@ class _with_config_overrides:
 # scratch ops pass through the selective-checkpoint dispatch mode: in the forward they shift its op counters, in the
 # recompute (a kernel first launched there, e.g. after a recompile under CP) SAC finds ops the forward never ran and
 # raises "<op> encountered during backward but not found in storage" on one rank, which the other ranks see as a
-# collective timeout. Tuning is scratch work whose results are discarded, so it runs
-# with the active dispatch modes switched off.
+# collective timeout. Tuning is scratch work whose results are discarded, so while a selective-checkpoint mode is
+# active it runs with the dispatch modes switched off. That hides it from every mode on the stack, a FLOP counter or
+# memory tracker below SAC's included; with no selective-checkpoint mode active, tuning runs as before.
+#
+# Private PyTorch API, checked on torch 2.16.0a0 (ROCm builds): the CachingAutotuner methods below,
+# ``torch.utils._python_dispatch._disable_current_modes`` and ``_get_current_dispatch_mode_stack``, and SAC's modes
+# ``torch.utils.checkpoint._CachingTorchDispatchMode`` (forward) and ``_CachedTorchDispatchMode`` (recompute). A
+# method missing from the running build is left alone; if none can be wrapped, apply_keeping_self_attention warns.
 _TUNING_METHODS = ("autotune_to_one_config", "coordinate_descent_tuning", "_combo_sequential_autotune")
 _TUNING_MARKER = "_primus_tuning_outside_checkpoint"
-
-
-# Inductor's matmul shape padding (pad_mm) pads an operand whose size is not aligned when a compile-time benchmark
-# finds the padded matmul faster. The forward and a recompile of the same block in the recompute can decide
-# differently, so a kept matmul output saved with padded rows meets an unpadded recomputed one and the checkpoint
-# rejects the shape. Turning the padding off makes both compiles produce the same shapes; aligned shapes are not
-# affected.
-def disable_matmul_shape_padding() -> bool:
-    """Switch off Inductor's matmul shape padding. Returns whether it was on."""
-    try:
-        import torch._inductor.config as inductor_config
-    except ImportError:
-        return False
-    was_on = bool(getattr(inductor_config, "shape_padding", False))
-    if was_on:
-        inductor_config.shape_padding = False
-    return was_on
+# Methods replaced by install_tuning_outside_checkpoint, and what they were, for uninstall_tuning_outside_checkpoint.
+_TUNING_ORIGINALS: Dict[str, Any] = {}
+_TUNING_WARNED = False
 
 
 def install_tuning_outside_checkpoint() -> bool:
-    """Run Inductor's runtime kernel tuning outside any active dispatch mode (SAC's included). Idempotent."""
+    """Run Inductor's runtime kernel tuning outside the dispatch modes while a selective checkpoint is active.
+
+    Idempotent. Returns whether the tuning methods are wrapped after the call (False when the running build lacks the
+    private API this relies on).
+    """
     try:
         from torch._inductor.runtime.triton_heuristics import CachingAutotuner
-        from torch.utils._python_dispatch import _disable_current_modes
+        from torch.utils._python_dispatch import (
+            _disable_current_modes,
+            _get_current_dispatch_mode_stack,
+        )
+        from torch.utils.checkpoint import (
+            _CachedTorchDispatchMode,
+            _CachingTorchDispatchMode,
+        )
     except ImportError:
         return False
-    installed = False
+    sac_modes = (_CachingTorchDispatchMode, _CachedTorchDispatchMode)
     for name in _TUNING_METHODS:
-        original = getattr(CachingAutotuner, name, None)
+        original = CachingAutotuner.__dict__.get(name)
         if original is None or getattr(original, _TUNING_MARKER, False):
             continue
 
+        @functools.wraps(original)
         def wrapped(self, *args, _original=original, **kwargs):
+            if not any(isinstance(mode, sac_modes) for mode in _get_current_dispatch_mode_stack()):
+                return _original(self, *args, **kwargs)
             with _disable_current_modes():
                 return _original(self, *args, **kwargs)
 
         setattr(wrapped, _TUNING_MARKER, True)
-        wrapped.__name__ = name
+        _TUNING_ORIGINALS[name] = original
         setattr(CachingAutotuner, name, wrapped)
-        installed = True
-    return installed
+    return any(
+        getattr(CachingAutotuner.__dict__.get(name), _TUNING_MARKER, False) for name in _TUNING_METHODS
+    )
+
+
+def uninstall_tuning_outside_checkpoint() -> None:
+    """Undo install_tuning_outside_checkpoint (for tests)."""
+    if not _TUNING_ORIGINALS:
+        return
+    from torch._inductor.runtime.triton_heuristics import CachingAutotuner
+
+    for name, original in list(_TUNING_ORIGINALS.items()):
+        setattr(CachingAutotuner, name, original)
+        del _TUNING_ORIGINALS[name]
+
+
+def _install_for_context_parallelism(log_prefix: str) -> None:
+    """The context-parallel part of apply_keeping_self_attention: wrap the tuning and say what is on."""
+    global _TUNING_WARNED
+
+    tuning = install_tuning_outside_checkpoint()
+    if not tuning and not _TUNING_WARNED:
+        _TUNING_WARNED = True
+        logger.warning(
+            "%s context parallelism: Inductor's runtime kernel tuning could not be moved outside the selective "
+            "checkpoint (this PyTorch build lacks the private API it relies on); a kernel first tuned inside a "
+            "recompute can make the checkpoint reject the backward",
+            log_prefix,
+        )
+    logger.info(
+        "%s context parallelism: each recompute runs with the training thread's compile config overrides%s",
+        log_prefix,
+        "; Inductor's runtime kernel tuning runs outside the selective checkpoint" if tuning else "",
+    )
 
 
 def apply_keeping_self_attention(
@@ -483,6 +575,11 @@ def apply_keeping_self_attention(
     the dispatcher, where the policy keeps its outputs in the forward and hands them back in the recompute.
     Marking the wrappers for compile-outside instead (AutoModel's selective-AC marker) runs the Wan blocks
     uncompiled: the checkpointed region does not trace as one graph.
+
+    Under context parallelism (the model has a ``_parallel_config.context_parallel_config``), each recompute also
+    runs with the training thread's compile config overrides, and Inductor's runtime kernel tuning is moved outside
+    the selective checkpoint (see the comments above ``_COMPILE_CONFIG_MODULES`` and ``_TUNING_METHODS``). Both are
+    logged once.
     """
     from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import (
         CheckpointImpl,
@@ -511,12 +608,8 @@ def apply_keeping_self_attention(
     parallel_config = getattr(model, "_parallel_config", None)
     carry = getattr(parallel_config, "context_parallel_config", None) is not None
     context_fn = make_keep_self_attention_context_fn(helpers, extra_ops, carry_compile_config=carry)
-    if carry and disable_matmul_shape_padding():
-        logger.info(
-            "%s: Inductor matmul shape padding off, so the recompute's shapes match the forward's.",
-            log_prefix,
-        )
-    install_tuning_outside_checkpoint()
+    if carry:
+        _install_for_context_parallelism(log_prefix)
     for block_list, index in targets:
         block_list[index] = checkpoint_wrapper(
             block_list[index],
