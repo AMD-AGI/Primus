@@ -38,6 +38,11 @@ pp_simulation_result
 .triton_cache_shared/
 .jax_cache/
 .cursor/
+# Local MLflow store, written when a tracked run has no tracking URI set.
+# Current MLflow defaults to sqlite:///mlflow.db; older releases used ./mlruns,
+# and the default has moved before, so both are listed.
+mlflow.db
+mlruns/
 # hipify output of the fused Adam clip extension, written next to its .cu at build time
 primus/backends/megatron/patches/te_patches/fused_adam_clip_kernel.hip
 

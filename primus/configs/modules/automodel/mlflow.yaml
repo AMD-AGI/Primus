@@ -1,0 +1,93 @@
+# Shared MLflow run-tracking settings for the AutoModel diffusion recipes.
+#
+# Not a module config -- nothing runs this on its own. It is composed onto a
+# recipe by that recipe's `*_mlflow` variant, which is the only kind of config
+# that extends it: a config carries an `mlflow:` block only when it tracks.
+#
+# So `flux_synth_pre_trainer.yaml` does not track and
+# `flux_synth_pre_trainer_mlflow.yaml` does, and an experiment config chooses
+# between them with its `config:` line. Nothing has to be edited to turn
+# tracking on.
+#
+# WHY A SEPARATE FILE RATHER THAN A DISABLED BLOCK ON THE BASE. A config that
+# extends this with the gate off carries an `mlflow:` block it never uses. The
+# cost of keeping them apart is that the bases never exercise the block, so the
+# `mlflow:` keys below are checked against AutoModel's MLflowConfig by a unit
+# test -- without it a typo here would wait for the first tracked run.
+#
+# AutoModel's own MLflow settings, consumed by RecipeConfig.mlflow. Must reach
+# AutoModel, so it is deliberately NOT a `primus_` section, and may hold only
+# MLflowConfig fields -- an unknown key here is a TypeError at config build.
+# Inert on its own: nothing is tracked until primus_mlflow.enable turns the
+# patch on. See primus/backends/automodel/patches/mlflow_patches.py.
+#
+# WHY THAT IS TRUE ONLY FOR THE DIFFUSION RECIPE, and what to check before
+# extending this file anywhere else. The diffusion recipe never reads
+# cfg.mlflow -- the patch is the only thing that acts on it, and the patch is
+# gated. Upstream's LLM and VLM recipes are not: both do
+#
+#     if self.dist_env.is_main and self.cfg.mlflow is not None:
+#         ... self.cfg.mlflow.build(...)
+#
+# (recipes/llm/train_ft.py, recipes/vlm/finetune.py) with no reference to
+# primus_mlflow at all. So a module config that extends this file AND is run by
+# an LLM or VLM recipe starts tracking unconditionally, bypassing the
+# off-by-default gate that is the whole safety argument here. Presence of the
+# block is the trigger for those recipes; absence is the only "off".
+#
+# Today nothing hits that path -- this backend only builds TrainDiffusionRecipe
+# -- so this is a note for whoever wires a second recipe family to it, not a
+# live bug.
+mlflow:
+  # WHERE RUNS APPEAR. Set PRIMUS_MLFLOW_EXPERIMENT to move them; this default
+  # is only reached when that variable is unset.
+  #
+  # Set it PER RUN. The variable is commonly exported in a training container,
+  # and it applies to every recipe launched there -- so a Wan run inherits a
+  # path named for Flux, and lands under a precision it did not use, unless it
+  # is overridden. The runs are not lost when that happens, they are filed
+  # somewhere nobody looks.
+  #
+  # On Databricks this must be an absolute workspace path that does not collide
+  # with an existing directory -- directories and experiments share a namespace.
+  experiment_name: ${PRIMUS_MLFLOW_EXPERIMENT:automodel-diffusion}
+  run_name: ""
+  # null means "use MLFLOW_TRACKING_URI, else MLflow's own local default", which
+  # keeps credentials out of this file: the container resolves a Databricks
+  # profile from a mount. That local default is sqlite:///mlflow.db in current
+  # releases, NOT ./mlruns -- both are gitignored, since the default has moved
+  # before and the cost of covering each is one line.
+  tracking_uri: null
+  artifact_location: null
+  tags: {}
+  # false, against upstream's default of true. build() reads an `mlflow_run_id`
+  # sidecar from checkpoint.checkpoint_dir, which exists even with
+  # checkpoint.enabled: false because setup() makedirs it first. Left on, every
+  # run of this config resumes the first one -- and log_params is skipped on the
+  # resumed path, so only the first run's inputs would ever be recorded.
+  resume: false
+  description: null
+  flatten_depth: 1
+
+# Primus-side knobs, stripped before the config reaches AutoModel. Rationale for
+# each default is in mlflow_patches.py; this is what they do.
+primus_mlflow:
+  # Adding this file must not make Primus runs talk to a tracking server. Our
+  # runs turn it on through the shared launch settings, not by changing this.
+  enable: false
+  # Extra env var names to log, on top of the allow-list in mlflow_patches.py.
+  # Names only; values are still entropy-checked.
+  env_allowlist_extra: []
+  # Mean step time, harmonic-mean samples/s/GPU and peak memory as perf/*,
+  # parsed from the run's own log after the loop returns -- the same source
+  # auto_benchmark reads -- so it adds no per-step cost and cannot perturb what
+  # it measures.
+  summary: true
+  # Name shown in the experiment's Models column. null derives it from the
+  # pipeline spec's transformer_cls, stripping the Transformer{2,3}DModel
+  # suffix. Checked against every transformer_cls the shipped model configs
+  # name: Flux, Flux3, Ideogram4, QwenImage21, Wan. No recipe config sets this,
+  # because the derivation is already right for all of them -- an override is
+  # for an architecture whose class name does not derive to a name worth
+  # putting on the Models page.
+  logged_model_name: null

@@ -11,6 +11,9 @@
 # (merge is allow_override=False and would conflict).
 extends:
   - ../module_base.yaml
+  # No `mlflow:` block: this config does not track, and has no tracked
+  # variant -- it is the generic base, and mlflow.yaml is only composed
+  # onto recipes that have been validated with tracking on.
 
 seed: 42
 

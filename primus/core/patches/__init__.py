@@ -51,7 +51,7 @@ Usage:
 from primus.core.patches.context import PatchContext, get_args, get_param
 from primus.core.patches.patch import FunctionPatch
 from primus.core.patches.patch_registry import PatchRegistry, register_patch
-from primus.core.patches.patch_runner import run_patches
+from primus.core.patches.patch_runner import patch_results, run_patches
 from primus.core.patches.utils import version_matches
 
 __all__ = [
@@ -62,6 +62,7 @@ __all__ = [
     "PatchRegistry",
     "register_patch",
     "run_patches",
+    "patch_results",
     "version_matches",
 ]
 

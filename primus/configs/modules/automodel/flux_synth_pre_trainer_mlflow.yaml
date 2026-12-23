@@ -1,0 +1,15 @@
+# flux_synth_pre_trainer with MLflow run tracking ON.
+#
+# A separate file rather than a flag on the base, so a config carries an
+# `mlflow:` block only when it tracks -- see mlflow.yaml. Point an experiment
+# config's `config:` here instead of editing the shared module config.
+#
+# Safe to compose, despite the deep-merge warning the base carries: that
+# hazard is about OVERRIDING a key and leaving its siblings behind. This
+# overrides nothing. It only adds `mlflow:` and `primus_mlflow:`.
+extends:
+  - flux_synth_pre_trainer.yaml
+  - mlflow.yaml
+
+primus_mlflow:
+  enable: true
