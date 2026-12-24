@@ -36,7 +36,6 @@ from diffusers import NucleusMoEImageTransformer2DModel
 from diffusers.models.transformers.transformer_nucleusmoe_image import (
     NucleusMoELayer,
     SwiGLUExperts,
-    _compute_text_seq_len_from_mask,
 )
 from torch import nn
 
@@ -174,6 +173,12 @@ def nucleus_stage_forward(
     give the image height and width). The stage-glue test compares the composed stages with the stock forward bit for bit, so a
     diffusers change to the glue fails there.
     """
+    # a private diffusers helper: imported here so that a diffusers release without it fails this stage glue, not the import
+    # of every model in this file
+    from diffusers.models.transformers.transformer_nucleusmoe_image import (
+        _compute_text_seq_len_from_mask,
+    )
+
     if first:
         hidden_states, timestep, encoder_hidden_states = carry
         hidden_states = model.img_in(hidden_states)
