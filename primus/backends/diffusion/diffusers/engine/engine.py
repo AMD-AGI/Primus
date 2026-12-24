@@ -789,7 +789,10 @@ class DiffusersEngine:
         ``diffusers.AutoModel.from_pretrained`` reads it) or as a PEFT adapter (LoRA).
 
         Floating tensors are cast to ``dtype`` (default: ``primus_diffusion_export.dtype``; unset keeps the stored
-        dtype, which is fp32 for a run with fp32 master weights) before they are written."""
+        dtype, which is fp32 for a run with fp32 master weights) before they are written.
+
+        With several ranks, every rank calls it (sharded weights are gathered collectively, and the other ranks wait
+        at a barrier); only rank 0 writes ``path``."""
         if dtype is None:
             from primus.backends.diffusion.diffusers.export.config import ExportConfig
 
@@ -800,9 +803,13 @@ class DiffusersEngine:
             return t.to(dtype) if (dtype is not None and t.is_floating_point()) else t
 
         full = self._gather_full_state()  # a collective under FSDP: every rank calls it
+        # With several ranks only rank 0 writes (DDP replicas hold the same weights; the others have nothing to add),
+        # so a second writer never truncates the config.json that rank 0 is reading back.
         multi = (
-            full is not None or self._is_ddp()
-        )  # replicated (DDP) ranks hold the same weights: rank 0 writes
+            full is not None
+            or self._is_ddp()
+            or (torch.distributed.is_initialized() and torch.distributed.get_world_size() > 1)
+        )
         if multi and torch.distributed.get_rank() != 0:
             torch.distributed.barrier()  # wait for rank 0 to finish writing
             return
