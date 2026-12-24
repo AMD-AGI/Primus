@@ -71,13 +71,27 @@ def test_registered_and_capabilities():
     assert registry.get_by_name("flux2").primus_cls is PrimusFlux2Transformer
     assert registry.lookup(Flux2Transformer2DModel).name == "flux2"
     m = tiny()
-    assert PrimusFlux2Transformer.capabilities.cp and PrimusFlux2Transformer.capabilities.fp8
-    registry.validate_requests(m, {"cp": 2, "fp8": True, "lora": True})
-    for unsupported in ({"mx": True}, {"tp": 2}, {"ep": 2}):
+    assert PrimusFlux2Transformer.capabilities.cp and PrimusFlux2Transformer.capabilities.lora
+    registry.validate_requests(m, {"cp": 2, "lora": True})
+    for unsupported in ({"fp8": True}, {"mx": True}, {"tp": 2}, {"ep": 2}):
         with pytest.raises(registry.RegistryError):
             registry.validate_requests(m, unsupported)
     caps = PrimusFlux2Transformer.capabilities
-    assert not (caps.mx or caps.tp or caps.ep or caps.pp or caps.varlen or caps.reference_objective_profiles)
+    assert not (caps.fp8 or caps.mx or caps.tp or caps.ep or caps.pp or caps.varlen)
+    assert not caps.reference_objective_profiles
+
+
+def test_fp8_is_withheld_and_a_request_names_the_capability():
+    """No gradient check against the real Primus-Turbo FP8 linear has run: ``fp8`` is not declared, so a ``linear: fp8``
+    or ``attention.backend: fp8`` request is refused at config validation with the capability named."""
+    with pytest.raises(
+        registry.RegistryError, match=r"does not declare support for: fp8 \(declares: cp, lora\)"
+    ):
+        registry.validate_requests(PrimusFlux2Transformer, {"fp8": True})
+    with pytest.raises(
+        ValueError, match=r"needs capabilities\.fp8=True, which PrimusFlux2Transformer does not declare"
+    ):
+        bc.fp8_swap(tiny(), declare_fp8=False)  # the swap itself refuses too
 
 
 def test_wrap_units_cover_every_block():
@@ -127,7 +141,7 @@ def test_unpack_prefers_packed_hw_over_ids():
 
 def test_conditioning_adapter_ids_match_the_pipeline():
     m = tiny()
-    lat, cond = m.conditioning_adapter().adapt(raw_batch(h=8, w=6, ch=4))  # VAE layout
+    lat, cond = m.conditioning_adapter(vae_layout=True).adapt(raw_batch(h=8, w=6, ch=4))  # VAE layout
     assert lat.shape == (2, 12, 16)
     ref_img = Flux2Pipeline._prepare_latent_ids(torch.zeros(2, 16, 4, 3))
     ref_txt = Flux2Pipeline._prepare_text_ids(cond["encoder_hidden_states"])
@@ -151,6 +165,36 @@ def test_conditioning_adapter_refusals():
         ad.adapt({**raw_batch(), "prompt_embeds": torch.zeros(2, 5, 3)})
     with pytest.raises(ValueError, match="prompt_embeds"):
         ad.adapt({**raw_batch(), "prompt_embeds": torch.zeros(5, 24)})
+
+
+def test_vae_layout_latents_are_refused_for_datasets_and_kept_for_synthetic_latents():
+    """A VAE-layout tensor (``in_channels // 4`` channels) has not been batch-norm normalized: a dataset that holds it
+    is refused instead of trained on silently. The ``synthetic_latents`` source (random values) builds the adapter
+    with ``vae_layout=True``."""
+    from primus.backends.diffusion.diffusers.data.latents import resolve_adapter
+
+    m = tiny()
+    with pytest.raises(ValueError, match=r"VAE layout.*not batch-norm normalized"):
+        m.conditioning_adapter().adapt(raw_batch(h=8, w=6, ch=4))
+    with pytest.raises(ValueError, match=r"VAE layout"):  # the 5-D form the in-tree sources emit
+        raw = raw_batch(h=8, w=6, ch=4)
+        m.conditioning_adapter().adapt({**raw, "latents": raw["latents"][:, :, None]})
+    lat, cond = m.conditioning_adapter(vae_layout=True).adapt(raw_batch(h=8, w=6, ch=4))
+    assert lat.shape == (2, 12, 16) and cond["img_ids"].shape == (2, 12, 4)
+    with pytest.raises(ValueError, match=r"not in_channels=16 \(model space\) or in_channels // 4 = 4"):
+        m.conditioning_adapter(vae_layout=True).adapt(raw_batch(ch=7))
+    # the data sources pick the mode: datasets (latents, online, preference pairs) never accept the VAE layout
+    assert resolve_adapter(m, "auto").vae_layout is False
+    assert resolve_adapter(m, "auto", synthetic=True).vae_layout is True
+    assert resolve_adapter(m, "none", synthetic=True) is None
+    with pytest.raises(ValueError, match="VAE layout"):
+        resolve_adapter(m, "model").adapt(raw_batch(h=8, w=6, ch=4))
+
+    class OtherModel:  # a model whose adapter has no such mode is built as before
+        def conditioning_adapter(self):
+            return "adapter"
+
+    assert resolve_adapter(OtherModel(), "auto", synthetic=True) == "adapter"
 
 
 def test_predict_matches_stock_diffusers_klein_and_dev():
@@ -249,6 +293,63 @@ def test_cp_plan_is_the_stock_plan_and_matches_the_model():
     assert all(v.split_dim == 1 and v.expected_dims == 3 for v in inputs.values())
     assert dict(m.named_modules())["proj_out"] is not None and "proj_out" in plan
     assert cp_lib.enable_context_parallel(m, 1) is m  # degree 1: no-op
+
+
+def _cp_options(opts, backend="sdpa", **parallel):
+    from primus.backends.diffusion.diffusers.distributed import (  # noqa: F401  (declare the keys)
+        ddp,
+        fsdp,
+    )
+
+    opts.load({"primus_diffusion_attention": {"backend": backend}, "primus_diffusion_parallel": parallel})
+
+
+def test_context_parallel_refuses_fp32_blocks_under_bf16_autocast_with_the_sdpa_backend(fresh_options):
+    """diffusers' native attention backward re-runs SDPA outside autocast and rejects the mixed float and bfloat16 q, k,
+    v that fp32 QK-norm weights produce: refused at build time, with the way out in the message."""
+    m = tiny()  # fp32 block parameters
+    _cp_options(fresh_options, "sdpa")
+    with pytest.raises(ValueError, match=r"backend: flash.*bf16_all_gather: blocks.*bf16"):
+        m.check_context_parallel(2, 1, torch.bfloat16)
+    m.check_context_parallel(2, 1, None)  # no autocast: nothing mixes
+    m.check_context_parallel(2, 1, torch.float32)
+    _cp_options(fresh_options, "flash")  # the Primus-Turbo flash backend does not take the native backward
+    m.check_context_parallel(2, 1, torch.bfloat16)
+    _cp_options(fresh_options, "sdpa")
+    tiny().to(torch.bfloat16).check_context_parallel(2, 1, torch.bfloat16)  # blocks loaded in bf16
+
+
+def test_context_parallel_bf16_gather_lifts_the_refusal_only_under_fsdp(fresh_options):
+    m = tiny()
+    for gather in ("blocks", True):
+        _cp_options(fresh_options, "sdpa", bf16_all_gather=gather, sharding="zero3")
+        m.check_context_parallel(2, 1, torch.bfloat16)  # FSDP2 gathers the blocks in bf16
+    _cp_options(fresh_options, "sdpa", bf16_all_gather=False, sharding="zero3")
+    with pytest.raises(ValueError, match="fp32 block parameters"):
+        m.check_context_parallel(2, 1, torch.bfloat16)
+    # ddp has no gather: the blocks stay fp32
+    _cp_options(fresh_options, "sdpa", bf16_all_gather="blocks", sharding="ddp")
+    with pytest.raises(ValueError, match="fp32 block parameters"):
+        m.check_context_parallel(2, 1, torch.bfloat16)
+
+
+def test_the_context_parallel_build_hook_refuses_before_the_plan_is_installed(fresh_options, monkeypatch):
+    from types import SimpleNamespace
+
+    _cp_options(fresh_options, "sdpa")
+    monkeypatch.setattr(cp_lib, "cp_degrees", lambda: (2, 1))
+    enabled = []
+    monkeypatch.setattr(
+        cp_lib, "enable_context_parallel", lambda model, u, r: enabled.append((u, r)) or model
+    )
+    hook, m = cp_lib.ContextParallelBuildHook(), tiny()
+    with pytest.raises(ValueError, match="fp32 block parameters"):  # the engine's autocast dtype is bf16
+        hook.apply(m, SimpleNamespace(autocast_dtype=torch.bfloat16))
+    assert enabled == []
+    assert hook.apply(m, SimpleNamespace(autocast_dtype=None)) is m and enabled == [(2, 1)]
+    _cp_options(fresh_options, "flash")
+    hook.apply(m, SimpleNamespace(autocast_dtype=torch.bfloat16))
+    assert enabled == [(2, 1), (2, 1)]
 
 
 def test_quant_filters_exclude_norm_and_modulation_names():

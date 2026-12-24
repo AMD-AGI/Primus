@@ -73,13 +73,24 @@ def test_registered_and_capabilities():
     assert registry.get_by_name("mochi").primus_cls is PrimusMochiTransformer
     assert registry.lookup(MochiTransformer3DModel).name == "mochi"
     m = tiny()
-    registry.validate_requests(m, {"fp8": True, "lora": True})
-    for unsupported in ({"cp": 2}, {"mx": True}, {"tp": 2}, {"ep": 2}):
+    registry.validate_requests(m, {"lora": True})
+    for unsupported in ({"cp": 2}, {"fp8": True}, {"mx": True}, {"tp": 2}, {"ep": 2}):
         with pytest.raises(registry.RegistryError):
             registry.validate_requests(m, unsupported)
     caps = PrimusMochiTransformer.capabilities
-    assert caps.fp8 and caps.lora
-    assert not (caps.cp or caps.mx or caps.tp or caps.ep or caps.pp or caps.varlen)
+    assert caps.lora
+    assert not (caps.fp8 or caps.cp or caps.mx or caps.tp or caps.ep or caps.pp or caps.varlen)
+
+
+def test_fp8_is_withheld_and_a_request_names_the_capability():
+    """No gradient check against the real Primus-Turbo FP8 linear has run: ``fp8`` is not declared, so a ``linear: fp8``
+    or ``attention.backend: fp8`` request is refused at config validation with the capability named."""
+    with pytest.raises(registry.RegistryError, match=r"does not declare support for: fp8 \(declares: lora\)"):
+        registry.validate_requests(PrimusMochiTransformer, {"fp8": True})
+    with pytest.raises(
+        ValueError, match=r"needs capabilities\.fp8=True, which PrimusMochiTransformer does not declare"
+    ):
+        bc.fp8_swap(tiny(), declare_fp8=False)  # the swap itself refuses too
 
 
 def test_no_cp_plan_so_context_parallel_is_refused():
@@ -132,6 +143,45 @@ def test_normalize_roundtrip_and_stats():
     assert len(LATENTS_MEAN) == len(LATENTS_STD) == 12
     with pytest.raises(ValueError, match="no latent statistics"):
         m.normalize_latents(torch.zeros(1, 4, 1, 2, 2))
+
+
+def test_normalize_applies_the_vae_scaling_factor_as_the_pipeline_does():
+    """``(x - mean) * scaling_factor / std``; the pipeline's decode step is ``x * std / scaling_factor + mean``."""
+    m = tiny()
+    assert m.vae_scaling_factor == 1.0
+    x = torch.randn(2, 12, 2, 3, 3)
+    mean = torch.tensor(LATENTS_MEAN).view(1, -1, 1, 1, 1)
+    std = torch.tensor(LATENTS_STD).view(1, -1, 1, 1, 1)
+    plain = m.normalize_latents(x)
+    assert torch.allclose(plain, (x - mean) / std, atol=1e-6)
+    m.vae_scaling_factor = 1.15258426
+    scaled = m.normalize_latents(x)
+    assert torch.allclose(scaled, (x - mean) * 1.15258426 / std, atol=1e-5)
+    assert torch.allclose(scaled, plain * 1.15258426, atol=1e-5)
+    assert torch.allclose(m.denormalize_latents(scaled), x, atol=1e-5)
+    assert torch.allclose(m.denormalize_latents(plain), plain * std / 1.15258426 + mean, atol=1e-5)
+    # the adapter of a raw-posterior dataset goes through the same scaling
+    b = raw_batch()
+    normalized, _ = m.conditioning_adapter(normalize_latents=True).adapt(b)
+    assert torch.allclose(normalized, m.normalize_latents(b["latents"]))
+
+
+def test_load_reads_the_vae_scaling_factor_of_a_pipeline_directory(tmp_path):
+    pipe = tmp_path / "pipe"
+    tiny().save_pretrained(pipe / "transformer")
+    (pipe / "model_index.json").write_text("{}")
+    path = {"load_from_pretrained_path": str(pipe)}
+    assert PrimusMochiTransformer.load(path).vae_scaling_factor == 1.0  # no vae/config.json: the default
+    (pipe / "vae").mkdir()
+    (pipe / "vae" / "config.json").write_text('{"scaling_factor": 2.0}')
+    assert PrimusMochiTransformer.load(path).vae_scaling_factor == 2.0
+    (pipe / "vae" / "config.json").write_text("{}")  # a VAE config without the key: the diffusers default
+    assert PrimusMochiTransformer.load(path).vae_scaling_factor == 1.0
+    # a bare transformer directory has no VAE next to it; random init has none either
+    bare = tmp_path / "bare"
+    tiny().save_pretrained(bare)
+    assert PrimusMochiTransformer.load({"load_from_pretrained_path": str(bare)}).vae_scaling_factor == 1.0
+    assert PrimusMochiTransformer.load({"arch": CFG}).vae_scaling_factor == 1.0
 
 
 def test_latent_stats_equal_the_stock_vae_defaults():
@@ -349,6 +399,45 @@ def test_fp8_attention_request_fails_at_setup(fresh_options, monkeypatch):
     )  # no kernel on CPU: only the seam
     with pytest.raises(ValueError, match="Mochi-1 cannot use the attention backend"):
         turbo.AttentionBuildHook().apply(tiny(), None)
+
+
+def test_key_unset_records_sdpa_for_mochi_whatever_the_default_is(fresh_options, monkeypatch):
+    """Mochi's processor calls torch SDPA directly (``attention_dispatch = False``): with the backend key unset the run
+    records ``sdpa`` for it even when the default is ``flash`` and Turbo is usable; a model that dispatches on the
+    backend still gets the default."""
+    from primus.backends.diffusion.diffusers.attention import diffusers_backend as db
+    from primus.backends.diffusion.diffusers.attention import turbo
+
+    monkeypatch.setattr(turbo, "DEFAULT_BACKEND", "flash")
+    monkeypatch.setattr(db, "check_turbo_attention", lambda fp8=False: None)  # a usable Turbo
+    installs = []
+    monkeypatch.setattr(db, "install_turbo_attention", lambda *a, **k: installs.append(a) or True)
+    m = tiny()
+    assert PrimusMochiTransformer.attention_dispatch is False
+    assert turbo.configured_backend(m) == turbo.configured_backend(PrimusMochiTransformer) == "sdpa"
+    assert turbo.installed_backend(m) == "sdpa"  # before the hook ran: the setup readers agree with the hook
+    turbo.AttentionBuildHook().apply(m, None)
+    assert turbo.installed_backend() == "sdpa"
+    assert installs == []  # nothing installed, no set_attention_backend call
+    turbo.reset_installed()
+    assert turbo.configured_backend(object()) == "flash"  # no opt-out: the default stands
+    turbo.AttentionBuildHook().apply(object(), None)
+    assert turbo.installed_backend() == "flash" and len(installs) == 1
+
+
+def test_explicit_flash_on_mochi_still_fails_loudly(fresh_options, monkeypatch):
+    """The opt-out covers the unset key only: an explicit ``backend: flash`` is not silenced."""
+    from primus.backends.diffusion.diffusers.attention import diffusers_backend as db
+    from primus.backends.diffusion.diffusers.attention import turbo
+
+    fresh_options.load({"primus_diffusion_attention": {"backend": "flash"}})
+    # no kernel on CPU: only the seam
+    monkeypatch.setattr(db, "install_turbo_attention", lambda *a, **k: True)
+    m = tiny()
+    assert turbo.configured_backend(m) == "flash"
+    with pytest.raises(ValueError, match="Mochi-1 cannot use the attention backend"):
+        turbo.AttentionBuildHook().apply(m, None)
+    assert turbo._installed is None  # nothing is recorded as installed
 
 
 def test_adapter_reads_the_in_tree_text_mask_key():

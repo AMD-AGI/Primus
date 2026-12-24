@@ -55,9 +55,16 @@ def linears(model):
     return {n: m for n, m in model.named_modules() if isinstance(m, nn.Linear)}
 
 
-def fp8_swap(model):
-    """Swap the filtered linears with the fake backend; return ``(swapped names, report)``."""
+def fp8_swap(model, declare_fp8=True):
+    """Swap the filtered linears with the fake backend; return ``(swapped names, report)``. Neither breadth model
+    declares ``fp8`` (no real-Turbo gradient check), so the instance declares it here to exercise the filter selection;
+    ``declare_fp8=False`` keeps the model's own capabilities (the swap is then refused)."""
+    import dataclasses
+
     from primus.backends.diffusion.diffusers import options
+
+    if declare_fp8:
+        model.capabilities = dataclasses.replace(type(model).capabilities, fp8=True)
 
     options.load({"primus_diffusion_precision": {"linear": "fp8"}})
     try:
