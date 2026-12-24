@@ -324,6 +324,32 @@ def test_the_state_dict_returns_the_bf16_rounding_of_the_masters_after_prepare_e
     assert all(isinstance(model.state_dict()[n], fake.FakePlaneWeight) for n in names)
 
 
+def test_the_engine_wait_and_the_exporter_make_one_bf16_copy_of_the_weights_per_step(group):
+    """``get_per_tensor_param`` waits through ``flat.prepare_export()`` (the engine) and then drains ``export_tensors``,
+    whose first ``next()`` calls it again: without a step in between the second call keeps the first copy (two copies
+    would be held at the peak), and a step makes the next export build a new one."""
+    from primus.backends.diffusion.diffusers.export import exporter
+
+    _load()
+    model = _model()
+    flat = _apply(group, model, ops=fake.fake_ops())
+    names = [i.name for b in flat.buckets if b.pq is not None for i in b.infos]
+    flat.prepare_export()  # the engine's _wait_flat_params
+    copy = flat._prequant._export
+    exported = dict(exporter.export_tensors(model))  # the exporter's own call
+    assert flat._prequant.stats["exports"] == 1 and flat._prequant._export is copy
+    masters = flat.full_masters()
+    for n in names:
+        assert exported[n].dtype == torch.bfloat16 and torch.equal(exported[n], masters[n].to(torch.bfloat16))
+    # a step drops the copy; the next export is a new one
+    b = next(b for b in flat.buckets if b.pq is not None)
+    flat._prequant.pack_and_gather(flat, b).wait()
+    flat.prepare_export()
+    exported = dict(exporter.export_tensors(model))
+    assert flat._prequant.stats["exports"] == 2 and flat._prequant._export is not copy
+    assert all(exported[n].dtype == torch.bfloat16 for n in names)
+
+
 def test_the_exporter_and_the_engine_call_prepare_export():
     import inspect
 

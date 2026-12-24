@@ -430,11 +430,15 @@ class FlatPrequant:
         """A bf16 copy of every weight sub-bucket from the masters (a collective: every rank calls it, in the same place).
 
         The modules' ``state_dict`` then returns views of it instead of the pre-quantized weights (there is no resident bf16
-        weight to read); the next optimizer step drops it."""
+        weight to read); the next optimizer step drops it. While the copy exists (no step since it was made) a further call
+        returns at once, on every rank alike: one export path waits through the engine and the exporter's generator calls
+        again, and a second copy would hold two bf16 copies of every pre-quantized weight at the peak."""
         import torch
         import torch.distributed as dist
 
         flat.wait_param_sync()
+        if self._export is not None:
+            return
         out: Dict[str, Any] = {}
         with torch.no_grad():
             for b in flat.buckets:
