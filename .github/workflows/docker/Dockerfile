@@ -146,7 +146,10 @@ RUN if [ "$PRIMUS_TURBO_FRAMEWORK" != "JAX" ]; then \
 # extensions that do not load on ROCm. The two sed edits are the release image's
 # (fp8 pad_inner_dim default; hipBLASLt vector-extension path off); each is followed
 # by a grep that fails the build if the expected text is not there, so a different
-# TORCHAO_COMMIT cannot silently ship without them. Skipped for JAX, which has no torch.
+# TORCHAO_COMMIT cannot silently ship without the pad_inner_dim edit. The swizzle edit
+# and its greps run only when swizzle.cpp exists at that commit: if a later commit moves
+# the file, both are skipped and the build does not fail, so re-check that edit when
+# TORCHAO_COMMIT changes. Skipped for JAX, which has no torch.
 # TORCHAO_COMMIT is the commit of the v0.18.0 tag of pytorch/ao.
 ARG TORCHAO_COMMIT=5f2baf9d575cf732362594c998c399902942531f
 RUN if [ "$PRIMUS_TURBO_FRAMEWORK" != "JAX" ]; then \
