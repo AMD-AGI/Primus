@@ -280,6 +280,10 @@ class _Capture:
 def _reference(dp, M, spec, steps=STEPS, max_norm=CLIP):
     """One process, the whole model with replicated experts: every dp rank's micro-batches with the generators the loop would
     hold."""
+    from primus.backends.diffusion.diffusers.distributed.mesh import (
+        ParallelDims,
+        ParallelMesh,
+    )
     from primus.backends.diffusion.diffusers.distributed.state import set_parallel_mesh
     from primus.backends.diffusion.diffusers.engine import DiffusersEngine, EngineConfig
     from primus.backends.diffusion.diffusers.engine.engine import objective_loss
@@ -287,7 +291,8 @@ def _reference(dp, M, spec, steps=STEPS, max_norm=CLIP):
         FlowMatchingObjective,
     )
 
-    set_parallel_mesh(None)
+    # a one-rank layout without a device mesh: the engine wants a layout on several ranks, and no hook wraps it
+    set_parallel_mesh(ParallelMesh(ParallelDims(), None))
     _load_options(dict(spec, ep=1))
     eng = DiffusersEngine(_module(), EngineConfig(lr=LR, max_grad_norm=max_norm, device=_DEVICE))
     eng.initialize()
@@ -592,12 +597,17 @@ def _first_routing(eng, rank_batch):
 def _bf16_routing(rank, world, result_dir):
     """under bf16 autocast the first MoE layer routes the same tokens at EP1 (no expert mesh, the router hook alone) and
     EP2, for each rank's own sample. (The stock bf16 router would differ: the unit test measures that.)"""
+    from primus.backends.diffusion.diffusers.distributed.mesh import (
+        ParallelDims,
+        ParallelMesh,
+    )
     from primus.backends.diffusion.diffusers.distributed.state import set_parallel_mesh
 
     batch = _batch(rank)
     pm = _mesh_for(world, 2)
     got = _first_routing(_engine(pm, dict(ep=2), autocast=torch.bfloat16), batch)
-    set_parallel_mesh(None)
+    # the EP1 reference: a one-rank layout without a device mesh
+    set_parallel_mesh(ParallelMesh(ParallelDims(), None))
     _load_options(dict(ep=1))
     from primus.backends.diffusion.diffusers.engine import DiffusersEngine, EngineConfig
 
@@ -1044,10 +1054,14 @@ def _ckpt_b(rank, world, result_dir):
 
 def _ckpt_c(rank, world, result_dir):
     """Resume in one process without EP (replicated experts): the same weights."""
+    from primus.backends.diffusion.diffusers.distributed.mesh import (
+        ParallelDims,
+        ParallelMesh,
+    )
     from primus.backends.diffusion.diffusers.distributed.state import set_parallel_mesh
     from primus.backends.diffusion.diffusers.engine import DiffusersEngine, EngineConfig
 
-    set_parallel_mesh(None)
+    set_parallel_mesh(ParallelMesh(ParallelDims(), None))  # no EP: a one-rank layout without a device mesh
     _load_options(dict(ep=1))
     eng = DiffusersEngine(_module(), EngineConfig(lr=LR, max_grad_norm=CLIP, device=_DEVICE))
     eng.initialize()
