@@ -48,6 +48,21 @@ def test_every_golden_config_builds_and_its_keys_are_declared(case, tmp_path):
         assert args.sections["training"]["seed"] == 10007
 
 
+@pytest.mark.parametrize("case", list(g.CASES.values()), ids=lambda c: c.id)
+def test_every_golden_config_pins_the_attention_backend_the_options_select(case, tmp_path):
+    """The goldens do not follow the attention default: the config pins a backend, the header records it, and the
+    backend the options select is the pinned one. The tiny smoke models run on torch SDPA."""
+    from primus.backends.diffusion.diffusers.attention import turbo
+
+    params = sm.config_params(sm.ROOT / case.config, tmp_path, g.STEPS)
+    pinned = g.attention_backend(params)
+    assert pinned != "unset"
+    if case.kind in sm.KINDS:
+        assert pinned == "sdpa"
+    with _built(case, tmp_path):
+        assert turbo.configured_backend() == pinned
+
+
 def test_the_smoke_configs_have_no_env_block():
     for case in g.CASES.values():
         assert sm.env_block(sm.ROOT / case.config) == {}, case.id
