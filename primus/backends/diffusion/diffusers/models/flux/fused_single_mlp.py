@@ -64,7 +64,7 @@ shapes are multiples of 256 and take no padding.
 ``primus_diffusion_flux.fused_linear1`` (needs this key; :mod:`fused_linear1`) replaces the first half of the call: ``to_qkv`` and
 ``proj_mlp`` become ONE ``linear1`` parameter (built here, at the same hook), run as one ``linear_act_fp6`` whose q/k/v columns go to the
 attention in place and whose MLP columns, the activation pending, go to ``mlp_proj_fp6`` over the whole ``proj_out`` (not split). The
-recipe is the precision config's, as for this key; no sharding is refused, since ``linear1`` is one parameter (only ``zero1_flat`` with the A6W6 recipe and FSDP2 with the A6W4 recipe have been run).
+recipe is the precision config's, as for this key; no sharding is refused, since ``linear1`` is one parameter (it needs ``mxfp6_backend: flydsl_hybrid``)
 
 The build hook runs at order 215: after quantization (200, which makes the ``Float6Linear``s) and the double-block feed-forward
 key (210), before the LoRA slot (250), context parallelism, activation checkpointing, compile preparation and FSDP.
@@ -590,7 +590,9 @@ def single_block_forward(
     ``linear1`` (``fused_linear1``): ``to_qkv`` and ``proj_mlp`` are one ``linear_act_fp6`` (:func:`_linear1_first`) whose q/k/v
     columns the attention reads in place (``qkv_out``) and whose MLP columns reach the whole ``proj_out`` as a pending activation
     (:func:`_linear1_proj_out`). The modulated stream then has one consumer, so ``fused_ln_modulate_bwd`` gives the block one alias
-    of it and not the two-alias split.
+    of it and not the two-alias split. The residual halves (``LN_RESIDUAL_HALVES``) belong to the two-alias split, so with ``fused_linear1``
+    the residual stays one joined tensor, as in the joint stream: ``gated_bias_residual`` gets one whole residual (no ``resid2``) in the pair
+    mode as well, and the cost of a joined residual that the README gives for ``fused_ln_modulate_bwd`` applies to the combination.
 
     ``encoder_hidden_states=None`` is the joint stream (``joint_single_stream``, :mod:`joint_single`): ``hidden_states`` is
     the whole text + image stream, there is no concatenation and no slicing, and the block returns the one joint tensor
