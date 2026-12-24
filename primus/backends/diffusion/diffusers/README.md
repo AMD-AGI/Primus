@@ -428,15 +428,18 @@ was validated on a local NVMe dataset, not a shared filesystem.
 `callable(config=..., device=...)` (or come from an in-tree route, below); contracts and the threading model (device bound in the prefetch thread, a dedicated
 CUDA stream with event synchronisation and `record_stream` on the consumer side; both streams share the GPU's compute, so a compute-saturating encoder gains nothing from overlap, a dedicated `torch.Generator` seeded from
 the batch's sample indices so sampled latents resume exactly and the global RNG is untouched) are in `data/online.py`.
-The encoders are resident frozen modules (a T5/UMT5-XXL in bf16 is about 10 GB per rank; `text_encoder_device: cpu` keeps
-it on the host). The Megatron-side `AutoencoderKL` (2D Flux image VAE) and `T5XXLEncoder` (no attention mask) do not fit
+The encoders are resident frozen modules (a T5/UMT5-XXL takes its parameter count times the dtype size on every rank: two
+bytes per parameter in bf16 on the GPU, four in float32 on the host with `text_encoder_device: cpu`, twice as much, and
+every rank holds its own copy; the `online` dtype keys `vae_dtype` and `text_dtype` apply on CUDA only, and an explicit
+dtype is ignored off CUDA). The Megatron-side `AutoencoderKL` (2D Flux image VAE) and `T5XXLEncoder` (no attention mask) do not fit
 Wan video or this contract and are **not** wrapped.
 
 The in-tree routes (`primus_diffusion_data.online.route: wan | flux`) are in `data/encoders.py`: `AutoencoderKLWan` + UMT5
 (with the tokenizer attention mask) for Wan, `AutoencoderKL` + T5-XXL + CLIP-L for FLUX, loaded from the subfolders of a
 pipeline directory (`model`) or from per-component paths. Its module docstring is the reference for the options, for what is
-the same as AutoModel's preprocessing and what differs on purpose (the Wan VAE posterior is sampled, not its mean; the first
-`frames` frames of a clip, not an even spread; FLUX caches `mean` / `logvar`), for the defaults (FLUX `t5_max_length` is the
+the same as AutoModel's preprocessing and what differs on purpose (the Wan VAE posterior is sampled, not its mean, so a
+run is not the same data as one on an AutoModel cache of the same clips; no VAE tiling or slicing; the first `frames`
+frames of a clip, not an even spread; FLUX caches `mean` / `logvar`), for the defaults (FLUX `t5_max_length` is the
 tokenizer's 512, the MLPerf Flux data use 256; Wan `text_max_length` is 226) and for multi-rank runs (give `model` as a
 local directory, not a Hub id). Every rank loads its own copy of the encoders.
 
