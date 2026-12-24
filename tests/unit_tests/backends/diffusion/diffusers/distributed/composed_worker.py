@@ -38,9 +38,11 @@ from tests.unit_tests.backends.diffusion.diffusers.distributed.dist_worker impor
 from tests.unit_tests.backends.diffusion.diffusers.fixtures import tiny_models as tm
 
 
-def expected_order(attention, cp, quantized=True):
-    """(hook, model is already a PEFT model when the hook runs), in the order the chain applies them."""
-    order = [("attention", False)] if attention != "sdpa" else []
+def expected_order(cp, quantized=True):
+    """(hook, model is already a PEFT model when the hook runs), in the order the chain applies them.
+
+    The attention hook applies to every build: it records ``sdpa`` when it installs no Turbo kernel."""
+    order = [("attention", False)]
     if quantized:
         order.append(("quantization", False))
     if cp > 1:
@@ -259,7 +261,7 @@ def _run(rank, world, result_dir, device, fake_quant, linear, heads, cp, attenti
         swapped = sorted(n for n, m in mods.items() if getattr(m, MARK, None) is not None)
         return mods, lora_bases, swapped
 
-    expected = expected_order(attention, cp, quantized)
+    expected = expected_order(cp, quantized)
 
     if mode == "cpgrad":
         _cpgrad(rank, device, cp, attention, spec, build, set_mesh, executed, expected, capture, text_dim)
