@@ -11,7 +11,7 @@ from __future__ import annotations
 import inspect
 import logging
 import os
-from typing import Any
+from typing import Any, Callable, NamedTuple
 
 from primus.backends.diffusion.diffusers import options, registry
 from primus.backends.diffusion.diffusers.args import (
@@ -57,6 +57,80 @@ _NO_TRAINER_CONSUMER = {
     "primus_diffusion_sampler": "the sampler is built by the RL / engine API (DiffusersEngine(sampler=...), "
     "samplers.factory.build_sampler); the trainer loop samples only for primus_diffusion_validation"
 }
+
+
+class KeyRefusal(NamedTuple):
+    """One option key that setup refuses with some parallelism axes (and with LoRA), before any model is built.
+
+    ``key`` is the option path, read by name: no model package is imported for it. ``family`` is the model family of
+    the key; it selects the reason given for a tensor or pipeline refusal. ``axes`` are the ``parallelism`` keys that
+    refuse it when their degree is above 1. ``on`` says whether the key is on (a reader may itself raise for a
+    missing dependency). ``lora`` also refuses it with ``primus_diffusion_lora.rank > 0``."""
+
+    key: str
+    family: str
+    axes: "tuple[str, ...]"
+    on: Callable[[], bool]
+    lora: bool = False
+
+
+#: ``parallelism`` key -> (name used in the message, reason by key family). A family without a reason gets none.
+_REFUSED_AXES = {
+    "sp_size": ("context", {}),
+    "tp_size": ("tensor", {"wan": "tensor parallelism shards the q/k/v weights these keys keep or fuse"}),
+    "pp_size": (
+        "pipeline",
+        {"wan": "pipeline stages run only a slice of the blocks and are not tested with them"},
+    ),
+}
+
+
+def wan_key_refusals() -> "tuple[KeyRefusal, ...]":
+    """The Wan projection and fused-op keys that setup refuses with a parallelism axis, one row per key. The axes are
+    read by name, like ``sp_size``: ``tp_size`` and ``pp_size`` exist only once the tensor and pipeline-parallel
+    backends are merged, so on a base without them those axes are inert. A refusal lifts only together with a CPU
+    parity test of the key under that axis. Later PRs add their keys here (the Wan head/tail keys, the Flux fused
+    keys) instead of writing another check."""
+    from primus.backends.diffusion.diffusers.distributed import selective_ac
+
+    all_axes = ("sp_size", "tp_size", "pp_size")
+    return (
+        KeyRefusal(
+            "primus_diffusion_parallel.keep_qkv_outputs", "wan", all_axes, selective_ac.keep_qkv_option
+        ),
+        KeyRefusal(
+            "primus_diffusion_wan.fused_qkv",
+            "wan",
+            all_axes,
+            lambda: options.flag("primus_diffusion_wan.fused_qkv", False),
+            lora=True,
+        ),
+        # without AC or without the Turbo op the reader fails; context parallelism is refused here
+        KeyRefusal(
+            "primus_diffusion_wan.ffn_down_fused", "wan", ("sp_size",), selective_ac.ffn_down_fused_option
+        ),
+    )
+
+
+def refuse_keys(rows: "tuple[KeyRefusal, ...]", parallelism: Any, lora_on: bool) -> None:
+    """Raise ``ValueError`` for the first key in ``rows`` that is on with LoRA or with a refused parallelism axis."""
+    for row in rows:
+        if not row.on():
+            continue
+        if row.lora and lora_on:  # also refused by the build hook; this fails at setup
+            from primus.backends.diffusion.diffusers.distributed.projection_fusion import (
+                lora_message,
+            )
+
+            raise ValueError(lora_message(row.key))
+        for axis in row.axes:
+            if int(parallelism.get(axis, 1) or 1) > 1:
+                name, reasons = _REFUSED_AXES[axis]
+                why = reasons.get(row.family)
+                raise ValueError(
+                    f"{row.key} is not supported with {name} parallelism (parallelism.{axis} > 1) yet"
+                    + (f": {why}" if why else "")
+                )
 
 
 def resolve_objective_name(stage: str, data_source_name: str) -> str:
@@ -391,37 +465,7 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
         from primus.backends.diffusion.diffusers.distributed import selective_ac
 
         selective_ac.keep_options()  # keep_* without activation_checkpointing (ignored by the hook) fails here
-        if selective_ac.keep_qkv_option() and int(parallelism.get("sp_size", 1) or 1) > 1:
-            raise ValueError(
-                "primus_diffusion_parallel.keep_qkv_outputs is not supported with context parallelism "
-                "(parallelism.sp_size > 1)"
-            )
-        for axis, name, why in (
-            ("tp_size", "tensor", "tensor parallelism shards the q/k/v weights these keys keep or fuse"),
-            (
-                "pp_size",
-                "pipeline",
-                "pipeline stages run only a slice of the blocks and are not tested with them",
-            ),
-        ):
-            # read by name, like sp_size: the tensor and pipeline-parallel keys exist only once those backends
-            # are merged, so on a base without them this check is inert; the refusal lifts only together with a
-            # CPU parity test of the projection keys under that axis
-            if int(parallelism.get(axis, 1) or 1) > 1:
-                for key, on in (
-                    ("primus_diffusion_parallel.keep_qkv_outputs", selective_ac.keep_qkv_option()),
-                    ("primus_diffusion_wan.fused_qkv", options.flag("primus_diffusion_wan.fused_qkv", False)),
-                ):
-                    if on:
-                        raise ValueError(
-                            f"{key} is not supported with {name} parallelism (parallelism.{axis} > 1) yet: {why}"
-                        )
-        if selective_ac.ffn_down_fused_option() and int(parallelism.get("sp_size", 1) or 1) > 1:
-            # without AC or without the Turbo op the call above fails; context parallelism is refused here
-            raise ValueError(
-                "primus_diffusion_wan.ffn_down_fused is not supported with context parallelism "
-                "(parallelism.sp_size > 1)"
-            )
+        refuse_keys(wan_key_refusals(), parallelism, lora_on)
         for axis, name, why in (
             (
                 "tp_size",
@@ -486,21 +530,6 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
             from primus.backends.diffusion.diffusers.models.flux import fused_ops
 
             fused_ops.check_keys_at_setup()
-        if options.flag(
-            "primus_diffusion_wan.fused_qkv", False
-        ):  # read by name: no Wan import for other models
-            if lora_on:  # also refused by the build hook; this fails at setup
-                from primus.backends.diffusion.diffusers.distributed.projection_fusion import (
-                    active_key,
-                    lora_message,
-                )
-
-                raise ValueError(lora_message(active_key()))
-            if int(parallelism.get("sp_size", 1) or 1) > 1:
-                raise ValueError(
-                    "primus_diffusion_wan.fused_qkv is not supported with context parallelism "
-                    "(parallelism.sp_size > 1) yet"
-                )
         from primus.backends.diffusion.diffusers.data.synthetic import validate_for_run
 
         validate_for_run(args.sections["data"])  # the synthetic_latents shape, or a stray synthetic mapping
