@@ -79,9 +79,13 @@ def int1_fake(turbo_fake):  # noqa: F811
     return rec
 
 
+#: image tokens whose padded token count (b = 2, 6 text tokens) is four tiles of 256 rows, the smallest the merged pack takes
+PACK_TOKENS = dict(img=400)
+
+
 def _reference(seed):
     """The stock fused single block (the three block keys only) in output and gradients."""
-    out, grads = run(build(flux(seed=seed), **MXFP6, **{FLUX: BASE}))
+    out, grads = run(build(flux(seed=seed), **MXFP6, **{FLUX: BASE}), **PACK_TOKENS)
     options.reset_for_tests()
     return out, grads
 
@@ -106,7 +110,7 @@ def test_the_keys_compose(fresh_options, int1_fake, extra, pack, colsum, gated):
     int1_fake["gbr"] = 0
 
     model = build(flux(seed=11), **MXFP6, **{FLUX: {**BASE, **extra}})
-    out, grads = run(model)
+    out, grads = run(model, **PACK_TOKENS)
 
     assert len(int1_fake["proj"]) == SINGLE and len(int1_fake["mlp"]) > 0
     # exactly the arguments of the keys that are on: one per call, none for a key that is off
