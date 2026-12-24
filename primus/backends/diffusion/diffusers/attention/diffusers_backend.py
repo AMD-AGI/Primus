@@ -15,11 +15,13 @@ arguments and its constraints stay as they are. A stock diffusers pipeline can t
     from primus.backends.diffusion.diffusers.attention import diffusers_backend as db
     db.install_turbo_attention("flash")           # then model.set_attention_backend("flash")
 
-Calls the kernel cannot serve (additive mask, dropout, grouped-query heads, an unsupported dtype, and context
-parallelism without ``flash_attn_usp_func``) fall back, with a one-time warning, to torch SDPA: diffusers' native
-backend, which takes every such call. They do not go to the original FLASH function, which raises on any mask.
-Two kinds of call SDPA cannot express (``return_lse`` and a sliding window) keep the original kernel. Enabling the
-override therefore never changes the result of a call it does not handle.
+Calls the kernel cannot serve (additive mask, dropout, grouped-query heads, an unsupported dtype, and Ulysses
+context parallelism without ``flash_attn_usp_func``) fall back, with a one-time warning, to torch SDPA: diffusers'
+native backend, which takes such calls. They do not go to the original FLASH function, which raises on any mask.
+Calls SDPA cannot express keep the original kernel: ``return_lse``, a sliding window, and a ring context-parallel
+call (diffusers' native ring path asks for the log-sum-exp). A call the override does not handle therefore gets
+the answer it got without the override, except a context-parallel call without a CP kernel and without a ring,
+which now runs on SDPA instead of flash_attn.
 
 Import-light: torch, diffusers and Primus-Turbo are imported when installing or running.
 """
@@ -103,8 +105,9 @@ def unsupported_reason(
     Correctness first: the overrides serve the plain, no-mask, dropout-free,
     single-output call, which is what the diffusion forwards use. Anything else
     falls back (torch SDPA where it can serve the call, else the original kernel;
-    see ``make_override``), so enabling an override never changes results for a
-    call it does not handle.
+    see ``make_override``), so a call the override does not handle gets the answer
+    it got without it, except a context-parallel call without a CP kernel and
+    without a ring, which runs on SDPA instead of flash_attn.
 
     Context parallelism is served only by an override that brings a CP kernel
     (``cp_capable``); for the others a run raised to ``cp_size > 1`` takes the
@@ -157,10 +160,14 @@ def cp_unsupported_reason(query, is_causal: bool, parallel_config, key=None) -> 
     return None
 
 
-def _sdpa_can_serve(window_size, return_lse: bool, extra) -> bool:
+def _sdpa_can_serve(window_size, return_lse: bool, extra, parallel_config=None) -> bool:
     """Whether torch SDPA (diffusers' native backend) can take a call the Turbo kernel refused: it has no sliding
-    window, returns no log-sum-exp and takes no other keyword. Masks, dropout, grouped-query heads and context
-    parallelism are all served by it."""
+    window, returns no log-sum-exp and takes no other keyword, and diffusers' native backend cannot run a ring
+    context-parallel call (the ring loop asks its forward op for the log-sum-exp, which that op refuses). Masks,
+    dropout, grouped-query heads and Ulysses context parallelism are served by it."""
+    cp = getattr(parallel_config, "context_parallel_config", None)
+    if (getattr(cp, "ring_degree", 1) or 1) > 1:
+        return False
     return not return_lse and not extra and window_size in ((-1, -1), None)
 
 
@@ -201,8 +208,8 @@ def make_override(
 
     A call the kernel refuses goes to torch SDPA (diffusers' native backend, see :func:`_native_sdpa`), not to
     ``orig_fn``: diffusers' FLASH function raises on any attn_mask, so a masked call (a padded text batch) would
-    otherwise fail the moment the override is installed. Only a call SDPA cannot express (:func:`_sdpa_can_serve`)
-    still goes to ``orig_fn``.
+    otherwise fail the moment the override is installed. Only a call SDPA cannot express (:func:`_sdpa_can_serve`:
+    ``return_lse``, a sliding window, a ring context-parallel call) still goes to ``orig_fn``.
 
     Args:
         kernel: ``(q, k, v, softmax_scale=, causal=) -> out``, in the (B, S, H, D)
@@ -231,7 +238,7 @@ def make_override(
         parallel_config,
         extra,
     ):
-        if _sdpa_can_serve(window_size, return_lse, extra):
+        if _sdpa_can_serve(window_size, return_lse, extra, parallel_config):
             return _native_sdpa(
                 query,
                 key,
@@ -289,7 +296,11 @@ def make_override(
                 f"{override_name}:{backend_value}:{reason}",
                 "%s falling back to %s on backend '%s' because %s.",
                 log_prefix,
-                "torch SDPA" if _sdpa_can_serve(window_size, return_lse, extra) else "the original kernel",
+                (
+                    "torch SDPA"
+                    if _sdpa_can_serve(window_size, return_lse, extra, _parallel_config)
+                    else "the original kernel"
+                ),
                 backend_value,
                 reason,
             )
@@ -487,7 +498,7 @@ def pad_to_block(t, mult: int = ATTN_BLOCK):
 def _fp8_kernel(deterministic: bool) -> Callable:
     """FP8 flash attention. Queries are zero-padded to a multiple of 64 (exact without a causal mask:
     rows are independent); keys are never padded (a zero key adds exp(0) to the softmax denominator), so
-    calls with unaligned keys are routed to the original kernel by :func:`_unsupported_fp8`."""
+    calls with unaligned keys fall back to torch SDPA (:func:`_unsupported_fp8`)."""
 
     def kernel(q, k, v, softmax_scale=None, causal: bool = False):
         from primus_turbo.pytorch.ops import flash_attn_fp8_func
@@ -546,7 +557,8 @@ def _autocast_inputs(query, key, value):
     as ``scaled_dot_product_attention`` does, each tensor on its own.
 
     With fp32 master weights the QK norms hand attention fp32 tensors even inside ``torch.autocast``; the custom
-    kernels (and the stock flash kernel the fallback reaches) are not autocast-aware and would otherwise refuse them.
+    kernels (and the stock flash kernel, which a call SDPA cannot express still reaches) are not autocast-aware and
+    would otherwise refuse them.
     """
     import torch
 
@@ -567,7 +579,7 @@ def _supported_dtypes(fp8: bool):
 
 
 def _unsupported_shape(q, k, v, is_causal, fp8: bool = False) -> Optional[str]:
-    """Calls Turbo's kernels do not serve exactly; they fall back to the original kernel."""
+    """Calls Turbo's kernels do not serve exactly; they fall back to torch SDPA (see :func:`make_override`)."""
     if q.dtype not in _supported_dtypes(fp8):
         return f"dtype {q.dtype} is not {'bf16' if fp8 else 'bf16/fp16'}"
     if k.shape[2] != q.shape[2]:

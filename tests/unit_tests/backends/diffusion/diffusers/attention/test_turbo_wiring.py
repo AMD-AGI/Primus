@@ -31,13 +31,10 @@ from tests.unit_tests.backends.diffusion.diffusers.fixtures import (  # noqa: E4
 
 
 @pytest.fixture(autouse=True)
-def _fresh_attention_state():
-    """What the hook installed and the registry rebinding are process-wide: no test may see another's."""
-    turbo.reset_installed()
+def _fresh_traced_messages():
+    """The once-only messages recorded while tracing are process-wide (the hook state is reset by conftest.py)."""
     db._traced.clear()
     yield
-    db.uninstall_turbo_attention()
-    turbo.reset_installed()
 
 
 @pytest.fixture
@@ -104,6 +101,19 @@ def test_plain_call_runs_kernel():
 def test_calls_sdpa_cannot_express_keep_the_original_kernel(kwargs):
     fn, calls = make()
     assert fn(Q, Q, Q, **kwargs) == "orig" and not calls
+
+
+def test_a_refused_ring_context_parallel_call_keeps_the_original_kernel(monkeypatch):
+    # diffusers' native backend cannot run a ring call (its ring loop asks the forward op for the log-sum-exp)
+    monkeypatch.setattr(db, "_native_sdpa", lambda *a, **k: "sdpa")
+
+    def config(ring_degree):
+        return types.SimpleNamespace(context_parallel_config=types.SimpleNamespace(ring_degree=ring_degree))
+
+    fn, calls = make()  # no CP kernel: every context-parallel call is refused
+    assert fn(Q, Q, Q, _parallel_config=config(2)) == "orig"
+    assert fn(Q, Q, Q, _parallel_config=config(1)) == "sdpa"  # Ulysses only: torch SDPA takes it
+    assert not calls
 
 
 def test_a_masked_call_falls_back_to_torch_sdpa_with_a_warning(caplog):
@@ -296,16 +306,20 @@ def test_processors_registered():
     assert isinstance(base.get_processor("flash"), turbo.TurboProcessor)
 
 
-def test_attention_hook_applies_only_when_configured(clean_options, monkeypatch):
+def test_attention_hook_installs_only_when_configured(clean_options, monkeypatch):
     hook = turbo.AttentionBuildHook()
     clean_options.declare("primus_diffusion_attention", "backend", "deterministic")
-    assert not hook.applies(None, None)
-    clean_options.load({"primus_diffusion_attention": {"backend": "flash"}})
-    assert hook.applies(None, None)
     seen = {}
     monkeypatch.setattr(
         db, "install_turbo_attention", lambda mode, **kw: seen.update(mode=mode, **kw) or True
     )
+    assert hook.applies(None, None)  # every build goes through apply, so the backend it leaves is recorded
+    hook.apply(None, None)
+    assert (
+        seen == {} and turbo.installed_backend() == "sdpa"
+    )  # key unset, Turbo not the default: nothing installed
+    clean_options.load({"primus_diffusion_attention": {"backend": "flash"}})
+    assert hook.applies(None, None)
 
     class M:
         def set_attention_backend(self, name):
@@ -467,7 +481,18 @@ def test_accessor_explicit_value_stands_even_when_turbo_is_unusable(
         clean_options.load({"primus_diffusion_attention": {"backend": value}})
         assert turbo.configured_backend() == value  # an explicit flash then fails loudly in the hook
     clean_options.load({"primus_diffusion_attention": {"backend": "bogus"}})
-    assert turbo.configured_backend() == "bogus"  # refused by the hook with the list of backends
+    with pytest.raises(ValueError, match="must be one of"):  # the setup readers and the hook say so first
+        turbo.configured_backend()
+
+
+def test_accessor_empty_value_is_unset(clean_options, monkeypatch, turbo_unusable):
+    _declare(clean_options)
+    clean_options.load({"primus_diffusion_attention": {"backend": ""}})
+    assert not clean_options.explicit("primus_diffusion_attention.backend")  # as string() reads it
+    monkeypatch.setattr(turbo, "DEFAULT_BACKEND", "flash")
+    assert (
+        turbo.configured_backend() == "sdpa"
+    )  # unset: the default, which needs Turbo, which is unusable here
 
 
 def test_accessor_injected_value_is_not_explicit(clean_options, monkeypatch, turbo_unusable):
@@ -487,21 +512,23 @@ def test_hook_and_accessor_agree_with_the_key_unset(clean_options, monkeypatch, 
     _declare(clean_options)
     hook = turbo.AttentionBuildHook()
     monkeypatch.setattr(turbo, "DEFAULT_BACKEND", "flash")
-    # Turbo usable: the hook applies, installs, and the accessor says flash before and after
-    assert turbo.installed_backend() == "flash" and hook.applies(None, None)
+    # Turbo usable: the hook installs, and the accessor says flash before and after
+    assert turbo.installed_backend() == "flash"
     assert hook.capability_requests() == {"fp8": False}
     hook.apply(object(), None)
     assert turbo.installed_backend() == "flash"
     assert getattr(reg._backends[AttentionBackendName.FLASH], db.MARKER) == db.OVERRIDE_FLASH
     db.uninstall_turbo_attention()
     turbo.reset_installed()
-    # Turbo unusable: the hook does not apply and the accessor says sdpa before and after
+    # Turbo unusable: the hook installs nothing and the accessor says sdpa before and after
     monkeypatch.setattr(
         db, "check_turbo_attention", lambda fp8=False: (_ for _ in ()).throw(ImportError("x"))
     )
-    assert turbo.installed_backend() == "sdpa" and not hook.applies(None, None)
-    assert hook.capability_requests() == {"fp8": False}
     assert turbo.installed_backend() == "sdpa"
+    assert hook.capability_requests() == {"fp8": False}
+    hook.apply(object(), None)  # nothing to install: the registry keeps diffusers' own FLASH function
+    assert turbo.installed_backend() == "sdpa"
+    assert not hasattr(reg._backends[AttentionBackendName.FLASH], db.MARKER)
 
 
 def test_installed_backend_is_what_the_hook_installed(clean_options, monkeypatch):
@@ -520,10 +547,20 @@ def test_installed_backend_is_what_the_hook_installed(clean_options, monkeypatch
     with pytest.raises(RuntimeError, match="could not be installed"):
         turbo.AttentionBuildHook().apply(object(), None)
     assert turbo._installed is None
-    # sdpa: the hook records that nothing is installed
-    clean_options.load({"primus_diffusion_attention": {"backend": "sdpa"}})
-    turbo.AttentionBuildHook().apply(object(), None)
-    assert turbo.installed_backend() == "sdpa"
+
+
+def test_a_later_sdpa_build_is_recorded_as_sdpa(clean_options, monkeypatch, fake_turbo):
+    """Through ``ExtensionPoints.build_model``, as the engine builds: a second build on sdpa replaces the first's
+    answer, so a reader after it never hears ``flash`` from the earlier build."""
+    from primus.backends.diffusion.diffusers.protocols import ExtensionPoints
+
+    _declare(clean_options)
+    points = ExtensionPoints()
+    points.add_model_build_hook(turbo.AttentionBuildHook())
+    for value in ("flash", "sdpa"):
+        clean_options.load({"primus_diffusion_attention": {"backend": value}})
+        points.build_model(object(), None)
+        assert turbo.installed_backend() == value
 
 
 # ---------------------------------------------------------------- processor, mode switching, static reasons
