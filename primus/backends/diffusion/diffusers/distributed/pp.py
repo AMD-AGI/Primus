@@ -228,6 +228,14 @@ def validate_pp(
     cfg = PpConfig.from_options()
     # the layout conflicts that need no block count fail here, before the model is built
     check_layout_keys(cfg, explicit_balance=options.explicit(f"{SECTION}.balance"))
+    from primus.backends.diffusion.diffusers.distributed.ep import EpConfig
+
+    if cfg.stage_metadata == "dynamic" and EpConfig.from_options().router == "token_choice":
+        raise ValueError(
+            f"{where} is refused with {SECTION}.stage_metadata: dynamic and primus_diffusion_moe.router: token_choice: "
+            "torch's own metadata inference can run a stage forward with autograd on, and the token-choice gates would "
+            f"count that forward as a training step (use {SECTION}.stage_metadata: static)"
+        )
     if cp > 1:
         raise ValueError(
             f"{where} is refused with context parallelism (parallelism.sp_size {cp}): diffusers' CP plan hooks the "

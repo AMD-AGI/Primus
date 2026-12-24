@@ -395,8 +395,11 @@ def validate_expert_backend() -> None:
 
 def validate_router(has_router: bool) -> None:
     """The fp32 router (any ``ep_size``, for a model with an ``ep_plan()``) needs the gate weight gathered in fp32: refuse
-    ``bf16_all_gather`` with it."""
+    ``bf16_all_gather`` with it. ``router_dtype`` does not apply to token-choice gates, which compute their own fp32 logits
+    (``apply_fp32_router`` leaves them alone), so ``router: token_choice`` is not refused here."""
     if not has_router or EpConfig.from_options().router_dtype != "float32":
+        return
+    if EpConfig.from_options().router == "token_choice":
         return
     from primus.backends.diffusion.diffusers.distributed.fsdp import (
         bf16_gather_mode_from_options,
@@ -800,6 +803,15 @@ class TokenChoiceBackendHook:
         if not layers:
             raise ValueError(
                 f"{SECTION}.router: token_choice, but {type(model).__name__} has no TokenChoiceMoE block"
+            )
+        swapped = callable(getattr(model, "to_token_choice", None)) and not hasattr(model, "get_base_model")
+        ignored = [k for k in ("top_k", "shared_expert") if options.explicit(f"{SECTION}.{k}")]
+        if ignored and not swapped:
+            # top_k and shared_expert are read by the model's to_token_choice() only: the blocks a model builds itself have
+            # their own settings, so the keys would be accepted and do nothing
+            raise ValueError(
+                f"{SECTION}.{' and '.join(ignored)} set, but {type(model).__name__} has no to_token_choice() swap "
+                "(it builds its own TokenChoiceMoE blocks): the values would be ignored; remove the keys"
             )
         cfg = EpConfig.from_options()
         set_expert_backend(model, cfg.expert_backend)
