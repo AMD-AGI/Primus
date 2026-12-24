@@ -36,6 +36,7 @@ def run_params(trainer: Any) -> Dict[str, Any]:
     for section, values in options.loaded_sections().items():
         for key, value in values.items():
             params[f"{section}.{key}"] = value
+    params.update(vocabulary.run_parameters())
     return {k: v for k, v in params.items() if v is not None}
 
 
