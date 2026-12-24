@@ -89,6 +89,34 @@ def param_dtype_from_options() -> str:
     return value
 
 
+def check_uniform_param_dtype(model: Any) -> None:
+    """``param_dtype: bfloat16`` under FSDP2 needs every trainable parameter in one dtype: FSDP2 raises ``FSDP expects
+    uniform original parameter dtype`` at the first forward when a wrap unit mixes them. A model that keeps some modules
+    in fp32 inside a bf16 load (the Wan classes: ``scale_shift_table``, the time embedder, ``norm2``) does, so it is
+    refused here, naming the key and the fp32 parameters. Frozen parameters (the base weights under LoRA) do not count.
+    """
+    import torch
+
+    param_dtype = param_dtype_from_options()
+    if param_dtype == "float32":
+        return
+    by_dtype: dict = {}
+    for name, p in model.named_parameters():
+        if p.requires_grad:
+            by_dtype.setdefault(p.dtype, []).append(name)
+    if len(by_dtype) < 2:
+        return
+    wanted = getattr(torch, param_dtype)
+    odd = sorted(name for dtype, names in by_dtype.items() if dtype != wanted for name in names)
+    modules = sorted({name.rpartition(".")[0] or name for name in odd})
+    shown = ", ".join(modules[:4]) + (f", ... ({len(modules)} modules)" if len(modules) > 4 else "")
+    raise ValueError(
+        f"primus_diffusion_parallel.param_dtype: {param_dtype} cannot be used with FSDP for {type(model).__name__}: it keeps "
+        f"{len(odd)} trainable parameters in another dtype than {param_dtype} ({shown}), and FSDP2 needs one dtype per "
+        f"wrap unit. Use param_dtype: float32, or a model whose parameters all load in {param_dtype} (Flux does)"
+    )
+
+
 BF16_GATHER_MODES = ("off", "blocks", "all")
 
 
@@ -284,6 +312,7 @@ class FsdpBuildHook:
         return applies
 
     def apply(self, model: Any, config: Any) -> Any:
+        check_uniform_param_dtype(model)
         no_reshard = no_reshard_units_from_options()
         if no_reshard and not options.explicit("primus_diffusion_parallel.no_reshard_units"):
             if not _units(
