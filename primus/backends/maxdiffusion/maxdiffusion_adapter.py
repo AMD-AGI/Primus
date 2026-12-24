@@ -45,11 +45,19 @@ def install_transformers_flax_compat() -> bool:
 
     Must run before anything imports ``maxdiffusion``. No-op on transformers < 5.
     """
+    # First on the path, so this checkout's copy wins over one an image installed. (If a .pth
+    # file already activated that one it stays; the log line below says which copy is in use.)
     if _SHIMS_DIR not in sys.path:
-        sys.path.append(_SHIMS_DIR)
+        sys.path.insert(0, _SHIMS_DIR)
     import transformers_flax_compat
 
-    return transformers_flax_compat.install()
+    active = transformers_flax_compat.install()
+    if active:
+        log_rank_0(
+            "[Primus:maxdiffusion] transformers>=5: Flax CLIP/T5 compat shim active "
+            f"({os.path.dirname(transformers_flax_compat.__file__)})"
+        )
+    return active
 
 
 class MaxDiffusionAdapter(BackendAdapter):
@@ -102,8 +110,7 @@ class MaxDiffusionAdapter(BackendAdapter):
                     sys.path.insert(0, ap)
                     log_rank_0(f"[Primus:maxdiffusion] sys.path.insert -> {ap}")
 
-        if install_transformers_flax_compat():
-            log_rank_0("[Primus:maxdiffusion] transformers>=5: Flax CLIP/T5 compat shim installed")
+        install_transformers_flax_compat()
 
         # Verify importability without importing heavy deps eagerly.
         import importlib.util

@@ -8,20 +8,18 @@
 
 The real mixin (``generation/flax_utils.py``) depends on the Flax auto-model
 mappings that transformers 5 removed. MaxDiffusion only runs the CLIP/T5
-*encoders*, which never generate, so this keeps the class hierarchy intact and
-makes ``FlaxPreTrainedModel.can_generate()`` return False for them.
+*encoders*, which never generate, so this only keeps the class hierarchy intact.
 """
+
+_NO_GENERATION = (
+    "Flax text generation is not available: transformers 5 removed it and the "
+    "transformers_flax_compat shim only supports running the encoder models."
+)
 
 
 class FlaxGenerationMixin:
     def prepare_inputs_for_generation(self, *args, **kwargs):
-        raise NotImplementedError(
-            "Flax text generation is not available: transformers 5 removed it and the "
-            "transformers_flax_compat shim only provides the encoder models."
-        )
+        raise NotImplementedError(_NO_GENERATION)
 
     def generate(self, *args, **kwargs):
-        raise NotImplementedError(
-            "Flax text generation is not available: transformers 5 removed it and the "
-            "transformers_flax_compat shim only provides the encoder models."
-        )
+        raise NotImplementedError(_NO_GENERATION)

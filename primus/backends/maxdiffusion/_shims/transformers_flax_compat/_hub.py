@@ -13,6 +13,7 @@ upstream call sites.
 """
 
 from typing import Any, Dict
+from urllib.parse import urlparse
 
 from transformers.utils import hub as _v5_hub
 
@@ -33,10 +34,11 @@ def is_offline_mode() -> bool:
 FLAX_WEIGHTS_NAME = "flax_model.msgpack"
 FLAX_WEIGHTS_INDEX_NAME = "flax_model.msgpack.index.json"
 
-# 4.x-only kwargs that v5 dropped. v5's hub helpers swallow unknown kwargs as
-# "deprecated", but strip them anyway so a future signature tightening is not
-# a silent behaviour change.
-_DROPPED_KWARGS = ("resume_download", "_commit_hash")
+# Pins a load to one commit; replaces the `_commit_hash` that 4.x passed around.
+resolve_revision = _v5_hub.resolve_revision
+
+# 4.x-only kwarg: downloads always resume now.
+_DROPPED_KWARGS = ("resume_download",)
 
 
 def _strip(kwargs: Dict[str, Any]) -> Dict[str, Any]:
@@ -49,8 +51,6 @@ def is_safetensors_available() -> bool:
 
 
 def is_remote_url(url_or_filename) -> bool:
-    from urllib.parse import urlparse
-
     return urlparse(str(url_or_filename)).scheme in ("http", "https")
 
 

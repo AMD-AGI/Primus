@@ -52,9 +52,10 @@ def _reference_params(flax_model):
 
 
 def load_pytorch_checkpoint_in_flax_state_dict(
-    flax_model, pytorch_checkpoint_path, is_sharded, allow_missing_keys=False
+    flax_model, pytorch_checkpoint_path, is_sharded, allow_missing_keys=False, ignore_mismatched_sizes=False
 ):
     """Load pytorch checkpoints in a flax model"""
+    # Primus: `ignore_mismatched_sizes` skips the shape check here; the caller handles the mismatched weights.
 
     if not is_sharded:
         pt_path = os.path.abspath(pytorch_checkpoint_path)
@@ -80,10 +81,12 @@ def load_pytorch_checkpoint_in_flax_state_dict(
             pt_state_dict = torch.load(pt_path, map_location="cpu", weights_only=True)
             logger.info(f"PyTorch checkpoint contains {sum(t.numel() for t in pt_state_dict.values()):,} parameters.")
 
-        flax_state_dict = convert_pytorch_state_dict_to_flax(pt_state_dict, flax_model)
+        flax_state_dict = convert_pytorch_state_dict_to_flax(pt_state_dict, flax_model, ignore_mismatched_sizes)
     else:
         # model is sharded and pytorch_checkpoint_path already contains the list of .pt shard files
-        flax_state_dict = convert_pytorch_sharded_state_dict_to_flax(pytorch_checkpoint_path, flax_model)
+        flax_state_dict = convert_pytorch_sharded_state_dict_to_flax(
+            pytorch_checkpoint_path, flax_model, ignore_mismatched_sizes
+        )
     return flax_state_dict
 
 
@@ -154,7 +157,7 @@ def rename_key_and_reshape_tensor(
     return pt_tuple_key, pt_tensor
 
 
-def convert_pytorch_state_dict_to_flax(pt_state_dict, flax_model):
+def convert_pytorch_state_dict_to_flax(pt_state_dict, flax_model, ignore_mismatched_sizes=False):
     # convert pytorch tensor to numpy
     from_bin = is_torch_available() and isinstance(next(iter(pt_state_dict.values())), torch.Tensor)
     bfloat16 = torch.bfloat16 if from_bin else "bfloat16"
@@ -211,7 +214,7 @@ def convert_pytorch_state_dict_to_flax(pt_state_dict, flax_model):
         if load_base_model_into_model_with_head and require_base_model_prefix:
             flax_key = (model_prefix,) + flax_key
 
-        if flax_key in random_flax_state_dict:
+        if flax_key in random_flax_state_dict and not ignore_mismatched_sizes:
             if flax_tensor.shape != random_flax_state_dict[flax_key].shape:
                 raise ValueError(
                     f"PyTorch checkpoint seems to be incorrect. Weight {pt_key} was expected to be of shape "
@@ -246,7 +249,7 @@ def convert_pytorch_state_dict_to_flax(pt_state_dict, flax_model):
 ############################
 
 
-def convert_pytorch_sharded_state_dict_to_flax(shard_filenames, flax_model):
+def convert_pytorch_sharded_state_dict_to_flax(shard_filenames, flax_model, ignore_mismatched_sizes=False):
     import torch
 
     # Load the index
@@ -297,7 +300,7 @@ def convert_pytorch_sharded_state_dict_to_flax(shard_filenames, flax_model):
             if load_base_model_into_model_with_head and require_base_model_prefix:
                 flax_key = (model_prefix,) + flax_key
 
-            if flax_key in random_flax_state_dict:
+            if flax_key in random_flax_state_dict and not ignore_mismatched_sizes:
                 if flax_tensor.shape != random_flax_state_dict[flax_key].shape:
                     raise ValueError(
                         f"PyTorch checkpoint seems to be incorrect. Weight {pt_key} was expected to be of shape "

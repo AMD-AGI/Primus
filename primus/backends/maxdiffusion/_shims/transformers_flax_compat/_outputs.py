@@ -17,31 +17,15 @@ values and defers to transformers' implementation for everything else.
 
 from dataclasses import fields
 
+import jax
 from transformers.utils import ModelOutput as _TransformersModelOutput
-
-_JAX_TYPES = None
-
-
-def _jax_types():
-    global _JAX_TYPES
-    if _JAX_TYPES is None:
-        try:
-            import jax
-
-            try:
-                from jax.core import Tracer
-            except ImportError:  # moved/removed from the public jax.core namespace
-                from jax._src.core import Tracer
-            _JAX_TYPES = (jax.Array, Tracer)
-        except ImportError:
-            _JAX_TYPES = ()
-    return _JAX_TYPES
 
 
 class ModelOutput(_TransformersModelOutput):
     def __post_init__(self) -> None:
         class_fields = fields(self)
-        if not class_fields or not isinstance(getattr(self, class_fields[0].name), _jax_types()):
+        # isinstance(tracer, jax.Array) is True, so this covers values under jit too.
+        if not class_fields or not isinstance(getattr(self, class_fields[0].name), jax.Array):
             super().__post_init__()
             return
         # transformers 4.57.3 ModelOutput.__post_init__, `is_tensor(first_field)` branch.

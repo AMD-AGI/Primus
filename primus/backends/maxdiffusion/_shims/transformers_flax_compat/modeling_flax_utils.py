@@ -59,6 +59,7 @@ from ._hub import (
     is_offline_mode,
     is_remote_url,
     is_safetensors_available,
+    resolve_revision,
 )
 from .modeling_flax_pytorch_utils import load_pytorch_checkpoint_in_flax_state_dict
 
@@ -497,11 +498,8 @@ class FlaxPreTrainedModel(PushToHubMixin, FlaxGenerationMixin):
         Returns whether this model can generate sequences with `.generate()`. Returns:
             `bool`: Whether this model can generate sequences with `.generate()`.
         """
-        # Detects whether `prepare_inputs_for_generation` has been overwritten, which is a requirement for generation.
-        # Alternatively, the model can also have a custom `generate` function.
-        if "GenerationMixin" in str(cls.prepare_inputs_for_generation) and "GenerationMixin" in str(cls.generate):
-            return False
-        return True
+        # Primus: `FlaxGenerationMixin` is a stub (see _generation.py), so no model can generate.
+        return False
 
     @classmethod
     def from_pretrained(
@@ -671,6 +669,16 @@ class FlaxPreTrainedModel(PushToHubMixin, FlaxGenerationMixin):
             logger.info("Offline mode: forcing local_files_only=True")
             local_files_only = True
 
+        # Primus: 4.x pinned the weights to the config's commit with `_commit_hash`. v5 pins through `revision`,
+        # so resolve it once here and the config, index and weights all come from the same commit.
+        revision = commit_hash or resolve_revision(
+            pretrained_model_name_or_path,
+            revision,
+            token=token,
+            local_files_only=local_files_only,
+            cache_dir=cache_dir,
+        )
+
         # Load config if we don't provide a configuration
         if not isinstance(config, PretrainedConfig):
             config_path = config if config is not None else pretrained_model_name_or_path
@@ -690,9 +698,6 @@ class FlaxPreTrainedModel(PushToHubMixin, FlaxGenerationMixin):
             )
         else:
             model_kwargs = kwargs.copy()
-
-        if commit_hash is None:
-            commit_hash = getattr(config, "_commit_hash", None)
 
         # Add the dtype to model_kwargs
         model_kwargs["dtype"] = dtype
@@ -775,7 +780,6 @@ class FlaxPreTrainedModel(PushToHubMixin, FlaxGenerationMixin):
                         "subfolder": subfolder,
                         "_raise_exceptions_for_gated_repo": False,
                         "_raise_exceptions_for_missing_entries": False,
-                        "_commit_hash": commit_hash,
                     }
                     resolved_archive_file = cached_file(pretrained_model_name_or_path, filename, **cached_file_kwargs)
 
@@ -873,7 +877,6 @@ class FlaxPreTrainedModel(PushToHubMixin, FlaxGenerationMixin):
                 user_agent=user_agent,
                 revision=revision,
                 subfolder=subfolder,
-                _commit_hash=commit_hash,
             )
 
         safetensors_from_pt = False
@@ -891,7 +894,9 @@ class FlaxPreTrainedModel(PushToHubMixin, FlaxGenerationMixin):
         model = cls(config, *model_args, _do_init=_do_init, **model_kwargs)
 
         if from_pt or safetensors_from_pt:
-            state = load_pytorch_checkpoint_in_flax_state_dict(model, resolved_archive_file, is_sharded)
+            state = load_pytorch_checkpoint_in_flax_state_dict(
+                model, resolved_archive_file, is_sharded, ignore_mismatched_sizes=ignore_mismatched_sizes
+            )
         else:
             if is_sharded:
                 state = cls.load_flax_sharded_weights(resolved_archive_file)
@@ -954,7 +959,8 @@ class FlaxPreTrainedModel(PushToHubMixin, FlaxGenerationMixin):
                 f"The checkpoint {pretrained_model_name_or_path} is missing required keys: {missing_keys}. "
                 "Make sure to call model.init_weights to initialize the missing weights."
             )
-            cls._missing_keys = missing_keys
+            # Primus: set on the instance; upstream sets it on the class, so it leaks into the next model loaded.
+            model._missing_keys = missing_keys
 
         # Mismatched keys contains tuples key/shape1/shape2 of weights in the checkpoint that have a shape not
         # matching the weights in the model.
@@ -963,7 +969,8 @@ class FlaxPreTrainedModel(PushToHubMixin, FlaxGenerationMixin):
             if key in random_state and state[key].shape != random_state[key].shape:
                 if ignore_mismatched_sizes:
                     mismatched_keys.append((key, state[key].shape, random_state[key].shape))
-                    state[key] = random_state[key]
+                    if _do_init:
+                        state[key] = random_state[key]
                 else:
                     raise ValueError(
                         f"Trying to load the pretrained weight for {key} failed: checkpoint has shape "
@@ -971,6 +978,14 @@ class FlaxPreTrainedModel(PushToHubMixin, FlaxGenerationMixin):
                         "Using `ignore_mismatched_sizes=True` if you really want to load this checkpoint inside this "
                         "model."
                     )
+
+        # Primus: without `_do_init` there are only shape descriptors in `random_state`, so leave the mismatched
+        # weights out and let `init_weights(rng, input_shape, params)` fill them in like the missing ones.
+        if mismatched_keys and not _do_init:
+            for key, _, _ in mismatched_keys:
+                del state[key]
+            model._missing_keys = model._missing_keys | {key for key, _, _ in mismatched_keys}
+            logger.warning("Make sure to call model.init_weights to initialize the weights with mismatched shapes.")
 
         # add missing keys as random parameters if we are initializing
         if missing_keys and _do_init:
@@ -1113,6 +1128,10 @@ class FlaxPreTrainedModel(PushToHubMixin, FlaxGenerationMixin):
             safe_serialization (`bool`, *optional*, defaults to `False`):
                 Whether to save the model using `safetensors` or through msgpack.
         """
+        if push_to_hub:
+            # Primus: relies on `PushToHubMixin._create_repo`, which transformers 5 removed.
+            raise NotImplementedError("save_pretrained(push_to_hub=True) is not supported; save, then upload.")
+
         use_auth_token = kwargs.pop("use_auth_token", None)
 
         if use_auth_token is not None:
@@ -1134,12 +1153,6 @@ class FlaxPreTrainedModel(PushToHubMixin, FlaxGenerationMixin):
             return
 
         os.makedirs(save_directory, exist_ok=True)
-
-        if push_to_hub:
-            commit_message = kwargs.pop("commit_message", None)
-            repo_id = kwargs.pop("repo_id", save_directory.split(os.path.sep)[-1])
-            repo_id = self._create_repo(repo_id, **kwargs)
-            files_timestamps = self._get_files_timestamps(save_directory)
 
         # get abs dir
         save_directory = os.path.abspath(save_directory)
@@ -1197,15 +1210,6 @@ class FlaxPreTrainedModel(PushToHubMixin, FlaxGenerationMixin):
                     f.write(shard_bytes)
 
         logger.info(f"Model weights saved in {output_model_file}")
-
-        if push_to_hub:
-            self._upload_modified_files(
-                save_directory,
-                repo_id,
-                files_timestamps,
-                commit_message=commit_message,
-                token=token,
-            )
 
     @classmethod
     def register_for_auto_class(cls, auto_class="FlaxAutoModel"):

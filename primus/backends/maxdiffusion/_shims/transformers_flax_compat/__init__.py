@@ -21,8 +21,12 @@ under their old ``transformers`` names:
   ``transformers.modeling_flax_pytorch_utils``,
   ``transformers.models.clip.modeling_flax_clip`` and
   ``transformers.models.t5.modeling_flax_t5`` import as aliases of the
-  vendored modules.
+  vendored modules;
+* MaxDiffusion's Hub downloads keep working on the huggingface_hub that
+  transformers 5 requires (see ``_hf_hub.py``).
 
+Validated against transformers 5.25.0; when bumping it, run
+``tests/unit_tests/backends/maxdiffusion/test_transformers_flax_compat.py``.
 ``install()`` is a no-op on transformers < 5, which still ships these classes.
 
 This directory is meant to be importable as the top-level package
@@ -36,6 +40,7 @@ import importlib
 import importlib.abc
 import importlib.util
 import sys
+from importlib.metadata import PackageNotFoundError, version
 
 __all__ = ["install", "is_installed", "needed"]
 
@@ -71,12 +76,14 @@ _ALIASES = {
 }
 
 _PATCHED_FLAG = "_transformers_flax_compat_patched"
+_FINDER_FLAG = "_transformers_flax_compat_finder"
+
+# Missing these means "no Flax models here", not a broken shim.
+_OPTIONAL_DEPS = ("jax", "jaxlib", "flax")
 
 
 def needed() -> bool:
     """True when the installed transformers has no Flax models (>= 5)."""
-    from importlib.metadata import PackageNotFoundError, version
-
     try:
         major = int(version("transformers").split(".", 1)[0])
     except (PackageNotFoundError, ValueError):
@@ -95,16 +102,19 @@ def _patch_transformers_module(module) -> None:
         def __getattr__(self, name):
             target = _TOP_LEVEL.get(name)
             if target is not None:
-                value = getattr(importlib.import_module(target), name)
+                try:
+                    value = getattr(importlib.import_module(target), name)
+                except ModuleNotFoundError as exc:
+                    if (exc.name or "").split(".")[0] not in _OPTIONAL_DEPS:
+                        raise
+                    # Keep hasattr()/getattr(default) probing usable in processes without JAX.
+                    raise AttributeError(f"{self.__name__}.{name} needs JAX and Flax: {exc}") from exc
                 setattr(self, name, value)
                 return value
             parent = getattr(base, "__getattr__", None)
             if parent is None:
                 raise AttributeError(f"module {self.__name__!r} has no attribute {name!r}")
             return parent(self, name)
-
-        def __dir__(self):
-            return sorted(set(super().__dir__()) | set(_TOP_LEVEL))
 
     _FlaxCompatModule.__name__ = base.__name__
     _FlaxCompatModule.__qualname__ = base.__qualname__
@@ -117,19 +127,24 @@ class _AliasLoader(importlib.abc.Loader):
 
     def __init__(self, target: str):
         self._target = target
+        self._real_spec = None
 
     def create_module(self, spec):
-        return importlib.import_module(self._target)
+        module = importlib.import_module(self._target)
+        self._real_spec = module.__spec__
+        return module
 
     def exec_module(self, module):
-        pass
+        # importlib stamped the alias spec on the shared module; put its own back.
+        module.__spec__ = self._real_spec
 
 
 class _PatchAfterExecLoader(importlib.abc.Loader):
-    """Wraps transformers' own loader to patch the module once it has executed."""
+    """Wraps a module's own loader to patch the module once it has executed."""
 
-    def __init__(self, inner):
+    def __init__(self, inner, patch):
         self._inner = inner
+        self._patch = patch
 
     def __getattr__(self, name):
         return getattr(self._inner, name)
@@ -140,7 +155,13 @@ class _PatchAfterExecLoader(importlib.abc.Loader):
     def exec_module(self, module):
         self._inner.exec_module(module)
         # transformers replaces itself in sys.modules with a _LazyModule while executing.
-        _patch_transformers_module(sys.modules.get("transformers", module))
+        self._patch(sys.modules.get(module.__name__, module))
+
+
+def _patch_maxdiffusion_module(module) -> None:
+    from ._hf_hub import patch_module
+
+    patch_module(module)
 
 
 class _Finder(importlib.abc.MetaPathFinder):
@@ -149,22 +170,28 @@ class _Finder(importlib.abc.MetaPathFinder):
         if alias is not None:
             return importlib.util.spec_from_loader(fullname, _AliasLoader(alias))
         if fullname == "transformers":
-            for finder in sys.meta_path:
-                if finder is self or not hasattr(finder, "find_spec"):
-                    continue
-                spec = finder.find_spec(fullname, path, target)
-                if spec is not None:
-                    if spec.loader is not None:
-                        spec.loader = _PatchAfterExecLoader(spec.loader)
-                    return spec
+            patch = _patch_transformers_module
+        elif fullname.startswith("maxdiffusion."):
+            patch = _patch_maxdiffusion_module
+        else:
+            return None
+        for finder in sys.meta_path:
+            if finder is self or not hasattr(finder, "find_spec"):
+                continue
+            spec = finder.find_spec(fullname, path, target)
+            if spec is not None:
+                if spec.loader is not None:
+                    spec.loader = _PatchAfterExecLoader(spec.loader, patch)
+                return spec
         return None
 
 
-_finder = None
+setattr(_Finder, _FINDER_FLAG, True)
 
 
 def is_installed() -> bool:
-    return _finder is not None
+    """True when a copy of this shim is active (image builds assert on it)."""
+    return any(getattr(finder, _FINDER_FLAG, False) for finder in sys.meta_path)
 
 
 def install() -> bool:
@@ -173,13 +200,13 @@ def install() -> bool:
     Idempotent and cheap: does not import transformers or JAX. Returns True
     when the shim is active, False when transformers < 5 makes it unnecessary.
     """
-    global _finder
-    if _finder is not None:
+    # Looks at sys.meta_path, not a module global: a second copy of this package (or a
+    # reload) must not add a second finder, or the two would delegate to each other forever.
+    if is_installed():
         return True
     if not needed():
         return False
-    _finder = _Finder()
-    sys.meta_path.insert(0, _finder)
+    sys.meta_path.insert(0, _Finder())
     if "transformers" in sys.modules:
         _patch_transformers_module(sys.modules["transformers"])
     return True
