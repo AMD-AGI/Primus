@@ -115,42 +115,43 @@ def test_without_cp_a_mask_and_any_length_still_run():
     assert m.predict(latents, t, cond).shape == latents.shape
 
 
-@pytest.mark.parametrize("backend", ["flash", "fp8"])
-def test_a_mask_under_cp_on_a_non_sdpa_backend_is_a_readable_refusal(fresh_options, backend):
-    fresh_options.load({"primus_diffusion_attention": {"backend": backend}})
+@pytest.mark.parametrize("backend", [None, "sdpa", "flash", "fp8"])
+def test_a_mask_under_ulysses_is_padded_whichever_attention_backend_is_set(fresh_options, backend):
+    """A masked call runs on torch SDPA on every backend (the Turbo override hands it to diffusers' native backend), so
+    no backend refuses it. ``None`` leaves the key unset."""
+    if backend is not None:
+        fresh_options.load({"primus_diffusion_attention": {"backend": backend}})
     latents, t, cond = tm.qwen_batch(batch_size=1)
-    m = pretend_cp(tm.tiny_qwen_image(), ulysses=2)
-    # a user mask that divides
+    m = pretend_cp(tm.tiny_qwen_image(), ulysses=4)
     masked = {**cond, "encoder_hidden_states_mask": torch.ones(1, 6, dtype=torch.long)}
-    with pytest.raises(cp.ContextParallelUnsupported, match=rf"backend='{backend}'.*'sdpa'"):
-        m._check_cp_inputs(latents, masked)
-    # a user mask that needs padding
-    m4 = pretend_cp(tm.tiny_qwen_image(), ulysses=4)
-    with pytest.raises(cp.ContextParallelUnsupported, match=rf"backend='{backend}'.*'sdpa'"):
-        m4._check_cp_inputs(latents, masked)
-    # no mask, same-length uneven text: the model would build an all-ones mask
+    out = m._check_cp_inputs(latents, masked)  # a user mask that needs padding
+    assert out["encoder_hidden_states"].shape[1] == 8 and out["encoder_hidden_states_mask"].shape[1] == 8
     odd = {
         **cond,
         "encoder_hidden_states_mask": None,
         "encoder_hidden_states": cond["encoder_hidden_states"][:, :5],
     }
-    with pytest.raises(cp.ContextParallelUnsupported, match=rf"backend='{backend}'.*'sdpa'"):
-        m4._check_cp_inputs(latents, odd)
+    # no mask, same-length uneven text: a mask is built over the padding
+    out = m._check_cp_inputs(latents, odd)
+    assert out["encoder_hidden_states_mask"].tolist() == [[1, 1, 1, 1, 1, 0, 0, 0]]
 
 
-@pytest.mark.parametrize("backend", ["flash", "fp8"])
-def test_no_mask_is_needed_for_text_that_divides_so_a_non_sdpa_backend_still_runs(fresh_options, backend):
-    fresh_options.load({"primus_diffusion_attention": {"backend": backend}})
+@pytest.mark.parametrize("backend", [None, "sdpa", "flash", "fp8"])
+def test_text_that_divides_keeps_the_unmasked_call_whichever_attention_backend_is_set(fresh_options, backend):
+    if backend is not None:
+        fresh_options.load({"primus_diffusion_attention": {"backend": backend}})
     latents, t, cond = tm.qwen_batch(batch_size=1)
     m = pretend_cp(tm.tiny_qwen_image(), ulysses=2)
     even = {**cond, "encoder_hidden_states_mask": None}
-    assert m._check_cp_inputs(latents, even) is even  # 6 text tokens divide by 2: unmasked kernel
+    assert m._check_cp_inputs(latents, even) is even  # 6 text tokens divide by 2: no mask is built
 
 
-def test_the_sdpa_backend_runs_masks_under_cp_by_default_and_when_named(fresh_options):
+@pytest.mark.parametrize("backend", [None, "sdpa", "flash", "fp8"])
+def test_ring_refuses_a_mask_whichever_attention_backend_is_set(fresh_options, backend):
+    if backend is not None:
+        fresh_options.load({"primus_diffusion_attention": {"backend": backend}})
     latents, t, cond = tm.qwen_batch(batch_size=1)
+    ring = pretend_cp(tm.tiny_qwen_image(), ulysses=1, ring=2)
     masked = {**cond, "encoder_hidden_states_mask": torch.ones(1, 6, dtype=torch.long)}
-    m = pretend_cp(tm.tiny_qwen_image(), ulysses=4)
-    assert m._check_cp_inputs(latents, masked)["encoder_hidden_states"].shape[1] == 8  # default (unset)
-    fresh_options.load({"primus_diffusion_attention": {"backend": "sdpa"}})
-    assert m._check_cp_inputs(latents, masked)["encoder_hidden_states"].shape[1] == 8
+    with pytest.raises(cp.ContextParallelUnsupported, match="ring context parallelism has no masked"):
+        ring._check_cp_inputs(latents, masked)
