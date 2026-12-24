@@ -285,11 +285,21 @@ def _own_params(mod: nn.Module) -> bool:
     return any(p is not None for p in mod._parameters.values())
 
 
+# constructor defaults the stock model code never overrides although its module does not keep them as attributes: no warning.
+# diffusers' WanRotaryPosEmbed takes ``theta`` with a default and WanTransformer3DModel constructs it without one
+_STOCK_DEFAULTS: Dict[str, Tuple[str, ...]] = {"WanRotaryPosEmbed": ("theta",)}
+_WARNED_DEFAULTS: set = set()
+
+
 def _reconstruct(mod: nn.Module) -> nn.Module:
-    """A new instance of ``type(mod)`` built on the CPU (as the full build computes its tables; the caller moves them) from the constructor arguments the module still holds as
-    attributes of the same names (a rotary table keeps ``theta``, ``axes_dim``, ...)."""
+    """A new instance of ``type(mod)`` built on the CPU (as the full build computes its tables; the caller moves them) from the
+    constructor arguments the module still holds as attributes of the same names (a rotary table keeps ``theta``, ``axes_dim``,
+    ...). A required argument the module does not keep is an error; a defaulted one is rebuilt with its default and named in a
+    warning (once per class), because the full build may have passed another value: such a module defines ``reset_buffers()``.
+    """
     cls = type(mod)
     kwargs: Dict[str, Any] = {}
+    defaulted: List[str] = []
     for name, p in list(inspect.signature(cls.__init__).parameters.items())[1:]:
         if p.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD):
             continue
@@ -300,6 +310,16 @@ def _reconstruct(mod: nn.Module) -> nn.Module:
                 f"cannot rebuild {cls.__name__}: its constructor argument {name!r} is not an attribute of the "
                 "module; define reset_buffers() on it"
             )
+        elif name not in _STOCK_DEFAULTS.get(cls.__name__, ()):
+            defaulted.append(name)
+    if defaulted and cls not in _WARNED_DEFAULTS:
+        _WARNED_DEFAULTS.add(cls)
+        _LOG.warning(
+            "meta build: %s is rebuilt with the constructor default of %s, which the module does not keep as an attribute; "
+            "if the model builds it with another value the table differs from the full build: define reset_buffers() on it",
+            cls.__name__,
+            defaulted,
+        )
     with torch.device("cpu"):
         return cls(**kwargs)
 
