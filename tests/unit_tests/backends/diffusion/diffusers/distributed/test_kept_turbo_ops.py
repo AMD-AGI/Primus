@@ -264,6 +264,41 @@ def test_fused_block_forward_matches_the_stock_diffusers_block():
     assert torch.equal(got, want)
 
 
+def test_the_pinned_block_forward_digest_is_the_one_of_the_installed_diffusers():
+    from diffusers.models.transformers.transformer_wan import WanTransformerBlock
+
+    from primus.backends.diffusion.diffusers.models import pinned_source
+
+    assert pinned_source.digest(WanTransformerBlock.forward) == ffn_down_fused.BLOCK_FORWARD_DIGEST
+
+
+@pytest.mark.usefixtures("ffn_down_turbo")
+@pytest.mark.parametrize("how", ["changed", "wrapped"])
+def test_fused_ffn_down_refuses_a_block_forward_that_is_not_the_pinned_diffusers_code(monkeypatch, how):
+    import functools
+
+    from diffusers.models.transformers.transformer_wan import WanTransformerBlock
+
+    real = WanTransformerBlock.forward
+    if how == "wrapped":  # another patch wrapped the stock forward
+
+        @functools.wraps(real)
+        def forward(self, *args):
+            return real(self, *args)
+
+    else:  # another release changed a statement
+
+        def forward(self, hidden_states, encoder_hidden_states, temb, rotary_emb):
+            return real(self, hidden_states, encoder_hidden_states, temb, rotary_emb) * 1.0
+
+    monkeypatch.setattr(WanTransformerBlock, "forward", forward)
+    model = wan(torch.bfloat16)
+    with pytest.raises(
+        ValueError, match=r"ffn_down_fused re-implements diffusers' WanTransformerBlock.forward"
+    ):
+        model.use_ffn_down_fused()
+
+
 def _block_inputs(model):
     torch.manual_seed(2)
     h = torch.randn(2, TOKENS, 32, dtype=torch.bfloat16)  # under bf16 autocast the residual stream is bf16
