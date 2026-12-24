@@ -84,6 +84,7 @@ class LoraConfig:
 #: ``optimizer.impl`` values. ``auto`` is resolved when the optimizer is built: ``local_shard`` for FSDP2 (DTensor)
 #: parameters, ``fused`` (``torch.optim.AdamW(fused=True)``) for plain tensors, ``torch`` when neither applies.
 OPTIMIZER_IMPLS = ("torch", "local_shard", "fused", "auto")
+LR_SCHEDULERS = ("constant", "linear_warmup")
 #: impls whose fused kernel honours ``grad_scale`` (the gradient clip can be folded into the step)
 GRAD_SCALE_IMPLS = ("local_shard", "fused")
 
@@ -125,6 +126,9 @@ class EngineConfig:
         impl = str(opt.get("impl") or "torch").strip().lower()
         if impl not in OPTIMIZER_IMPLS:
             raise ValueError(f"optimizer.impl must be one of {OPTIMIZER_IMPLS}, got {impl!r}")
+        sched_type = str(sched.get("type", "constant"))
+        if sched_type not in LR_SCHEDULERS:
+            raise ValueError(f"lr_scheduler.type must be one of {LR_SCHEDULERS}, got {sched_type!r}")
         return cls(
             optimizer_impl=impl,
             lr=float(opt.get("lr", 1e-5)),
@@ -134,8 +138,8 @@ class EngineConfig:
             max_grad_norm=(
                 None if opt.get("max_grad_norm", 1.0) is None else float(opt.get("max_grad_norm", 1.0))
             ),
-            warmup_steps=int(sched.get("warmup_steps", 0)),
-            lr_scheduler=str(sched.get("type", "constant")),
+            warmup_steps=int(sched.get("warmup_steps") or 0),  # an explicit null is no warmup
+            lr_scheduler=sched_type,
             device=device,
             lora=LoraConfig.from_options(),
         )
@@ -179,6 +183,33 @@ def objective_loss(objective, generator: Optional[torch.Generator] = None) -> Lo
         return res.loss, res.metrics
 
     return loss_fn
+
+
+def _record_stock_class_name(path: str, model: Any) -> None:
+    """Make ``config.json`` in ``path`` name the stock diffusers class the model extends.
+
+    diffusers writes the name of the class that saves (``_class_name``). Saved by a Primus subclass, that is a name
+    only Primus defines, so ``diffusers.AutoModel.from_pretrained`` and any other reader that resolves the class from
+    ``config.json`` fails. The weights and the rest of the config are the stock model's; the Primus runtime settings
+    live in the sidecar file, which stock diffusers ignores."""
+    from primus.backends.diffusion.diffusers import registry
+
+    try:
+        stock = registry.lookup(model).diffusers_cls.__name__
+    except registry.RegistryError:
+        _LOG.warning(
+            "%s is not registered: config.json in %s keeps the class name diffusers wrote",
+            type(model).__name__,
+            path,
+        )
+        return
+    config_path = os.path.join(path, "config.json")
+    with open(config_path) as f:
+        config = json.load(f)
+    if config.get("_class_name") != stock:
+        config["_class_name"] = stock
+        with open(config_path, "w") as f:  # the layout diffusers writes: sorted keys, indent 2, final newline
+            f.write(json.dumps(config, indent=2, sort_keys=True) + "\n")
 
 
 class DiffusersEngine:
@@ -235,7 +266,24 @@ class DiffusersEngine:
         )
 
     # ------------------------------------------------------------------ build
+    def _require_mesh_when_distributed(self) -> None:
+        """Several ranks and no parallel mesh would leave every rank training its own replica: no data-parallel
+        wrapping applies without a mesh, the sync loop would take step-guard and rollback decisions on rank-local
+        losses, and the sync-free loop would average over the whole world."""
+        if (
+            torch.distributed.is_available()
+            and torch.distributed.is_initialized()
+            and torch.distributed.get_world_size() > 1
+            and self._pmesh() is None
+        ):
+            raise ValueError(
+                f"the engine runs on {torch.distributed.get_world_size()} ranks but no parallel mesh is set: build one "
+                "with distributed.mesh.build_mesh(...) and call distributed.state.set_parallel_mesh(...) before "
+                "initialize() (the trainer does this), or run on one rank"
+            )
+
     def initialize(self) -> None:
+        self._require_mesh_when_distributed()
         cfg = self.config
         model = self.module
         if cfg.dtype is not None:
@@ -298,7 +346,7 @@ class DiffusersEngine:
         warm = max(cfg.warmup_steps, 0)
         if cfg.lr_scheduler == "linear_warmup" and warm > 0:
             fn = lambda step: min(1.0, (step + 1) / warm)  # noqa: E731
-        elif cfg.lr_scheduler in ("constant", "linear_warmup"):
+        elif cfg.lr_scheduler in LR_SCHEDULERS:
             fn = lambda step: 1.0  # noqa: E731
         else:
             raise ValueError(f"unknown lr_scheduler {cfg.lr_scheduler!r}")
@@ -737,7 +785,8 @@ class DiffusersEngine:
 
     # ------------------------------------------------------------------ checkpoints
     def save_pretrained(self, path: str, dtype: Optional[torch.dtype] = None) -> None:
-        """Diffusers-format weights: loads in stock diffusers (full) or as a PEFT adapter (LoRA).
+        """Diffusers-format weights: loads in stock diffusers (full; ``config.json`` names the stock class, so
+        ``diffusers.AutoModel.from_pretrained`` reads it) or as a PEFT adapter (LoRA).
 
         Floating tensors are cast to ``dtype`` (default: ``primus_diffusion_export.dtype``; unset keeps the stored
         dtype, which is fp32 for a run with fp32 master weights) before they are written."""
@@ -799,6 +848,8 @@ class DiffusersEngine:
             plain.save_pretrained(path)
         else:
             self.module.save_pretrained(path)
+        if not self._peft:  # a LoRA directory holds the adapter (adapter_config.json), not a model config
+            _record_stock_class_name(path, self._base_model())
         if multi:
             torch.distributed.barrier()  # rank 0 has written; the other ranks wait for it above
 
@@ -1055,7 +1106,7 @@ class DiffusersEngine:
             raise FileNotFoundError(
                 f"{local_path} has no {self.ZERO1_FILE}: it was not written by a sharding zero1 run"
             )
-        state = torch.load(path, map_location="cpu", weights_only=False)
+        state = torch.load(path, map_location="cpu", weights_only=True)  # tensors and plain containers only
         set_model_state_dict(
             self.module, state["model"], options=StateDictOptions(ignore_frozen_params=True, strict=False)
         )
@@ -1110,7 +1161,9 @@ class DiffusersEngine:
 
         if not os.path.exists(os.path.join(local_path, "COMPLETE")):
             raise FileNotFoundError(f"{local_path} is not a complete checkpoint")
-        meta = torch.load(os.path.join(local_path, "trainer_state.pt"), weights_only=False)
+        # weights_only: these files hold tensors, numbers, strings and plain containers, so a checkpoint directory
+        # written by someone else cannot unpickle code. A state provider must return the same kinds of values.
+        meta = torch.load(os.path.join(local_path, "trainer_state.pt"), weights_only=True)
         check = getattr(self._base_model(), "check_resume_state", None)
         if check is not None:  # a checkpoint of another expert / setting fails before any state is applied
             check(meta.get("model_runtime"))
@@ -1136,7 +1189,7 @@ class DiffusersEngine:
         pm = self._pmesh()
         own = os.path.join(local_path, f"providers_dp{pm.dp_rank}.pt") if pm is not None else None
         if own and os.path.exists(own):  # this data-parallel rank's own generator / data position
-            meta["extra"] = torch.load(own, weights_only=False)
+            meta["extra"] = torch.load(own, weights_only=True)
         elif own and self._no_state_of_its_own(meta, pm, local_path):
             # more data-parallel ranks than wrote this checkpoint: ``meta["extra"]`` is rank 0's, so taking its
             # generator state would give this rank rank 0's noise and timesteps. Keep the generator this rank was

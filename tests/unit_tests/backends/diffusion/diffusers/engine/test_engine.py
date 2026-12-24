@@ -180,6 +180,24 @@ def test_full_checkpoint_loads_in_stock_diffusers(tmp_path):
     torch.testing.assert_close(a, b)
 
 
+@pytest.mark.parametrize("dtype", [None, torch.bfloat16])  # None: saved by the module; bf16: the cast copy
+def test_saved_config_names_the_stock_class_and_automodel_loads_it(tmp_path, dtype):
+    import json
+
+    from diffusers import AutoModel, WanTransformer3DModel
+
+    eng = build()
+    run_loop(eng, 2)
+    eng.save_pretrained(str(tmp_path), dtype=dtype)
+    with open(tmp_path / "config.json") as f:
+        assert json.load(f)["_class_name"] == "WanTransformer3DModel"  # not the Primus subclass
+    assert (tmp_path / "primus_wan.json").exists()  # the Primus runtime settings are still saved
+    loaded = AutoModel.from_pretrained(str(tmp_path))
+    assert type(loaded) is WanTransformer3DModel
+    for name, p in loaded.state_dict().items():
+        assert torch.equal(p.float(), eng.module.state_dict()[name].to(dtype or p.dtype).float())
+
+
 def test_lora_trains_and_adapter_loads_in_stock(tmp_path):
     from peft import PeftModel
 
