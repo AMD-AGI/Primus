@@ -65,7 +65,7 @@ def _export_options():
 #: A register module that imports but registers nothing (an edit that dropped a call) is as bad as a missing one.
 REQUIRES = {
     "compile": [("model build hook", _hook_names, {"compile"})],
-    "distributed": [("model build hooks", _hook_names, {"activation_checkpointing", "fsdp"})],
+    "distributed": [("model build hooks", _hook_names, {"activation_checkpointing", "ddp", "fsdp"})],
     "data": [("data sources", _sources, {"latents", "online"})],
     "export": [("options", _export_options, {"dtype"})],
 }

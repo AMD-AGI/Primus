@@ -77,14 +77,14 @@ def test_performance_resolves_every_default():
         pp.K_IMPL: "auto",
         pp.K_FOLD: True,
         pp.K_COMPILE: True,
-        pp.K_SYNC: True,
+        pp.K_SYNC: False,  # the default does not combine sync-free with compile (see below)
     }
-    assert res.items[pp.K_SYNC].source == "policy"
-    assert res.pinned() == {}
+    assert res.items[pp.K_SYNC].source == "pinned"
+    assert set(res.pinned()) == {pp.K_SYNC}
 
 
-def test_compile_default_is_on_after_g5r_and_g5w():
-    assert pp.COMPILE_DEFAULT_ON is True  # 8-GPU Flux and Wan 14B compile runs passed
+def test_compile_default_is_on_under_performance():
+    assert pp.COMPILE_DEFAULT_ON is True  # the default assumes the blocks compile without graph breaks
     load(primus_diffusion_perf={"policy": "performance"})
     item = pp.resolve(FSDP, {}).items[pp.K_COMPILE]
     assert item.value is True and item.source == "policy"
@@ -145,14 +145,31 @@ def test_compile_default_stays_on_with_keep_attention_only():
     assert pp.resolve(FSDP, {}).value(pp.K_COMPILE) is True
 
 
-def test_compile_and_sync_free_resolve_together_under_performance():
+def test_the_default_pins_sync_free_off_while_compile_is_on():
     load(primus_diffusion_perf={"policy": "performance"})
     res = pp.resolve(FSDP, {})
-    assert res.value(pp.K_COMPILE) is True and res.value(pp.K_SYNC) is True and res.pinned() == {}
+    assert res.value(pp.K_COMPILE) is True and res.value(pp.K_SYNC) is False
+    assert pp.K_SYNC in res.pinned() and "compile" in res.items[pp.K_SYNC].note
     pp.apply(res)
     assert (
         options.flag(pp.K_COMPILE) is True
     )  # compile is injected; sync-free is read from the resolved record
+
+
+def test_sync_free_default_is_on_when_compile_is_off():
+    load(primus_diffusion_perf={"policy": "performance"}, primus_diffusion_compile={"enable": False})
+    res = pp.resolve(FSDP, {})
+    assert res.value(pp.K_COMPILE) is False and res.items[pp.K_COMPILE].source == "explicit"
+    assert res.value(pp.K_SYNC) is True and res.items[pp.K_SYNC].source == "policy"
+    assert res.pinned() == {}
+
+
+def test_explicit_sync_free_wins_next_to_compile():
+    load(primus_diffusion_perf={"policy": "performance", "sync_free": True})
+    res = pp.resolve(FSDP, {})
+    assert res.value(pp.K_COMPILE) is True and res.items[pp.K_COMPILE].source == "policy"
+    assert res.value(pp.K_SYNC) is True and res.items[pp.K_SYNC].source == "explicit"
+    assert res.pinned() == {}
 
 
 def test_non_fsdp_run_pins_the_compile_default_off():
@@ -261,9 +278,9 @@ def test_validate_refuses_bad_values():
         options.validate()
 
 
-def test_sync_free_default_is_on_after_the_census():
-    assert pp.SYNC_FREE_DEFAULT_ON is True  # sync census passed (Flux tiny config only)
-    load(primus_diffusion_perf={"policy": "performance"})
+def test_sync_free_default_is_on_under_performance_without_compile():
+    assert pp.SYNC_FREE_DEFAULT_ON is True  # the default assumes no failed condition and no per-block compile
+    load(primus_diffusion_perf={"policy": "performance"}, primus_diffusion_compile={"enable": False})
     item = pp.resolve(FSDP, {}).items[pp.K_SYNC]
     assert item.value is True and item.source == "policy"
 
@@ -366,7 +383,7 @@ def test_explicit_compile_with_cp_is_still_refused():
 
 
 def test_set_runtime_records_the_engine_decision():
-    load(primus_diffusion_perf={"policy": "performance"})
+    load(primus_diffusion_perf={"policy": "performance"}, primus_diffusion_compile={"enable": False})
     res = pp.resolve(FSDP, {})
     res.set_runtime(pp.K_IMPL, "auto -> local_shard: FSDP2", value="local_shard")
     res.set_runtime(pp.K_FOLD, "no fused kernel", value=False, pin=True)

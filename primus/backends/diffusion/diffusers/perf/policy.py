@@ -20,18 +20,19 @@ knob                                   ``performance``
 ``parallel.no_reshard_units``          ``[-1]`` (the last unit is not resharded)
 ``optimizer.impl``                     ``auto``: ``local_shard`` under FSDP2, else ``fused``
 ``perf.fold_grad_clip``                ``true``: the clip coefficient is the fused step's ``grad_scale``
-``compile.enable``                     ``true`` for CP = 1 and FSDP (``COMPILE_DEFAULT_ON``; 8-GPU Flux and Wan 14B compile runs); pinned off
+``compile.enable``                     ``true`` for CP = 1 and FSDP (``COMPILE_DEFAULT_ON``); pinned off
                                        under ``parallel.sharding`` ``ddp`` / ``zero1`` (an explicit ``true`` is refused),
                                        when ``keep_ffn_up_outputs`` is set (selective AC cannot see a compiled GEMM) or a quantized linear / fp8 attention
                                        is active (never run under fullgraph; explicit ``true`` still honoured)
-``perf.sync_free``                     ``true`` (``SYNC_FREE_DEFAULT_ON``; sync census, Flux tiny evidence only): the loop keeps the
+``perf.sync_free``                     ``true`` (``SYNC_FREE_DEFAULT_ON``): the loop keeps the
                                        loss, the gradient norm and the finite check on the device and reads the metrics a step
-                                       late; pinned off with ``optimizer.impl: torch`` (no ``found_inf`` gate), ``parallel.sharding`` ``ddp`` / ``zero1``, or a spike guard
-                                       whose action is ``skip`` (it needs the loss before the update)
+                                       late; pinned off with ``optimizer.impl: torch`` (no ``found_inf`` gate), ``parallel.sharding`` ``ddp`` / ``zero1``, a spike guard
+                                       whose action is ``skip`` (it needs the loss before the update), or while per-block
+                                       compile is on (the default does not combine the two; an explicit ``sync_free: true`` wins)
 =====================================  =====================================================================
 
-``primus_diffusion_perf.sync_free: true`` enables the sync-free loop under either policy (an explicit option wins) and
-**fails at setup** when its safety condition does not hold; ``sync_census`` (``off`` | ``count`` | ``warn`` | ``error``)
+``primus_diffusion_perf.sync_free: true`` enables the sync-free loop under either policy (an explicit option wins, also
+next to per-block compile) and **fails at setup** when its safety condition does not hold; ``sync_census`` (``off`` | ``count`` | ``warn`` | ``error``)
 counts the host syncs a run makes per step (``error`` sets ``torch.cuda.set_sync_debug_mode``).
 
 Every default has a safety condition checked at setup (or, when it needs the model or the parameters, at build time:
@@ -41,8 +42,8 @@ the item is **pinned** to its conservative value, the reason is logged, and it i
 every checkpoint's ``trainer_state.pt``.
 
 The policy of a run without the key is ``conservative``. The example presets in ``examples/diffusion/configs/MI355X``
-that set a policy: the three user presets (Wan 2.1 14B pretrain, Flux synthetic-pretrain, Wan 2.2 A14B pretrain) use ``performance``
-(the perf gates passed, including Wan 14B); the measurement recipes (the Wan 14B 12,480 / 37,440 token, the Flux bench and the
+that set a policy: the three user presets (Wan 2.1 14B pretrain, Flux synthetic-pretrain, Wan 2.2 A14B pretrain) use ``performance``;
+the measurement recipes (the Wan 14B 12,480 / 37,440 token, the Flux bench and the
 Wan 2.2 A14B synthetic-480p29f examples) stay ``conservative``. The code default stays ``conservative``.
 The record's ``sources`` field tells injected values from user values (``run_summary.options`` also lists injected ones).
 """
@@ -66,17 +67,14 @@ options.declare(
 POLICIES = ("performance", "conservative")
 DEFAULT_POLICY = "conservative"
 
-#: The ``performance`` compile default (per-block compile for CP = 1). It was checked on a 1-GPU correctness smoke
-#: and on 8-GPU Flux and Wan 14B FSDP runs (no graph breaks, no recompiles). ``False`` makes ``performance``
-#: resolve ``compile.enable`` to false.
+#: The ``performance`` compile default (per-block compile for CP = 1 under FSDP). It assumes that the model's blocks
+#: compile without graph breaks or recompiles. ``False`` makes ``performance`` resolve ``compile.enable`` to false.
 COMPILE_DEFAULT_ON = True
 
-#: The ``performance`` sync-free default is applied only after the GPU sync census passed (8-GPU Flux tiny-config run under
-#: ``sync_census: warn``: ``steady_state() == 0`` with the sync-debug warnings really counted; grad_norm, lr, skipped counters
-#: and final weights bitwise vs the sync loop; loss bitwise at dp = 1 and, at dp > 1, within 1 fp32 ulp of the sync loop and
-#: bitwise to an fp64 recompute of the per-rank losses; 1-GPU and 8-GPU protocol): until then the policy resolves ``sync_free`` to false. Flipping it is the one-line change
-#: that lands with the census. Passed on the Flux tiny config only: there is no Wan or full-size
-#: Flux evidence for the sync-free loop. ``False`` makes ``performance`` resolve ``sync_free`` to false.
+#: The ``performance`` sync-free default. It assumes that a run without a failed safety condition (see
+#: ``_resolve_sync_free``) can keep its step metrics on the device and read them a step late. The default is pinned off while
+#: per-block compile is on, because the loop has not been run together with compile; an explicit ``sync_free: true``
+#: still wins. ``False`` makes ``performance`` resolve ``sync_free`` to false.
 SYNC_FREE_DEFAULT_ON = True
 
 CENSUS_MODES = ("off", "count", "warn", "error")
@@ -324,7 +322,7 @@ def resolve(facts: Facts, public_sections: Optional[Dict[str, Any]] = None) -> R
             )
         knob(K_COMPILE, True, False, pin_reason=reason)
 
-    items[K_SYNC] = _resolve_sync_free(facts, items[K_IMPL].value, perf)
+    items[K_SYNC] = _resolve_sync_free(facts, items[K_IMPL].value, perf, bool(items[K_COMPILE].value))
     return res
 
 
@@ -336,9 +334,10 @@ def _keep_ffn_up_requested() -> bool:
     return options.explicit(KEEP_FFN_UP_KEY) and options.flag(KEEP_FFN_UP_KEY, False)
 
 
-def _resolve_sync_free(facts: Facts, impl: str, perf: bool) -> Item:
+def _resolve_sync_free(facts: Facts, impl: str, perf: bool, compile_on: bool = False) -> Item:
     """The sync-free loop: an explicit value wins, but an explicit ``true`` whose safety condition fails is an error;
-    the policy default turns it on only when ``SYNC_FREE_DEFAULT_ON`` is set and no condition fails (else pinned off).
+    the policy default turns it on only when ``SYNC_FREE_DEFAULT_ON`` is set, no condition fails and per-block compile
+    is off (else pinned off: the default does not combine sync-free with compile; an explicit ``true`` does).
     """
     blockers = []
     if impl == "torch":
@@ -372,6 +371,13 @@ def _resolve_sync_free(facts: Facts, impl: str, perf: bool) -> Item:
         )
     if blockers:
         return Item(False, "pinned", "; ".join(blockers))
+    if compile_on:
+        return Item(
+            False,
+            "pinned",
+            "per-block compile is on: the sync-free loop has not been run together with compile; set "
+            f"{K_SYNC}: true explicitly to use both",
+        )
     return Item(True, "policy")
 
 

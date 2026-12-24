@@ -229,7 +229,14 @@ def test_policy_pins_sync_free_off_for_ddp_when_the_default_is_on(monkeypatch, s
     options.validate()
     item = pp.resolve(pp.Facts(fsdp=False, sharding=sharding), {}).items[pp.K_SYNC]
     assert item.value is False and item.source == "pinned" and sharding in item.note
-    ok = pp.resolve(pp.Facts(fsdp=True), {}).items[pp.K_SYNC]  # FSDP is unaffected
+    # FSDP is unaffected: with compile off (the default pins sync-free off next to compile) it stays on
+    no_compile = {
+        "primus_diffusion_perf": {"policy": "performance"},
+        "primus_diffusion_compile": {"enable": False},
+    }
+    options.load(no_compile)
+    options.validate()
+    ok = pp.resolve(pp.Facts(fsdp=True), {}).items[pp.K_SYNC]
     assert ok.value is True
 
 
