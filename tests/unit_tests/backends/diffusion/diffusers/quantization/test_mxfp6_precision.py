@@ -161,6 +161,8 @@ def test_backend_values(fresh_options):
         ({"linear": "mxfp8", "mxfp6_backward": "mxfp4"}, "no linear runs mxfp6"),
         ({"linear": "mxfp4", "mxfp6_backend": "flydsl_hybrid"}, "no linear runs mxfp6"),
         ({"linear": "mxfp6", "mxfp6_backward": "mxfp4", "mxfp4_gradient_sr": True}, "mxfp4_gradient_sr"),
+        ({"linear": "mxfp6", "mxfp6_backward": "mxfp6", "mxfp4_gradient_sr": True}, "mxfp4_gradient_sr"),
+        ({"linear": "mxfp6", "mxfp4_gradient_sr": True}, "mxfp4_gradient_sr"),
     ],
 )
 def test_refusals(fresh_options, opts, match):
@@ -173,7 +175,10 @@ def test_refusals(fresh_options, opts, match):
     "key, value",
     [
         ("mxfp4_sensitive_layers", True),
+        ("mxfp4_sensitive_layers", False),
         ("mxfp4_sensitive_start", 3),
+        ("mxfp4_sensitive_start", 0),
+        ("mxfp4_sensitive_end", 0),
         ("mxfp4_sensitive_precision", "bf16"),
         ("mxfp4_preshuffle", False),
         ("mxfp4_preshuffle", True),
@@ -193,11 +198,13 @@ def test_groups_error_lists_mxfp6(fresh_options):
         prec.Precision.from_options()
 
 
-def test_gradient_sr_stays_allowed_when_another_linear_uses_it(fresh_options):
+def test_gradient_sr_needs_an_mxfp4_linear(fresh_options):
     p = precision(linear="mxfp4", groups={"text": "mxfp6"}, mxfp6_backward="mxfp4", mxfp4_gradient_sr=True)
     assert p.mxfp4_gradient_sr and p.mxfp6_backward == "mxfp4"
-    p = precision(linear="mxfp6", mxfp6_backward="mxfp6", mxfp4_gradient_sr=True)  # no FP4 backward asked for
-    assert p.mxfp4_gradient_sr
+    # the key is inert next to an mxfp6 linear whatever its backward format, so it is refused there
+    load(linear="mxfp6", mxfp6_backward="mxfp6", mxfp4_gradient_sr=True)
+    with pytest.raises(ValueError, match="mxfp4_gradient_sr"):
+        prec.Precision.from_options()
 
 
 def test_keys_are_declared_so_a_typo_still_fails(fresh_options):

@@ -45,7 +45,6 @@ from primus.backends.diffusion.diffusers.quantization.precision import (
 )
 
 Convert = Callable[[nn.Linear], None]
-SECTION = "primus_diffusion_precision"
 
 
 # Primus-Turbo could provide this: token padding inside the Turbo ops (MXFP8 to 32, MXFP4/AITER to 256)
