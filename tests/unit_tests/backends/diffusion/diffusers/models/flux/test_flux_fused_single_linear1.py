@@ -26,11 +26,16 @@ import pytest
 
 torch = pytest.importorskip("torch")
 pytest.importorskip("diffusers")
+from torch._dynamo.backends.common import aot_autograd  # noqa: E402
 
 from primus.backends.diffusion.diffusers import (  # noqa: E402
     components,
     models,
     options,
+)
+from primus.backends.diffusion.diffusers.compile import hook as chook  # noqa: E402
+from primus.backends.diffusion.diffusers.compile.config import (  # noqa: E402
+    CompileConfig,
 )
 from primus.backends.diffusion.diffusers.models.flux import (  # noqa: E402
     fused_forwards,
@@ -73,8 +78,6 @@ BASE = {FLUX: {"fused_qkv": True, "fused_qk_norm_rope": True, "fused_single_mlp"
 ON = {FLUX: {**BASE[FLUX], "fused_linear1": True}}
 ON_PACK = {FLUX: {**ON[FLUX], "fused_single_act_pack": True}}
 ON_COLSUM = {FLUX: {**ON[FLUX], "fused_bias_colsum": True}}
-# the file name sorts after test_flux_fused_ops.py on purpose: the trainer-setup tests below import the trainer, which imports the
-# real Primus-Turbo, and test_flux_fused_ops::test_turbo_shape_predicate_is_used_only_when_exported_publicly must not see it
 QKV = 3 * DIM  # the tiny model's attention width is DIM: to_qkv is [3 * 256, 256]
 N1 = QKV + MLP  # linear1 is [N1, DIM]
 
@@ -418,6 +421,24 @@ def test_the_precision_must_be_mxfp6(fresh_options):
     fused_linear1.check_options()
 
 
+@pytest.mark.parametrize("backend", [None, "default", "flydsl", "aiter"])
+def test_the_backend_must_be_flydsl_hybrid(fresh_options, backend):
+    """``mxfp6_backend`` other than ``flydsl_hybrid`` (the default included) is refused, naming the key and the value, as
+    ``fused_single_act_pack`` refuses it; a trainer setup refuses it too."""
+    precision = {k: v for k, v in MXFP6[PREC].items() if k != "mxfp6_backend"}
+    if backend is not None:
+        precision["mxfp6_backend"] = backend
+    options.load({PREC: precision, **ON})
+    with pytest.raises(
+        ValueError, match=rf"{KEY} needs {PREC}\.mxfp6_backend: flydsl_hybrid \(got {backend or 'default'}\)"
+    ):
+        fused_linear1.check_options()
+    from primus.backends.diffusion.diffusers.trainer.trainer import DiffusersTrainer
+
+    with pytest.raises(ValueError, match=f"{KEY} needs {PREC}.mxfp6_backend: flydsl_hybrid"):
+        DiffusersTrainer._validate_run_options(_trainer_args())
+
+
 def _until_single(model):
     """The hooks before the single-block one (options already loaded)."""
     models.load_all(strict=True)
@@ -616,10 +637,12 @@ def _fake_gbr():
     )
 
 
-@pytest.mark.parametrize("mode", ["pair", "pair_halves", "joint"])
+@pytest.mark.parametrize("mode", ["pair", "joint"])
 def test_the_gated_residual_takes_the_whole_proj_outs_output_and_its_bias(fresh_options, l1_fake, mode):
     """``fused_gated_residual`` on a linear1 block: the op gets the whole ``proj_out``'s output without the bias and the whole
-    ``proj_out``'s bias (there is no ``proj_out_attn``); the result is the stock expression's."""
+    ``proj_out``'s bias (there is no ``proj_out_attn``); the result is the stock expression's. (``single_gated_outputs`` is called
+    on its own here, with one whole residual: what a block hands it with the LayerNorm op is the next test.)
+    """
     fake, ops, _rope = l1_fake
     model = build(flux(seed=14), **MXFP6, **ON)
     block = model.single_transformer_blocks[0]
@@ -632,7 +655,7 @@ def test_the_gated_residual_takes_the_whole_proj_outs_output_and_its_bias(fresh_
     resid = torch.randn(b, s, DIM, generator=g)
     first = fused_single_mlp._linear1_first(block, ops, x, False)
     assert first.pending is not None
-    residual = (resid[:, :text], resid[:, text:]) if mode == "pair_halves" else resid
+    residual = resid
     text_len = None if mode == "joint" else text
     out, fresh = fused_single_mlp.single_gated_outputs(
         block, ops, gbr, x, attn, gate, residual, text_len, False, False, first, True
@@ -643,6 +666,128 @@ def test_the_gated_residual_takes_the_whole_proj_outs_output_and_its_bias(fresh_
     got = out if mode == "joint" else torch.cat(out, dim=1)
     torch.testing.assert_close(got, expect, rtol=1e-4, atol=1e-5)
     assert fresh is True and seen[0]["bias"] == (DIM,)  # proj_out's own bias, whole
-    assert seen[0]["pair"] is (mode == "pair_halves")
-    (got if mode == "joint" else got).sum().backward()
+    assert seen[0]["pair"] is False
+    got.sum().backward()
     assert attn.grad is not None
+
+
+def _gated_residual_stack(monkeypatch, ops):
+    """The fakes ``fused_gated_residual`` needs next to ``ln_stack``'s: ``gated_bias_residual`` (which records whether the residual came
+    as two parts) and the dual-block ``gated_residual_adaln`` that ``fused_adaln_dual`` calls. Returns the call records.
+    """
+    gbr, seen = _fake_gbr()
+    ops.gated_bias_residual = gbr.gated_bias_residual
+    ops.gated_bias_residual_shape_error = gbr.gated_bias_residual_shape_error
+
+    def gated_residual_adaln(x_i, a_i, g_i, s_i, h_i, x_t, a_t, g_t, s_t, h_t, eps):
+        outs = []
+        for x, a, g, sc, h in ((x_i, a_i, g_i, s_i, h_i), (x_t, a_t, g_t, s_t, h_t)):
+            x1 = x + g[:, None] * a
+            outs += [
+                x1,
+                torch.nn.functional.layer_norm(x1, x1.shape[-1:], eps=eps) * (1 + sc[:, None]) + h[:, None],
+            ]
+        return outs[0], outs[1], outs[2], outs[3]
+
+    ops.gated_residual_adaln = gated_residual_adaln
+    utils = types.ModuleType("primus_turbo.pytorch.core.utils")
+    utils.is_gfx950 = lambda: True
+    monkeypatch.setitem(sys.modules, "primus_turbo.pytorch.core.utils", utils)
+    return seen
+
+
+def test_with_the_layernorm_op_the_residual_of_a_linear1_block_stays_one_tensor(
+    fresh_options, ln_stack, monkeypatch
+):
+    """``fused_ln_modulate_bwd`` hands the single block's residual over as the text rows and the image rows (``res_rows``) only together
+    with the two-alias split of the modulated stream. ``fused_linear1`` leaves the stream one consumer, so the op gives one alias and
+    the residual stays one joined tensor: ``gated_bias_residual`` gets no ``resid2`` from a linear1 block, where the block without the
+    key passes the halves. Run through the blocks (the pair mode); outputs and gradients equal the unfused model's.
+    """
+    _fake, ops, _rope, calls = ln_stack
+    seen = _gated_residual_stack(monkeypatch, ops)
+    glue = {"fused_gated_residual": True, "fused_adaln_dual": True, "fused_mlp": True}
+    ref = build(flux(seed=17), **MXFP6, **{FLUX: {**BASE_LN[FLUX], **glue}})
+    out_r, grads_r = run(ref)
+    ref_singles = [
+        c for c in seen if c["split"] is not None
+    ]  # the double blocks' feed-forwards pass no split
+    assert len(ref_singles) == SINGLE and all(c["pair"] for c in ref_singles)  # halves, without the key
+    assert calls[SPLIT_OP] == SINGLE
+    seen.clear()
+    calls.clear()
+    options.reset_for_tests()
+    model = build(flux(seed=17), **MXFP6, **{FLUX: {**ON_LN[FLUX], **glue}})
+    out_m, grads_m = run(model)
+    singles_calls = [c for c in seen if c["split"] is not None]
+    assert len(singles_calls) == SINGLE and not any(c["pair"] for c in singles_calls)
+    assert all(c["bias"] == (DIM,) for c in singles_calls)  # proj_out's own bias, whole
+    assert calls[SPLIT_OP] == 0
+    torch.testing.assert_close(out_m, out_r, rtol=1e-4, atol=1e-5)
+    assert_stock_close(model, grads_m, ref, grads_r)
+
+
+# ---- BF16 autocast and per-block compile ---------------------------------------------------------------------------------------
+
+
+def test_fp32_masters_under_bf16_autocast_give_the_ops_bf16_operands_and_the_gradients_reach_the_masters(
+    fresh_options, l1_fake, monkeypatch
+):
+    """The production configuration: FP32 master weights, BF16 activations, BF16 autocast. The producer and the consumer get BF16
+    operands (the fake's ``mm`` raises on a dtype mismatch, so an uncast FP32 weight would fail), the output is BF16, and the
+    differentiable casts bring the gradient of ``linear1`` and of ``proj_out`` back to their FP32 masters."""
+    fake, ops, _rope = l1_fake
+    block = build(flux(seed=15), **MXFP6, **ON).single_transformer_blocks[0]
+    assert (
+        block.linear1.weight.dtype == block.linear1.bias.dtype == block.proj_out.weight.dtype == torch.float32
+    )
+    monkeypatch.setattr(fused_single_mlp, "taken", lambda hidden_states, dtype: dtype == torch.bfloat16)
+    g = torch.Generator().manual_seed(2)
+    x = torch.randn(2, 22, DIM, generator=g).bfloat16().requires_grad_(True)
+    attn = torch.randn(2, 22, DIM, generator=g).bfloat16().requires_grad_(True)
+    gate = torch.randn(2, DIM, generator=g).bfloat16()
+    with monkeypatch.context() as autocast:  # what ``torch.autocast("cuda", dtype=torch.bfloat16)`` reports on a GPU
+        autocast.setattr(torch, "is_autocast_enabled", lambda device=None: device == "cuda")
+        autocast.setattr(torch, "get_autocast_dtype", lambda device=None: torch.bfloat16)
+        first = fused_single_mlp._linear1_first(block, ops, x, False)
+        assert first.pending is not None  # the op took the call
+        out = fused_single_mlp.single_mlp_out(block, ops, x, attn, gate, False, False, first, True)
+    assert fake.LINEAR_ACT_CALLS[-1]["dtype"] == torch.bfloat16 and len(fake.PROJ_PENDING_CALLS) == 1
+    assert out.dtype == torch.bfloat16 and out.shape == x.shape
+    out.float().pow(2).sum().backward()
+    for param in (block.linear1.weight, block.linear1.bias, block.proj_out.weight, block.proj_out.bias):
+        assert param.grad is not None and param.grad.dtype == torch.float32 and param.grad.abs().sum() > 0
+    assert x.grad is not None and attn.grad is not None
+
+
+def test_the_linear1_blocks_trace_under_fullgraph_per_block_compile(fresh_options, l1_fake):
+    """Per-block ``torch.compile(fullgraph=True)`` over the bound blocks: one graph for the double blocks and one for the single blocks
+    (a graph break raises), none again on the second step, and the output and every gradient equal the eager model's.
+    """
+    _fake, _ops, rope = l1_fake
+
+    class NoRecord:  # the rope op's call record is a list that grows between calls: a guard on its length, so a recompile per call
+        def append(self, item):
+            pass
+
+    rope.calls = NoRecord()
+    ref = build(flux(seed=16), **MXFP6, **ON)
+    out_r, grads_r = run(ref)
+    options.reset_for_tests()
+    torch._dynamo.reset()
+    graphs = []
+
+    def backend(gm, example_inputs):
+        graphs.append(1)
+        return aot_autograd(fw_compiler=lambda g, _: g.forward)(gm, example_inputs)
+
+    model = build(flux(seed=16), **MXFP6, **ON)
+    model.prepare_for_compile()
+    chook.apply_compile(model, CompileConfig(enable=True, backend=backend, fullgraph=True, dynamic=False))
+    model.train()
+    out_m, grads_m = run(model)
+    assert len(graphs) == 2  # the double blocks, the single blocks
+    torch.testing.assert_close(out_m, out_r, rtol=1e-5, atol=1e-6)
+    assert_stock_close(model, grads_m, ref, grads_r, rtol=1e-4, atol=1e-6)
+    run(model)
+    assert len(graphs) == 2  # nothing compiles again
