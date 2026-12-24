@@ -19,9 +19,11 @@ my_model = "my_package.primus_model"          # a module: importing it runs @reg
 sorted by entry-point name. Config selects the model by the registered name (`model.name`), exactly like an in-tree one.
 No option and no environment variable is involved: installing the package is the opt-in.
 
-**Security.** Plugin code runs on import, at setup, in every training process (every rank), for both the trainer and
-`generate`. There is no allowlist and no off switch: every installed distribution that advertises the group is
-imported. Install only plugins you trust.
+**Security.** Plugin code runs on import: in the launcher's prepare hook (`runner/helpers/hooks/train/pretrain/diffusion/prepare.py`,
+which calls `models.load_all()` before any rank starts), and again at setup in every training process (every rank), for
+both the trainer and `generate`. There is no allowlist and no off switch, by design: installing the package is the
+opt-in (as with AutoModel's `nemo_automodel.architectures` group), and every installed distribution that advertises the
+group is imported. Install only plugins you trust.
 
 A runnable example is `tests/unit_tests/backends/diffusion/diffusers/fixtures/example_plugin/`.
 
