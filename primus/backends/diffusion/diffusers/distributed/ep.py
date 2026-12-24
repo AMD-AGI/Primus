@@ -102,7 +102,7 @@ a model that declares ``Capabilities(ep_routers=("token_choice",))`` (the regist
 ``ep_size``). All refusals above apply to it unchanged. ``aux_loss_coeff`` / ``bias_update_factor`` / ``expert_backend: loop`` are
 refused with ``router: expert_choice``; ``expert_backend`` defaults to ``loop`` with it and ``bmm`` is refused. Its one host sync (the
 per-layer counts) is confined to that mode. At ``ep_size`` 1 ``validate_token_choice`` refuses what is not validated (non-flow_matching
-objectives, compile, selective AC, tp x cp) and the perf policy pins sync-free / compile / the folded clip off (``Facts.token_choice``).
+objectives, compile, selective AC) and the perf policy pins sync-free / compile / the folded clip off (``Facts.token_choice``).
 **Notes:** the local safetensors fast path bypasses diffusers' key conversions and ``_keep_in_fp32_modules`` (strict
 key / shape check), and ``local_experts`` patches ``SwiGLUExperts.__init__`` class-wide (not thread-safe); the AC recompute of a token-choice
 block re-issues its count all-to-all and ``.tolist()`` (correct, symmetric; replaying the split lists is a possible optimisation, needs a
