@@ -11,6 +11,10 @@
 # Not set in this preset: the recipe's fused q/k/v projections and fused Primus-Turbo Flux ops (linear + GELU, q/k RMSNorm +
 # RoPE, single-stream adaLN, dual-stream gated residual + adaLN).
 #
+# Not run on a GPU yet: sync_free: true next to the per-block compile that the performance policy turns on, with bf16
+# gradients (param_dtype: bfloat16), has no run; the user presets set sync_free: false because sync-free and compile have
+# never run together. Run this preset on 8 GPUs before relying on it.
+#
 # Needs Primus-Turbo >= v0.8.0 (flash attention) and a bf16-capable GPU. Set OUTPUT_DIR to a unique path per run.
 env:
   # The AutoModel recipe's environment (existing ROCm / torch variables).
@@ -92,7 +96,8 @@ modules:
         # state in bf16, no autocast. A throughput / parity preset, not for convergence (the default is fp32 master weights).
         param_dtype: bfloat16
         # AutoModel applies one bf16 parameter policy to every FSDP unit, the root included (the embedders, proj_out, norm).
-        # The `performance` policy alone resolves bf16_all_gather to `blocks`, which gathers the root in fp32.
+        # With bf16 parameter storage every unit, the root too, already gathers in bf16 (the parameters are bf16), so this key
+        # changes nothing under param_dtype: bfloat16; it is set to keep the recipe's key; it overrides the policy's `blocks` default (no effect under bf16 storage).
         bf16_all_gather: true
 
       primus_diffusion_metrics:
