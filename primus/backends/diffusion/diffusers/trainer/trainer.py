@@ -449,6 +449,12 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
                 raise ValueError(
                     f"{fused_key} is not supported with context parallelism (parallelism.sp_size > 1) yet"
                 )
+        if options.flag(
+            "primus_diffusion_flux.fused_adaln", False
+        ):  # read by name: no Flux import for other models; fused_adaln is the key with a dependency (fused_gelu)
+            from primus.backends.diffusion.diffusers.models.flux import fused_ops
+
+            fused_ops.check_keys_at_setup()
         from primus.backends.diffusion.diffusers.data.synthetic import validate_for_run
 
         validate_for_run(args.sections["data"])  # the synthetic_latents shape, or a stray synthetic mapping
