@@ -9,9 +9,9 @@
 honoured is refused at setup whenever either key is on, not only when an MLP key is. Without the check no build hook applies
 and the key is silently ignored.
 
-The tests sit in their own module, after ``test_flux_fused_ops`` in the collection order, because importing the trainer
-imports the real Primus-Turbo, which ``test_flux_fused_ops::test_turbo_shape_predicate_is_used_only_when_exported_publicly``
-must not see.
+The tests sit in their own module because importing the trainer imports the real Primus-Turbo; the collection order does not
+matter (``test_flux_fused_ops::test_turbo_shape_predicate_is_used_only_when_exported_publicly`` looks only at the modules it
+adds itself).
 """
 
 from types import SimpleNamespace

@@ -53,25 +53,33 @@ def glue_fake(turbo_fake):  # noqa: F811
     rec = {"gbr": [], "mlp": [], "proj": [], "error": None}
     inner_mlp, inner_proj = ops.mlp_fp6, ops.mlp_proj_fp6
 
+    # the records are eager-only (see ``install_fake_ops``)
     def mlp_fp6(x, w1, b1, w2, b2=None, config=None, *, triton_colsum=False):
-        rec["mlp"].append(triton_colsum)
+        if not torch.compiler.is_compiling():
+            rec["mlp"].append(triton_colsum)
         return inner_mlp(x, w1, b1, w2, b2, config)
 
     def mlp_proj_fp6(x, w1, b1, o, w_o, w_2, b_out=None, config=None, *, triton_colsum=False):
-        rec["proj"].append(triton_colsum)
+        if not torch.compiler.is_compiling():
+            rec["proj"].append(triton_colsum)
         return inner_proj(x, w1, b1, o, w_o, w_2, b_out, config)
 
     def gated_bias_residual(resid, y, gate, bias=None, split=None, resid2=None):
-        rec["gbr"].append(
-            dict(
-                resid=tuple(resid.shape),
-                y=tuple(y.shape),
-                gate=tuple(gate.shape),
-                bias=None if bias is None else tuple(bias.shape),
-                split=split,
-                **({} if resid2 is None else {"resid2": tuple(resid2.shape)}),
+        if not torch.compiler.is_compiling():
+            rec["gbr"].append(
+                dict(
+                    resid=tuple(resid.shape),
+                    y=tuple(y.shape),
+                    gate=tuple(gate.shape),
+                    bias=None if bias is None else tuple(bias.shape),
+                    split=split,
+                    dtypes={
+                        k: None if t is None else t.dtype
+                        for k, t in (("resid", resid), ("y", y), ("gate", gate), ("bias", bias))
+                    },
+                    **({} if resid2 is None else {"resid2": tuple(resid2.shape)}),
+                )
             )
-        )
         if resid2 is not None:  # the residual as two parts (the LayerNorm op's res_rows views)
             resid = torch.cat((resid, resid2), dim=1)
         out = resid + gate.unsqueeze(1) * (y if bias is None else y + bias)
@@ -284,3 +292,55 @@ def test_gated_ff_without_the_key_is_the_stock_expression(fresh_options, glue_fa
     x, resid, gate = torch.randn(2, 128, 256), torch.randn(2, 128, 256), torch.randn(2, 256)
     torch.testing.assert_close(fused_forwards.gated_ff(ff, x, resid, gate), resid + gate.unsqueeze(1) * ff(x))
     assert glue_fake["gbr"] == []
+
+
+@pytest.mark.parametrize("form", ["whole", "halves", "joint"])
+def test_fp32_masters_under_bf16_autocast_give_the_gated_residual_bf16_operands_and_the_gradients_reach_the_masters(
+    fresh_options, glue_fake, monkeypatch, form
+):
+    """The production configuration: FP32 master weights, BF16 stream operands, BF16 autocast. The projection op and
+    ``gated_bias_residual`` get BF16 operands (the projection's bias cast to the compute dtype), the output is BF16, and the
+    differentiable casts bring every weight and bias gradient back to its FP32 master; for the residual as one tensor, as its
+    two ``res_rows`` parts and for the joint stream. (CUDA autocast is emulated through the two functions the call reads; the
+    op's CUDA guard is the dtype test of the real one.)"""
+    model = build(flux(seed=14), **MXFP6, **{FLUX: GLUE})
+    block = singles(model)[0]
+    proj_mlp, attn_half, mlp_half = block.proj_mlp, block.proj_out_attn, block.proj_out_mlp
+    assert proj_mlp.weight.dtype == attn_half.weight.dtype == attn_half.bias.dtype == torch.float32
+    monkeypatch.setattr(fused_single_mlp, "taken", lambda hidden_states, dtype: dtype == torch.bfloat16)
+    ops = sys.modules["primus_turbo.pytorch.ops"]
+    g = torch.Generator().manual_seed(5)
+    batch_size, text, image, width = 2, 6, 16, 256
+
+    def bf16(*shape):
+        return torch.randn(*shape, generator=g).bfloat16().requires_grad_(True)
+
+    seq = text + image
+    x, o, gate = (
+        bf16(batch_size, seq, width),
+        bf16(batch_size, seq, attn_half.in_features),
+        bf16(batch_size, width),
+    )
+    residual = (
+        (bf16(batch_size, text, width), bf16(batch_size, image, width))
+        if form == "halves"
+        else bf16(batch_size, seq, width)
+    )
+    glue_fake["gbr"].clear()
+    glue_fake["proj"].clear()
+    with monkeypatch.context() as autocast:  # what ``torch.autocast("cuda", dtype=torch.bfloat16)`` reports on a GPU
+        autocast.setattr(torch, "is_autocast_enabled", lambda device=None: device == "cuda")
+        autocast.setattr(torch, "get_autocast_dtype", lambda device=None: torch.bfloat16)
+        out, fresh = fused_single_mlp.single_gated_outputs(
+            block, ops, ops, x, o, gate, residual, None if form == "joint" else text
+        )
+    assert len(glue_fake["proj"]) == 1 and len(glue_fake["gbr"]) == 1  # the op ran: no fallback
+    assert glue_fake["gbr"][0]["dtypes"]["gate"] == torch.bfloat16
+    assert glue_fake["gbr"][0]["dtypes"]["y"] == glue_fake["gbr"][0]["dtypes"]["bias"] == torch.bfloat16
+    assert glue_fake["gbr"][0]["dtypes"]["resid"] == torch.bfloat16
+    parts = (out,) if form == "joint" else out
+    assert all(p.dtype == torch.bfloat16 for p in parts)
+    sum(p.float().pow(2).sum() for p in parts).backward()
+    for param in (proj_mlp.weight, proj_mlp.bias, attn_half.weight, attn_half.bias, mlp_half.weight):
+        assert param.grad is not None and param.grad.dtype == torch.float32 and param.grad.abs().sum() > 0
+    assert x.grad is not None and gate.grad is not None and gate.grad.dtype == torch.bfloat16

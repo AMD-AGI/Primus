@@ -461,7 +461,9 @@ def test_build_hook_refuses_lora_and_quantization(cpu_calls, load):
 
 def test_turbo_shape_predicate_is_used_only_when_exported_publicly(cpu_calls, monkeypatch):
     """No private ``kernels`` import: a shape predicate on the public ops sends the call back to diffusers' forward; Turbo
-    without it hands every shape to the op."""
+    without it hands every shape to the op. The modules another test left in ``sys.modules`` do not matter: only what this
+    test adds is looked at."""
+    turbo_modules = {m for m in sys.modules if m.startswith("primus_turbo")}
     import primus_turbo.pytorch.ops as ops
 
     model = flux(seed=6)
@@ -476,7 +478,8 @@ def test_turbo_shape_predicate_is_used_only_when_exported_publicly(cpu_calls, mo
     run(model)
     assert cpu_calls["adaln_modulate"] == 0 and cpu_calls["gated_residual_adaln"] == 0
     assert cpu_calls["linear_gelu"] == 6  # the single block still takes linear_gelu on its fallback
-    assert not any("kernels" in m for m in sys.modules if m.startswith("primus_turbo"))
+    added = {m for m in sys.modules if m.startswith("primus_turbo")} - turbo_modules
+    assert not any("kernels" in m for m in added), added
 
 
 def test_tile_limits_of_the_adaln_ops_raise_naming_the_key():
