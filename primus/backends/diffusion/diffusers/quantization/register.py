@@ -42,14 +42,20 @@ class PrecisionStateProvider:
     """Records the precision mode in the checkpoint's trainer state and warns when a resume changes it.
 
     The weights are the same whatever the mode (the swap keeps the ``state_dict``), so a resume under another
-    precision loads; the warning says the continuation is not the run that was saved."""
+    precision loads; the warning says the continuation is not the run that was saved. The record holds every option
+    that changes what a linear computes (the mode and format, the backward precision and rounding, the MXFP4 layout
+    and the sensitive band); only the keys a checkpoint has are compared, so older checkpoints still load quietly.
+    """
 
     name = "precision"
 
     def state_dict(self):
         p = precision.Precision.from_options()
         return {"linear": p.linear, "fp8_granularity": p.fp8_granularity, "fp8_format": p.fp8_format,
-                "mxfp4_backward": p.mxfp4_backward,
+                "mxfp4_backward": p.mxfp4_backward, "mxfp4_gradient_sr": p.mxfp4_gradient_sr,
+                "mxfp4_preshuffle": p.mxfp4_preshuffle, "mxfp4_sensitive_layers": p.band,
+                "mxfp4_sensitive_start": p.band_start, "mxfp4_sensitive_end": p.band_end,
+                "mxfp4_sensitive_precision": p.band_precision,
                 "groups": dict(p.groups), "fprop_switch_step": p.fprop_switch_step,
                 "fprop_after_switch": p.fprop_after_switch, "eval_precision": p.eval_precision,
                 "fprop_switched": _schedule.switched_next}  # fmt: skip

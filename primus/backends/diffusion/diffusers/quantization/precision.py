@@ -9,9 +9,13 @@
 Torch-free, so the choices are validated (and a typo fails) before Primus-Turbo is touched.
 
 ``linear``            ``bf16`` (default, no swap) | ``fp8`` | ``mxfp8`` | ``mxfp4``
-``fp8_granularity``   ``tensorwise`` (the only one; rowwise/blockwise were removed)
-``fp8_format``        ``e4m3`` (default) | ``e5m2`` | ``hybrid``                    (``fp8`` only)
-``mxfp4_backward``    ``mxfp4`` (default) | ``fp8`` | ``bf16``: precision of both backward GEMMs
+``fp8_granularity``   ``tensorwise`` (the only one supported; rowwise and blockwise are refused)
+``fp8_format``        ``e4m3`` (default) | ``e5m2`` | ``hybrid``: the format of ``fp8`` and ``mxfp8`` linears; MXFP8
+                      takes ``e4m3`` only (another value is refused: the MXFP8 GEMM was not checked with the others)
+``mxfp4_backward``    ``mxfp4`` (default) | ``fp8`` | ``bf16``: precision of both backward GEMMs. ``fp8`` is tensorwise
+                      with the output gradient in E5M2 and the weight and the activation in E4M3, the recipe of
+                      ``fp8_format: hybrid`` in Turbo's FP8 backward, so it is the same before and after
+                      ``fprop_switch_step``
 ``mxfp4_gradient_sr`` false: stochastic rounding of the backward gradient quantization
 ``mxfp4_preshuffle``  true: preshuffled layout; selects AITER (needs 256-aligned features) over HIPBLASLT (128)
 ``mxfp4_sensitive_layers``   false: keep a band of blocks above MXFP4
@@ -61,13 +65,10 @@ options.declare(
     "eval_precision",
 )
 
-_REMOVED = (
-    "fp8_granularity=rowwise/blockwise, fp8_block_size and fp8_rowwise_experimental were removed: Primus-Turbo's "
-    "rowwise FP8 GEMM can fault with an illegal memory access for small K or a single token, and blockwise FP8 "
-    "was never validated on this path. Use fp8_granularity: tensorwise, or linear: mxfp8 / mxfp4."
+_GRANULARITY_REFUSED = (
+    "Primus-Turbo's rowwise FP8 GEMM can fault with an illegal memory access for small K or a single token, and "
+    "blockwise FP8 was never validated on this path. Use fp8_granularity: tensorwise, or linear: mxfp8 / mxfp4."
 )
-for _key in ("fp8_block_size", "fp8_rowwise_experimental"):
-    options.declare_removed(SECTION, _key, _REMOVED)
 
 MODES = ("bf16", "fp8", "mxfp8", "mxfp4")
 FP8_GRANULARITIES = ("tensorwise",)
@@ -93,7 +94,7 @@ def _choice(key: str, default: str, allowed: Tuple[str, ...]) -> str:
     """Raise on a value outside ``allowed``: a typo must not silently train in another precision."""
     value = options.string(f"{SECTION}.{key}", default).lower()
     if key == "fp8_granularity" and value in ("rowwise", "blockwise"):
-        raise ValueError(f"{SECTION}.fp8_granularity={value}: {_REMOVED}")
+        raise ValueError(f"{SECTION}.fp8_granularity={value} is not supported: {_GRANULARITY_REFUSED}")
     if value not in allowed:
         raise ValueError(f"{SECTION}.{key}={value!r} invalid; expected one of {', '.join(allowed)}")
     return value
@@ -170,6 +171,11 @@ class Precision:
             raise ValueError(
                 f"{SECTION}.groups needs {SECTION}.linear to be the default mode of the unlisted linears "
                 "(fp8, mxfp8 or mxfp4); list a group as bf16 to keep it in high precision"
+            )
+        if "mxfp8" in self.modes_in_use() and self.fp8_format != "e4m3":
+            raise ValueError(
+                f"{SECTION}.fp8_format={self.fp8_format} is not supported with mxfp8 (linear or a group): "
+                "MXFP8 runs e4m3; e5m2 and hybrid are validated for the tensorwise fp8 path only"
             )
         if self.fprop_switch_step == 0:
             if options.get(f"{SECTION}.fprop_after_switch") is not None:
