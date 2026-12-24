@@ -880,9 +880,10 @@ in "A6W4 forward switch to FP8" at the end of this section.
 The Flux fused MLP keys work with the A6W4 forward, on a Primus-Turbo whose `mlp_fp6` and `mlp_proj_fp6` have the A6W4 branches: `fused_mlp`
 (the double blocks' feed-forwards as `mlp_fp6`), `fused_single_mlp` (the single blocks as `mlp_proj_fp6`, with `proj_out` kept whole; see
 its section), `fused_single_act_pack`, and the keys that ride on them (`joint_single_stream`, `fused_gated_residual`, `fused_bias_colsum`).
-An older Turbo is not refused at build: `mlp_fp6` raises through its plan at the first call, naming `fprop_weight_format`, and
-`mlp_proj_fp6` fails there with an `AttributeError` on `w_2=None` (it reads `w_2.ndim`), so a run needs a Turbo with the A6W4
-branches of both ops. `fused_bias_colsum` changes nothing with the A6W4 forward (Turbo's backward pack finishes fc1's bias gradient
+A Turbo without the A6W4 branch of the op is refused at build, naming the op: Turbo has no capability attribute for it, so the build checks that the
+dispatcher has the op's A6W4 custom op (`primus_turbo::mlp_fp6_a6w4_fwd_impl`, `primus_turbo::mlp_proj_fp6_a6w4_fwd_impl`), which a Turbo that only has
+`Float6QuantConfig.fprop_weight_format` lacks (its `mlp_fp6` would raise through its plan at the first call, and `mlp_proj_fp6` with an `AttributeError` on
+`w_2=None`). `fused_bias_colsum` changes nothing with the A6W4 forward (Turbo's backward pack finishes fc1's bias gradient
 itself). The fused A6W4 blocks are not bit-identical to the unfused A6W4 chain (Turbo documents the differences on the ops): in a double block the GELU
 starts from the float32 GEMM sum and not from the bf16-rounded biased pre-activation (one rounding, so the activation can differ in
 the last bf16 place); in a single block the packer's GELU can differ from torch's in the last bf16 place on near-tie values (there
@@ -894,7 +895,7 @@ bf16 parameter gather that is the live unsharded parameter and costs nothing; wi
 copy made for the GEMM stays alive until that layer's backward. With `mxfp6_prequant_gather: true` the saved weight is the
 pre-quantized weight over the gathered planes: there is no bf16 copy, the backward reads the planes.
 The fused keys take `mxfp6_prequant_gather: true` with the A6W4 forward under FSDP2, on a Primus-Turbo whose `mlp_fp6`
-and `mlp_proj_fp6` take pre-quantized A6W4 weights (older ones refuse them at the first call): the precision swap marks each `mxfp6` linear
+and `mlp_proj_fp6` take pre-quantized A6W4 weights (the build refuses a Turbo that does not register their `..._a6w4_planes_fwd_impl` ops): the precision swap marks each `mxfp6` linear
 with the weight class, and `fused_mlp` / `fused_single_mlp` (and the unfused linears) hand the gathered weight to the Turbo op as the
 object it is, with no cast and no bf16 copy, so the ops pack no weight and use the gathered packs for the forward and the backward. The
 weights of one op are both pre-quantized or both not: a weight that kept the bf16 gather (the build line of the gather names how many) next to
