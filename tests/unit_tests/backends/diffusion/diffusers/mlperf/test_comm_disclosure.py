@@ -162,12 +162,15 @@ def test_zero1_flat_discloses_a_bf16_reduce_with_the_reduce_dtype_key_unset_too(
 
 def test_the_full_zero1_flat_recipe_keys_are_all_understood_by_the_precision_disclosure():
     """MLPerf mode refuses a loaded ``primus_diffusion_parallel`` key the derivation does not account for: the whole
-    set of zero1_flat keys (bucket cap, small-gradient batching) loads through it."""
+    set of zero1_flat keys (bucket cap, small-gradient batching, fused weight gradients, per-bucket optimizer) loads
+    through it."""
     flat = {
         "sharding": "zero1_flat",
         "reduce_dtype": "bfloat16",
         "flat_bucket_size_mb": 64,
         "flat_small_grad_bytes": 4096,
+        "flat_fused_wgrad": True,
+        "flat_optimizer": "fused",
     }
     assert _comm_of(False, None, flat, flat=True) == "bfloat16"
     options.load({"primus_diffusion_parallel": flat})
