@@ -190,16 +190,22 @@ def test_fp32_compat_accepts_sdpa_and_explicit_off_and_bf16_ignores_the_rest(fre
     Precision.from_options().validate_autocast_compat()
 
 
-def test_the_attention_default_is_read_from_the_attention_module(fresh_options, monkeypatch):
-    # a tree whose attention module defines DEFAULT_BACKEND uses it for an unset backend; one that does not has sdpa
+def test_the_attention_default_is_read_from_the_installed_backend(fresh_options, monkeypatch):
+    # key unset: the shipped default counts when Primus-Turbo can serve it, and an sdpa run refuses nothing
+    from primus.backends.diffusion.diffusers.attention import diffusers_backend as db
     from primus.backends.diffusion.diffusers.attention import turbo as attention_turbo
 
+    def refuse(fp8=False):
+        raise ImportError("no Primus-Turbo")
+
+    attention_turbo.reset_installed()
     fresh_options.load({SECTION: {"autocast_dtype": "fp32"}})
-    monkeypatch.setattr(attention_turbo, "DEFAULT_BACKEND", "sdpa", raising=False)
+    monkeypatch.setattr(attention_turbo, "DEFAULT_BACKEND", "sdpa")
     Precision.from_options().validate_autocast_compat()  # an sdpa default refuses nothing
-    monkeypatch.delattr(attention_turbo, "DEFAULT_BACKEND")
-    Precision.from_options().validate_autocast_compat()  # no DEFAULT_BACKEND at all: sdpa
-    monkeypatch.setattr(attention_turbo, "DEFAULT_BACKEND", "flash", raising=False)
+    monkeypatch.setattr(attention_turbo, "DEFAULT_BACKEND", "flash")
+    monkeypatch.setattr(db, "check_turbo_attention", refuse)
+    Precision.from_options().validate_autocast_compat()  # a flash default that Turbo cannot serve runs SDPA
+    monkeypatch.setattr(db, "check_turbo_attention", lambda fp8=False: None)  # a fake Turbo imports
     with pytest.raises(ValueError, match="attention.backend=flash"):
         Precision.from_options().validate_autocast_compat()  # a flash default refuses an unset backend
     fresh_options.load(
@@ -324,11 +330,19 @@ def test_step_log_carries_full_precision_loss_and_grad_norm_but_five_digits_else
     assert _fmt_metric("loss", float("inf")) == "inf" and _fmt_metric("loss", 1.5e-7) == "1.5e-07"
 
 
-def test_mlperf_mode_refuses_the_key_whatever_its_value():
+def test_mlperf_mode_knows_the_key_and_the_setup_refuses_fp32_with_the_mlperf_objective(fresh_options):
     from primus.backends.diffusion.diffusers.mlperf import logging as ml
 
     for value in ("bf16", "fp32"):
-        with pytest.raises(
-            ValueError, match="primus_diffusion_precision.autocast_dtype: the MLPerf precision"
-        ):
-            ml.check_understood({SECTION: {"autocast_dtype": value}})
+        ml.check_understood(
+            {SECTION: {"autocast_dtype": value}}
+        )  # a known key: the disclosure is derived as before
+    # fp32 itself is refused where it would break the run: the MLPerf objective needs bf16 autocast (setup), and the
+    # callback's run check refuses a non-bf16 engine (mlperf/test_run.py)
+    fresh_options.load(
+        {SECTION: {"autocast_dtype": "fp32"}, **SDPA, "primus_diffusion_objective": {"name": "flux_mlperf"}}
+    )
+    with pytest.raises(
+        ValueError, match="autocast_dtype=fp32 with primus_diffusion_objective.name=flux_mlperf"
+    ):
+        Precision.from_options().validate_autocast_compat()

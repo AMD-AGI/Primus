@@ -49,6 +49,7 @@ UNDERSTOOD_KEYS = {
     "primus_diffusion_precision": {
         "linear", "fp8_granularity", "fp8_format", "mxfp4_backward", "mxfp4_gradient_sr", "mxfp4_preshuffle",
         "mxfp4_sensitive_layers", "mxfp4_sensitive_start", "mxfp4_sensitive_end", "mxfp4_sensitive_precision",
+        "autocast_dtype",  # bf16 is the recipe; the run check refuses a non-bf16 engine, so fp32 never starts a run
     },
     "primus_diffusion_attention": {"backend", "deterministic"},
 }  # fmt: skip

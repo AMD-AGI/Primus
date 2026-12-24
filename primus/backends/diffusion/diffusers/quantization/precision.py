@@ -235,8 +235,8 @@ class Precision:
         """``autocast_dtype: fp32`` runs the model without autocast: refuse, at setup, what needs bf16 autocast.
 
         Run after the perf policy: under ``performance`` it pins the bf16 all-gather off for ``fp32`` (an explicit
-        ``bf16_all_gather`` stays and is refused here). MLPerf mode refuses the key itself (``mlperf/logging.py``
-        ``UNDERSTOOD_KEYS``) and a non-bf16 engine (its run check)."""
+        ``bf16_all_gather`` stays and is refused here). MLPerf mode knows the key (``mlperf/logging.py``
+        ``UNDERSTOOD_KEYS``) and refuses a non-bf16 engine in its run check."""
         if self.autocast_dtype == "bf16":
             return
         from primus.backends.diffusion.diffusers.attention import (
@@ -247,9 +247,9 @@ class Precision:
         )
 
         what = f"{SECTION}.autocast_dtype={self.autocast_dtype}"
-        backend = options.string(
-            "primus_diffusion_attention.backend", getattr(attention_turbo, "DEFAULT_BACKEND", "sdpa")
-        ).lower()
+        backend = (
+            attention_turbo.installed_backend().lower()
+        )  # the key unset: the default, if Turbo can serve it
         if backend != "sdpa":
             raise ValueError(
                 f"{what} with primus_diffusion_attention.backend={backend}: the fp8 / custom attention kernels take "
