@@ -595,6 +595,12 @@ def reset():
     IN_OP[0] = False
 
 
+#: the dispatcher ops (``primus_turbo::<name>``) the fake Turbo "registers": with ``with_fprop_weight`` every A6W4 branch of the fused ops
+#: and their pre-quantized forms (``quantization.turbo.A6W4_FUSED_OPS``), which the build probe of the fused keys reads; a test drops a
+#: name to play a Turbo that lacks it
+A6W4_OPS_REGISTERED: set = set()
+
+
 def install(monkeypatch, *, wgrad_api: bool = True, with_fprop_weight: bool = False):
     """The fake Primus-Turbo of ``test_mxfp6_precision.install_fake_turbo`` (the ``Float6QuantConfig`` and enums the
     quantization hook probes) with the ``main_grad`` ops and ``core.grad_ownership`` on top. ``wgrad_api=False``: the ops of
@@ -639,4 +645,10 @@ def install(monkeypatch, *, wgrad_api: bool = True, with_fprop_weight: bool = Fa
         monkeypatch.delitem(sys.modules, "primus_turbo.pytorch.core.grad_ownership", raising=False)
     monkeypatch.setattr(fused_single_mlp, "taken", lambda hidden_states, dtype: True)
     monkeypatch.setattr(fused_mlp, "taken", lambda hidden_states, dtype: True)
+    from primus.backends.diffusion.diffusers.quantization import turbo as quant_turbo
+
+    A6W4_OPS_REGISTERED.clear()
+    if with_fprop_weight:
+        A6W4_OPS_REGISTERED.update(name for names in quant_turbo.A6W4_FUSED_OPS.values() for name in names)
+    monkeypatch.setattr(quant_turbo, "turbo_registers", lambda name: name in A6W4_OPS_REGISTERED)
     return sys.modules[__name__]
