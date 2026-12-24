@@ -64,6 +64,12 @@ def _log(msg: str) -> None:
         _LOG.info(msg)
 
 
+def _sp_size(trainer: Any) -> int:
+    """``parallelism.sp_size`` of the run (1 without a trainer or when the key is unset)."""
+    sections = getattr(getattr(trainer, "backend_args", None), "sections", None) or {}
+    return int((sections.get("parallelism") or {}).get("sp_size", 1) or 1)
+
+
 class FpropSwitchSchedule(BaseStepCallback):
     """Switches the forward of the MXFP4 and A6W4 linears at ``primus_diffusion_precision.fprop_switch_step``."""
 
@@ -82,9 +88,12 @@ class FpropSwitchSchedule(BaseStepCallback):
     # -- loop events ---------------------------------------------------------------------------------
     def on_setup(self, trainer: Any) -> None:
         """Refuse at setup what the A6W4 -> FP8 switch is not validated with: only FSDP2 (``zero3`` / ``zero2``, HSDP through
-        ``dp_replicate``; the delayed scale states are per rank, and the replicated layouts have not run them), an
-        explicit ``compile.enable: true`` (no compiled run covers the switch), and, with delayed scales, activation checkpointing (the
-        recompute advances every state again) and the DPO objective (its reference forward advances every state a second time).
+        ``dp_replicate``; the delayed scale states are per rank, and the replicated layouts have not run them), context
+        parallelism (``parallelism.sp_size > 1``: each rank's delayed activation scale would come from its own sequence shard), an
+        explicit ``compile.enable: true`` (no compiled run covers the switch), a ``fp8_format`` other than the default when no
+        other linear runs fp8 (the switched forward is always E4M3, so the key would be ignored), and, with delayed scales,
+        activation checkpointing (the recompute advances every state again) and the DPO objective (its reference forward
+        advances every state a second time).
         """
         p = prec.Precision.from_options()
         if not p.a6w4_fp8_switch:
@@ -99,6 +108,19 @@ class FpropSwitchSchedule(BaseStepCallback):
             raise ValueError(
                 f"primus_diffusion_precision.fprop_switch_step with the A6W4 forward runs with primus_diffusion_parallel.sharding "
                 f"{' or '.join(FSDP_SHARDINGS)} (FSDP2, HSDP through parallelism.dp_replicate), got {sharding}"
+            )
+        sp_size = _sp_size(trainer)
+        if sp_size > 1:
+            raise ValueError(
+                f"primus_diffusion_precision.fprop_switch_step with the A6W4 forward is refused with context parallelism "
+                f"(parallelism.sp_size {sp_size} > 1): each rank's delayed activation scale would come from its own sequence shard, "
+                "and no run has checked that; use sp_size: 1"
+            )
+        if p.fp8_format != prec.Precision.fp8_format and "fp8" not in p.modes_in_use():
+            raise ValueError(
+                f"primus_diffusion_precision.fp8_format: {p.fp8_format} would be ignored: the switched A6W4 forward always runs E4M3 "
+                f"with tensorwise scales and no other linear runs fp8; leave fp8_format at {prec.Precision.fp8_format} or turn the "
+                "switch off"
             )
         if p.fprop_switch_scaling == "delayed" and options.flag(
             "primus_diffusion_parallel.activation_checkpointing", False
