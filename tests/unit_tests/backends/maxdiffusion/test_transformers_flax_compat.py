@@ -348,9 +348,13 @@ def test_save_pretrained_replaces_an_older_format(tmp_path):
         for i, (a, b) in enumerate(itertools.product(formats, formats)):
             folder = os.path.join({str(tmp_path)!r}, str(i))
             first.save_pretrained(folder, **a)
+            others = ["model_index.json", "modeling_custom.py", "model.py", "flax_model_notes.txt", "pytorch_model.bin"]
+            for name in others:
+                open(os.path.join(folder, name), "w").close()
             second.save_pretrained(folder, **b)
             got = FlaxCLIPTextModel.from_pretrained(folder)(ids).last_hidden_state
             np.testing.assert_allclose(got, second(ids).last_hidden_state, atol=1e-5, err_msg=f"{{a}} then {{b}}")
+            assert set(others) <= set(os.listdir(folder))
         """,
         SHIMS,
     )

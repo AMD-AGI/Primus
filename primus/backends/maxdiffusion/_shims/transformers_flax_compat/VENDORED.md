@@ -48,7 +48,9 @@ so they stay diffable against upstream. Local changes, and nothing else:
     `_missing_keys` is set on the model, not on its class.
   * `save_pretrained(safe_serialization=True)` left an older
     `flax_model.msgpack` (or its index) in the folder, and `from_pretrained`
-    loads that first; it is now removed.
+    loads that first; it is now removed. The cleanup only takes checkpoint
+    files; upstream's prefix match also deleted `model_index.json` and
+    `modeling_*.py`.
   * `models/clip/modeling_flax_clip.py`: `FlaxCLIPEncoder` with
     `return_dict=False` dropped the requested hidden states / attentions.
 * Dead code removed (code-quality findings, no behaviour change): an unused

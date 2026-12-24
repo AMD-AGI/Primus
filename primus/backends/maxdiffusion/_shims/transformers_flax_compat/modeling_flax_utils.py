@@ -17,6 +17,7 @@
 import gc
 import json
 import os
+import re
 import warnings
 from functools import partial
 from pickle import UnpicklingError
@@ -1177,13 +1178,16 @@ class FlaxPreTrainedModel(PushToHubMixin, FlaxGenerationMixin):
         shards, index = flax_shard_checkpoint(params if params is not None else self.params, max_shard_size)
         # Clean the folder from a previous save
         # Primus: also when that save used msgpack and this one uses safetensors. `from_pretrained` looks for
-        # msgpack first, so a leftover file would be loaded instead of the weights saved here.
+        # msgpack first, so a leftover file would be loaded instead of the weights saved here. Only checkpoint
+        # files are removed; upstream's prefix match also took `model_index.json` and `modeling_*.py`.
+        checkpoint_file = r"flax_model(-\d{5}-of-\d{5})?\.msgpack(\.index\.json)?"
+        if safe_serialization:
+            checkpoint_file += r"|model(-\d{5}-of-\d{5})?\.safetensors(\.index\.json)?"
         written = {SAFE_WEIGHTS_NAME} if safe_serialization and index is None else set(shards)
         for filename in os.listdir(save_directory):
             full_filename = os.path.join(save_directory, filename)
-            weights_no_suffix = weights_name.replace(".bin", "").replace(".safetensors", "")
-            stale = filename.startswith(weights_no_suffix) or filename in (FLAX_WEIGHTS_NAME, FLAX_WEIGHTS_INDEX_NAME)
-            if stale and os.path.isfile(full_filename) and filename not in written:
+            stale = re.fullmatch(checkpoint_file, filename) and filename not in written
+            if stale and os.path.isfile(full_filename):
                 os.remove(full_filename)
 
         if index is None:
