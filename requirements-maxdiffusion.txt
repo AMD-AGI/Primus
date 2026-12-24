@@ -8,11 +8,12 @@
 # because they need --index-url/--find-links which cannot be mixed with a PyPI
 # resolve here.
 #
-# MUST stay on transformers 4.x: MaxDiffusion is a Flax codebase and imports
-# FlaxCLIPTextModel/FlaxT5EncoderModel at module load (src/maxdiffusion/max_utils.py).
-# transformers 5.0 removed every Flax and TensorFlow class, so any 5.x resolve
-# breaks `import maxdiffusion` outright. Upstream pins 4.48.1 for the same reason.
-transformers==4.57.3
+# MaxDiffusion is a Flax codebase and imports FlaxCLIPTextModel/FlaxT5EncoderModel
+# at module load, which transformers 5.0 removed (upstream pins 4.48.1). 4.x carries
+# unfixed CVEs (CVE-2026-4372, CVE-2026-5241), so we run 5.x and the MaxDiffusion
+# backend installs primus/backends/maxdiffusion/_shims/transformers_flax_compat,
+# which vendors the 4.57.3 Flax CLIP/T5 models under their old transformers names.
+transformers==5.25.0
 scikit-image
 imageio-ffmpeg
 loguru
