@@ -29,8 +29,8 @@ Where the options differ from the AutoModel patches: a request that cannot be ho
 (missing Turbo op, not gfx950 for the adaLN ops, diffusers forward not the pinned one, a block that is quantized, LoRA'd
 or tensor-parallel) instead of declining with a warning. What is decided per call stays a fallback to diffusers' forward,
 as in AutoModel, for what the op cannot serve: a non-CUDA activation, a block with a hook or another norm. A shape limit of
-the op (tile multiples of the token count and hidden size) is not checked here: the op raises, or runs its own unfused
-path.
+the op (tile multiples of the sequence lengths and the hidden size) raises on the first CUDA call with such a shape,
+naming the key (``fused_forwards.TILES``); the token counts are not known before that call.
 
 The ops are not autocast-aware, they take BF16 operands only, so every forward hands its operands over through
 ``fused_forwards.op_operands``, per call. Under BF16 autocast, the trainer's default over FP32 master weights, a floating operand that is not BF16 (an FP32 parameter, the FP32
@@ -77,6 +77,20 @@ def requested() -> Dict[str, bool]:
 
 def any_requested() -> bool:
     return any(requested().values())
+
+
+def _adaln_needs_gelu() -> ValueError:
+    return ValueError(
+        f"{ADALN_KEY} re-implements the single-stream forward of {GELU_KEY}: turn {GELU_KEY} on too"
+    )
+
+
+def check_keys_at_setup() -> None:
+    """The dependencies between these keys, checked from the options alone (no model, no Turbo), so a mistake fails at
+    setup and not after the transformer is built. :func:`enable` keeps the same checks for direct callers."""
+    req = requested()
+    if req["adaln"] and not req["gelu"]:
+        raise _adaln_needs_gelu()
 
 
 def log(message: str) -> None:
@@ -251,9 +265,7 @@ def enable(model: nn.Module, gelu: bool, adaln: bool, dual: bool) -> Dict[str, i
     for what cannot be honoured (see the module docstring); never half-applies (everything is checked first).
     """
     if adaln and not gelu:
-        raise ValueError(
-            f"{ADALN_KEY} re-implements the single-stream forward of {GELU_KEY}: turn {GELU_KEY} on too"
-        )
+        raise _adaln_needs_gelu()
     if not (gelu or adaln or dual):
         return {}
     _check_pinned(gelu, adaln, dual)

@@ -46,3 +46,20 @@ def test_setup_refuses_the_key_with_lora_and_the_unsupported_parallelism(
     with pytest.raises(ValueError, match=f"{key} {message}"):
         DiffusersTrainer._validate_run_options(_trainer_args(**parallelism))
 
+
+def test_setup_refuses_adaln_without_gelu_before_a_model_is_built(fresh_options):
+    from primus.backends.diffusion.diffusers.trainer.trainer import DiffusersTrainer
+
+    options.load({FLUX: {"fused_adaln": True}})
+    with pytest.raises(
+        ValueError, match=f"{FLUX}.fused_adaln re-implements .* turn {FLUX}.fused_gelu on too"
+    ):
+        DiffusersTrainer._validate_run_options(_trainer_args())
+    for sections in (
+        {FLUX: {"fused_adaln": True, "fused_gelu": True}},
+        {FLUX: {"fused_gelu": True}},
+        {FLUX: {"fused_adaln_dual": True}},
+        {},
+    ):
+        options.load(sections)
+        DiffusersTrainer._validate_run_options(_trainer_args())  # the dependency holds: no refusal

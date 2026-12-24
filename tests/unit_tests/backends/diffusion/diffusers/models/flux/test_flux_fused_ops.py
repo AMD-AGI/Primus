@@ -479,6 +479,36 @@ def test_turbo_shape_predicate_is_used_only_when_exported_publicly(cpu_calls, mo
     assert not any("kernels" in m for m in sys.modules if m.startswith("primus_turbo"))
 
 
+def test_tile_limits_of_the_adaln_ops_raise_naming_the_key():
+    """Without Turbo's public shape predicates the limits are checked here: sequence lengths and hidden size that the
+    op cannot tile raise with the key, the numbers and the way out; Flux's own shapes pass."""
+    fused_forwards.check_tiles("adaln_modulate", 3072, 256, 4096)
+    fused_forwards.check_tiles("adaln_modulate", 3072, 512, 1024)
+    fused_forwards.check_tiles("gated_residual_adaln", 3072, 256, 4096)
+    with pytest.raises(
+        ValueError, match=r"fused_adaln: .*multiples of 128 .*multiple of 512, got 96, 4096 tokens"
+    ):
+        fused_forwards.check_tiles("adaln_modulate", 3072, 96, 4096)
+    with pytest.raises(ValueError, match=r"fused_adaln: .*hidden size 3080"):
+        fused_forwards.check_tiles("adaln_modulate", 3080, 256, 4096)
+    with pytest.raises(
+        ValueError, match=r"fused_adaln_dual: .*multiples of 32 .*multiple of 1536, got 256, 4100 tokens"
+    ):
+        fused_forwards.check_tiles("gated_residual_adaln", 3072, 256, 4100)
+    with pytest.raises(ValueError, match=r"fused_adaln_dual: .*hidden size 1024"):
+        fused_forwards.check_tiles("gated_residual_adaln", 1024, 256, 4096)
+
+
+def test_only_a_cuda_call_is_checked_against_the_tile_limits():
+    """A CPU call (a test with a fake op and tiny shapes) is not checked; a CUDA stream is, on the same numbers."""
+    cpu = torch.zeros(1, 6, 32)
+    fused_forwards.require_tiles("adaln_modulate", cpu, cpu)  # 6 tokens, hidden 32: no refusal on CPU
+    cuda = types.SimpleNamespace(is_cuda=True, shape=(1, 96, 3072))
+    with pytest.raises(ValueError, match="fused_adaln: "):
+        fused_forwards.require_tiles("adaln_modulate", cuda, cuda)
+    fused_forwards.require_tiles("gated_residual_adaln", cuda, cuda)  # 96 is a multiple of 32
+
+
 def test_no_automodel_import():
     import inspect
 
