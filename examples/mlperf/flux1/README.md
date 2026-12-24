@@ -132,8 +132,9 @@ numbers of that submission: the MXFP6 activation x MXFP4 weight forward, the MXF
 gather and, from the switch step, the delayed tensorwise FP8 forward.
 
 > [!NOTE]
-> This recipe has not run on a GPU yet, and FSDP2 has not run on more than one node with the A6W4 forward. Do not quote a
-> time-to-train for it.
+> This recipe has not run on a GPU yet, and FSDP2 has not run on more than one node with the A6W4 forward. The YAML sets
+> `all_gather_backend: rccl_sdma`: from the switch step the copy-engine gather carries the FP8 payloads, and that pair is accepted
+> by the setup checks and has not run on a GPU either. Do not quote a time-to-train for it.
 
 Files (added):
 
