@@ -295,8 +295,11 @@ and writes `[B, S_txt + S_img, H, D]` (a double block passes both streams in one
 dimension (a power of two in [16, 256]), and plain `nn.Linear` projections (or the MXFP6 `Float6Linear`, where a build hook
 lets `linear: mxfp6` through); anything else raises at build. A norm weight or bias whose dtype differs from the activation
 dtype is cast to it under autocast in that dtype (FP32 master weights, the default precision; the cast is differentiable, so
-the gradient returns to the master) and raises per call without autocast (run with BF16 parameters). Refused with LoRA,
-context, tensor and pipeline parallelism.
+the gradient returns to the master) and raises per call without autocast (run with BF16 parameters). With FP32 masters this
+means the q/k RMSNorm weights are rounded to BF16 at every call, by design (the op takes BF16 operands; the unfused path
+normalizes against the FP32 master weight). The key has not been validated for convergence: no convergence run with it has
+been made, so run one at the intended precision before relying on it. Refused with LoRA, context, tensor and pipeline
+parallelism.
 `fused_qk_norm_rope_tables` (`float32` default: diffusers' own tables, exact; `bfloat16`: Megatron's convention, the only
 case that can use Turbo's FlyDSL backward) picks the cos / sin dtype the op reads. Rank 0 logs
 `fused qk_norm_rope: N attentions (a double, b single), cos/sin tables <dtype>`; the arithmetic is the unfused path's up
