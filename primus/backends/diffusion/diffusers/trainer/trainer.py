@@ -366,6 +366,9 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
 
     def _validate_tp(self, args) -> None:
         """``parallelism.tp_size`` against sharding, CP, quantization, LoRA, compile and selective AC."""
+        from primus.backends.diffusion.diffusers.attention import (
+            turbo as attention_turbo,
+        )
         from primus.backends.diffusion.diffusers.distributed import ddp
 
         parallelism = args.sections["parallelism"]
@@ -375,8 +378,8 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
             ddp.sharding_from_options(),
             int(parallelism.get("sp_size", 1) or 1),
             lora=(options.integer("primus_diffusion_lora.rank", 0) or 0) > 0,
-            quantized=precision != "bf16"
-            or options.string("primus_diffusion_attention.backend", "sdpa") == "fp8",
+            quantized=precision != "bf16" or attention_turbo.installed_backend() == "fp8",
+            sampling=(options.integer("primus_diffusion_validation.every_n_steps", 0) or 0) > 0,
         )
 
     @staticmethod

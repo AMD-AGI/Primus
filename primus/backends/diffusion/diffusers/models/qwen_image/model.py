@@ -67,8 +67,7 @@ class PrimusQwenImageTransformer(PrimusDiffusionModel, QwenImageTransformer2DMod
         lora=True,
     )
     # TP: no setup refusal. Fixed-length (all-ones mask) text reaches attention with ``attn_mask=None`` and runs the
-    # head-sharded Turbo kernel; a real prompt mask falls back, and ``refuse_fallback_under_tp`` raises at that first
-    # masked call with a readable error (attention/diffusers_backend.py).
+    # head-sharded Turbo kernel; a real prompt mask runs torch SDPA on every peer, as without TP.
 
     def predict(self, latents, timestep, conditioning, guidance=None):
         """``latents`` packed ``[B, N, 4*C]``; ``timestep`` ``[B]`` in [0, 1]; ``conditioning`` from the adapter.

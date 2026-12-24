@@ -103,6 +103,10 @@ def _engine(
     autocast=False,
 ):
     from primus.backends.diffusion.diffusers import options
+    from primus.backends.diffusion.diffusers.distributed.mesh import (
+        ParallelDims,
+        ParallelMesh,
+    )
     from primus.backends.diffusion.diffusers.distributed.state import set_parallel_mesh
     from primus.backends.diffusion.diffusers.engine import DiffusersEngine, EngineConfig
 
@@ -112,7 +116,8 @@ def _engine(
     if keep_attention:
         parallel["keep_self_attention_outputs"] = True
     options.load({"primus_diffusion_parallel": parallel, "primus_diffusion_attention": {"backend": "sdpa"}})
-    set_parallel_mesh(pm if tp_on else None)
+    # the reference has no device mesh, so no hook wraps; the engine still wants a layout when it runs on several ranks
+    set_parallel_mesh(pm if tp_on else ParallelMesh(ParallelDims(), None))
     torch.manual_seed(0)
     if model == "qwen":
         module = tm.TinyQwenImage(**tm.QWEN_CONFIG)
