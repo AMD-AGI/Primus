@@ -101,8 +101,10 @@ options.declare(
     "prologue_cost",  # "auto" (default) | block-equivalents the first stage's embedders weigh in balance: cost
     "epilogue_cost",  # "auto" (default) | block-equivalents the last stage's output layers weigh in balance: cost
 )
-#: the keys that only mean something with ``parallelism.pp_size > 1`` and were added with the layout options
+#: the stage split and the layout keys: they only mean something with ``parallelism.pp_size > 1`` and are refused without
+#: it (``schedule`` and ``stage_metadata`` are ignored without PP)
 LAYOUT_KEYS = (
+    "split",
     "virtual_stages",
     "first_stage_blocks",
     "last_stage_blocks",
