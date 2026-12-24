@@ -15,6 +15,8 @@ request Primus cannot honour raises at build, and that a run without the key is 
 on a GPU (the op-ran gate of the A/B), not here.
 """
 
+import copy
+import logging
 import sys
 import warnings
 from types import SimpleNamespace
@@ -99,6 +101,7 @@ def turbo_fake(monkeypatch):
                 w2=tuple(w2.shape),
                 b2=b2,
                 config=config,
+                dtypes=tuple(t.dtype for t in (x, w1, w2) + (() if b1 is None else (b1,))),
             )
         )
         y1 = gemm_fp6(x, w1, trans_b=True, config=config)
@@ -266,6 +269,104 @@ def test_a_call_with_extra_arguments_goes_to_the_stock_forward(fresh_options, tu
         warnings.simplefilter("ignore")  # diffusers deprecates the extra argument and ignores it
         out = ff(x, 1.0)
     assert mlp_calls == [] and out.shape == x.shape
+
+
+def test_fp32_masters_under_bf16_autocast_give_the_op_bf16_operands_and_the_gradient_reaches_the_masters(
+    fresh_options, turbo_fake, monkeypatch
+):
+    """The production configuration: fp32 master weights and activations under bf16 autocast. The linears compute in the
+    autocast dtype, so the op must receive bf16 operands (the real op raises on anything else); a non-autocast fp32 call is
+    not taken. The casts are differentiable: every gradient lands on its fp32 master."""
+    mlp_calls, _ = turbo_fake
+    model = build(flux(seed=8), **MXFP6, **ON)
+    ff = model.transformer_blocks[0].ff
+    fc1, fc2 = ff.net[0].proj, ff.net[2]
+    assert fc1.weight.dtype == fc2.weight.dtype == fc1.bias.dtype == torch.float32  # fp32 masters
+    x = torch.randn(2, 128, 256, requires_grad=True)
+
+    # the real guard minus ``is_cuda``: only a bf16 compute dtype is taken
+    monkeypatch.setattr(fused_mlp, "taken", lambda hidden_states, dtype: dtype == torch.bfloat16)
+    fused_mlp.reset_calls()
+    ff(x)  # fp32 compute dtype, no autocast
+    assert mlp_calls == [] and (fused_mlp.call_count(), fused_mlp.fallback_count()) == (0, 1)
+
+    with monkeypatch.context() as autocast:  # what ``torch.autocast("cuda", dtype=torch.bfloat16)`` reports on a GPU
+        autocast.setattr(torch, "is_autocast_enabled", lambda device=None: device == "cuda")
+        autocast.setattr(torch, "get_autocast_dtype", lambda device=None: torch.bfloat16)
+        out = ff(x)
+    assert len(mlp_calls) == 1 and (fused_mlp.call_count(), fused_mlp.fallback_count()) == (1, 1)
+    assert mlp_calls[0]["dtypes"] == (torch.bfloat16,) * 4  # x, w1, w2, b1
+    assert mlp_calls[0]["b2"] is None and out.dtype == torch.bfloat16 and out.shape == x.shape
+    out.float().sum().backward()
+    for lin in (fc1, fc2):
+        assert lin.weight.grad is not None and lin.weight.grad.dtype == torch.float32
+        assert lin.bias.grad is not None and lin.bias.grad.dtype == torch.float32
+    assert x.grad is not None and x.grad.dtype == torch.float32
+
+
+def test_a_bound_feed_forward_traces_under_fullgraph_compile_forward_and_backward(fresh_options, turbo_fake):
+    """Per-block ``torch.compile(fullgraph=True)`` over a bound feed-forward (an explicit ``compile.enable: true`` is honoured
+    with a quantized linear): the guard, the padding and the casts trace without a graph break, the output and every
+    gradient equal the eager ones, and the traced call is not counted (the counters are eager-only)."""
+    model = build(flux(seed=10), **MXFP6, **ON)
+    eager = copy.deepcopy(model)
+    ff, ff_eager = model.transformer_blocks[0].ff, eager.transformer_blocks[0].ff
+    x = torch.randn(2, 128, 256, requires_grad=True)
+    x_eager = x.detach().clone().requires_grad_(True)
+
+    want = ff_eager(x_eager)
+    want.pow(2).sum().backward()
+    fused_mlp.reset_calls()
+    torch._dynamo.reset()
+    got = torch.compile(ff, backend="aot_eager", fullgraph=True)(x)  # a graph break raises
+    got.pow(2).sum().backward()
+    assert (fused_mlp.call_count(), fused_mlp.fallback_count()) == (0, 0)
+    torch.testing.assert_close(got, want, rtol=1e-5, atol=1e-6)
+    torch.testing.assert_close(x.grad, x_eager.grad, rtol=1e-4, atol=1e-6)
+    grads = {n: p.grad for n, p in ff.named_parameters()}
+    assert grads and all(g is not None for g in grads.values())
+    for name, p in ff_eager.named_parameters():
+        torch.testing.assert_close(grads[name], p.grad, rtol=1e-4, atol=1e-6, msg=name)
+
+
+# ---- both counters are logged after the first forward ------------------------------------------------------------
+
+
+def test_the_first_forward_logs_how_many_calls_ran_the_op_and_how_many_fell_back(
+    fresh_options, turbo_fake, caplog
+):
+    mlp_calls, _ = turbo_fake
+    model = build(flux(seed=11), **MXFP6, **ON)
+    with caplog.at_level(logging.INFO):
+        run(model)
+    lines = [
+        r.getMessage()
+        for r in caplog.records
+        if "fused Flux MLP, calls in the first forward" in r.getMessage()
+    ]
+    assert len(lines) == 1, lines
+    assert f"{2 * DUAL} ran Turbo's mlp_fp6, 0 took the stock Float6Linear path" in lines[0]
+    assert len(mlp_calls) == fused_mlp.call_count() == 2 * DUAL
+    caplog.clear()
+    with caplog.at_level(logging.INFO):
+        run(model)  # once per build, not per forward
+    assert not [r for r in caplog.records if "calls in the first forward" in r.getMessage()]
+
+
+def test_a_run_whose_calls_all_fall_back_says_so_in_the_first_forward_line(
+    fresh_options, turbo_fake, monkeypatch, caplog
+):
+    """The build line only says what was bound; this line is what shows that no call reached the op."""
+    mlp_calls, _ = turbo_fake
+    monkeypatch.setattr(fused_mlp, "taken", lambda hidden_states, dtype: False)  # a non-CUDA or non-BF16 run
+    model = build(flux(seed=12), **MXFP6, **ON)
+    with caplog.at_level(logging.INFO):
+        run(model)
+    lines = [r.getMessage() for r in caplog.records if "calls in the first forward" in r.getMessage()]
+    assert (
+        len(lines) == 1 and f"0 ran Turbo's mlp_fp6, {2 * DUAL} took the stock Float6Linear path" in lines[0]
+    )
+    assert mlp_calls == []
 
 
 # ---- refusals at build -----------------------------------------------------------------------------------------
