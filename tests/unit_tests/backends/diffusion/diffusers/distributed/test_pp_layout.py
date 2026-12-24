@@ -384,6 +384,30 @@ def test_trim_to_stage_uses_the_cost_balance_and_reports_the_layout():
     assert sum(shares) == pytest.approx(100.0, abs=0.3)
 
 
+def test_a_two_list_plan_is_laid_out_over_the_concatenation_with_fixed_ends_and_with_cost_balance():
+    """Layouts count blocks over the lists of ``PpPlan.blocks`` in execution order (joint, then solo); each list keeps its
+    stage's share under the original index within that list."""
+    from tests.unit_tests.backends.diffusion.diffusers.distributed.test_pp_unit import (
+        _TwoLists,
+    )
+
+    fixed = cfg(first_stage_blocks=1, last_stage_blocks=1)
+    kept = []
+    for k in range(3):
+        m = _TwoLists()  # 2 joint + 3 solo blocks
+        trim_to_stage(m, k, 3, cfg=fixed)
+        assert m.pp_layout == [[0], [1, 2, 3], [4]]
+        kept.append((list(m.joint), list(m.solo)))
+    assert kept == [(["0"], []), (["1"], ["0", "1"]), ([], ["2"])]
+    for k in range(
+        2
+    ):  # the cost balance sees the five blocks as one list: the heavy last block gets a stage alone
+        m = _TwoLists()
+        m.pp_block_costs = lambda: PpCosts((1.0, 1.0, 1.0, 1.0, 4.0), 0.0, 0.0)
+        trim_to_stage(m, k, 2, cfg=cfg(balance="cost"))
+        assert m.pp_layout == [[0, 1, 2, 3], [4]]
+
+
 def test_the_default_path_trims_exactly_as_before():
     for pp in (2, 3, 4):
         for k in range(pp):
