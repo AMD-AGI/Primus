@@ -137,6 +137,11 @@ class OnlineEncoderConfig:
             low = 0 if k == "n_clips" else 1  # n_clips 0 = all
             if k in out and (isinstance(out[k], bool) or not isinstance(out[k], int) or out[k] < low):
                 raise ValueError(f"{KEY}.{k} must be an integer >= {low}, got {out[k]!r}")
+        for k in ("height", "width", "size"):
+            if k in out and out[k] % 16 != 0:  # a remainder would fail far from the key
+                raise ValueError(
+                    f"{KEY}.{k} must be a multiple of 16 (VAE stride 8 x patch size 2), got {out[k]}"
+                )
         cfg = cls(**out)
         if cfg.route == "wan" and cfg.frames % 4 != 1:
             raise ValueError(
