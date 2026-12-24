@@ -292,7 +292,9 @@ back); a DCP resume checkpoint keeps the fused names, so a resume needs the same
 resume). `keep_qkv_outputs` then keeps one output per block. Refused at setup or build: LoRA, DTensor or non-plain
 projections, I2V (`added_kv_proj_dim`), a model already fused by diffusers' `fuse_projections()`, a partially fused model, context parallelism (`sp_size > 1`; lifted only with a CP2 parity test), and tensor or pipeline parallelism (`tp_size > 1`, `pp_size > 1`; refused at setup, lifted only with a CPU TP2 / PP2 parity test). Numerics: the weights round-trip bitwise; the GEMM
 regrouping changes accumulation order only, and FP8 tensorwise scaling shares one weight scale over q/k/v. See
-`kept-turbo-ops.md` for the options table.
+`kept-turbo-ops.md` for the options table. Memory: the one `to_qkv` output kept by `keep_qkv_outputs` has the same bytes as the
+three separate outputs (`fused_qkv` changes the count, not the size; see "Memory" there). GPU: not run for `fused_qkv` and
+`keep_qkv_outputs`; both are CPU-tested only.
 
 ## Wan 2.2 A14B (two timestep experts)
 
