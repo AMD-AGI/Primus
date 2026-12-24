@@ -736,6 +736,54 @@ def test_rebuilt_holders_are_computed_on_the_cpu_and_moved_to_the_device():
         assert _same(value, fresh._buffers[key])
 
 
+def test_a_rebuilt_holder_names_a_defaulted_argument_it_does_not_keep_once(monkeypatch):
+    class Table(nn.Module):
+        def __init__(self, dim, theta=10000.0):
+            super().__init__()
+            self.dim = dim  # ``theta`` is not kept
+            self.register_buffer("freqs", torch.arange(dim) * theta, persistent=False)
+
+    seen = []
+    monkeypatch.setattr(mb._LOG, "warning", lambda msg, *a: seen.append(msg % a))
+    holder = Table(4)
+    mb._rebuild_holder(holder, torch.device("cpu"))
+    mb._rebuild_holder(holder, torch.device("cpu"))
+    assert len(seen) == 1 and "Table" in seen[0] and "theta" in seen[0] and "reset_buffers" in seen[0]
+
+
+def test_a_holder_with_reset_buffers_is_not_rebuilt_from_constructor_defaults(monkeypatch):
+    class Table(nn.Module):
+        def __init__(self, dim, theta=10000.0):
+            super().__init__()
+            self.dim = dim
+            self.register_buffer("freqs", torch.zeros(dim), persistent=False)
+
+        def reset_buffers(self):
+            self.freqs = torch.full((self.dim,), 7.0)
+
+    seen = []
+    monkeypatch.setattr(mb._LOG, "warning", lambda msg, *a: seen.append(msg % a))
+    holder = Table(4)
+    mb._rebuild_holder(holder, torch.device("cpu"))
+    assert holder.freqs.tolist() == [7.0] * 4 and seen == []
+
+
+def test_the_wan_rope_is_rebuilt_from_its_stock_default_theta_without_a_warning(monkeypatch):
+    import inspect
+
+    from diffusers.models.transformers.transformer_wan import WanRotaryPosEmbed
+
+    # the exemption in _STOCK_DEFAULTS is only right while the default stays what the stock transformer passes implicitly
+    assert inspect.signature(WanRotaryPosEmbed.__init__).parameters["theta"].default == 10000.0
+    assert mb._STOCK_DEFAULTS["WanRotaryPosEmbed"] == ("theta",) and not hasattr(
+        _reference("wan").rope, "theta"
+    )
+    seen = []
+    monkeypatch.setattr(mb._LOG, "warning", lambda msg, *a: seen.append(msg % a))
+    mb._rebuild_holder(_reference("wan").rope, torch.device("cpu"))
+    assert seen == []
+
+
 def test_materialize_leaves_the_global_cpu_and_cuda_rng_states_alone(monkeypatch):
     calls = []
     for name in ("manual_seed", "manual_seed_all"):
