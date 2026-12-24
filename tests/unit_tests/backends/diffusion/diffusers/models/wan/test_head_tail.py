@@ -310,33 +310,52 @@ def test_the_hook_installs_through_apply(fresh_options):
 # ---- refusals ---------------------------------------------------------------------------------------------------
 
 
-def test_refuses_context_tensor_and_pipeline_parallelism(fresh_options):
+def test_the_setup_refusals_are_rows_of_the_wan_key_table(fresh_options):
+    """Context, tensor and pipeline parallelism and LoRA are refused by ``trainer.wan_key_refusals()`` (one case per key
+    and axis in ``trainer/test_key_refusals.py``); this checks the head/tail keys are in it and name the key.
+    """
+    from primus.backends.diffusion.diffusers.trainer.trainer import (
+        DiffusersTrainer,
+        wan_key_refusals,
+    )
+    from tests.unit_tests.backends.diffusion.diffusers.fixtures.trainer_args import (
+        _trainer_args,
+    )
+
+    rows = {row.key: row for row in wan_key_refusals()}
+    for key in (head_tail.LINEAR_KEY, head_tail.COMPILE_KEY):
+        assert rows[key].axes == ("sp_size", "tp_size", "pp_size") and rows[key].lora
     setup_keys(True, False)
-    head_tail.check_run({"sp_size": 1})
+    DiffusersTrainer._validate_run_options(_trainer_args(sp_size=1))
     for par, text in (
         ({"sp_size": 2}, "context parallelism"),
-        ({"tp_size": 2}, "tensor or pipeline"),
-        ({"pp_size": 2}, "tensor or pipeline"),
-        ({"tensor_parallel_size": 4}, "tensor or pipeline"),
-        ({"pipeline_parallel_size": 2}, "tensor or pipeline"),
+        ({"tp_size": 2}, "tensor parallelism"),
+        ({"pp_size": 2}, "pipeline parallelism"),
     ):
-        with pytest.raises(ValueError, match=text):
-            head_tail.check_run(par)
+        with pytest.raises(ValueError, match=rf"{head_tail.LINEAR_KEY} is not supported with {text}"):
+            DiffusersTrainer._validate_run_options(_trainer_args(**par))
     setup_keys(False, True)
-    with pytest.raises(ValueError, match="compile_head_tail"):
-        head_tail.check_run({"sp_size": 2})
+    with pytest.raises(ValueError, match=rf"{head_tail.COMPILE_KEY} is not supported with context"):
+        DiffusersTrainer._validate_run_options(_trainer_args(sp_size=2))
     setup_keys(False, False)
-    head_tail.check_run({"sp_size": 2, "tp_size": 2})  # off: not this feature's business
+    DiffusersTrainer._validate_run_options(
+        _trainer_args(sp_size=2, tp_size=2)
+    )  # off: not this feature's business
 
 
 def test_refuses_lora(fresh_options):
+    from primus.backends.diffusion.diffusers.trainer.trainer import DiffusersTrainer
+    from tests.unit_tests.backends.diffusion.diffusers.fixtures.trainer_args import (
+        _trainer_args,
+    )
+
     options.load({WAN: {"patch_embed_linear": True}, "primus_diffusion_lora": {"rank": 4}})
     with pytest.raises(ValueError, match="LoRA"):
-        head_tail.check_run({"sp_size": 1})
+        DiffusersTrainer._validate_run_options(_trainer_args(sp_size=1))
     with pytest.raises(ValueError, match="LoRA"):
         head_tail.HeadTailBuildHook().apply(wan(), None)
     setup_keys(True, False)  # rank unset: fine
-    head_tail.check_run({"sp_size": 1})
+    DiffusersTrainer._validate_run_options(_trainer_args(sp_size=1))
     from types import SimpleNamespace
 
     with pytest.raises(
@@ -389,6 +408,47 @@ def test_refuses_the_hook_under_a_cp_mesh(fresh_options, monkeypatch):
 
 class QuantLinear(nn.Linear):
     """Stands in for a quantized (fp8 / mx) swap of ``proj_out``."""
+
+
+def test_the_pinned_forward_digest_is_the_one_of_the_installed_diffusers():
+    """The copy in ``build_forward`` stands in for diffusers' forward only while that is the code it was written
+    against: the digest in ``head_tail`` is the installed one (the pin), so a bump that edits the forward fails here.
+    """
+    from primus.backends.diffusion.diffusers.models import pinned_source
+
+    assert pinned_source.digest(WanTransformer3DModel.forward.__wrapped__) == head_tail.FORWARD_DIGEST
+
+
+def test_a_changed_or_wrapped_diffusers_forward_is_refused_at_install(fresh_options):
+    import functools
+
+    setup_keys(True, False)
+    head_tail.check_forward(wan())  # the installed forward matches
+
+    class Changed(PrimusWanTransformer):
+        def forward(self, *args, **kwargs):  # another code than the one build_forward copies
+            return super().forward(*args, **kwargs)
+
+    with pytest.raises(
+        ValueError, match=r"patch_embed_linear re-implements .*WanTransformer3DModel\.forward"
+    ):
+        head_tail.install(Changed(**CFG))
+
+    class Wrapped(PrimusWanTransformer):
+        pass
+
+    inner = PrimusWanTransformer.forward  # diffusers' decorated forward, wrapped once more by another patch
+
+    @functools.wraps(inner)
+    def wrapper(self, *args, **kwargs):
+        return inner(self, *args, **kwargs)
+
+    Wrapped.forward = wrapper
+    with pytest.raises(ValueError, match="turn patch_embed_linear off|Turn patch_embed_linear off"):
+        head_tail.install(Wrapped(**CFG))
+    setup_keys(False, True)  # the message names the key that is on
+    with pytest.raises(ValueError, match="compile_head_tail re-implements"):
+        head_tail.install(Wrapped(**CFG))
 
 
 def test_refuses_a_quantized_proj_out(fresh_options):

@@ -65,13 +65,15 @@ class KeyRefusal(NamedTuple):
     ``key`` is the option path, read by name: no model package is imported for it. ``family`` is the model family of
     the key; it selects the reason given for a tensor or pipeline refusal. ``axes`` are the ``parallelism`` keys that
     refuse it when their degree is above 1. ``on`` says whether the key is on (a reader may itself raise for a
-    missing dependency). ``lora`` also refuses it with ``primus_diffusion_lora.rank > 0``."""
+    missing dependency). ``lora`` also refuses it with ``primus_diffusion_lora.rank > 0``, giving ``lora_why`` as the
+    reason when it is set."""
 
     key: str
     family: str
     axes: "tuple[str, ...]"
     on: Callable[[], bool]
     lora: bool = False
+    lora_why: str = ""
 
 
 #: ``parallelism`` key -> (name used in the message, reason by key family). A family without a reason gets none.
@@ -89,8 +91,8 @@ def wan_key_refusals() -> "tuple[KeyRefusal, ...]":
     """The Wan projection and fused-op keys that setup refuses with a parallelism axis, one row per key. The axes are
     read by name, like ``sp_size``: ``tp_size`` and ``pp_size`` exist only once the tensor and pipeline-parallel
     backends are merged, so on a base without them those axes are inert. A refusal lifts only together with a CPU
-    parity test of the key under that axis. Later PRs add their keys here (the Wan head/tail keys, the Flux fused
-    keys) instead of writing another check."""
+    parity test of the key under that axis. The Flux fused keys join this table when the PRs that carry them are
+    merged, instead of another check."""
     from primus.backends.diffusion.diffusers.distributed import selective_ac
 
     all_axes = ("sp_size", "tp_size", "pp_size")
@@ -104,6 +106,18 @@ def wan_key_refusals() -> "tuple[KeyRefusal, ...]":
             all_axes,
             lambda: options.flag("primus_diffusion_wan.fused_qkv", False),
             lora=True,
+            lora_why="a LoRA on the fused to_qkv is a different adapter and cannot be exported to diffusers LoRA names",
+        ),
+        *(
+            KeyRefusal(
+                f"primus_diffusion_wan.{name}",
+                "wan",
+                all_axes,
+                lambda name=name: options.flag(f"primus_diffusion_wan.{name}", False),
+                lora=True,
+                lora_why="a LoRA wrapper replaces the patch embedding and proj_out modules the head/tail forward reads",
+            )
+            for name in ("patch_embed_linear", "compile_head_tail")
         ),
         # without AC or without the Turbo op the reader fails; context parallelism is refused here
         KeyRefusal(
@@ -118,11 +132,10 @@ def refuse_keys(rows: "tuple[KeyRefusal, ...]", parallelism: Any, lora_on: bool)
         if not row.on():
             continue
         if row.lora and lora_on:  # also refused by the build hook; this fails at setup
-            from primus.backends.diffusion.diffusers.distributed.projection_fusion import (
-                lora_message,
+            raise ValueError(
+                f"{row.key} is not supported with LoRA (primus_diffusion_lora.rank > 0)"
+                + (f": {row.lora_why}" if row.lora_why else "")
             )
-
-            raise ValueError(lora_message(row.key))
         for axis in row.axes:
             if int(parallelism.get(axis, 1) or 1) > 1:
                 name, reasons = _REFUSED_AXES[axis]
@@ -536,12 +549,6 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
             from primus.backends.diffusion.diffusers.models.flux import fused_ops
 
             fused_ops.check_keys_at_setup()
-        if options.flag("primus_diffusion_wan.patch_embed_linear", False) or options.flag(
-            "primus_diffusion_wan.compile_head_tail", False
-        ):  # read by name: no Wan import for other models
-            from primus.backends.diffusion.diffusers.models.wan import head_tail
-
-            head_tail.check_run(parallelism)
         from primus.backends.diffusion.diffusers.data.synthetic import validate_for_run
 
         validate_for_run(args.sections["data"])  # the synthetic_latents shape, or a stray synthetic mapping
