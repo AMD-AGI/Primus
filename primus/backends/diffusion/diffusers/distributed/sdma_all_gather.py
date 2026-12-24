@@ -25,8 +25,8 @@ import, see ``tests/.../test_no_native_imports.py``):
 * The symmetric-memory pools are pinned at interpreter exit: tearing a pool down while RCCL still holds registrations
   on it aborts the process.
 
-Runtime settings RCCL needs for this path are *not* read here (no environment variables in the package). They are set by
-the launch command, as for the native path: ``FSDP_ALL_GATHER_BACKEND=rccl_sdma`` in the launcher environment makes the
+Runtime settings RCCL needs for this path are *not* read here (no environment variables in the package), and nothing here
+checks that they match the YAML keys. They are set by the launch command, as for the native path: ``FSDP_ALL_GATHER_BACKEND=rccl_sdma`` in the launcher environment makes the
 launcher's hook ``runner/helpers/hooks/06_enable_sdma_all_gather.sh`` export ``NCCL_CUMEM_ENABLE=1``,
 ``NCCL_LOCAL_REGISTER=0``, ``TORCH_NCCL_USE_TENSOR_REGISTER_ALLOCATOR_HOOK=true``, ``NCCL_CTA_POLICY=2`` and the
 ``LD_PRELOAD`` interposer it builds with gcc; ``NCCL_CROSS_NIC=2``, ``NCCL_SYM_GIN_KERNELS_ENABLE=0``,
@@ -134,6 +134,14 @@ def require_runtime() -> None:
 
     if not hasattr(FSDPModule, "set_custom_all_gather"):
         missing.append("FSDPModule.set_custom_all_gather")
+    try:  # ``pin_symm_mem_pools`` reads it; without it the pin would do nothing and the abort at exit would return
+        from torch.distributed import _symmetric_memory as symm_mem
+
+        pools_missing = not hasattr(symm_mem, "_symm_mem_pools")
+    except ImportError:
+        pools_missing = True
+    if pools_missing:
+        missing.append("torch.distributed._symmetric_memory._symm_mem_pools")
     if missing:
         raise RuntimeError(
             f"{BACKEND_KEY}: rccl_sdma needs {', '.join(missing)}, which torch {torch.__version__} does not provide"
