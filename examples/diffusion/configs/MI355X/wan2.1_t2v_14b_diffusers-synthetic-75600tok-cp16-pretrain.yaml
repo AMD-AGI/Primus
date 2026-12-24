@@ -56,9 +56,8 @@ modules:
         name: flow_matching
         profile: wan_reference
 
-      # Primus-Turbo flash attention (bf16). The default (sdpa) leaves the Turbo hook off and runs torch SDPA.
-      # Needs Primus-Turbo; setup
-      # fails (nothing is silently downgraded) without it.
+      # backend: flash selects the Primus-Turbo flash attention kernel (bf16); sdpa leaves the hook off and runs torch SDPA.
+      # An explicit flash needs Primus-Turbo; setup fails (nothing is silently downgraded) without it.
       primus_diffusion_attention:
         backend: flash
 
