@@ -92,7 +92,11 @@ defaults; `trainer_state.pt` stores the resolved record of the run that saved it
 with the settings of the NeMo AutoModel FLUX.1-schnell recipe: no activation checkpointing, `reshard_after_forward: false` (units and root),
 bf16 reduce and all-gather including the root, bf16 parameter storage (`primus_diffusion_parallel.param_dtype: bfloat16`: parameters, gradients and
 AdamW state in bf16, no autocast; the default is fp32 master weights; not for convergence runs), per-block compile in the default mode, the `performance` policy with `sync_free: true`,
-and the recipe's environment block. Unlike the other Flux presets it sets `sync_free: true`, which is not validated at real size. It does not set fused q/k/v or fused
+and the recipe's environment block. Unlike the other Flux presets it sets `sync_free: true`, and the `performance` policy then resolves per-block
+compile on: sync-free with per-block compile and bf16 gradients has no GPU run (the three user presets keep `sync_free: false`: sync-free and
+compile have never run together, and sync-free never at real size). Run the preset on 8 GPUs before relying on it. `param_dtype: bfloat16` is refused with
+FSDP for a model that keeps trainable modules in fp32 (the Wan classes; Flux loads all in bf16), at the FSDP hook and with MLPerf mode at setup,
+and a checkpoint resumes only under the `param_dtype` it was written with. It does not set fused q/k/v or fused
 Primus-Turbo Flux ops. Opt-in keys; no other preset changes.
 
 | Knob | `conservative` (the old code) | `performance` | Safety condition (a failure pins the knob to the conservative value, with a logged reason) |
