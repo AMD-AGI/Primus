@@ -75,6 +75,7 @@ class _ReadPool:
     def __init__(self, n: int):
         self._q: "queue.SimpleQueue" = queue.SimpleQueue()
         self._closed = False
+        self._lock = threading.Lock()  # orders map()'s check-and-enqueue against close()'s flag-and-drain
         self._threads = [
             threading.Thread(target=self._work, name=f"diffusers-data-read-{i}", daemon=True)
             for i in range(n)
@@ -96,26 +97,26 @@ class _ReadPool:
                 fut.set_exception(exc)
 
     def map(self, fn: Callable[[Any], T], args: Sequence[Any]) -> List[T]:
-        # known race (documented, not fixed): a close() between the check and the enqueue below leaves the jobs unrun
-        # behind the stop sentinels, so the caller waits in f.result() until ``_Stream.stop`` gives up after its join timeout
-        if self._closed:
-            raise RuntimeError("read pool closed")
         futs = [Future() for _ in args]
-        for f, a in zip(futs, args):
-            self._q.put((f, fn, a))
+        with self._lock:  # close() cannot land between the check and the enqueue: no job sits behind the sentinels
+            if self._closed:
+                raise RuntimeError("read pool closed")
+            for f, a in zip(futs, args):
+                self._q.put((f, fn, a))
         return [f.result() for f in futs]
 
     def close(self) -> None:
-        self._closed = True
-        while True:  # cancel what has not started
-            try:
-                job = self._q.get_nowait()
-            except queue.Empty:
-                break
-            if job is not None:
-                job[0].cancel()
-        for _ in self._threads:
-            self._q.put(None)
+        with self._lock:
+            self._closed = True
+            while True:  # cancel what has not started
+                try:
+                    job = self._q.get_nowait()
+                except queue.Empty:
+                    break
+                if job is not None:
+                    job[0].cancel()
+            for _ in self._threads:
+                self._q.put(None)
 
     @property
     def threads(self) -> List[threading.Thread]:

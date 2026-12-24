@@ -182,7 +182,12 @@ class TrainerLoop:
     # ------------------------------------------------------------------ checkpoints
     def save(self) -> Optional[str]:
         """Save ``step_N``. With an async engine this returns once the state is staged; ``on_checkpoint`` then
-        fires with a path that is complete only after :meth:`wait_for_saves`."""
+        fires with a path that is complete only after :meth:`wait_for_saves`.
+
+        Retention keeps ``keep_last_n`` complete checkpoints. A synchronous save is complete when it returns, so the
+        policy is applied right after it and the directory holds ``keep_last_n`` checkpoints. An async save is still
+        being written, and the retention barrier must not meet its collectives, so the policy is applied before the
+        next save starts: up to ``keep_last_n + 1`` checkpoints exist until then."""
         if not self.output_dir:
             return None
         path = os.path.join(self.output_dir, f"step_{self.step}")
@@ -195,7 +200,10 @@ class TrainerLoop:
             self.engine.save_checkpoint(
                 path, global_step=self.step, extra_state={"providers": self.ext.collect_state()}
             )
-        self.last_checkpoint = path
+            self.last_checkpoint = path
+            in_flight = getattr(self.engine, "_pending_checkpoint", None) is not None
+            if not in_flight:  # a synchronous save is COMPLETE already
+                self.prune_checkpoints()
         self.ext.fire("on_checkpoint", self, self.step, path)
         return path
 
