@@ -259,8 +259,11 @@ up-projection + tanh GELU of both block types, and the single-stream concat), `f
 fused block forwards to the block instances of the model (build hook `flux_fused_ops`, order 160), so no diffusers class
 is patched. A request that cannot be honoured raises at build: Primus-Turbo missing an op, not gfx950, a diffusers
 forward other than 0.38.0's to 0.43.0's, a quantized, frozen, LoRA-wrapped or DTensor linear, an existing instance
-`forward`. Per call, a non-CUDA activation or a block with a hook or another norm keeps diffusers' forward; a shape limit of
-the op (token counts, hidden size) is left to the op, which raises. The Turbo ops take BF16 operands only and are not
+`forward`. Per call, a non-CUDA activation or a block with a hook or another norm keeps diffusers' forward; a shape the
+adaLN ops cannot tile (sequence lengths that are multiples of 128, hidden size a multiple of 512 for `fused_adaln`; 32 and
+1536 for `fused_adaln_dual`) raises on the first CUDA call with that shape, naming the key. Flux's hidden size (3072) and
+its usual token counts (256 / 512 text, 256 / 1024 / 4096 image) pass. `fused_adaln` needs `fused_gelu`, which is refused at
+setup. The Turbo ops take BF16 operands only and are not
 autocast-aware, so the op forwards hand their operands over per call: under the trainer's default precision
 (FP32 master weights under BF16 autocast) the FP32 parameters and the
 FP32 outputs of autocast's LayerNorm are cast to BF16 with a differentiable cast (as autocast does for a linear; the
