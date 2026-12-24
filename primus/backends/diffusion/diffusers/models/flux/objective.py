@@ -24,6 +24,10 @@ data-parallel rank draws its own noise. With ``generator=None`` the global RNGs 
 device RNG for ``eps`` / ``noise``, the CPU RNG for ``t``). On CUDA the generator path draws on the CPU and moves the
 tensors, so the stream differs from native's device stream (statistically the same, not bitwise; on CPU both paths are
 bitwise equal to native for equal seeds, which ``test_flux_objective.py`` checks).
+
+The timestep draw is fixed (``t ~ U(0, 1)``), so building the objective refuses the ``primus_diffusion_objective``
+options that would select another one (``profile``, ``timestep_draw``, ``timestep_scheme``, ``shift``, ``logit_mean``,
+``logit_std``, ``weighting``) instead of ignoring them.
 """
 
 from __future__ import annotations
@@ -32,6 +36,7 @@ from typing import Any, Optional
 
 import torch
 
+from primus.backends.diffusion.diffusers import options
 from primus.backends.diffusion.diffusers.models.flux.model import (
     AUTOENCODER_SCALE,
     AUTOENCODER_SHIFT,
@@ -41,6 +46,16 @@ from primus.backends.diffusion.diffusers.objectives.h2d import to_device_async
 from primus.backends.diffusion.diffusers.protocols import Batch, LossOutput
 
 EVAL_TIMESTEP_LEVELS = 8  # evaluation timestep ids 0..7 give t = id / 8
+#: options of ``primus_diffusion_objective`` this objective does not read (its timestep draw is fixed)
+IGNORED_OBJECTIVE_KEYS = (
+    "profile",
+    "timestep_draw",
+    "timestep_scheme",
+    "shift",
+    "logit_mean",
+    "logit_std",
+    "weighting",
+)
 
 
 def _randn_like(x: torch.Tensor, generator: Optional[torch.Generator]) -> torch.Tensor:
@@ -112,7 +127,18 @@ class FluxMLPerfObjective:
         return LossOutput(loss=loss)
 
 
+def check_objective_options() -> None:
+    """Refuse the ``primus_diffusion_objective`` keys this objective would silently ignore (in any mode)."""
+    stray = [k for k in IGNORED_OBJECTIVE_KEYS if options.explicit("primus_diffusion_objective." + k)]
+    if stray:
+        raise ValueError(
+            f"primus_diffusion_objective.{', '.join(stray)} set, but the flux_mlperf objective draws t from the "
+            "native uniform scheme and ignores them: remove them"
+        )
+
+
 def build_flux_mlperf(**_unused: Any) -> FluxMLPerfObjective:
+    check_objective_options()
     return FluxMLPerfObjective()
 
 

@@ -464,6 +464,22 @@ def test_unknown_data_option_is_still_rejected_and_values_are_validated(clean_op
             fd._device(fd.FluxDataConfig.from_options())
 
 
+def test_prefetch_to_device_follows_the_trainers_device(train_ds, clean_options):
+    """A gloo run on a GPU node is on the CPU: staging batches on cuda:0 anyway would cost a GPU round trip per
+    rank, so the trainer's device (``config["device"]``) wins over ``torch.cuda``; a CPU run refuses it."""
+    clean_options.declare(fd.SECTION, *fd.OPTION_KEYS, *DataConfig.__dataclass_fields__)
+    clean_options.load({fd.SECTION: {"prefetch_to_device": True, "sharding": "contiguous"}})
+    flux = fd.FluxDataConfig.from_options()
+    with pytest.raises(ValueError, match="needs a CUDA device"):
+        fd._device(flux, {"device": "cpu"})
+    with pytest.raises(ValueError, match="needs a CUDA device"):
+        fd.build_flux_precomputed(config={"path": train_ds, "device": "cpu"})
+    # the trainer's device, not torch.cuda's current one
+    assert fd._device(flux, {"device": "cuda:1"}) == "cuda:1"
+    clean_options.load({fd.SECTION: {"sharding": "contiguous"}})
+    assert fd._device(fd.FluxDataConfig.from_options(), {"device": "cpu"}) is None  # no staging asked for
+
+
 # ---------------------------------------------------------------------------------------------- decoding
 def test_npy_array_views_the_blob_and_falls_back_for_other_layouts():
     a = np.arange(24, dtype=np.uint16).reshape(2, 3, 4)
