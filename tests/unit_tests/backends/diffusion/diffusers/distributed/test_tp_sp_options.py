@@ -194,6 +194,7 @@ def test_the_trainer_wires_the_refusals():
         ({"primus_diffusion_parallel": {"sharding": "zero1"}}, "DTensor"),
         ({"primus_diffusion_lora": {"rank": 4}}, "LoRA"),
         ({"primus_diffusion_precision": {"linear": "fp8"}}, "low-precision"),
+        ({"primus_diffusion_validation": {"every_n_steps": 5}}, "validation sampling"),
         (
             {"primus_diffusion_parallel": {"activation_checkpointing": True, "keep_ffn_up_outputs": True}},
             "keep_ffn_up_outputs",
