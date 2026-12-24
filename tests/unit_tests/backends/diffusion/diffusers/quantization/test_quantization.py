@@ -7,7 +7,8 @@
 
 """FP8 / MXFP8 / MXFP4 swap on CPU with a fake backend (no Primus-Turbo, no GPU).
 
-The Turbo linears and the precision gate need a GPU and are tested separately.
+The Turbo linears themselves are tested in ``test_turbo_numerics.py`` (padding, compute dtype, the backward recipes against
+a fake Primus-Turbo on CPU, and the FP8 / MXFP8 / MXFP4 linears against bf16 on a gfx950 GPU).
 """
 
 import pytest
@@ -408,19 +409,69 @@ def test_full_weight_training_step_through_the_engine():
 
 
 @pytest.mark.parametrize("granularity", ["rowwise", "blockwise"])
-def test_removed_fp8_granularities_are_rejected(granularity):
+def test_unsupported_fp8_granularities_are_refused(granularity):
     load({"linear": "fp8", "fp8_granularity": granularity})
-    with pytest.raises(ValueError, match="removed"):
+    with pytest.raises(ValueError, match=f"fp8_granularity={granularity} is not supported"):
         prec.Precision.from_options()
 
 
 @pytest.mark.parametrize("key,value", [("fp8_rowwise_experimental", True), ("fp8_block_size", 64)])
-def test_removed_fp8_options_fail_validate(key, value):
+def test_options_that_never_shipped_are_plain_unknown_keys(key, value):
     from primus.backends.diffusion.diffusers import options
 
     load({"linear": "fp8", key: value})
-    with pytest.raises(ValueError, match="removed"):
+    with pytest.raises(ValueError, match=rf"unknown primus_diffusion option.*{key}"):
         options.validate()
+
+
+@pytest.mark.parametrize("fmt", ["e5m2", "hybrid"])
+def test_mxfp8_takes_e4m3_only(fmt):
+    load({"linear": "mxfp8", "fp8_format": fmt})
+    with pytest.raises(ValueError, match="fp8_format=.* is not supported with mxfp8"):
+        prec.Precision.from_options()
+    # a mxfp8 group counts too, where the default linear is fp8
+    load({"linear": "fp8", "fp8_format": fmt, "groups": {"attn": "mxfp8"}})
+    with pytest.raises(ValueError, match="fp8_format=.* is not supported with mxfp8"):
+        prec.Precision.from_options()
+    # the tensorwise fp8 path keeps all three, and mxfp8 keeps its default
+    load({"linear": "fp8", "fp8_format": fmt})
+    assert prec.Precision.from_options().fp8_format == fmt
+    load({"linear": "mxfp8"})
+    assert prec.Precision.from_options().fp8_format == "e4m3"
+
+
+def test_precision_state_records_every_option_that_changes_a_linear(caplog):
+    import logging
+
+    from primus.backends.diffusion.diffusers.quantization import register
+
+    provider = register.PrecisionStateProvider()
+    band = {
+        "linear": "mxfp4",
+        "mxfp4_gradient_sr": True,
+        "mxfp4_preshuffle": False,
+        "mxfp4_sensitive_layers": True,
+        "mxfp4_sensitive_start": 1,
+        "mxfp4_sensitive_end": 3,
+        "mxfp4_sensitive_precision": "bf16",
+    }
+    load(band)
+    saved = provider.state_dict()
+    for key, value in band.items():
+        assert saved[key] == value, key
+    # a resume with the band, rounding and layout changed warns for each of them
+    load({"linear": "mxfp4"})
+    with caplog.at_level(logging.WARNING, logger=register._LOG.name):
+        provider.load_state_dict(dict(saved))
+    warned = next(r.getMessage() for r in caplog.records if "different precision" in r.getMessage())
+    for key in set(band) - {"linear"}:
+        assert key in warned, key
+    # an older checkpoint without those keys loads quietly (only the saved keys are compared)
+    caplog.clear()
+    old = {k: v for k, v in saved.items() if k in ("linear", "fp8_format", "mxfp4_backward")}
+    with caplog.at_level(logging.WARNING, logger=register._LOG.name):
+        provider.load_state_dict(old)
+    assert not [r for r in caplog.records if "different precision" in r.getMessage()]
 
 
 def test_model_with_default_quant_filters_is_refused():
