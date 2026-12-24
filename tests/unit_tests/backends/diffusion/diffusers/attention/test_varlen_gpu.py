@@ -41,11 +41,12 @@ from tests.unit_tests.backends.diffusion.diffusers.fixtures import (  # noqa: E4
 )
 
 
-def _turbo_varlen_or_skip():
+def _require_turbo_varlen():
+    """The module is skipped without a GPU (``pytestmark``); on a GPU host a missing varlen kernel is a failure."""
     try:
         varlen._probe_turbo_varlen()
     except Exception as exc:  # noqa: BLE001
-        pytest.skip(f"Primus-Turbo flash_attn_varlen_func unavailable: {exc!r}")
+        pytest.fail(f"Primus-Turbo flash_attn_varlen_func unavailable on a GPU host: {exc!r}", pytrace=False)
 
 
 def turbo_varlen_backend() -> str:
@@ -60,7 +61,7 @@ def turbo_varlen_backend() -> str:
 
 @pytest.fixture(scope="module", autouse=True)
 def _log_backend():
-    _turbo_varlen_or_skip()
+    _require_turbo_varlen()
     print(f"[varlen-gpu] Primus-Turbo varlen backend: {turbo_varlen_backend()}")
 
 
