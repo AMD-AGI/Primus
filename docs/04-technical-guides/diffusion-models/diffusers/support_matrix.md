@@ -13,7 +13,7 @@ Model interface version 1. Rows: `model.name` in a config; the diffusers class i
 | `model.name` | Primus class | diffusers class | `cp` | `tp` | `ep` | `ep_routers` | `pp` | `fp8` | `mx` | `lora` | `varlen` | `reference_objective_profiles` |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
 | `flux` | `PrimusFluxTransformer` | `FluxTransformer2DModel` | yes | yes | - | - | - | yes | yes | yes | - | - |
-| `nucleus_moe` | `PrimusNucleusMoEImageTransformer` | `NucleusMoEImageTransformer2DModel` | - | - | yes | expert_choice | yes | - | - | - | - | - |
+| `nucleus_moe` | `PrimusNucleusMoEImageTransformer` | `NucleusMoEImageTransformer2DModel` | - | - | yes | expert_choice, token_choice | yes | - | - | - | - | - |
 | `qwen_image` | `PrimusQwenImageTransformer` | `QwenImageTransformer2DModel` | yes | yes | - | - | - | yes | - | yes | - | - |
 | `wan` | `PrimusWanTransformer` | `WanTransformer3DModel` | yes | yes | - | - | yes | yes | yes | yes | - | yes |
 | `wan2_2_a14b` | `PrimusWan22A14BTransformer` | `WanTransformer3DModel` | yes | yes | - | - | yes | yes | yes | yes | - | - |

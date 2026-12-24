@@ -24,7 +24,9 @@ refusals), `distributed/ep_token_choice.py` (token-choice routing) and `models/n
 * Router precision: `primus_diffusion_moe.router_dtype: float32` (default) computes the router logits and scores in fp32 for
   every model with an `ep_plan()`, also at `ep_size: 1`, so an EP1 run and an EP>1 run route the same tokens.
   `router_dtype: model` keeps the stock router (bf16 under autocast). It is refused with `bf16_all_gather`, and the
-  performance policy pins that off.
+  performance policy pins that off. The key applies to the expert-choice router only: a token-choice gate always computes
+  its logits in fp32 from its own weight, so `router_dtype` changes nothing for it and `bf16_all_gather` is not refused with
+  `router: token_choice` (the gate then reads the weight as gathered in bf16, and computes the logits from it in fp32).
 * Init and load: under EP each rank builds only its local expert slice (meta device, then real `[E/ep, ...]` tensors). Expert
   init draws one generator per global expert, so a slice equals the same rows of the full-model init at any `ep_size`. A
   local safetensors checkpoint reads only the local expert rows; a hub id or `.bin` file falls back to the full build, which is
@@ -41,7 +43,8 @@ All options flow from the YAML (no environment variables).
 | `primus_diffusion_moe.router` | `expert_choice` | `expert_choice` or the opt-in `token_choice` |
 | `primus_diffusion_moe.router_dtype` | `float32` | `float32` or `model` |
 | `primus_diffusion_moe.expert_backend` | `bmm` for expert-choice, `loop` for token-choice | `bmm`, `loop` or `grouped_mm` (token-choice only) |
-| `primus_diffusion_moe.aux_loss_coeff`, `bias_update_factor` | off | token-choice load balancing |
+| `primus_diffusion_moe.aux_loss_coeff`, `bias_update_factor` | off (the Nucleus-Image preset sets `bias_update_factor` 1e-3) | token-choice load balancing |
+| `primus_diffusion_moe.top_k`, `shared_expert` | the model's preset (Nucleus-Image: `top_k` 8, `shared_expert` true) | token-choice only: experts per token and the shared expert; read by the model's `to_token_choice()` swap, so a model that builds its own token-choice blocks refuses them |
 | `primus_diffusion_moe.metrics`, `metrics_interval` | `off` | token-choice load-balance metrics |
 
 Example configs for a reduced Nucleus-Image MoE (random init, synthetic latents, one node, dp 8) at EP 1, 2, 4 and 8 are
@@ -76,7 +79,9 @@ wait in the all-to-all: `primus_diffusion_resilience.collective_timeout_s` is th
   The model's `PpPlan` therefore sets the generic `stage_kwargs` hook: per-micro-batch, non-carried inputs that every stage
   computes from its own copy of the micro-batch.
 * `router: token_choice` with `pp_size > 1` is allowed (see "Token-choice for Nucleus-Image"). Refused with it: `primus_diffusion_moe.metrics: detailed`
-  (the per-layer keys are numbered inside a stage; `brief` folds the values over the pipeline group). Everything refused with PP alone (see [pipeline_parallel.md](pipeline_parallel.md)) stays refused.
+  (the per-layer keys are numbered inside a stage; `brief` folds the values over the pipeline group) and
+  `primus_diffusion_pp.stage_metadata: dynamic` (torch's own metadata inference can run a stage forward with autograd on, which
+  the gates would count as a training step; use `static`). Everything refused with PP alone (see [pipeline_parallel.md](pipeline_parallel.md)) stays refused.
 * Example configs: `examples/diffusion/configs/MI355X/nucleus_moe_reduced_diffusers-pp2_ep2_dp2_m2.yaml` (4 GPUs) and its
   reference `...-ref_ep2_dp2_m2.yaml` (2 GPUs, dp 2, the same two micro-batches per step, no pipeline).
 
@@ -94,9 +99,11 @@ wait in the all-to-all: `primus_diffusion_resilience.collective_timeout_s` is th
 ## Token-choice routing (opt-in)
 
 `primus_diffusion_moe.router: token_choice` selects a generic token-choice mode for a model that declares
-`Capabilities(ep_routers=("token_choice",))` and builds `TokenChoiceMoE` blocks. No registered model does yet; a tiny model in
-the unit tests exercises it end to end. Every token picks its top-k experts, so the tokens per expert are data dependent: a count
-all-to-all, one `.tolist()` per MoE layer and variable-split all-to-alls. It works at any `ep_size`, including 1.
+`Capabilities(ep_routers=("token_choice",))` and either builds `TokenChoiceMoE` blocks itself or swaps its layers with a
+`to_token_choice()` method (Nucleus-Image does the latter, see "Token-choice for Nucleus-Image" below); a tiny model in the unit
+tests that builds its own blocks exercises the mode end to end. Every token picks its top-k experts, so the tokens per expert are
+data dependent: a count all-to-all, one `.tolist()` per MoE layer and variable-split all-to-alls. It works at any `ep_size`,
+including 1. `top_k` and `shared_expert` are read by `to_token_choice()` only, so they are refused for a model without it.
 
 * `aux_loss_coeff` adds a load-balancing loss; `bias_update_factor` enables an aux-loss-free selection bias, updated after the
   optimizer step from the loads summed over the data-parallel and context-parallel ranks (not on a step the optimizer skipped).
