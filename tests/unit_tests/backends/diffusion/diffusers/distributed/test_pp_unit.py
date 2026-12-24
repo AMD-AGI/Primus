@@ -436,6 +436,32 @@ def test_the_trainer_reads_grad_accum_from_the_training_section(fresh_options):
         trainer._validate_pp(bad)
 
 
+def test_the_trainer_reads_the_installed_attention_backend_for_the_fp8_refusal(fresh_options, monkeypatch):
+    """With the key unset the answer follows the shipped default only when Turbo can serve it: a fp8 default is
+    refused with a usable Turbo and runs torch SDPA, which PP accepts, without one."""
+    from types import SimpleNamespace
+
+    from primus.backends.diffusion.diffusers.attention import diffusers_backend as db
+    from primus.backends.diffusion.diffusers.attention import turbo
+    from primus.backends.diffusion.diffusers.trainer.trainer import DiffusersTrainer
+
+    _load(primus_diffusion_parallel={"sharding": "zero3"}, primus_diffusion_attention={})
+    trainer = DiffusersTrainer.__new__(DiffusersTrainer)
+    args = SimpleNamespace(
+        sections={"parallelism": {"pp_size": 2}, "training": {"gradient_accumulation_steps": 2}}
+    )
+    monkeypatch.setattr(turbo, "DEFAULT_BACKEND", "fp8")
+    monkeypatch.setattr(db, "check_turbo_attention", lambda fp8=False: None)  # a usable Turbo
+    with pytest.raises(ValueError, match="low-precision"):
+        trainer._validate_pp(args)
+
+    def refuse(fp8=False):
+        raise ImportError("no Primus-Turbo here")
+
+    monkeypatch.setattr(db, "check_turbo_attention", refuse)
+    trainer._validate_pp(args)
+
+
 def test_only_wan_21_and_a14b_declare_pp():
     from primus.backends.diffusion.diffusers import registry
     from primus.backends.diffusion.diffusers.models.flux.model import (
