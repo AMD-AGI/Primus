@@ -231,11 +231,16 @@ def validate_pp(
     from primus.backends.diffusion.diffusers.distributed.ep import EpConfig
 
     if cfg.stage_metadata == "dynamic" and EpConfig.from_options().router == "token_choice":
-        raise ValueError(
-            f"{where} is refused with {SECTION}.stage_metadata: dynamic and primus_diffusion_moe.router: token_choice: "
-            "torch's own metadata inference can run a stage forward with autograd on, and the token-choice gates would "
-            f"count that forward as a training step (use {SECTION}.stage_metadata: static)"
-        )
+        from torch.distributed.pipelining import PipelineStage
+
+        if not hasattr(PipelineStage, "register_forward_context"):
+            # decided from the options and the torch build alone, on every rank: a check on the stages that hold gates would
+            # raise on those ranks only and leave their pipeline peers waiting
+            raise ValueError(
+                f"{where} with {SECTION}.stage_metadata: dynamic and primus_diffusion_moe.router: token_choice needs torch's "
+                f"PipelineStage.register_forward_context (torch {torch.__version__} has none): without it the token-choice "
+                f"gates would count torch's metadata probe as a training step (use {SECTION}.stage_metadata: static)"
+            )
     if cp > 1:
         raise ValueError(
             f"{where} is refused with context parallelism (parallelism.sp_size {cp}): diffusers' CP plan hooks the "
@@ -825,7 +830,14 @@ class PipelineEngine(DiffusersEngine):
 
         @contextlib.contextmanager
         def context(info):
-            if getattr(info, "is_metadata_inference", False):
+            if not hasattr(info, "is_metadata_inference"):
+                # a torch that renamed the flag would otherwise leave the probe counted with no sign of it
+                raise RuntimeError(
+                    "torch's PipelineStage forward context info has no is_metadata_inference: the token-choice gates cannot "
+                    f"tell the dynamic metadata probe from a training forward (torch {torch.__version__}); "
+                    f"use {SECTION}.stage_metadata: static"
+                )
+            if info.is_metadata_inference:
                 with metadata_inference():
                     yield
             else:
