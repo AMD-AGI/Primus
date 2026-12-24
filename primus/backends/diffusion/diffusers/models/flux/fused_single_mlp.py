@@ -72,6 +72,7 @@ from primus.backends.diffusion.diffusers.models.flux.fused_ops import (
 from primus.backends.diffusion.diffusers.models.flux.fused_ops import (
     _with_fresh_outputs,
     lora_active,
+    report_after_first_forward,
     turbo_ops,
 )
 from primus.backends.diffusion.diffusers.quantization.precision import MXFP6_ALIGN
@@ -92,10 +93,12 @@ options.declare(
 FUSED_SINGLE_MLP_HOOK_ORDER = 215
 _FLAG = "_primus_flux_fused_single_mlp"  # on every single block that was bound
 
-#: how many times the fused op was called by an eager (not compiled) forward since :func:`reset_calls`; a compiled
-#: forward is traced once and not counted (the profiler trace is the evidence there). No logging inside the forward:
-#: under ``fullgraph`` a logger call in a compiled frame is an error.
+#: how many times the fused op was called by an eager (not compiled) forward since :func:`reset_calls`, and how many
+#: calls the per-call guard sent to the stock expression instead; a compiled forward is traced once and not counted (the
+#: profiler trace is the evidence there). No logging inside the forward: under ``fullgraph`` a logger call in a compiled
+#: frame is an error, so both are logged by :func:`report_calls` after the model's first forward.
 _CALLS = 0
+_FALLBACKS = 0
 
 
 def option() -> bool:
@@ -116,9 +119,23 @@ def call_count() -> int:
     return _CALLS
 
 
+def fallback_count() -> int:
+    return _FALLBACKS
+
+
 def reset_calls() -> None:
-    global _CALLS
-    _CALLS = 0
+    global _CALLS, _FALLBACKS
+    _CALLS = _FALLBACKS = 0
+
+
+def report_calls() -> None:
+    """Rank-0 line after the first forward: how many single-block calls ran Turbo's op and how many took the stock
+    expression, so a run whose calls all fell back shows it (the build line only says what was bound). A compiled block is
+    traced, not run eagerly, so it counts 0 here; count the Turbo kernels in a profiler trace instead."""
+    log(
+        "fused Flux single-block MLP, calls in the first forward (eager only; compiled blocks are not counted): "
+        f"{_CALLS} ran Turbo's mlp_proj_fp6, {_FALLBACKS} took the stock expression"
+    )
 
 
 def taken(hidden_states: torch.Tensor, dtype: torch.dtype) -> bool:
@@ -228,7 +245,7 @@ def single_mlp_out(block: nn.Module, ops, norm_hidden_states, attn_output, gate)
     ``proj_out_mlp``: :mod:`split_proj_out`). The calls the op does not take run the stock expression on the halves, which
     is the K-split sum ``proj_out_attn(attn_output) + proj_out_mlp(act)`` through each half's own ``Float6Linear`` path.
     """
-    global _CALLS
+    global _CALLS, _FALLBACKS
     proj_mlp, attn_half, mlp_half = block.proj_mlp, block.proj_out_attn, block.proj_out_mlp
     x2d, w1, dtype = _compute(norm_hidden_states, proj_mlp)
     if (
@@ -236,6 +253,8 @@ def single_mlp_out(block: nn.Module, ops, norm_hidden_states, attn_output, gate)
         or not taken(norm_hidden_states, dtype)
         or x2d.shape[0] < proj_mlp.min_tokens
     ):
+        if not torch.compiler.is_compiling():
+            _FALLBACKS += 1
         mlp_hidden_states = block.act_mlp(proj_mlp(norm_hidden_states))
         return gate.unsqueeze(1) * (attn_half(attn_output) + mlp_half(mlp_hidden_states))
     if not torch.compiler.is_compiling():
@@ -328,6 +347,7 @@ def enable(model: nn.Module) -> Dict[str, int]:
         _bind(block, forward)
     model._primus_split_proj_out = True  # the model's export, save_pretrained and resume guard read it
     reset_calls()
+    report_after_first_forward(model, report_calls)
     log(
         f"fused Flux single-block MLP: {len(singles)} single blocks run Turbo's mlp_proj_fp6 "
         f"(the MXFP6 linears' config); each proj_out is split into proj_out_attn and proj_out_mlp "
