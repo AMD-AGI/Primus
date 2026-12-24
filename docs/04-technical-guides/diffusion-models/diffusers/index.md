@@ -29,8 +29,8 @@ native diffusion backend is untouched and remains the default; the package is
 * CI: the core unit steps collect `tests/unit_tests/backends/diffusion/diffusers` like any other backend. The CI image
   carries the diffusers pins (`.github/workflows/docker/Dockerfile` installs them on top of `BASE_IMAGE`; see
   `dependencies.md`), so every module runs. On an image without the pins, such as the stock `rocm/primus:v26.8` image, every
-  module marked `# requires-diffusers` is skipped: there 43 of 100 modules run (650 tests pass) and 57 are skipped (trainer,
-  engine, loop, models, objectives, samplers and most resilience and sync-free tests).
+  module marked `# requires-diffusers` is skipped when the pins are not met (trainer, engine, loop, models, objectives,
+  samplers and most resilience and sync-free tests).
 
 ## Per-area docs
 
