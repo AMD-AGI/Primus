@@ -6,11 +6,14 @@
 
 """FLUX.2 conditioning: VAE latents and text-encoder embeddings -> ``(packed latents, conditioning)``.
 
-The batch holds ``latents`` ``[B, C, H, W]`` (or ``[B, C, 1, H, W]`` as the in-tree data sources emit; T > 1 is refused) and ``prompt_embeds`` ``[B, L, joint_attention_dim]`` (Mistral for
-FLUX.2 dev, Qwen3 for Klein; the encoder runs outside this path). ``C`` is either ``in_channels`` (the model-space
-layout: 2x2-patchified and batch-norm normalized, ``H x W`` is the token grid) or ``in_channels // 4`` (the VAE
-layout: ``H`` and ``W`` even, patchified here). The batch-norm statistics live in the VAE, not in the transformer,
-so no normalization happens here: a dataset must hold normalized latents (a raw-posterior dataset is not supported yet).
+The batch holds ``latents`` ``[B, C, H, W]`` (or ``[B, C, 1, H, W]`` as the in-tree data sources emit; T > 1 is
+refused) and ``prompt_embeds`` ``[B, L, joint_attention_dim]`` (Mistral for FLUX.2 dev, Qwen3 for Klein; the encoder
+runs outside this path). ``C`` is ``in_channels`` (the model-space layout: 2x2-patchified and batch-norm normalized,
+``H x W`` is the token grid). The batch-norm statistics live in the VAE, not in the transformer, so no normalization
+happens here: a dataset must hold normalized, patchified latents (a raw-posterior dataset is not supported yet).
+The VAE layout (``in_channels // 4`` channels, ``H`` and ``W`` even, patchified here) is refused for training data,
+because a VAE-layout tensor has not been batch-norm normalized; only the ``synthetic_latents`` source (random values,
+no statistics to apply) builds the adapter with ``vae_layout=True``.
 
 ``conditioning`` carries what ``Flux2Transformer2DModel.forward`` reads: ``encoder_hidden_states``, ``img_ids``
 ``[B, N, 4]`` (t, h, w, l = 0, row, col, 0) and ``txt_ids`` ``[B, L, 4]`` (0, 0, 0, token), both 3-D as the pipeline
@@ -42,10 +45,17 @@ def flux2_ids(batch: int, height: int, width: int, text_len: int, device=None):
 
 
 class Flux2ConditioningAdapter(ConditioningAdapter):
-    def __init__(self, pack_fn: Callable[[torch.Tensor], torch.Tensor], in_channels: int, text_dim: int):
+    def __init__(
+        self,
+        pack_fn: Callable[[torch.Tensor], torch.Tensor],
+        in_channels: int,
+        text_dim: int,
+        vae_layout: bool = False,
+    ):
         self.pack_fn = pack_fn  # the model's pack_latents
         self.in_channels = in_channels
         self.text_dim = text_dim
+        self.vae_layout = vae_layout  # accept ``in_channels // 4`` channels (synthetic latents only)
 
     def adapt(self, batch: Mapping[str, Any]):
         latents = batch["latents"]
@@ -58,10 +68,16 @@ class Flux2ConditioningAdapter(ConditioningAdapter):
         if latents.ndim != 4:
             raise ValueError(f"FLUX.2 latents must be [B, C, H, W], got {tuple(latents.shape)}")
         channels = latents.shape[1]
+        if channels == self.in_channels // 4 and not self.vae_layout:
+            raise ValueError(
+                f"latent channels {channels} are the VAE layout (in_channels // 4): it is not batch-norm normalized, "
+                f"so a dataset must hold patchified, normalized latents with in_channels={self.in_channels} channels "
+                "(only the synthetic_latents source accepts the VAE layout)"
+            )
         if channels not in (self.in_channels, self.in_channels // 4):
             raise ValueError(
-                f"latent channels {channels} are neither in_channels={self.in_channels} (model space) "
-                f"nor in_channels // 4 = {self.in_channels // 4} (VAE layout)"
+                f"latent channels {channels} are not in_channels={self.in_channels} (model space)"
+                + (f" or in_channels // 4 = {self.in_channels // 4} (VAE layout)" if self.vae_layout else "")
             )
         text = batch["prompt_embeds"]
         if text.ndim != 3 or text.shape[-1] != self.text_dim:

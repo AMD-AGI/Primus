@@ -128,9 +128,11 @@ def collate_text(
     return out, out.ne(0).any(dim=-1)
 
 
-def resolve_adapter(model: Any, mode: str, normalize_latents: bool = False):
+def resolve_adapter(model: Any, mode: str, normalize_latents: bool = False, synthetic: bool = False):
     """The model's conditioning adapter for ``adapter: auto|model``, else ``None``.
 
+    ``synthetic`` marks random latents of a configured shape: a ``conditioning_adapter`` that takes ``vae_layout`` is
+    then built with ``vae_layout=True`` (FLUX.2 accepts its VAE channel layout there and refuses it for datasets).
     Only a missing ``conditioning_adapter`` (or the interface's ``NotImplementedError``) falls back to the raw batch;
     an error raised inside the factory propagates."""
     if mode == "none":
@@ -143,6 +145,8 @@ def resolve_adapter(model: Any, mode: str, normalize_latents: bool = False):
                 "normalize_latents needs a conditioning_adapter(normalize_latents=...) on the model"
             )
         kwargs["normalize_latents"] = True
+    if synthetic and factory is not None and "vae_layout" in inspect.signature(factory).parameters:
+        kwargs["vae_layout"] = True
     if factory is not None:
         try:
             return factory(**kwargs)
