@@ -177,3 +177,65 @@ def init_parallel_state(tmp_path):
     # (In multi-process torchrun tests, the process group persists across tests)
     if torch.distributed.is_initialized():
         torch.distributed.destroy_process_group()
+
+
+_MISSING = object()
+
+
+def _energon_patch_targets():
+    """The Energon classes and modules ``install_picklable_energon`` rewrites or adds names to."""
+    from megatron.energon.flavors import crude
+    from megatron.energon.flavors.webdataset import default_generic_webdataset as dgw
+    from megatron.energon.worker import WorkerConfig
+
+    return [crude, crude.CrudeWebdataset, dgw, dgw.DefaultGenericWebdatasetFactory, WorkerConfig]
+
+
+def _restore_namespace(obj, saved):
+    """Put back ``obj``'s own attributes as they were in ``saved`` (a copy of ``vars(obj)``)."""
+    current = vars(obj)
+    for name in [name for name in current if name not in saved]:
+        delattr(obj, name)
+    for name, value in saved.items():
+        if current.get(name, _MISSING) is not value:
+            setattr(obj, name, value)
+
+
+@pytest.fixture
+def forkserver_workers():
+    """Start Energon's workers with forkserver, as ``dataloader_mp_context: forkserver`` runs them.
+
+    In a pytest session where earlier tests built Megatron's parallel state on the GPU, a forked DataLoader
+    worker dies with SIGSEGV, so these tests would pass alone and fail in the full unit suite. The forkserver
+    daemon is a fresh process. Energon's datasets are made picklable for it (``energon_fork_patches``).
+    Afterwards Energon's classes and modules, DataLoader and the start method are restored, so the rest of
+    the session (including the no-fork patch's own tests) sees an unpatched Energon. The forkserver daemon is
+    started with torch preloaded, as the ``dataloader_mp_context: forkserver`` patch starts it, because later
+    tests reuse it.
+    """
+    import multiprocessing
+
+    from torch.utils.data import DataLoader
+
+    from primus.backends.megatron.data import (
+        energon_dataset_provider as provider_module,
+    )
+    from primus.backends.megatron.patches import dataloader_patch, energon_fork_patches
+
+    saved_energon = [(obj, dict(vars(obj))) for obj in _energon_patch_targets()]
+    stock_init = DataLoader.__init__
+    previous = multiprocessing.get_start_method(allow_none=True)
+    try:
+        assert energon_fork_patches.install_picklable_energon() or energon_fork_patches.is_energon_picklable()
+        dataloader_patch._preload_forkserver_torch()
+        dataloader_patch._install_dataloader_monkeypatch("forkserver")
+        provider_module.pin_start_method_for_workers("forkserver")
+        # _install_dataloader_monkeypatch keeps an earlier patch of DataLoader.__init__, whatever its context.
+        context = DataLoader(range(2), num_workers=1).multiprocessing_context
+        assert context is not None and context.get_start_method() == "forkserver", context
+        yield
+    finally:
+        DataLoader.__init__ = stock_init
+        multiprocessing.set_start_method(previous, force=True)
+        for obj, saved in saved_energon:
+            _restore_namespace(obj, saved)
