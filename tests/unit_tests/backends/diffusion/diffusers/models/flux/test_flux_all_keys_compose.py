@@ -52,6 +52,9 @@ from tests.unit_tests.backends.diffusion.diffusers.fixtures.fake_ln_modulate imp
     DUAL_BLOCKS,
     SINGLE_BLOCKS,
 )
+from tests.unit_tests.backends.diffusion.diffusers.models.flux import (  # noqa: E402
+    test_flux_fused_single_mlp as single_mlp,
+)
 from tests.unit_tests.backends.diffusion.diffusers.models.flux.test_flux_fused_ln_modulate_bwd import (  # noqa: E402,F401
     OP,
     SPLIT_OP,
@@ -61,7 +64,6 @@ from tests.unit_tests.backends.diffusion.diffusers.models.flux.test_flux_fused_s
     MXFP6,
     PREC,
     flux,
-    run,
     singles,
     stock_named,
     turbo_fake,
@@ -87,7 +89,13 @@ KEY_SETS = {
     "glue_lnbwd": {**GLUE, **LNBWD},
 }
 DUAL_OP = "gated_residual_adaln"
-TEXT, IMAGE = 6, 16  # the tiny batch's text and image lengths
+#: the tiny batch's text and image lengths. 2 x (6 + 400) tokens pad to 4 tiles of 256 rows, a count ``merged_act_pack`` takes (an even
+#: number of at least four tiles): fewer tokens would make the op get no ``merged_act_pack``, with ``fused_single_act_pack`` on
+TEXT, IMAGE = 6, 400
+
+
+def run(model, seed=0):
+    return single_mlp.run(model, seed, img=IMAGE)
 
 
 @pytest.fixture
