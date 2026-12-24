@@ -430,6 +430,9 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
     def _validate_ep(self, args) -> None:
         """``parallelism.ep_size`` against sharding, CP, HSDP, quantization, LoRA, compile, the objective, the optimizer
         and the data shape contract (EP v1)."""
+        from primus.backends.diffusion.diffusers.attention import (
+            turbo as attention_turbo,
+        )
         from primus.backends.diffusion.diffusers.distributed import ddp
 
         parallelism = args.sections["parallelism"]
@@ -448,8 +451,7 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
             int(parallelism.get("dp_replicate", 1) or 1),
             int(parallelism.get("sp_size", 1) or 1),
             lora=(options.integer("primus_diffusion_lora.rank", 0) or 0) > 0,
-            quantized=precision != "bf16"
-            or options.string("primus_diffusion_attention.backend", "sdpa") == "fp8",
+            quantized=precision != "bf16" or attention_turbo.configured_backend() == "fp8",
             objective=getattr(self, "objective_name", "flow_matching"),
             optimizer_impl=str(args.sections.get("optimizer", {}).get("impl") or "").strip().lower(),
             # the fold: the dp x cp ranks of one stage and TP coordinate (the experts' world)
