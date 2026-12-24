@@ -448,6 +448,40 @@ def is_a6w4(linear_or_config: Any) -> bool:
     return fmt == Format.E2M1_X2
 
 
+#: The custom ops (``primus_turbo::<name>``) a Primus-Turbo registers for the A6W4 recipe of each fused op: the first name is the
+#: op's A6W4 branch, the second the form of it that reads a pre-quantized A6W4 weight (the packs of the FSDP2 gather). A Turbo
+#: that has ``Float6QuantConfig.fprop_weight_format`` can still lack them: it then builds the fused ops and fails at the first step.
+#: Turbo has no capability attribute for these branches (and exports none of their names from ``ops``), so the registered ops are
+#: the probe; it stays one place, which a Turbo capability attribute would replace.
+A6W4_FUSED_OPS = {
+    "mlp_fp6": ("mlp_fp6_a6w4_fwd_impl", "mlp_fp6_a6w4_planes_fwd_impl"),
+    "mlp_proj_fp6": ("mlp_proj_fp6_a6w4_fwd_impl", "mlp_proj_fp6_a6w4_planes_fwd_impl"),
+    "linear_act_fp6": ("linear_act_fp6_a6w4_fwd_impl", "linear_act_fp6_a6w4_planes_fwd_impl"),
+}
+
+
+def turbo_registers(name: str) -> bool:
+    """Whether the dispatcher has the op ``primus_turbo::<name>`` (Turbo registers it when ``primus_turbo.pytorch.ops`` is imported)."""
+    return hasattr(torch.ops.primus_turbo, name)
+
+
+def require_a6w4_fused_op(key: str, op: str, prequantized: bool = False) -> None:
+    """Raise ``ValueError`` naming ``key`` unless this Primus-Turbo has the A6W4 branch of its ``op`` (``mlp_fp6``, ``mlp_proj_fp6``
+    or ``linear_act_fp6``), and, with ``prequantized`` (the linears hold the pre-quantized A6W4 weights of the FSDP2 gather), the
+    form of it that reads them. Without this the build passes on a Turbo that only has the ``fprop_weight_format`` field, and the
+    first step fails inside the op."""
+    branch, planes = A6W4_FUSED_OPS[op]
+    missing = [
+        name for name in (branch, planes if prequantized else None) if name and not turbo_registers(name)
+    ]
+    if missing:
+        raise ValueError(
+            f"{key} with the A6W4 forward (mxfp6_fprop_weight: mxfp4) needs a Primus-Turbo whose {op} runs the A6W4 recipe"
+            + (" on the pre-quantized weights of the FSDP2 gather" if prequantized else "")
+            + f": this one does not register {', '.join('primus_turbo::' + name for name in missing)}"
+        )
+
+
 def _require_fp6(lp, p: Precision) -> None:
     """Raise unless ``lp`` and ``primus_turbo.pytorch.ops`` can run ``linear: mxfp6`` as ``p`` asks. Feature
     detection on public symbols (``gemm_fp6``, ``Float6QuantConfig`` and its fields, ``Format``, ``BackendType``),
