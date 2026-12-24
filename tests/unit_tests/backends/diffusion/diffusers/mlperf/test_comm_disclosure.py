@@ -93,3 +93,20 @@ def test_the_prequantized_gather_discloses_the_packs_on_the_wire_only_when_fsdp_
 def test_a_bf16_reduce_scatter_is_disclosed_and_is_inert_without_fsdp():
     assert _comm_of(True, parallel={"reduce_dtype": "bfloat16"}) == "bfloat16"
     assert _comm_of(False, parallel={"reduce_dtype": "bfloat16"}) == "fp32"
+
+
+@pytest.mark.parametrize("sharding", ["ddp", "zero1"])
+def test_a_bf16_reduce_dtype_with_a_replicated_sharding_is_refused(sharding):
+    """The replicated shardings have no reduce-scatter, so ``reduce_dtype`` would not describe their gradient reduce: the disclosure
+    would say fp32 for a run configured with bfloat16. Refused at setup and at train begin; fp32 and the FSDP shardings are not.
+    """
+    parallel = {"sharding": sharding, "reduce_dtype": "bfloat16"}
+    with pytest.raises(ValueError, match=f"reduce_dtype=bfloat16 with sharding: {sharding}"):
+        _comm_of(False, parallel=parallel)
+    options.load({"primus_diffusion_parallel": parallel})
+    with pytest.raises(ValueError, match="reduce_dtype=bfloat16"):
+        cbmod.MLPerfCallback._check_reduce_dtype()  # the check on_setup runs before the model is built
+    assert _comm_of(False, parallel={"sharding": sharding}) == "fp32"
+    assert _comm_of(False, parallel={"sharding": sharding, "reduce_dtype": "float32"}) == "fp32"
+    for fsdp_sharding in ("zero2", "zero3"):
+        assert _comm_of(True, parallel={"sharding": fsdp_sharding, "reduce_dtype": "bfloat16"}) == "bfloat16"
