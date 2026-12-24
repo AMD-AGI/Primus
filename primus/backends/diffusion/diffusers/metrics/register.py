@@ -56,12 +56,14 @@ class MetricsCallback(BaseStepCallback):
     def on_train_begin(self, trainer: Any) -> None:
         timing = StepTimingCallback.from_options()
         memory = MemoryCallback.from_options(log=_log)
+        throughput = ThroughputCallback.from_options(log=_log)
         self.parts = [
             ProfilerCallback(ProfileConfig.from_options(), log=_log),
             timing,
-            ThroughputCallback.from_options(log=_log),
+            throughput,
             memory,
-            RunSummaryCallback(timing, memory, log=_log),  # after memory: it reads the train-end reduce
+            # after memory: it reads the train-end reduce; its FLOPs per sample come from the throughput part
+            RunSummaryCallback(timing, memory, log=_log, throughput=throughput),
             MLflowCallback(),
         ]
         for part in self.parts:

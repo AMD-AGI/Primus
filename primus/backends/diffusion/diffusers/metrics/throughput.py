@@ -7,9 +7,13 @@
 """Per-step throughput: samples/s, TFLOPs per GPU and MFU, added to the step metrics.
 
 FLOPs come from the model's ``flops_per_sample(latents, conditioning)`` hook (``None``: only samples/s and
-step time are reported). The step time is the wall time from ``on_step_begin`` to ``on_step_end``; the loop has
-synchronized by then (the gradient norm is read on the host). In a sync-free loop it is the device-event step time of
-``StepTimingCallback`` instead (host time would be enqueue time), which is resolved a step late. The first step includes warm-up.
+step time are reported). In the sync loop the step time is the host wall time from ``on_step_begin`` to
+``on_step_end``. That is an estimate: the loop has read the gradient norm on the host by then, but the
+optimizer kernels of the step may still be running, so the interval leaves out the tail of this step and
+includes the tail of the previous one. The per-step ``samples_per_s``, ``tflops_per_gpu`` and ``mfu`` are
+shifted by about one optimizer update; their mean over the steps is not affected. The device-event time of
+``StepTimingCallback`` (``step_time_ms``, see ``timing.py``) is exact. In a sync-free loop it feeds these
+figures instead (host time would be enqueue time), resolved a step late. The first step includes warm-up.
 
 Samples per step = this rank's micro-batch sizes (all of the step's ``trainer.step_batches``, each counted with its
 own shapes) x data-parallel size; FLOPs per GPU divide the whole job's model FLOPs by the world size, so

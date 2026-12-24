@@ -18,7 +18,8 @@ Schema (``schema_version`` 1)::
     null if unknown), tokens_per_sample_inferred (true when taken from the latent shape, not the model hook),
     image_tokens_per_sample, text_tokens_per_sample (null if unknown), tokens_per_sample_with_text,
     first_step_begin_wall_s / last_step_end_wall_s (time.time(), rank 0),
-    tokens_per_step, flops_per_sample (null without the model hook), peak_memory (null unless memory is on:
+    tokens_per_step, flops_per_sample (null without the model hook; the figure behind ``tflops_per_gpu``, so a
+    preference (DPO) batch counts the pair factor of ``ThroughputCallback``), peak_memory (null unless memory is on:
     mem_peak_{allocated,reserved}_final_gb, max over ranks, whole run incl. saves),
     sync_census (null unless ``primus_diffusion_perf.sync_census`` is on: schema, mode, world, rank0 {violations, allowed,
     steady_state_skip2, steady_state_skip2_excl_tags}, files [sync_census_rank<r>.json]),
@@ -46,6 +47,7 @@ import torch
 
 from primus.backends.diffusion.diffusers import options
 from primus.backends.diffusion.diffusers.metrics.memory import MemoryCallback
+from primus.backends.diffusion.diffusers.metrics.throughput import ThroughputCallback
 from primus.backends.diffusion.diffusers.metrics.timing import StepTimingCallback
 from primus.backends.diffusion.diffusers.protocols import BaseStepCallback
 
@@ -119,8 +121,10 @@ class RunSummaryCallback(BaseStepCallback):
         world: Callable[[], int] = _world,
         git: Callable[[], Dict[str, Any]] = git_state,
         log: Optional[Callable[[str], None]] = None,
+        throughput: Optional[ThroughputCallback] = None,
     ):
         self.timing, self.memory = timing, memory
+        self.throughput = throughput or ThroughputCallback()  #: the per-sample FLOPs are counted there, once
         self._rank, self._world, self._git, self._log = rank, world, git, log
         self._rows: Dict[int, Dict[str, Any]] = {}
         self._start_step = 0
@@ -141,18 +145,10 @@ class RunSummaryCallback(BaseStepCallback):
             k: metrics.get(k) for k in ("loss", "grad_norm", "lr") if k in metrics
         }  # host floats already (the loop read them)
 
-    @staticmethod
-    def _flops_per_sample(trainer: Any) -> Optional[float]:
-        batch = getattr(trainer, "last_batch", None)
-        if not isinstance(batch, dict) or "latents" not in batch:
-            return None
-        try:
-            hook = getattr(trainer.engine._base_model(), "flops_per_sample", None)
-            value = hook(batch["latents"], batch.get("conditioning")) if hook else None
-            return None if value is None else float(value)
-        except Exception:  # noqa: BLE001 - the FLOPs hook is optional and must not stop a run
-            logging.getLogger(__name__).debug("flops_per_sample hook failed", exc_info=True)
-            return None
+    def _flops_per_sample(self, trainer: Any) -> Optional[float]:
+        """The figure behind the logged ``tflops_per_gpu`` (the DPO pair factor included)."""
+        value = self.throughput._batch_flops(trainer, getattr(trainer, "last_batch", None))
+        return None if value is None else float(value)
 
     def _sync_census(self, trainer: Any) -> Optional[Dict[str, Any]]:
         """Rank 0's census numbers and the per-rank record files (``null`` without ``sync_census``). The per-rank files
