@@ -371,6 +371,8 @@ def test_wan_diffusers_presets_select_turbo_flash_attention(example, clean_optio
     stage = "post_trainer" if "posttrain" in example else "pre_trainer"
     args = _validated(_preset_params(example, stage))
     assert args.model["name"] == ("wan2_2_a14b" if "wan2.2" in example else "wan")
+    # named in the preset, not the shipped default
+    assert options.explicit("primus_diffusion_attention.backend")
     assert options.string("primus_diffusion_attention.backend", "flash") == "flash"
 
 

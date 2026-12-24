@@ -20,9 +20,10 @@ Calls Turbo cannot serve (masks, dropout, grouped-query heads, an unsupported dt
 model runs on ``sdpa`` and on Turbo without edits.
 
 Options (``primus_diffusion_attention``): ``backend`` (``sdpa`` | ``flash`` | ``fp8``, default ``flash``),
-``deterministic`` (default false). ``sdpa`` leaves the hook off and runs plain torch SDPA. With the default (key not
-set) a missing or unusable Primus-Turbo (no import, no GPU) falls back to SDPA with a warning; an explicit ``flash`` /
-``fp8`` raises instead.
+``deterministic`` (default false). ``sdpa`` leaves the Turbo hook off and runs plain torch SDPA. With the key unset,
+a Primus-Turbo that cannot be used (it does not import, finds no GPU, another attention override owns diffusers'
+FLASH/AITER backends, or diffusers has no ``flash_attn`` for its FLASH name) logs a warning and runs torch SDPA; an
+explicit ``flash`` / ``fp8`` raises at model build instead.
 
 Which backend runs is answered in one place. :func:`configured_backend` is the choice the options make (the hook's own
 decision) and :func:`installed_backend` is what the hook installed once it has run; setup code that needs to know
@@ -56,23 +57,46 @@ ATTENTION_HOOK_ORDER = 100
 _installed: Optional[str] = None
 
 
+def _default_blocker(backend: str) -> Optional[str]:
+    """Why the default ``backend`` (``flash`` or ``fp8``) cannot run here, or None when it can. Only the key-unset path
+    asks: an explicit choice is never downgraded. Checked in the order the hook would fail."""
+    try:
+        db.check_turbo_attention(backend == "fp8")
+    except (ImportError, RuntimeError) as exc:  # RuntimeError: Primus-Turbo imports but finds no GPU
+        return f"Primus-Turbo cannot be used ({exc})"
+    try:
+        from diffusers.models import attention_dispatch as ad
+    except ImportError as exc:
+        return f"diffusers' attention dispatch cannot be imported ({exc})"
+    owners = set()
+    for name_str, _ in db.TARGET_BACKENDS:
+        fn = ad._AttentionBackendRegistry._backends.get(getattr(ad.AttentionBackendName, name_str, None))
+        owner = getattr(fn, db.MARKER, None)
+        # a Turbo install of ours is not a conflict
+        if owner not in (None, db.OVERRIDE_FLASH, db.OVERRIDE_FP8):
+            owners.add(owner)
+    if owners:
+        names = ", ".join(sorted(owners))
+        return f"another attention override ({names}) owns diffusers' FLASH/AITER backends"
+    if not getattr(ad, "_CAN_USE_FLASH_ATTN", True):
+        return "diffusers' FLASH backend needs the flash_attn package, which is missing or too old"
+    return None
+
+
 def configured_backend() -> str:
     """The attention backend the options select, as the build hook decides it (``sdpa``, ``flash`` or ``fp8``).
 
     An explicit value stands; a name outside :data:`BACKENDS` is a ``ValueError`` here, so a setup reader reports the
     wrong name instead of something that follows from it. With the key unset (or empty) the answer is
-    :data:`DEFAULT_BACKEND` when Primus-Turbo can serve it, and ``sdpa`` when it cannot (it does not import, or finds
-    no GPU)."""
+    :data:`DEFAULT_BACKEND` when it can run here and ``sdpa`` when it cannot: Primus-Turbo does not import or finds no
+    GPU, another override owns diffusers' FLASH/AITER backends, or diffusers has no ``flash_attn`` for its FLASH
+    name (``set_attention_backend("flash")`` checks that)."""
     backend = options.string(_BACKEND_KEY, DEFAULT_BACKEND)
     if backend not in BACKENDS:
         raise ValueError(f"{_BACKEND_KEY} must be one of {BACKENDS}, got {backend!r}")
     if backend == "sdpa" or options.explicit(_BACKEND_KEY):
         return backend
-    try:
-        db.check_turbo_attention(backend == "fp8")
-    except (ImportError, RuntimeError):  # RuntimeError: Primus-Turbo imports but finds no GPU
-        return "sdpa"
-    return backend
+    return "sdpa" if _default_blocker(backend) else backend
 
 
 def installed_backend() -> str:
@@ -161,8 +185,8 @@ class AttentionBuildHook:
     order = ATTENTION_HOOK_ORDER
 
     def capability_requests(self, config: Any = None) -> dict:
-        """The fp8 attention backend needs the model's ``fp8`` capability (a wrong backend name raises ``ValueError``
-        here, from :func:`configured_backend`)."""
+        """The fp8 attention backend needs the model's ``fp8`` capability. A backend name outside :data:`BACKENDS` is a
+        ``ValueError`` from :func:`configured_backend`, here at setup and again in ``apply``."""
         return {"fp8": configured_backend() == "fp8"}
 
     def applies(self, model: Any, config: Any) -> bool:
@@ -173,6 +197,14 @@ class AttentionBuildHook:
         backend = configured_backend()
         if backend == "sdpa":
             _installed = "sdpa"
+            wanted = options.string(_BACKEND_KEY, DEFAULT_BACKEND)
+            if wanted != "sdpa":  # the key is unset and the default cannot run here
+                logger.warning(
+                    "%s is not set (default %r) and %s: running torch SDPA. Set backend: sdpa to silence this.",
+                    _BACKEND_KEY,
+                    wanted,
+                    _default_blocker(wanted),
+                )
             return model
         deterministic = options.flag("primus_diffusion_attention.deterministic")
         if not db.install_turbo_attention(backend, deterministic=deterministic, configured_backend="flash"):
