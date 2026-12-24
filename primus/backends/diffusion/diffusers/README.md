@@ -622,7 +622,7 @@ primus_diffusion_precision:
   fprop_switch_step: 0           # >0: from this step MXFP4 forwards run in fprop_after_switch (fp8 | bf16)
   fprop_after_switch: fp8        # must equal mxfp4_backward (a forward-only switch needs a Turbo op with per-pass precision: refused)
   eval_precision: same           # same | bf16: forward of the quantized linears in eval() mode
-  autocast_dtype: bf16           # bf16 (default) | fp32: compute dtype over the fp32 masters; fp32 = autocast off (refused with a low-precision linear, a non-sdpa attention backend, bf16_all_gather and the options that need bf16 autocast, such as the `flux_mlperf` objective; MLPerf mode refuses the key)
+  autocast_dtype: bf16           # bf16 (default) | fp32: compute dtype over the fp32 masters; fp32 = autocast off (refused with a low-precision linear, a non-sdpa attention backend, bf16_all_gather and the options that need bf16 autocast, such as the `flux_mlperf` objective, so MLPerf mode runs only with bf16)
 ```
 
 `groups` names come from the model's `precision_groups()` (FQN globs). Flux (`models/flux/quant.py`, unfused layout):
