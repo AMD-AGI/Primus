@@ -94,7 +94,7 @@ shapes are multiples of 256 and take no padding.
 ``primus_diffusion_flux.fused_linear1`` (needs this key; :mod:`fused_linear1`) replaces the first half of the call: ``to_qkv`` and
 ``proj_mlp`` become ONE ``linear1`` parameter (built here, at the same hook), run as one ``linear_act_fp6`` whose q/k/v columns go to the
 attention in place and whose MLP columns, the activation pending, go to ``mlp_proj_fp6`` over the whole ``proj_out`` (not split). The
-recipe is the precision config's, as for this key; no sharding is refused, since ``linear1`` is one parameter (it needs ``mxfp6_backend: flydsl_hybrid``)
+recipe is the precision config's, as for this key; no sharding is refused, since ``linear1`` is one parameter (the A6W6 recipe needs ``mxfp6_backend: flydsl_hybrid``; the A6W4 forward has no hybrid backend and does not)
 
 The build hook runs at order 215: after quantization (200, which makes the ``Float6Linear``s) and the double-block feed-forward
 key (210), before the LoRA slot (250), context parallelism, activation checkpointing, compile preparation and FSDP.
@@ -854,8 +854,13 @@ def enable(model: nn.Module) -> Dict[str, int]:
         ops = turbo_ops(fused_linear1.KEY, "mlp_proj_fp6", "linear_act_fp6")
     else:
         ops = turbo_ops(KEY, "mlp_proj_fp6")
-    if whole:  # a Turbo with the config field may still lack the A6W4 branch of the op
-        require_a6w4_fused_op(KEY, "mlp_proj_fp6", prequantized=bool(ref_block.proj_mlp.prequantized_weights))
+    if whole:  # a Turbo with the config field may still lack the A6W4 branch of the ops
+        prequantized = bool(ref_block.proj_mlp.prequantized_weights)
+        if linear1:
+            require_a6w4_fused_op(fused_linear1.KEY, "linear_act_fp6", prequantized)
+            require_a6w4_fused_op(fused_linear1.KEY, "mlp_proj_fp6 over a pending activation", prequantized)
+        else:
+            require_a6w4_fused_op(KEY, "mlp_proj_fp6", prequantized)
     merged_pack = pack_option()
     if merged_pack:
         check_act_pack(ops, ref_block.proj_mlp.config)

@@ -856,3 +856,58 @@ def test_the_a6w4_forward_runs_linear1_on_the_whole_weight_without_main_grad_arg
         assert turbo.is_a6w4(call["config"])
     torch.testing.assert_close(out_m, out_r, rtol=1e-4, atol=1e-5)
     assert_stock_close(model, grads_m, ref, grads_r)
+
+
+@pytest.mark.parametrize("backend", [None, "default", "flydsl"])
+def test_the_a6w4_forward_needs_no_hybrid_backend_and_the_a6w6_forward_does(fresh_options, backend):
+    """The hybrid backend is the A6W6 recipe's layout: ``fused_linear1`` refuses any other backend there, and takes the A6W4 forward
+    (``mxfp6_fprop_weight: mxfp4``, which has no hybrid backend and refuses it) on ``default`` or ``flydsl``, at setup and in the
+    trainer's checks."""
+    from primus.backends.diffusion.diffusers.trainer.trainer import DiffusersTrainer
+
+    precision = {k: v for k, v in A6W4[PREC].items() if k != "mxfp6_backend"}
+    if backend is not None:
+        precision["mxfp6_backend"] = backend
+    options.load({PREC: precision, **ON})
+    fused_linear1.check_options()  # the A6W4 forward: accepted whatever the (valid) backend
+    DiffusersTrainer._validate_run_options(_trainer_args())
+    options.reset_for_tests()
+    a6w6 = {**precision, "mxfp6_fprop_weight": "mxfp6", "mxfp6_backend": backend or "default"}
+    options.load({PREC: a6w6, **ON})
+    with pytest.raises(
+        ValueError, match=rf"{KEY} needs {PREC}\.mxfp6_backend: flydsl_hybrid \(got {backend or 'default'}\)"
+    ):
+        fused_linear1.check_options()
+    with pytest.raises(ValueError, match=f"{KEY} needs {PREC}.mxfp6_backend: flydsl_hybrid"):
+        DiffusersTrainer._validate_run_options(_trainer_args())
+
+
+@pytest.mark.parametrize("prequantized", [False, True])
+def test_a_turbo_without_the_a6w4_ops_of_linear1_is_refused_at_build(
+    fresh_options, a6w4_l1_fake, prequantized
+):
+    """The A6W4 ``fused_linear1`` calls ``linear_act_fp6`` and ``mlp_proj_fp6`` over a pending activation: a Turbo without their A6W4
+    branches (and, with the pre-quantized gather, the forms that read the gathered planes) is refused at build, naming the op.
+    """
+    registered = a6w4_l1_fake.A6W4_OPS_REGISTERED
+    for label in ("linear_act_fp6", "mlp_proj_fp6 over a pending activation"):
+        branch, planes = turbo.A6W4_FUSED_OPS[label]
+        names = [branch, planes] if prequantized else [branch]
+        for name in names:
+            registered.discard(name)
+            with pytest.raises(
+                ValueError, match=rf"{KEY} with the A6W4 forward.*{label}.*primus_turbo::{name}"
+            ):
+                _build_a6w4_linear1(prequantized, a6w4_l1_fake)
+            registered.add(name)
+    _build_a6w4_linear1(prequantized, a6w4_l1_fake)  # every op registered: accepted
+
+
+def _build_a6w4_linear1(prequantized, fake):
+    options.reset_for_tests()
+    precision = {PREC: {**A6W4[PREC], **({"mxfp6_prequant_gather": True} if prequantized else {})}}
+    if prequantized:  # the gather's weight class, as the swap marks each mxfp6 linear with it
+        module = types.ModuleType("primus_turbo.pytorch.ops.mxfp6_prequant")
+        module.MXFP6A6W4PrequantizedWeight = type("MXFP6A6W4PrequantizedWeight", (torch.Tensor,), {})
+        sys.modules["primus_turbo.pytorch.ops"].mxfp6_prequant = module
+    return build(a6w4_flux(seed=5), **precision, **ON)
