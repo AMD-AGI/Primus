@@ -20,6 +20,7 @@ kernels are checked on a GPU (the op-ran gate of the A/B), not here.
 """
 
 import copy
+import logging
 import sys
 from types import SimpleNamespace
 
@@ -92,9 +93,14 @@ def batch(seed=0, b=2):
 
 @pytest.fixture
 def turbo_fake(monkeypatch):
+    return install_fake_ops(monkeypatch)
+
+
+def install_fake_ops(monkeypatch):
     """A fake ``primus_turbo`` with an exact ``gemm_fp6``, an ``mlp_proj_fp6`` that is the K-split chain on it and an
     ``mlp_fp6`` (for the composition with ``fused_mlp``); the per-call CUDA / BF16 guard of the forward is lifted so the
-    fake op runs on CPU in FP32. Returns ``(proj_calls, gemm_calls)``."""
+    fake op runs on CPU in FP32. Returns ``(proj_calls, gemm_calls)``. A plain function so the 2-rank FSDP2 worker
+    (``distributed/fused_single_mlp_worker.py``) installs the same fake."""
     mx.install_fake_turbo(monkeypatch)
     ops = sys.modules["primus_turbo.pytorch.ops"]
     proj_calls = []
@@ -327,6 +333,73 @@ def test_the_op_gets_bf16_operands_under_autocast(fresh_options, turbo_fake, mon
     assert len(proj_calls) == 1
     assert proj_calls[0]["dtypes"] == (torch.bfloat16,) * 6  # x, w1, o, w_o, w_2, b1
     assert proj_calls[0]["b_out"] is None and out.shape == (2, 128, DIM)
+
+
+def test_a_bound_single_block_traces_under_fullgraph_compile_forward_and_backward(fresh_options, turbo_fake):
+    """Per-block ``torch.compile(fullgraph=True)`` over a bound single block (an explicit ``compile.enable: true`` is honoured
+    with a quantized linear): the guard, the padding, the two halves of ``proj_out`` and the casts trace without a graph
+    break, the outputs and every gradient equal the eager ones, and the traced call is not counted (the counters are
+    eager-only)."""
+    model = build(flux(seed=13), **MXFP6, **ON)
+    eager = copy.deepcopy(model)
+    block, block_eager = model.single_transformer_blocks[0], eager.single_transformer_blocks[0]
+    g = torch.Generator().manual_seed(5)
+    x, txt, temb = (torch.randn(*shape, generator=g) for shape in ((2, 16, DIM), (2, 6, DIM), (2, DIM)))
+
+    def step(module, x):
+        x = x.clone().requires_grad_(True)
+        out_txt, out_img = module(x, txt, temb)
+        (out_img.pow(2).sum() + out_txt.pow(2).sum()).backward()
+        return out_txt.detach(), out_img.detach(), x.grad
+
+    want = step(block_eager, x)
+    fused_single_mlp.reset_calls()
+    torch._dynamo.reset()
+    got = step(torch.compile(block, backend="aot_eager", fullgraph=True), x)  # a graph break raises
+    assert (fused_single_mlp.call_count(), fused_single_mlp.fallback_count()) == (0, 0)
+    for a, b in zip(got, want):
+        torch.testing.assert_close(a, b, rtol=1e-5, atol=1e-6)
+    grads = {n: p.grad for n, p in block.named_parameters()}
+    assert any("proj_out_attn" in n for n in grads) and all(g is not None for g in grads.values())
+    for name, p in block_eager.named_parameters():
+        torch.testing.assert_close(grads[name], p.grad, rtol=1e-4, atol=1e-6, msg=name)
+
+
+def test_the_first_forward_logs_how_many_calls_ran_the_op_and_how_many_fell_back(
+    fresh_options, turbo_fake, caplog
+):
+    proj_calls, _ = turbo_fake
+    model = build(flux(seed=14), **MXFP6, **ON)
+    with caplog.at_level(logging.INFO):
+        run(model)
+    lines = [
+        r.getMessage()
+        for r in caplog.records
+        if "fused Flux single-block MLP, calls in the first forward" in r.getMessage()
+    ]
+    assert len(lines) == 1, lines
+    assert f"{SINGLE} ran Turbo's mlp_proj_fp6, 0 took the stock expression" in lines[0]
+    assert len(proj_calls) == fused_single_mlp.call_count() == SINGLE
+    caplog.clear()
+    with caplog.at_level(logging.INFO):
+        run(model)  # once per build, not per forward
+    assert not [r for r in caplog.records if "calls in the first forward" in r.getMessage()]
+
+
+def test_a_run_whose_calls_all_fall_back_says_so_in_the_first_forward_line(
+    fresh_options, turbo_fake, monkeypatch, caplog
+):
+    """The build line only says what was bound; this line is what shows that no call reached the op."""
+    proj_calls, _ = turbo_fake
+    monkeypatch.setattr(
+        fused_single_mlp, "taken", lambda hidden_states, dtype: False
+    )  # a non-CUDA or non-BF16 run
+    model = build(flux(seed=15), **MXFP6, **ON)
+    with caplog.at_level(logging.INFO):
+        run(model)
+    lines = [r.getMessage() for r in caplog.records if "calls in the first forward" in r.getMessage()]
+    assert len(lines) == 1 and f"0 ran Turbo's mlp_proj_fp6, {SINGLE} took the stock expression" in lines[0]
+    assert proj_calls == []
 
 
 def test_a_bound_block_clones_its_outputs_for_prepare_for_compile(fresh_options, turbo_fake):
