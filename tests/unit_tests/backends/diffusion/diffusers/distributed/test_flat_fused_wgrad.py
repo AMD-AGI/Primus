@@ -678,6 +678,60 @@ def test_a_turbo_without_the_ops_is_refused_when_the_manager_is_built(group, mon
         _build(group, True)
 
 
+def _turbo_whose_linear_act_fp6_lacks(monkeypatch, *absent):
+    """The fake Primus-Turbo with the ``main_grad`` ops whose ``linear_act_fp6`` has no ``absent`` arguments (an older
+    Turbo: the other ops are complete)."""
+    import inspect
+
+    fake.install(monkeypatch)
+
+    def older(*args, **kwargs):
+        raise AssertionError("not called")
+
+    full = inspect.signature(fake.linear_act_fp6)
+    older.__signature__ = full.replace(parameters=[p for n, p in full.parameters.items() if n not in absent])
+    monkeypatch.setattr(sys.modules["primus_turbo.pytorch.ops"], "linear_act_fp6", older)
+
+
+@pytest.mark.parametrize(
+    "absent", [("wgrad_overwrite",), ("fuse_bgrad_accum_pattern", "bgrad_into_main_grad")]
+)
+def test_a_linear_act_fp6_without_the_main_grad_arguments_is_refused_with_fused_linear1(monkeypatch, absent):
+    _turbo_whose_linear_act_fp6_lacks(monkeypatch, *absent)
+    options.load(
+        {
+            PARALLEL: {"sharding": "zero1_flat", "flat_fused_wgrad": True},
+            "primus_diffusion_flux": {"fused_linear1": True},
+        }
+    )
+    options.validate()
+    with pytest.raises(ValueError, match="cannot write weight gradients into main_grad") as err:
+        _validate()
+    text = str(err.value)
+    assert f"ops.linear_act_fp6 without {', '.join(absent)}" in text
+    assert (
+        "ops.gemm_fp6 without" not in text
+    )  # the ops of the other keys are complete: only this one is named
+
+
+def test_the_linear_act_fp6_probe_is_skipped_with_fused_linear1_off_and_passes_with_it_on_and_a_full_turbo(
+    monkeypatch,
+):
+    _turbo_whose_linear_act_fp6_lacks(monkeypatch, "wgrad_overwrite")
+    _load(sharding="zero1_flat", flat_fused_wgrad=True)  # fused_linear1 off: linear_act_fp6 is not probed
+    flat_wgrad.check_turbo()
+    fake.install(monkeypatch)  # a full Turbo with the key on
+    options.reset_for_tests()
+    options.load(
+        {
+            PARALLEL: {"sharding": "zero1_flat", "flat_fused_wgrad": True},
+            "primus_diffusion_flux": {"fused_linear1": True},
+        }
+    )
+    options.validate()
+    flat_wgrad.check_turbo()
+
+
 def test_an_unaligned_view_is_refused(group, turbo_fake, monkeypatch):
     monkeypatch.setattr(
         flat_wgrad, "PARAM_ALIGN", 128
