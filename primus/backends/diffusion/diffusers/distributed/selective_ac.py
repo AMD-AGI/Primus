@@ -226,8 +226,14 @@ def _routed_forward(self, x):
 def route_linears(linears: Sequence[Any]) -> int:
     """Route each plain ``nn.Linear`` (not a quantized / LoRA-wrapped one, not a DTensor-weight TP shard) through
     ``primus_automodel::kept_linear`` so its output is a kept-by-identity op; returns how many are routed. The
-    forward reads ``self.weight`` at call time (FSDP2's unsharded parameter, the same for the recompute). This imports
-    across backends (``primus.backends.automodel``); the import pulls no NeMo / AutoModel."""
+    forward reads ``self.weight`` at call time (FSDP2's unsharded parameter, the same for the recompute).
+
+    The op lives in the AutoModel backend (``primus/backends/automodel/models/wan/kept_linear.py``) and is imported from
+    there, so the two backends share one op. It stays in Primus because it is not a kernel: a custom op whose forward is
+    ``F.linear`` and whose backward is the linear's, so that the checkpoint policy can keep its output by name. The
+    import pulls no NeMo / AutoModel, but it runs ``primus/backends/automodel/__init__.py``, which registers the
+    AutoModel adapter and trainer class in ``BackendRegistry`` inside a diffusers run (no effect on the diffusers
+    trainer)."""
     global _kept_linear
     import torch
 
