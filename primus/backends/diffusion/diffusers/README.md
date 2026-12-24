@@ -318,6 +318,8 @@ not depend on the type of the linears, and it composes with `linear: mxfp6` (see
 `[B, S, H]` stream, an FP32 modulation operand and a stock norm; anything else keeps diffusers' forward, and the first such call
 of an eager run logs its reason once (a compiled run decides at trace time and logs nothing: confirm in a trace that the op
 ran). With `fused_adaln_dual` on, a call the dual op declines is served by this key's forward, which takes all four norms.
+The double blocks' first norm re-implements `AdaLayerNormZero.forward` as it is in diffusers 0.43.0 only (a digest of that
+source is checked at model build, and any other version raises there); the other Flux keys accept diffusers 0.38.0 to 0.43.0.
 `models/flux/fused_ops.py` lists which norm each key replaces. Its forward is the stock block's arithmetic (`1 + scale`
 formed in the dtype of `scale`, as diffusers forms it) except that the result is rounded to BF16 before the next linear, and
 its backward sums in another order than the unfused block. With `fused_single_mlp` the single block's modulated stream goes to
@@ -374,9 +376,10 @@ attention output (before fc1) and the `BIAS_GELU` fused pack of fc1's output (af
 after fc1, and writes the bytes of the two it replaces (same operands, same results, bit for bit; one launch and one read
 fewer per single block). It applies to the training forward; it needs `primus_diffusion_precision.mxfp6_backward: mxfp4` and
 `mxfp6_backend: flydsl_hybrid` (the MXFP6 tilescale rows and MXFP4 columns that kernel writes), and refuses, at build, a
-Primus-Turbo whose `mlp_proj_fp6` has no `merged_act_pack` and a linear config that is not that recipe; Turbo checks the token
-count on the first call (the 256-row tiles of the batch must be even in number and at least four). Confirm in a trace that it
-ran: the single block's `quantize_mxfp6_kernel` launch on the attention output is gone, and the activation's BIAS_GELU pack is
+Primus-Turbo whose `mlp_proj_fp6` has no `merged_act_pack` and a linear config that is not that recipe. The kernel takes a padded
+token count whose 256-row tiles are even in number and at least four (for Flux, B x (text + image tokens) padded to 256); any
+other count keeps the two separate packs, which write the same bytes (one launch and one read more), so the key does not raise
+on a shape. Confirm in a trace, at a token count the kernel takes, that it ran: the single block's `quantize_mxfp6_kernel` launch on the attention output is gone, and the activation's BIAS_GELU pack is
 replaced by one pair-pack kernel per single block.
 
 `fused_gated_residual` (`models/flux/fused_mlp.py`, `fused_single_mlp.py`; helpers in `fused_ops.py`, default off) ends each double-block
