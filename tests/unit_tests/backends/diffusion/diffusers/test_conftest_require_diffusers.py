@@ -4,7 +4,11 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""``--require-diffusers``: unmet diffusers pins are a collection error, not a warning (conftest.py)."""
+"""``--require-diffusers``: unmet diffusers pins are a collection error, not a warning.
+
+The hook is in this directory's conftest.py; the option is registered in tests/unit_tests/conftest.py, next to
+``--dist-only``, so the core unit step can pass it.
+"""
 
 import os
 import subprocess
@@ -15,6 +19,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests.unit_tests import conftest as unit_conftest
 from tests.unit_tests.backends.diffusion.diffusers import conftest as backend_conftest
 
 _REPO_ROOT = Path(__file__).resolve().parents[5]
@@ -88,22 +93,25 @@ def test_met_pins_collect_everything_in_both_modes(pins, tmp_path):
 def test_the_option_is_declared_and_defaults_to_off():
     options = []
     parser = SimpleNamespace(addoption=lambda *a, **kw: options.append((a, kw)))
-    backend_conftest.pytest_addoption(parser)
-    ((names, kwargs),) = options
+    unit_conftest.pytest_addoption(parser)
+    ((names, kwargs),) = [opt for opt in options if opt[0] == ("--require-diffusers",)]
     assert names == ("--require-diffusers",)
     assert kwargs["action"] == "store_true" and kwargs["default"] is False
 
 
 def _run_pytest(tmp_path, *args):
-    """Run pytest on a one-module project whose conftest reuses this backend's hooks with diffusers 'missing'."""
+    """Run pytest on a one-module project whose conftest reuses this backend's hook with diffusers 'missing'."""
     (tmp_path / "conftest.py").write_text(
         textwrap.dedent(
             """
             from tests.unit_tests.backends.diffusion.diffusers import conftest as real
 
             real._HAVE_DIFFUSERS = False
-            pytest_addoption = real.pytest_addoption
             pytest_ignore_collect = real.pytest_ignore_collect
+
+
+            def pytest_addoption(parser):
+                parser.addoption("--require-diffusers", action="store_true", default=False)
             """
         )
     )

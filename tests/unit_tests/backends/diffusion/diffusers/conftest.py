@@ -19,7 +19,7 @@ from packaging.requirements import Requirement
 # when diffusers is missing or an installed distribution named in requirements.txt does not satisfy it. Every other
 # module (routing, options, registry, protocols, prepare hook) imports no diffusers and is always collected.
 # ``--require-diffusers`` turns the skip into a collection error, for the CI step that must run these modules. The
-# option is registered when this directory (or a file in it) is a command-line target of the pytest run.
+# option is registered in tests/unit_tests/conftest.py, so every pytest run under tests/unit_tests knows it.
 _HERE = Path(__file__).resolve().parent
 _REQUIREMENTS = _HERE.parents[4] / "primus" / "backends" / "diffusion" / "diffusers" / "requirements.txt"
 _REQUIRES_DIFFUSERS = re.compile(r"^# requires-diffusers", re.MULTILINE)
@@ -49,19 +49,6 @@ def unmet_pins(requirements_path=_REQUIREMENTS, version_of=metadata.version):
 
 _UNMET = unmet_pins()
 _WARNED = False
-
-
-def pytest_addoption(parser):
-    parser.addoption(
-        "--require-diffusers",
-        action="store_true",
-        default=False,
-        help=(
-            "fail collection, instead of skipping the modules marked requires-diffusers with a warning, "
-            "when diffusers is missing or an installed package does not satisfy "
-            "primus/backends/diffusion/diffusers/requirements.txt"
-        ),
-    )
 
 
 def pytest_ignore_collect(collection_path, config):
