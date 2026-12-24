@@ -41,8 +41,8 @@ modules:
       parallelism:
         sp_size: ${SP_SIZE:1}
 
-      # Sampler of the AutoModel / PAM Wan 2.2 configs: shifted draw with flow shift 3.0, the model timestep
-      # sigma * 1000. No loss weighting here: PAM's wan2_2_t2v_a14b-480p29f.yaml has none, while upstream AutoModel's
+      # Sampler of the Wan 2.2 configs of Primus's AutoModel backend (PAM): shifted draw with flow shift 3.0, the model
+      # timestep sigma * 1000. No loss weighting here: PAM's wan2_2_t2v_a14b_480p29f-BF16-pretrain.yaml has none, while upstream AutoModel's
       # wan2_2_t2v_flow.yaml sets use_loss_weighting: true (1 + 3 * sigma), so the loss values differ from that one.
       # The wan_reference profile is the Wan 2.1 recipe and is refused for this model. The draw is restricted to the
       # expert's sigma window: truncated (default) or, as AutoModel / PAM, clamped. Loss curves only match PAM /
@@ -57,8 +57,8 @@ modules:
       primus_diffusion_attention:
         backend: flash
 
-      # Activation checkpointing ON (the unset default is off). AC is required for Wan 2.2 A14B on one 288 GB GPU at micro-batch 2 and 12,480 tokens/sample: with AC off
-      # peak memory does not fit; AC on fits at some step-time cost.
+      # Activation checkpointing ON (the unset default is off). AC is expected to be needed for Wan 2.2 A14B on one 288 GB
+      # GPU (no run with AC off has been made); AC costs some step time.
       primus_diffusion_parallel:
         activation_checkpointing: true
 

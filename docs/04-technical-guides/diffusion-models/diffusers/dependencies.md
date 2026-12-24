@@ -47,9 +47,9 @@ present) and its Turbo still lacks the `linear_nt` / gated-residual ops, as v26.
   of `requirements.txt` on top of `BASE_IMAGE` (a temporary block, to be deleted once the base image ships them). So
   `tests/unit_tests/backends/diffusion/diffusers` is collected by the core unit steps like every other backend, with no
   diffusers-specific step in `ci.yaml`, and runs in full. The unit conftest skips each module marked `# requires-diffusers`
-  when an installed package does not satisfy `requirements.txt`; that is what happens on an image without the pins. On the
-  stock `rocm/primus:v26.8` image 43 of 100 test modules run (650 tests pass) and the other 57 are skipped (the trainer,
-  engine, loop, model, objective, sampler, export, MLPerf, most resilience and sync-free tests).
+  when an installed package does not satisfy `requirements.txt`; that is what happens on an image without the pins, such as
+  the stock `rocm/primus:v26.8` image (the trainer, engine, loop, model, objective, sampler, export, MLPerf, most
+  resilience and sync-free tests are skipped there).
 * Locally: `pip install -r primus/backends/diffusion/diffusers/requirements.txt` into a scratch environment or
   `pip install --no-deps --target <dir>` with `PYTHONPATH=<dir> pytest ...`, to keep the image's torch and triton.
 

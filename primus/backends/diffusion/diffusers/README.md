@@ -3,15 +3,10 @@
 A diffusers-based training path next to the native diffusion backend. The native path
 (including the MLPerf Flux recipe and its Python environment) is untouched and stays the default.
 
-* Compatibility: this package was named `primus/backends/diffusion/hf/` (import `primus.backends.diffusion.hf`) before it was
-  renamed to match `model.impl: diffusers`. Inside it `import diffusers` is still the external library: only the full path
+* Inside this package `import diffusers` is still the external library: only the full path
   `primus.backends.diffusion.diffusers` names this package (`tests/.../test_library_not_shadowed.py` guards it).
   Hazard: do not run Python with the working directory `primus/backends/diffusion/`, where `import diffusers` finds this
   package instead of the library (the guard test pins it). Run from the repository root.
-  LoRA exports made before the rename: `adapter_config.json` `auto_mapping.parent_library` holds the base model's module path,
-  `primus.backends.diffusion.hf.models.<m>.model`. Only `peft.AutoPeftModel.from_pretrained` imports it; edit that field to
-  `primus.backends.diffusion.diffusers.models.<m>.model` or re-export. The diffusers loader (`pytorch_lora_weights.safetensors`)
-  and Primus resume do not read it.
 * Pinned environment: `requirements.txt` (installed by the diffusion prepare hook only for this impl).
 * Everything is imported through registries and protocols, so a package never edits another one.
 
@@ -259,7 +254,7 @@ units, quantization filters and FLOPs). Wan 2.2 A14B is two 14B transformers spl
 (`t = sigma * 1000`): `sigma >= boundary_ratio` is the high-noise expert, the boundary itself included.
 
 **Training decision: one expert per run** (the AutoModel recipe's two-stage finetune, which Primus's AutoModel backend
-follows; the diffusers pipeline fixes the routing rule above).
+(PAM, `examples/automodel`) follows; the diffusers pipeline fixes the routing rule above).
 
 * `model.config.stage: high_noise | low_noise` selects the expert (`transformer` / `transformer_2`). The other expert
   is never loaded, so memory, FSDP2 sharding, the optimizer and the checkpoints are those of a Wan 2.1 14B run.
@@ -275,7 +270,7 @@ follows; the diffusers pipeline fixes the routing rule above).
   one run would need a per-step choice from a generator shared by all ranks and 2x the parameter, gradient and
   optimizer memory; it is not offered (the two runs share nothing and can run side by side).
 * `profile: wan_reference` is the Wan 2.1 recipe and is refused; the presets use `generic` with
-  `timestep_scheme: shifted`, `shift: 3.0` (PAM's `wan2_2_t2v_a14b-480p29f.yaml` has no loss weighting; upstream AutoModel's
+  `timestep_scheme: shifted`, `shift: 3.0` (PAM's `wan2_2_t2v_a14b_480p29f-BF16-pretrain.yaml` has no loss weighting; upstream AutoModel's
   `wan2_2_t2v_flow.yaml` sets `use_loss_weighting: true`, i.e. 1 + 3 * sigma, so its loss values differ).
 * `model.config.boundary_ratio` (required for a hub id; else read from the sidecar of a bare expert directory or the
   pipeline's `model_index.json`).
@@ -299,10 +294,10 @@ tokenizer=None, scheduler=None)`; loading with the real VAE, text encoder and sc
 
 Presets (`examples/diffusion/configs/MI355X/`): `wan2.2_t2v_a14b_diffusers-pretrain.yaml` (encoded latents, `performance`
 policy and flash attention as the Wan 2.1 14B preset; low-noise expert via `overrides.model.config.stage`) and
-`wan2.2_t2v_a14b_diffusers-synthetic-480p29f-pretrain.yaml` (the counterpart of AutoModel's `wan2_2_t2v_a14b-480p29f`:
+`wan2.2_t2v_a14b_diffusers-synthetic-480p29f-pretrain.yaml` (the counterpart of PAM's `wan2_2_t2v_a14b_480p29f-BF16-pretrain.yaml`:
 synthetic 16 x 8 x 60 x 104 latents, 2 samples per GPU; `conservative` base variant like the other measurement recipes). Both presets set
-`primus_diffusion_parallel.activation_checkpointing: true`: AC off does not fit on one 288 GB GPU at micro-batch 2 and
-12,480 tokens, AC on fits at some step-time cost.
+`primus_diffusion_parallel.activation_checkpointing: true`. AC is expected to be needed for Wan 2.2 A14B on one 288 GB
+GPU (no run with AC off has been made); it costs some step time.
 
 ## Flux (MLPerf recipe on the diffusers layout)
 
@@ -346,10 +341,10 @@ weights, both directions), `init.py` (TorchTitan init, bit-exact with the native
     `warmup_latent_size`) and reads no dataset sample. The comm-precision disclosure is `fp32` unless
     `bf16_all_gather` is on or the module is bf16; an unlisted `parallel` / `precision` / `attention` option is refused
     rather than guessed. After a stop, the final checkpoint's data cursor is one step ahead of the last update.
-* **Status: model, data source, objective and MLPerf mode exist; the recipe YAML, the sync-free loop and the precision
-  recipe are later steps.**
+* **Status: the model, data source, objective, sync-free loop, precision recipe and MLPerf mode exist; the MLPerf-mode
+  recipe YAML (an example config that sets `primus_diffusion_mlperf`) is still missing.**
 * **Init** (`init: torchtitan`) uses `model.config.seed`, which defaults to `training.seed` when unset (Flux only; skipped with `load_from_pretrained_path`; without either seed it is an error, and a missing `training.seed` is not defaulted to 0 here although the trainer itself uses 0) and
-  is drawn on `init_device` (default: the current CUDA device) with that device's generator, as native does; the CUDA and CPU
+  is drawn on `init_device` (default: the run's device, the CPU in a gloo run, else the current CUDA device) with that device's generator, as native does; the CUDA and CPU
   streams differ. A full-size model is 48 GB in fp32 on that device. `init_device: cpu` keeps the GPU free but costs 48 GB of
   host memory **per process** (8 ranks: 384 GB), so use it only for a single process.
 * **QK-norm epsilon**: `qk_norm_eps: null` is the native `nn.RMSNorm(eps=None)` (aten uses its fp32 compute eps 1.19e-7, also
@@ -516,6 +511,7 @@ straggler keys are in the metrics before throughput and MLflow see them.
 | `collective_timeout_s` | torch default | timeout of the process group, applied when the trainer creates it (and of the checkpoint group). |
 | `straggler_interval` | 0 (off) | every N steps all-gather each rank's mean step time (one scalar, only with more than one rank), log the slowest rank and the spread, add `straggler_max_s`/`straggler_spread` to the metrics. Under FSDP every layer synchronizes the ranks, so step times converge to the slowest rank's: the spread mostly shows host and data-loading jitter before the first collective, **not** slow GPUs (a per-rank compute time with CUDA events is a follow-up). |
 | `spike_factor` | 0 (off) | a loss above `spike_factor` x the running median (`spike_window`=50 accepted losses, `spike_min_steps`=10 before any decision, 0 = no warm-up) or a non-finite loss is a spike. With 0 nothing here acts and a NaN loss is left to the engine's non-finite-gradient skip. `spike_action: skip` drops the step (gradients zeroed, no optimizer or LR step, `skipped=1`); `rollback` restores model, optimizer and LR schedule from the last complete checkpoint, **skips the data of the steps since it, up to and including the spiking step**, and reseeds the noise (offset from the rollback count), so the replay does not meet the same batch and noise; after `max_rollbacks`=3 consecutive rollbacks without getting past the spike the run stops with an error. Rollback needs a repositionable data source (see below) and a checkpoint, else the step is skipped. The checkpoint is the loop's `last_checkpoint`, known on every rank; at startup rank 0's choice of the latest checkpoint is broadcast. |
+| `max_consecutive_skips` | 20 | with `spike_action: skip`: the run stops with an error after this many skipped steps in a row (an accepted loss resets the count), so a permanent shift of the loss level, or a loss that stays NaN, cannot skip every later step. 0 = no cap. |
 
 Retention notes: use **one run per `output_dir`** on a filesystem that every rank sees (rank 0 alone deletes, and the
 barrier assumes the others see the result). Only checkpoints at or below the current step are candidates, so a reused
@@ -676,8 +672,9 @@ pytest tests/unit_tests/backends/diffusion/diffusers -q
 Without diffusers installed, the modules marked `# requires-diffusers` are not collected (pytest warns) and everything
 else still runs. Add `--require-diffusers` to make that a collection error instead, for a run that must execute them
 (for example `pytest tests/unit_tests/backends/diffusion/diffusers --require-diffusers`; the option is registered in
-`tests/unit_tests/conftest.py`, so it works for any run under `tests/unit_tests`). A diffusers that is installed but does not import (for example `torchao` older than 0.16) is not
-hidden: those modules error. The import-compatibility check is
+`tests/unit_tests/conftest.py`, so it works for any run under `tests/unit_tests`). A package of `requirements.txt` installed below its pin (for example `torchao` older
+than 0.16) counts as unmet: the marked modules are skipped with the same warning. A diffusers that satisfies the pins but
+does not import is not hidden: those modules error. The import-compatibility check is
 `tests/unit_tests/backends/diffusion/diffusers/test_import_compat.py`: it compares the installed diffusers and
 transformers with `requirements.txt` and imports every module under `diffusers/`.
 
@@ -685,9 +682,9 @@ CI: the unit directory is collected by the core unit steps of both torch jobs wi
 The CI image carries the pins: `.github/workflows/docker/Dockerfile` installs diffusers, torchao and peft at the versions of
 `requirements.txt` on top of `BASE_IMAGE` (a temporary block until the base image ships them; see
 `docs/04-technical-guides/diffusion-models/diffusers/dependencies.md`), so those steps collect every module. On an image
-without the pins, such as the stock `rocm/primus:v26.8` image, the conftest skips every module marked `# requires-diffusers`:
-there 43 of 100 modules run (650 tests pass) and 57 are skipped, including the trainer, engine, loop, model, objective,
-sampler, export, MLPerf and most resilience and sync-free tests. This change has no GPU integration tests.
+without the pins, such as the stock `rocm/primus:v26.8` image, the conftest skips every module marked `# requires-diffusers`
+(the trainer, engine, loop, model, objective, sampler, export, MLPerf and most resilience and sync-free tests). This change
+has no GPU integration tests.
 To install the pins locally without touching the image's torch: `pip install --no-deps --target <dir> -r
 primus/backends/diffusion/diffusers/requirements.txt` and `PYTHONPATH=<dir> pytest ...`.
 
