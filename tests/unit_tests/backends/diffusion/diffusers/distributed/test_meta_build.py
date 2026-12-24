@@ -893,17 +893,22 @@ def test_build_meta_without_pp_is_refused_where_the_stage_build_is_not_validated
     validate_pp(1, "ddp", 1, 1, True, False, 1)
 
 
-def test_a_partial_checkpoint_snapshot_is_not_a_meta_build_source(tmp_path):
+def test_a_partial_checkpoint_snapshot_is_not_a_meta_build_source(tmp_path, monkeypatch):
     ref = _reference("wan")
     ref.save_pretrained(str(tmp_path), max_shard_size=1 << 14)
     shards = sorted(tmp_path.glob("*.safetensors"))
     assert len(shards) > 2 and mb.checkpoint_files(str(tmp_path)) is not None
     shards[-1].unlink()
     assert mb.checkpoint_files(str(tmp_path)) is None
+    assert mb.missing_shards(str(tmp_path)) == [shards[-1].name]
     assert mb.resolve_checkpoint(str(tmp_path), "") is None
     cls = type(ref)
+    seen = []
+    monkeypatch.setattr(mb._LOG, "warning", lambda msg, *a: seen.append(msg % a))
     assert (
         mb.pretrained_on_meta(cls, str(tmp_path), None, torch.float32, "auto") is None
     )  # auto: the caller builds in full
-    with pytest.raises(ValueError, match="local safetensors checkpoint directory"):
+    assert len(seen) == 1 and shards[-1].name in seen[0]  # the fallback names the missing shard
+    with pytest.raises(ValueError, match="local safetensors checkpoint directory") as err:
         mb.pretrained_on_meta(cls, str(tmp_path), None, torch.float32, "meta")
+    assert shards[-1].name in str(err.value)
