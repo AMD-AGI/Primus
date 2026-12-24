@@ -120,3 +120,56 @@ def test_a_zero1_flat_run_discloses_its_bf16_reduce_and_is_inert_at_one_rank():
     assert _comm_of(False, None, flat, flat=True) == "bfloat16"
     # one rank builds no buckets: nothing is gathered, the module's own fp32 parameters are the comm dtype
     assert _comm_of(False, None, flat, flat=False) == "fp32"
+
+
+def _reduce_dtype_given_to_the_derivation(monkeypatch, fsdp, parallel, flat=False):
+    """The ``reduce_dtype`` argument ``_precisions`` hands to the derivation (the wire minimum hides it: a bf16 module
+    gathers bf16 whatever the reduce dtype is)."""
+    seen = {}
+    real = cbmod.mllog_utils.derived_precisions
+
+    def spy(*args, **kwargs):
+        seen.update(kwargs)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(cbmod.mllog_utils, "derived_precisions", spy)
+    _comm_of(fsdp, None, parallel, flat=flat)
+    return seen["reduce_dtype"]
+
+
+def test_zero1_flat_discloses_a_bf16_reduce_with_the_reduce_dtype_key_unset_too(monkeypatch):
+    # the buckets are reduce-scattered in bf16 whatever the (optional) key says; the FSDP default (fp32) does not apply
+    assert (
+        _reduce_dtype_given_to_the_derivation(monkeypatch, False, {"sharding": "zero1_flat"}, flat=True)
+        == "bfloat16"
+    )
+    assert (
+        _reduce_dtype_given_to_the_derivation(
+            monkeypatch, False, {"sharding": "zero1_flat", "reduce_dtype": "bfloat16"}, flat=True
+        )
+        == "bfloat16"
+    )
+    # FSDP2 keeps reading the key (fp32 unset), and a run without buckets or FSDP reduces nothing here
+    assert _reduce_dtype_given_to_the_derivation(monkeypatch, True, {"sharding": "zero3"}) == "float32"
+    assert (
+        _reduce_dtype_given_to_the_derivation(
+            monkeypatch, True, {"sharding": "zero3", "reduce_dtype": "bfloat16"}
+        )
+        == "bfloat16"
+    )
+    assert _reduce_dtype_given_to_the_derivation(monkeypatch, False, {"sharding": "zero1_flat"}) == "float32"
+
+
+def test_the_full_zero1_flat_recipe_keys_are_all_understood_by_the_precision_disclosure():
+    """MLPerf mode refuses a loaded ``primus_diffusion_parallel`` key the derivation does not account for: the whole
+    set of zero1_flat keys (bucket cap, small-gradient batching) loads through it."""
+    flat = {
+        "sharding": "zero1_flat",
+        "reduce_dtype": "bfloat16",
+        "flat_bucket_size_mb": 64,
+        "flat_small_grad_bytes": 4096,
+    }
+    assert _comm_of(False, None, flat, flat=True) == "bfloat16"
+    options.load({"primus_diffusion_parallel": flat})
+    # raises on any key the derivation does not know
+    cbmod.mllog_utils.check_understood(options.loaded_sections())

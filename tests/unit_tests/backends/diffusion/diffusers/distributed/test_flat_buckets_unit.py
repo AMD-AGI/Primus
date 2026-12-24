@@ -324,6 +324,26 @@ def test_the_trainer_wires_the_refusals_and_the_dpo_refusal_covers_the_flat_mode
         trainer._validate_sharding(SimpleNamespace(sections={"parallelism": {}}))
 
 
+@pytest.mark.parametrize("axis,name", [("tp_size", "tensor"), ("pp_size", "pipeline"), ("ep_size", "expert")])
+def test_zero1_flat_refuses_tensor_pipeline_and_expert_parallelism_read_by_name(monkeypatch, axis, name):
+    """The degree keys exist only once those parallelism backends are merged, so the trainer reads them by name: a
+    base without them never sets one (inert), and the combination is refused as soon as one is set above 1."""
+    from primus.backends.diffusion.diffusers.trainer.trainer import DiffusersTrainer
+
+    trainer = DiffusersTrainer.__new__(DiffusersTrainer)
+    monkeypatch.setattr(trainer, "_world_size", lambda: 8)
+    _load(sharding="zero1_flat")
+    with pytest.raises(ValueError, match=f"zero1_flat is refused with {name} parallelism .*{axis} > 1"):
+        trainer._validate_sharding(SimpleNamespace(sections={"parallelism": {axis: 2}}))
+    # degree 1 is not a model-parallel run, and an absent key is inert
+    trainer._validate_sharding(SimpleNamespace(sections={"parallelism": {axis: 1}}))
+    trainer._validate_sharding(SimpleNamespace(sections={"parallelism": {}}))
+    flat_buckets.refuse_model_parallel({axis: None})  # an unset value reads as 1
+    options.reset_for_tests()
+    _load(sharding="zero3")  # the other shardings are not this check's business
+    trainer._validate_sharding(SimpleNamespace(sections={"parallelism": {axis: 2}}))
+
+
 def test_assert_sharded_accepts_a_flat_model_and_still_refuses_a_bare_one():
     from primus.backends.diffusion.diffusers.trainer.trainer import assert_sharded
 
@@ -493,6 +513,26 @@ def test_a_parameter_without_a_gradient_gets_zeros_not_last_steps_values_and_no_
     assert got["extra.weight"].abs().sum() == 0 and got["extra.bias"].abs().sum() == 0
     # the bucket of the unused parameter went out at the finish
     assert flat.stats["rs"] - rs == len(flat.buckets)
+
+
+def test_the_first_parameter_without_a_gradient_is_logged_once_with_its_name(group, monkeypatch):
+    """A parameter that gets no gradient keeps its bucket (and every later one) from launching during the backward:
+    correct, but the overlap is lost, so rank 0 says which parameter it was, once per run."""
+    lines = []
+    monkeypatch.setattr(flat_buckets, "_log_rank_0", lines.append)
+    net, flat, _ = _build(group)
+    x = torch.randn(3, 4, generator=torch.Generator().manual_seed(2)).to(torch.bfloat16)
+    flat.zero_grad()
+    net(x).float().square().mean().backward()
+    flat.finish_grad_sync()
+    assert lines == []  # every parameter got a gradient: nothing to say
+    net.use_extra = False
+    for _ in range(2):
+        flat.zero_grad()
+        net(x).float().square().mean().backward()
+        flat.finish_grad_sync()
+    assert len(lines) == 1  # once per run, not once per step
+    assert "extra.weight" in lines[0] and "2 parameters" in lines[0] and "no gradient" in lines[0]
 
 
 def test_a_micro_batch_that_misses_a_parameter_does_not_launch_its_bucket_on_a_carried_over_count(
