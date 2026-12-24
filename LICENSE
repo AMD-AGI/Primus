@@ -53,9 +53,10 @@ Primus uses or references the following third-party projects:
      (chunk.py and the bwd_*, fwd_* and cumsum kernels) follow fla's KDA and gated delta rule kernels (0.5.2).
 
 7. DiffSynth-Studio
-   - License: Apache License 2.0 (Copyright [2023] [Zhongjie Duan])
+   - License: Apache License 2.0 (Copyright [2023] [Zhongjie Duan], as written in the upstream LICENSE)
    - Repository: https://github.com/modelscope/DiffSynth-Studio
-   - Note: primus/backends/diffusion/schedulers/flow_match.py is adapted from diffsynth/schedulers/flow_match.py (v1.1.8).
+   - Note: adapted from diffsynth/schedulers/flow_match.py (v1.1.8); each file keeps the upstream notice:
+     - primus/backends/diffusion/schedulers/flow_match.py (the flow-match scheduler)
 
 The full text of the Apache License 2.0 is in LICENSES/Apache-2.0.txt in the source tree (primus/LICENSES/Apache-2.0.txt in the installed package).
 
