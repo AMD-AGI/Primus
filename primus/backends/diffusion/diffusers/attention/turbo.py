@@ -56,11 +56,14 @@ _installed: Optional[str] = None
 def configured_backend() -> str:
     """The attention backend the options select, as the build hook decides it (``sdpa``, ``flash`` or ``fp8``).
 
-    An explicit value stands (a name outside :data:`BACKENDS` is refused by the hook when it applies). With the key
-    unset the answer is :data:`DEFAULT_BACKEND` when Primus-Turbo can serve it, and ``sdpa`` when it cannot (it does
-    not import, or finds no GPU)."""
+    An explicit value stands; a name outside :data:`BACKENDS` is a ``ValueError`` here, so a setup reader reports the
+    wrong name instead of something that follows from it. With the key unset (or empty) the answer is
+    :data:`DEFAULT_BACKEND` when Primus-Turbo can serve it, and ``sdpa`` when it cannot (it does not import, or finds
+    no GPU)."""
     backend = options.string(_BACKEND_KEY, DEFAULT_BACKEND)
-    if backend == "sdpa" or backend not in BACKENDS or options.explicit(_BACKEND_KEY):
+    if backend not in BACKENDS:
+        raise ValueError(f"{_BACKEND_KEY} must be one of {BACKENDS}, got {backend!r}")
+    if backend == "sdpa" or options.explicit(_BACKEND_KEY):
         return backend
     try:
         db.check_turbo_attention(backend == "fp8")
@@ -159,13 +162,10 @@ class AttentionBuildHook:
         return {"fp8": configured_backend() == "fp8"}
 
     def applies(self, model: Any, config: Any) -> bool:
-        return configured_backend() != "sdpa"
+        return True  # every build goes through apply, which records what it left in place (``sdpa`` included)
 
     def apply(self, model: Any, config: Any) -> Any:
         global _installed
-        named = options.string(_BACKEND_KEY, DEFAULT_BACKEND)
-        if named not in BACKENDS:
-            raise ValueError(f"{_BACKEND_KEY} must be one of {BACKENDS}, got {named!r}")
         backend = configured_backend()
         if backend == "sdpa":
             _installed = "sdpa"
