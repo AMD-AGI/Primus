@@ -337,11 +337,11 @@ stream (`ff`, `ff_context`) as Turbo's `mlp_fp6`: fc1, tanh GELU and fc2 on MXFP
 and its gradient never reach HBM. It needs `primus_diffusion_precision.linear: mxfp6` on every double-block feed-forward
 linear (the MXFP6 or MXFP4 backward, the GEMM backend and the operand layout are those linears' `Float6QuantConfig`) and
 refuses, at build, any other precision, a `groups` entry in another mode (all double-block streams share one config, and
-a stream with a forward-precision switch (`heal_config` / `fprop_override`), which the fused forward would not follow, is refused), Primus-Turbo without
+a stream whose `fprop_override` is already set at build is refused; the A6W4 -> FP8 switch sets it later and the fused forward follows it per call), Primus-Turbo without
 `mlp_fp6`, LoRA, a frozen, hooked or DTensor linear, an existing instance `forward`, and context, tensor or pipeline
 parallelism. Per call, extra
-arguments, a non-CUDA or non-BF16 activation, tokens below `min_tokens` and `eval()` mode with `eval_precision: bf16` keep
-the stock `Float6Linear` path. The single-stream blocks are `fused_single_mlp`'s (below). The result is not bit-identical to the
+arguments, a non-CUDA or non-BF16 activation, tokens below `min_tokens`, `eval()` mode with `eval_precision: bf16` and the
+forward of the A6W4 -> FP8 switch (read on every call, from `fprop_switch_step` on) keep the stock `Float6Linear` path. The single-stream blocks are `fused_single_mlp`'s (below). The result is not bit-identical to the
 unfused chain: Turbo's packer evaluates the GELU as `2 / (1 + exp(-2u))` (a few packed codes per million differ by one step),
 fc1's bias gradient is summed in another fp32 order, and the activation is never rounded to a BF16 tensor; run the precision gate
 before relying on it. Confirm in a trace that the op ran: the GELU kernels of the double blocks are gone and
@@ -368,10 +368,10 @@ count is one per single block higher than the swap's census line. Exports and `s
 back (the halves concatenated); a DCP resume checkpoint keeps the split names and must be resumed with the same setting
 (`check_resume_state` refuses a mismatch). It needs `primus_diffusion_precision.linear: mxfp6` on every
 single-block `proj_mlp` / `proj_out` (the MXFP6 or MXFP4 backward, the GEMM backend and the operand layout are those linears'
-`Float6QuantConfig`) and refuses, at build, any other precision or a `groups` entry in another mode, a forward-precision
-switch (`heal_config` / `fprop_override`), Primus-Turbo without `mlp_proj_fp6`, LoRA, a frozen, hooked or DTensor linear, an existing instance
-`forward`, and context, tensor or pipeline parallelism. Per call, a non-CUDA or non-BF16 activation, tokens below `min_tokens`
-and `eval()` mode with `eval_precision: bf16` keep the stock expression. The double blocks are `fused_mlp`'s. Confirm in a
+`Float6QuantConfig`) and refuses, at build, any other precision or a `groups` entry in another mode, a linear whose
+`fprop_override` is already set (the A6W4 -> FP8 switch sets it later and the fused forward follows it per call), Primus-Turbo without `mlp_proj_fp6`, LoRA, a frozen, hooked or DTensor linear, an existing instance
+`forward`, and context, tensor or pipeline parallelism. Per call, a non-CUDA or non-BF16 activation, tokens below `min_tokens`,
+`eval()` mode with `eval_precision: bf16` and the forward of the A6W4 -> FP8 switch (from `fprop_switch_step` on) keep the stock expression. The double blocks are `fused_mlp`'s. Confirm in a
 trace that the op ran: the single block's `add_cat_gelu_quantize` and `gelu_backward_slice` kernels and its full-width
 (`K = 15360`) pack are gone, and the fused packers (`quantize_mxfp6_kernel` with the BIAS_GELU and BIAS_GELU_BACKWARD
 prologues) appear once per single block and pass.
