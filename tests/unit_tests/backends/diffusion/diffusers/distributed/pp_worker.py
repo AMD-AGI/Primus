@@ -18,6 +18,7 @@ the same final weights. Cases are ``CASES``; the others are the named functions 
 
 import argparse
 import contextlib
+import json
 import os
 import sys
 import tempfile
@@ -797,11 +798,14 @@ def _export(rank, world, result_dir):
     from diffusers import WanTransformer3DModel
     from safetensors.torch import load_file
 
+    from primus.backends.diffusion.diffusers import registry
     from primus.backends.diffusion.diffusers.export.writer import (
         FULL_FILE,
         write_export,
     )
 
+    with contextlib.suppress(Exception):  # already registered in this process
+        registry.register_model(WanTransformer3DModel, name="tiny-wan")(tm.TinyWan)
     M = 2
     pm = _mesh_for(world, 2, dp_shard=2)
     eng = _engine(pm, 2, CASES["pp2_dp2"])
@@ -836,6 +840,12 @@ def _export(rank, world, result_dir):
         sd = loaded.state_dict()
         assert set(sd) == set(want) and all(torch.equal(sd[n], want[n]) for n in want)
         assert os.path.exists(os.path.join(result_dir, "final", "primus_wan.json"))
+        # config.json names the stock class, not the Primus subclass
+        with open(os.path.join(result_dir, "final", "config.json")) as f:
+            assert json.load(f)["_class_name"] == "WanTransformer3DModel"
+        from diffusers import AutoModel
+
+        assert type(AutoModel.from_pretrained(os.path.join(result_dir, "final"))) is WanTransformer3DModel
     else:
         assert path is None
     dist.barrier()
