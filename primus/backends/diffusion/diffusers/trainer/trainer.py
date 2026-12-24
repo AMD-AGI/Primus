@@ -427,6 +427,17 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
                     "(the adapter is not merged); leave lora_only unset to export the adapter, or train without LoRA "
                     "for full weights"
                 )
+        if options.flag("primus_diffusion_mlperf.enable", False):
+            from primus.backends.diffusion.diffusers.distributed import (
+                fsdp as fsdp_options,
+            )
+
+            if fsdp_options.param_dtype_from_options() != "float32":
+                raise ValueError(
+                    "primus_diffusion_parallel.param_dtype: bfloat16 is not allowed in MLPerf mode: the run keeps fp32 "
+                    "master weights under bfloat16 autocast (param_dtype: float32, the default); bf16 storage runs "
+                    "without autocast"
+                )
 
     @staticmethod
     def _select_device_type() -> str:
@@ -513,6 +524,7 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
         cfg = EngineConfig.from_sections(sections, device=device)
         # bf16 compute over fp32 master weights; with bf16 storage there is nothing to cast (no autocast, as AutoModel)
         cfg.autocast_dtype = torch.bfloat16 if param_dtype == "float32" else None
+        cfg.param_dtype = param_dtype
         if param_dtype != "float32":
             log_rank_0(
                 "[diffusers] param_dtype bfloat16: parameters, gradients and optimizer state are bf16 (no master weights, "
