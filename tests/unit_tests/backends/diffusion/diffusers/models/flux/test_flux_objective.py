@@ -60,6 +60,28 @@ def test_registered_and_built_by_name():
     assert isinstance(obj, FluxMLPerfObjective) and obj.dtype == torch.bfloat16
 
 
+@pytest.mark.parametrize(
+    "key, value",
+    [
+        ("profile", "generic"),
+        ("timestep_draw", "per_sample"),
+        ("timestep_scheme", "uniform"),
+        ("shift", 3.0),
+        ("logit_mean", 0.0),
+        ("logit_std", 1.0),
+        ("weighting", "bsmntw"),
+    ],
+)
+def test_timestep_options_are_refused_not_ignored(fresh_options, key, value):
+    """The objective draws t ~ U(0, 1) whatever these say: with or without MLPerf mode, setting one is an error."""
+    models.load_all()
+    fresh_options.load({"primus_diffusion_objective": {"name": "flux_mlperf", key: value}})
+    with pytest.raises(ValueError, match=key):
+        build_objective("flux_mlperf", engine=None, sampler=None, weighting="none")
+    fresh_options.load({"primus_diffusion_objective": {"name": "flux_mlperf"}})
+    assert isinstance(build_objective("flux_mlperf", engine=None, sampler=None), FluxMLPerfObjective)
+
+
 def test_needs_mean_and_logvar_and_ignores_latents():
     m, obj = model().eval(), FluxMLPerfObjective(torch.float32)
     b = batch()

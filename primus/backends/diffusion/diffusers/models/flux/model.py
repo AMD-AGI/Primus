@@ -291,7 +291,7 @@ class PrimusFluxTransformer(PrimusDiffusionModel, FluxTransformer2DModel):
         init_torchtitan(self, seed)
 
     @classmethod
-    def load(cls, config, torch_dtype=None) -> "PrimusFluxTransformer":
+    def load(cls, config, torch_dtype=None, device=None) -> "PrimusFluxTransformer":
         """Build the model from ``model.config``.
 
         * ``load_from_pretrained_path`` set: ``from_pretrained`` on a diffusers-format directory or hub id
@@ -300,10 +300,12 @@ class PrimusFluxTransformer(PrimusDiffusionModel, FluxTransformer2DModel):
         * otherwise a random-init model: ``variant`` (``schnell`` | ``dev``, default ``schnell``), optional ``arch``
           (diffusers constructor overrides, e.g. a tiny config), ``init`` (``torchtitan`` | ``default``; default
           ``torchtitan``), ``seed`` (``torchtitan``: every rank must draw the same weights; defaults to ``training.seed`` when
-          unset, which also reproduces a native run; without either it is an error) and ``init_device`` (``cuda`` | ``cpu``; default: the current CUDA
-          device when available, else CPU). The model is built and initialized on ``init_device`` so the draw uses that
-          device's generator exactly as native does (CUDA and CPU streams differ). A full-size model needs 48 GB in fp32
-          on that device (see the README for the host-memory cost of ``cpu``).
+          unset, which also reproduces a native run; without either it is an error) and ``init_device`` (``cuda`` |
+          ``cpu``; default: ``device``, the device the trainer runs on, when the caller passes one, else the current
+          CUDA device when available, else CPU). The model is built and initialized on ``init_device`` so the draw
+          uses that device's generator exactly as native does (CUDA and CPU streams differ). A full-size model needs
+          48 GB in fp32 on that device (see the README for the host-memory cost of ``cpu``). ``device`` is ignored
+          with ``load_from_pretrained_path`` (the weights are read to the host and the engine moves them).
 
         ``qk_norm_eps``: absent keeps the stock 1e-6 (or the ``primus_flux.json`` sidecar of a checkpoint saved by this
           path); ``null`` is the native/TorchTitan behaviour (aten's fp32-compute eps 1.19e-7); a number sets that value.
@@ -337,11 +339,13 @@ class PrimusFluxTransformer(PrimusDiffusionModel, FluxTransformer2DModel):
                     "model.config.seed is required for init: torchtitan (every rank must draw the same weights; "
                     "it defaults to training.seed, so set training.seed or model.config.seed)"
                 )
-            device = config.get("init_device")
-            if device is None:
-                device = f"cuda:{torch.cuda.current_device()}" if torch.cuda.is_available() else "cpu"
+            init_device = config.get("init_device")
+            if init_device is None:
+                init_device = device  # the trainer's device (a gloo run on a GPU node is on the CPU)
+            if init_device is None:
+                init_device = f"cuda:{torch.cuda.current_device()}" if torch.cuda.is_available() else "cpu"
             arch = {**VARIANTS[variant], **dict(config.get("arch") or {})}
-            with torch.device(device):
+            with torch.device(init_device):
                 model = cls(**arch)
             if init == "torchtitan":
                 model.init_weights(int(seed))

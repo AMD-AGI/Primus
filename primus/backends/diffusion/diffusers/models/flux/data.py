@@ -647,9 +647,20 @@ class FluxPrecomputedSource(BatchSource):
 
 
 # ------------------------------------------------------------------------------------------------ factories
-def _device(flux: FluxDataConfig) -> Optional[str]:
+def _device(flux: FluxDataConfig, config: Optional[Mapping[str, Any]] = None) -> Optional[str]:
+    """The device the prefetch thread stages batches on (``None``: no staging). The trainer's choice
+    (``config["device"]``) wins over ``torch.cuda``: a gloo run on a GPU node is on the CPU, and staging there would
+    put a CUDA stream and pinned memory on ``cuda:0`` of every rank."""
     if not flux.prefetch_to_device:
         return None
+    given = (config or {}).get("device")
+    if given is not None:
+        if torch.device(given).type != "cuda":
+            raise ValueError(
+                f"{SECTION}.prefetch_to_device needs a CUDA device, but this run is on {str(given)!r}: "
+                "set prefetch_to_device: false"
+            )
+        return str(given)
     if not torch.cuda.is_available():
         raise ValueError(f"{SECTION}.prefetch_to_device needs a CUDA device")
     return f"cuda:{torch.cuda.current_device()}"
@@ -666,7 +677,9 @@ def _source(model: Any, path: Optional[str], split: str, cfg: DataConfig, config
     dp_rank, dp_size = dp_slice(config)
     adapter = resolve_adapter(model, cfg.adapter, cfg.normalize_latents)
     seed = int(config.get("training_seed", 0))  # the trainer passes training.seed next to dp_rank / dp_size
-    return FluxPrecomputedSource(path, cfg, flux, dp_rank, dp_size, adapter, split, _device(flux), seed)
+    return FluxPrecomputedSource(
+        path, cfg, flux, dp_rank, dp_size, adapter, split, _device(flux, config), seed
+    )
 
 
 def build_flux_precomputed(

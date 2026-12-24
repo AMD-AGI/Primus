@@ -279,6 +279,18 @@ def test_load_random_init_is_seeded_and_variants():
         PrimusFluxTransformer.load({"arch": CFG, "seed": 0, "init": "kaiming"})
 
 
+def test_load_builds_on_the_callers_device_and_init_device_wins(monkeypatch):
+    """A gloo run on a GPU node is on the CPU: the trainer's device is the default of ``init_device``, not the
+    visible GPU."""
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    m = PrimusFluxTransformer.load({"arch": CFG, "seed": 0}, device="cpu")
+    assert {p.device.type for p in m.parameters()} == {"cpu"}
+    # init_device is the explicit choice: "meta" as the caller's device would not survive the init
+    m = PrimusFluxTransformer.load({"arch": CFG, "seed": 0, "init_device": "cpu"}, device="meta")
+    assert {p.device.type for p in m.parameters()} == {"cpu"}
+
+
 def test_torchtitan_init_rules():
     m = PrimusFluxTransformer.load({"arch": CFG, "seed": 3})
     sd = m.state_dict()
