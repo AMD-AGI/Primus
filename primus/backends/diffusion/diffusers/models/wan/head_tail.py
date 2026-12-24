@@ -40,10 +40,12 @@ a diffusers bump that changes the forward fails the test instead of drifting. Wi
 untouched. A per-token timestep (``[B, S]``, Wan 2.2 TI2V) is handled by the stock forward (logged once). One mechanism,
 no module-level variant: a module-level linear would have to hand back the convolution's layout and lose the saving.
 
-Refused at setup: context parallelism (the CP hooks sit on the patch embedding input and ``proj_out``), tensor or
-pipeline parallelism, LoRA (``primus_diffusion_lora.rank > 0``), ``compile_head_tail`` under ``sharding: ddp | zero1``
-on several ranks (compile is not validated with DDP), and, when the build hook runs, a patch embedding or ``proj_out``
-that is not the plain module (quantized, LoRA-wrapped, DTensor). No kernels live here: ``F.linear`` and ``torch.compile`` only.
+Refused at setup (the rows of ``trainer.wan_key_refusals()``): context parallelism (the CP hooks sit on the patch
+embedding input and ``proj_out``), tensor or pipeline parallelism and LoRA (``primus_diffusion_lora.rank > 0``);
+``compile_head_tail`` under ``sharding: ddp | zero1`` on several ranks (compile is not validated with DDP). Refused when
+the build hook runs: a diffusers whose ``WanTransformer3DModel.forward`` is not the code copied here (compared by a digest
+of its syntax tree, ``FORWARD_DIGEST``) or that another patch has wrapped, and a patch embedding or ``proj_out`` that is
+not the plain module (quantized, LoRA-wrapped, DTensor). No kernels live here: ``F.linear`` and ``torch.compile`` only.
 """
 
 from __future__ import annotations
@@ -69,8 +71,11 @@ options.declare("primus_diffusion_wan", "compile_head_tail")  # compile the outp
 HEAD_TAIL_HOOK_ORDER = 270
 
 _MARKER = "_primus_head_tail"
-#: parallelism keys that mean tensor / pipeline parallelism on branches that carry them (absent here: treated as 1)
-_TP_PP_KEYS = ("tp_size", "tensor_parallel_size", "pp_size", "pipeline_parallel_size")
+
+#: Digest of the diffusers ``WanTransformer3DModel.forward`` that ``build_forward`` copies (``pinned_source``: its syntax
+#: tree without docstring and annotations, with the ``apply_lora_scale`` decorator). The same in diffusers 0.40.0 and
+#: 0.43.0, the pinned version; 0.39.0's forward lacks the ``contiguous()`` after the patch embedding.
+FORWARD_DIGEST = "881b1b419f5ac803262bda446626731152f6ecedcb51d3543cb986db0f05893e"
 
 
 _RECOMPILE_NOTE = (
@@ -112,23 +117,6 @@ def log(message: str) -> None:
         _LOG.debug("rank-0 log line not written", exc_info=True)
 
 
-def check_run(parallelism: Mapping[str, Any]) -> None:
-    """Setup-time refusal of the parallelism, LoRA and sharding the head/tail override does not support (called by the
-    trainer)."""
-    if not enabled():
-        return
-    keys = ", ".join(k for k, on in ((LINEAR_KEY, linear_option()), (COMPILE_KEY, compile_option())) if on)
-    if (options.integer("primus_diffusion_lora.rank", 0) or 0) > 0:
-        raise ValueError(f"{keys} is not supported with LoRA (primus_diffusion_lora.rank > 0)")
-    if int(parallelism.get("sp_size", 1) or 1) > 1:
-        raise ValueError(f"{keys} is not supported with context parallelism (parallelism.sp_size > 1)")
-    for name in _TP_PP_KEYS:
-        if int(parallelism.get(name, 1) or 1) > 1:
-            raise ValueError(
-                f"{keys} is not supported with tensor or pipeline parallelism (parallelism.{name})"
-            )
-
-
 def check_sharding(sharding: str, world_size: int) -> None:
     """``compile_head_tail`` is refused under ``sharding: ddp | zero1`` on several ranks (as ``compile.enable`` is: the
     perf policy pins compile off there)."""
@@ -151,6 +139,23 @@ def _is_dtensor(t: Any) -> bool:
     return isinstance(t, DTensor)
 
 
+def check_forward(model: Any) -> None:
+    """Refuse a diffusers whose ``WanTransformer3DModel.forward`` is not the code ``build_forward`` copies. The stock
+    forward carries diffusers' ``apply_lora_scale`` decorator, whose one wrapper layer is looked through; a forward that
+    another patch wrapped as well (a second layer), or any other change, does not match."""
+    from primus.backends.diffusion.diffusers.models import pinned_source
+
+    key = LINEAR_KEY if linear_option() else COMPILE_KEY
+    stock = type(model).forward
+    pinned_source.require(
+        key,
+        "WanTransformer3DModel.forward",
+        getattr(stock, "__wrapped__", stock),
+        FORWARD_DIGEST,
+        "0.40.0 to 0.43.0",
+    )
+
+
 def check_model(model: Any) -> None:
     """Refuse a model the override cannot serve: no patch embedding / ``proj_out``, or either one not the plain module."""
     keys = ", ".join(k for k, on in ((LINEAR_KEY, linear_option()), (COMPILE_KEY, compile_option())) if on)
@@ -169,6 +174,7 @@ def check_model(model: Any) -> None:
             f"{keys}: the model already has an instance forward (a diffusers hook, for example the context-parallel "
             "input split); replacing it would drop that hook"
         )
+    check_forward(model)
     conv = model.patch_embedding
     if type(conv) is not nn.Conv3d or _is_dtensor(conv.weight):
         raise ValueError(
