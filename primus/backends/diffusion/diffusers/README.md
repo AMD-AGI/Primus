@@ -954,8 +954,8 @@ The switch has not run at the real model size, nor on more than one node (see "L
 Features (in and out) and tokens follow the A6W4 rules above (the FP8 op pads tokens to 256 itself). The state is not saved in a checkpoint and is
 reset after every weight load (a resume, a loss-spike rollback), so the first FP8 step after one measures its scales like the first FP8 step of a run.
 
-The switched forward always runs E4M3 with tensorwise scales. `fp8_format` and `fp8_granularity` are accepted with the switch, and have no effect on it: an
-explicit `fp8_format: e5m2` or `hybrid` is not refused and is not used.
+The switched forward always runs E4M3 with tensorwise scales. `fp8_granularity` can only be `tensorwise`, and an explicit `fp8_format: e5m2` or `hybrid` is refused at
+setup when no `groups` entry runs `fp8` (the key would be ignored; with such a group it is that group's format).
 
 **Refused, naming the key**, rather than run in another recipe or ignored:
 
@@ -968,6 +968,8 @@ explicit `fp8_format: e5m2` or `hybrid` is not refused and is not used.
 | `mxfp6_prequant_gather: true` | option validation | the gather carries the A6W4 packs of the weight and the FP8 forward casts the bf16 weight; there is no FP8 gather, before or after the switch |
 | an A6W4 rule broken (`mxfp6_backward` other than `mxfp4`, `mxfp6_backend` other than `default` / `flydsl`, the fused MLP keys, a linear Turbo cannot tile) | option validation, model build | the switch starts from the A6W4 recipe, see above |
 | `parallel.sharding` other than `zero3` / `zero2` | setup | the scale states are per rank; the replicated layouts have not run them |
+| `parallelism.sp_size` > 1 | setup | context parallelism: each rank's delayed activation scale would come from its own sequence shard, and nothing has checked that |
+| `fp8_format` other than `e4m3`, when no `groups` entry runs `fp8` | setup | the switched forward is always E4M3; the key would be ignored |
 | `parallel.activation_checkpointing: true` with `delayed` | setup | the backward recompute would call the FP8 forward again, advancing every state a second time per step; use `dynamic` or no checkpointing |
 | `primus_diffusion_objective.name: dpo` with `delayed` | setup | the reference forward (adapter off) runs the FP8 forward a second time per step through the same states; use `dynamic` |
 | an explicit `primus_diffusion_compile.enable: true` | setup | no compiled run covers the switch: the flip recompiles the blocks, and a state held by a module has not been traced under `fullgraph`. Leave it unset: the `performance` policy keeps compile off for a run with the switch |
@@ -991,8 +993,8 @@ explicit `fp8_format: e5m2` or `hybrid` is not refused and is not used.
 * No `torch.compile` with the switch (an explicit `compile.enable: true` is refused; the `performance` policy keeps the default off), no CUDA graphs, no MLPerf mode.
 * The in-tree Flux has separate q/k/v and fc1 projections where the native one fuses them, so each tensorwise weight scale is per projection: one linear equals native's
   bit for bit, a whole-model comparison does not, even with a perfect port.
-* FSDP2 and HSDP only (`zero3`, `zero2`); no tensor, pipeline or expert parallelism on this path. Context parallelism (`parallelism.sp_size > 1`) is neither refused nor
-  run with the switch: each rank's delayed activation scale would come from its own sequence shard, and nothing has checked that.
+* FSDP2 and HSDP only (`zero3`, `zero2`); no tensor, pipeline or expert parallelism on this path. Context parallelism (`parallelism.sp_size > 1`) is refused with the
+  switch: each rank's delayed activation scale would come from its own sequence shard, and nothing has checked that.
 
 **Evaluation.** Validation sampling (`primus_diffusion_validation.every_n_steps > 0`) after the switch runs the same FP8 forward with the delayed scales updating, as the
 native recipe does, and puts every scale back when the pass ends: the trainer wraps a whole evaluation pass, not one batch, in `TrainerLoop.eval_scope()`, and the
