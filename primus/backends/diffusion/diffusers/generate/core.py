@@ -278,7 +278,8 @@ def _lora_source(path: str) -> Tuple[str, str]:
         return os.path.dirname(path) or ".", os.path.basename(path)
     if not os.path.isfile(os.path.join(path, LORA_FILE)):
         raise FileNotFoundError(
-            f"lora_path {path!r} has no {LORA_FILE} (the diffusers-format LoRA-only checkpoint)"
+            f"lora_path {path!r} has no {LORA_FILE} (the diffusers-format LoRA-only checkpoint the trainer "
+            "writes; a PEFT save_pretrained directory is not read)"
         )
     return path, LORA_FILE
 

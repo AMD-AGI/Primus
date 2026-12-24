@@ -1,8 +1,8 @@
 # FLUX.1-schnell on the diffusers path (model.impl: diffusers), random init as in the MLPerf Flux recipe.
 # variant: schnell (no guidance embedder). init: torchtitan reproduces the native TorchTitan init bit-exactly.
-# qk_norm_eps: null is the native nn.RMSNorm(eps=None) behaviour (finfo(dtype).eps at run time); remove the key to keep
-# the stock diffusers 1e-6. To fine-tune stock weights instead, set load_from_pretrained_path (a diffusers-format
-# directory or hub id) and remove `init`.
+# qk_norm_eps: null is the native nn.RMSNorm(eps=None) behaviour: aten uses the fp32 compute epsilon (2**-23) also for
+# bf16 inputs, not finfo(bf16).eps; remove the key to keep the stock diffusers 1e-6. To fine-tune stock weights
+# instead, set load_from_pretrained_path (a diffusers-format directory or hub id) and remove `init`.
 model:
   name: flux
   impl: diffusers

@@ -22,7 +22,9 @@ options.declare(
     "model_path",  # diffusers-format transformer directory: an export, a ``final/`` directory or a hub id
     "subfolder",  # subfolder of model_path holding the transformer (unset: model_path itself)
     "pipeline_path",  # stock diffusers pipeline directory with the text encoders, tokenizers, VAE and scheduler
-    "lora_path",  # optional LoRA-only checkpoint (a PEFT adapter directory or a diffusers LoRA file's directory)
+    # optional LoRA adapter: the diffusers-format one the trainer writes (a directory with
+    # pytorch_lora_weights.safetensors, or that file)
+    "lora_path",
     "prompt",  # one prompt, or a list of prompts (one output each)
     "negative_prompt",
     "height",
