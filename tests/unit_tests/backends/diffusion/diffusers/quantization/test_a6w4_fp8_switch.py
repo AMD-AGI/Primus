@@ -641,6 +641,43 @@ def test_validation_sampling_is_accepted_with_delayed_scales_whatever_the_eval_p
             FpropSwitchSchedule().on_setup(None)
 
 
+def _trainer_with_sp_size(sp_size):
+    """What ``on_setup`` reads of the trainer: the parallelism section of its backend args."""
+    return SimpleNamespace(backend_args=SimpleNamespace(sections={"parallelism": {"sp_size": sp_size}}))
+
+
+def test_context_parallelism_is_refused_at_setup_and_a_single_shard_is_accepted():
+    """Each rank's delayed activation scale would come from its own sequence shard under context parallelism, and no run has checked
+    that: ``sp_size > 1`` is refused with the switch, ``sp_size: 1`` (or no trainer) is the plain case."""
+    from primus.backends.diffusion.diffusers import options
+
+    options.load({SECTION: dict(SWITCH), "primus_diffusion_parallel": {"sharding": "zero3"}})
+    with pytest.raises(
+        ValueError, match=r"fprop_switch_step.*refused with context parallelism.*sp_size 2 > 1"
+    ):
+        FpropSwitchSchedule().on_setup(_trainer_with_sp_size(2))
+    FpropSwitchSchedule().on_setup(_trainer_with_sp_size(1))
+    FpropSwitchSchedule().on_setup(None)
+    # the same options without the switch run with context parallelism as before
+    options.load({SECTION: dict(A6W4), "primus_diffusion_parallel": {"sharding": "zero3"}})
+    FpropSwitchSchedule().on_setup(_trainer_with_sp_size(2))
+
+
+@pytest.mark.parametrize("fp8_format", ["e5m2", "hybrid"])
+def test_a_non_default_fp8_format_is_refused_with_the_switch_when_no_linear_runs_fp8(fp8_format):
+    """The switched forward is always E4M3 tensorwise, so ``fp8_format`` would be ignored; it is refused unless a ``groups`` entry runs
+    ``fp8`` (the format then belongs to that group). The default value is the plain case."""
+    from primus.backends.diffusion.diffusers import options
+
+    options.load({SECTION: dict(SWITCH, fp8_format=fp8_format)})
+    with pytest.raises(ValueError, match=rf"fp8_format: {fp8_format} would be ignored.*always runs E4M3"):
+        FpropSwitchSchedule().on_setup(None)
+    options.load({SECTION: dict(SWITCH, fp8_format="e4m3")})
+    FpropSwitchSchedule().on_setup(None)
+    options.load({SECTION: dict(SWITCH, groups={"attn": "fp8"}, fp8_format=fp8_format)})
+    FpropSwitchSchedule().on_setup(None)
+
+
 def test_setup_check_is_silent_without_the_a6w4_switch():
     from primus.backends.diffusion.diffusers import options
 
