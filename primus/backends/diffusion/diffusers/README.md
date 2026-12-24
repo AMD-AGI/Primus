@@ -429,7 +429,7 @@ copies are gone (`maybe_strided_chunk_copy` under `CompiledFunctionBackward`: tw
 the layout of the native Flux single block's `linear1`), and runs it as one GEMM: Turbo's `linear_act_fp6` over the one weight, one pack of the stream, one GEMM,
 one gradient pack and one dgrad over the whole width. `linear1` takes `proj_mlp`'s slot in the block and `to_qkv` and `proj_mlp` are deleted, as `fused_qkv` does
 for `to_q` / `to_k` / `to_v`, so no sharding layer sees two weights that have to stay adjacent (FSDP2 gathers one tensor per parameter, `ddp` holds one, and a flat-buffer
-sharding such as `zero1_flat`, which a later change adds, places one range). The q/k/v columns go to the fused q/k norm and RoPE op in place (the processor takes them as `qkv_out` and the bias `linear1.bias[:3H]` as
+sharding such as `zero1_flat` places one range). The q/k/v columns go to the fused q/k norm and RoPE op in place (the processor takes them as `qkv_out` and the bias `linear1.bias[:3H]` as
 `qkv_bias`; that op adds it) and the MLP columns reach `mlp_proj_fp6` as a pending activation, with the bias `linear1.bias[3H:]` (the tanh GELU and the bias are
 applied inside that op's input pack, so the activation is never written), which contracts `[attention output | activation]` against the whole `proj_out`
 (`[H, Ko + F]`: under this key the single block's `proj_out` is not split into `proj_out_attn` / `proj_out_mlp`). A call the op does not take (a non-BF16 or non-CUDA
@@ -438,8 +438,7 @@ exports and `save_pretrained` write the stock names back (`PrimusFluxTransformer
 resume across the key is refused (`check_resume_state` names it). The weights are built from the ones the model already holds, which the init draws on the fused
 shapes in native's order, so a `linear1` holds the values native's would. The key is recipe-neutral like `fused_mlp` and `fused_single_mlp`: the precision config
 alone picks the recipe, and no sharding is refused, since `linear1` is one parameter; the key needs `mxfp6_backend: flydsl_hybrid`, as `fused_single_act_pack` does. It composes with `mxfp6_prequant_gather` (the weight is the one pre-quantized weight a `Float6Linear`
-holds). The call-site arguments of every fused op that write a weight gradient into `main_grad` are in `quantization/wgrad_args.py`; nothing in this change sets the flag they read
-(`flat_fused_wgrad` does, in a later change), so here the call passes none, as a recipe without a weight gradient into `main_grad` (A6W4, a later change) does later. It refuses, as the other fused keys do, LoRA and tensor / pipeline /
+holds). The call-site arguments of every fused op that write a weight gradient into `main_grad` are in `quantization/wgrad_args.py`; `flat_fused_wgrad` (`sharding: zero1_flat`) sets the flag they read on `linear1` and `proj_out`, so the call passes them under that key and none without it, as a recipe without a weight gradient into `main_grad` (A6W4, a later change) passes none either. It refuses, as the other fused keys do, LoRA and tensor / pipeline /
 context parallelism, a missing `fused_single_mlp`, `fused_qkv`, `fused_qk_norm_rope`, `linear: mxfp6` or `mxfp6_backend: flydsl_hybrid`, a to_qkv that is not an MXFP6 `Float6Linear` of
 `proj_mlp`'s config, and a Primus-Turbo without `linear_act_fp6`. It composes with `fused_single_act_pack`, `fused_gated_residual`, `fused_bias_colsum` (passed to
 the producer), `joint_single_stream` and `fused_ln_modulate_bwd` (the block's modulated stream has one consumer then,

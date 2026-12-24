@@ -11,7 +11,7 @@ and the MLP's ``proj_mlp`` (``[F, H]``). With the key on they are ONE ``Float6Li
 q, k, v, then the MLP; ``bias [3Ko + F]``), built at model build like ``fused_qkv`` builds ``to_qkv`` and with the layout of the native
 (TorchTitan) Flux single block's ``linear1``: it takes ``proj_mlp``'s slot in the block, and ``attn.to_qkv`` and ``proj_mlp`` are
 deleted, so no sharding layer ever sees two weights that have to stay adjacent (FSDP2 gathers one tensor per parameter, ``ddp`` holds
-one, and a flat-buffer sharding such as ``zero1_flat``, which a later change adds, places one range). The forward is one Primus-Turbo ``linear_act_fp6`` over ``linear1.weight``: one pack of ``x``,
+one, and a flat-buffer sharding such as ``zero1_flat`` places one range). The forward is one Primus-Turbo ``linear_act_fp6`` over ``linear1.weight``: one pack of ``x``,
 one GEMM at ``N = 3Ko + F``, one gradient pack and one dgrad over the whole width. Its result is ``(head, pending)``: ``head`` is the
 first ``3Ko`` columns (the q/k/v projection, which goes to the fused q/k norm and RoPE of ``fused_qk_norm_rope`` in place, as a column
 view; that op adds the q/k/v bias, ``linear1.bias[:3Ko]``), ``pending`` is the last ``F`` columns with the tanh GELU not applied, and
@@ -24,10 +24,11 @@ MLP columns, then the stock GELU and ``proj_out``.
 
 The recipe is the precision config's, as for the other fused MLP keys (``fused_mlp``, ``fused_single_mlp``): this module only wires
 Turbo's ops, with no kernel and no autograd of its own. ``linear_act_fp6`` takes the one weight in every form a ``Float6Linear`` holds
-it (a bf16 or fp32 master cast to bf16, or the pre-quantized weight the ``mxfp6_prequant_gather`` of FSDP2 builds; the ``zero1_flat``
-form comes with that sharding's change). The call passes the ``main_grad`` arguments of ``quantization/wgrad_args.py`` once a weight
-carries ``FUSED_WGRAD_FLAG``, which ``flat_fused_wgrad`` (a later change) sets; in this change nothing sets it, so the call passes none,
-and a recipe with no weight gradient into ``main_grad`` (A6W4, also a later change) passes none either.
+it (a bf16 or fp32 master cast to bf16, the pre-quantized weight the ``mxfp6_prequant_gather`` of FSDP2 builds, or the one
+``zero1_flat`` builds over its planes). The call passes the ``main_grad`` arguments of ``quantization/wgrad_args.py`` once a weight
+carries ``FUSED_WGRAD_FLAG``, which ``flat_fused_wgrad`` (``distributed/flat_wgrad.py``, ``sharding: zero1_flat``) sets on ``linear1``
+and ``proj_out``; without that key nothing sets it and the call passes none. A recipe with no weight gradient into ``main_grad``
+(A6W4, a later change) passes none either.
 
 Requires (each a ``ValueError`` naming the missing key, at setup and again at build): ``fused_single_mlp`` (the key replaces the call
 that key's forward makes), ``fused_qkv`` and ``fused_qk_norm_rope`` (the attention reads the projection output in place) and
