@@ -12,6 +12,11 @@ import os
 import torch
 import torch.distributed as dist
 
+from primus.backends.diffusion.diffusers.distributed.mesh import (
+    build_mesh,
+    resolve_dims,
+)
+from primus.backends.diffusion.diffusers.distributed.state import set_parallel_mesh
 from primus.backends.diffusion.diffusers.engine.engine import (
     DiffusersEngine,
     EngineConfig,
@@ -44,7 +49,19 @@ class Obj:
         return LossOutput(loss=loss, metrics={"aux": metric(loss * 2)})
 
 
-def build(sync_free, rank, steps, fail_at=None, interval=1, skip_nonfinite=True):
+class RecordingObj(Obj):
+    """Records this rank's own loss of every step (the sync loop logs the data-parallel mean, not the local loss)."""
+
+    def __init__(self):
+        self.local = []
+
+    def compute_loss(self, model, batch, generator=None):
+        out = super().compute_loss(model, batch, generator)
+        self.local.append(float(out.loss.detach()))
+        return out
+
+
+def build(sync_free, rank, steps, fail_at=None, interval=1, skip_nonfinite=True, obj=None):
     ext = ExtensionPoints()
     torch.manual_seed(0)  # same init on both ranks
     eng = DiffusersEngine(
@@ -64,7 +81,7 @@ def build(sync_free, rank, steps, fail_at=None, interval=1, skip_nonfinite=True)
 
     loop = TrainerLoop(
         eng,
-        Obj(),
+        obj or Obj(),
         CallableSource(make),
         steps=steps,
         extension_points=ext,
@@ -80,13 +97,16 @@ def run(rank, world, port, out, case):
     from datetime import timedelta
 
     dist.init_process_group("gloo", rank=rank, world_size=world, timeout=timedelta(seconds=30))
+    # the engine refuses several ranks without a parallel mesh (the trainer sets one)
+    set_parallel_mesh(build_mesh(resolve_dims(world), "cpu"))
     try:
         if case == "mean":
-            ref, _ = build(False, rank, 6)
+            recorder = RecordingObj()
+            ref, _ = build(False, rank, 6, obj=recorder)
             local = ref.run(resume=False)
             sf, _ = build(True, rank, 6, interval=2)
             hist = sf.run(resume=False)
-            mine = [m["loss"] for m in local]
+            mine = recorder.local  # this rank's own losses
             both, local_gn = [None] * world, [None] * world
             dist.all_gather_object(both, mine)
             dist.all_gather_object(local_gn, local)
@@ -94,6 +114,7 @@ def run(rank, world, port, out, case):
                 "sf": [m["loss"] for m in hist],
                 "aux": [m["aux"] for m in hist],
                 "want": [sum(col) / world for col in zip(*both)],
+                "sync_loop": [m["loss"] for m in local],  # the sync loop's logged data-parallel mean (fp32)
                 "grad_norm_is_rank0s": [m["grad_norm"] for m in hist]
                 == [m["grad_norm"] for m in local_gn[0]],
                 "launched": sf.lagged.launched,
@@ -169,4 +190,5 @@ def run(rank, world, port, out, case):
             }
         torch.save(res, os.path.join(out, f"{case}_{rank}.pt"))
     finally:
+        set_parallel_mesh(None)
         dist.destroy_process_group()
