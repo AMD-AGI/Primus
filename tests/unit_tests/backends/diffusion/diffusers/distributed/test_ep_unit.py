@@ -320,6 +320,31 @@ def test_the_trainer_wires_the_ep_refusals(fresh_options):
         trainer._validate_ep(args)
 
 
+def test_the_trainer_reads_the_configured_attention_backend_for_the_fp8_refusal(fresh_options, monkeypatch):
+    """With the key unset the answer follows the shipped default only when Turbo can serve it: a fp8 default is
+    refused with a usable Turbo and runs torch SDPA, which EP accepts, without one."""
+    from types import SimpleNamespace
+
+    from primus.backends.diffusion.diffusers.attention import diffusers_backend as db
+    from primus.backends.diffusion.diffusers.attention import turbo
+    from primus.backends.diffusion.diffusers.trainer.trainer import DiffusersTrainer
+
+    _load(primus_diffusion_attention={})
+    monkeypatch.setenv("WORLD_SIZE", "2")
+    trainer = DiffusersTrainer.__new__(DiffusersTrainer)
+    args = SimpleNamespace(sections={"parallelism": {"ep_size": 2}, "optimizer": {}})
+    monkeypatch.setattr(turbo, "DEFAULT_BACKEND", "fp8")
+    monkeypatch.setattr(db, "check_turbo_attention", lambda fp8=False: None)  # a usable Turbo
+    with pytest.raises(ValueError, match="low-precision"):
+        trainer._validate_ep(args)
+
+    def refuse(fp8=False):
+        raise ImportError("no Primus-Turbo here")
+
+    monkeypatch.setattr(db, "check_turbo_attention", refuse)
+    trainer._validate_ep(args)
+
+
 def test_the_trainer_passes_the_optimizer_impl(fresh_options):
     from types import SimpleNamespace
 
