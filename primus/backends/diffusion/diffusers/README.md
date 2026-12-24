@@ -771,6 +771,12 @@ and why). A GEMM whose plan would need another pack (e.g. an MXFP4 dgrad that Tu
 raises naming the pack. The sharded parameter keeps the bf16/fp32 master values (`state_dict` and the optimizer see a plain
 shard), so a checkpoint does not record the key.
 
+Per-block `torch.compile` with `mxfp6_prequant_gather` has not run on a GPU. The compile evidence the `performance` policy cites
+(`COMPILE_EVIDENCE_MODES`, `perf/policy.py`) was taken with the default gather, and the CPU tests that cover the key use fake ops and
+do not compile it. The policy keys on the mode name only, so under `policy: performance` an `mxfp6` run with the key on gets
+per-block compile over the gathered `MXFP6PrequantizedWeight` unless `compile.enable: false` is set. Check a short run for graph
+breaks and recompiles before relying on the pair.
+
 Opting a model in: set `capabilities.fp8` (fp8) and/or `capabilities.mx` (mxfp8, mxfp6, mxfp4) **and override
 `quant_filters()`** (the hook refuses a model that inherits the default, which would swap every linear). Exclude
 the timestep, text and condition embedders, modulation/AdaLN linears (`*norm*`, `*_mod*`), `proj_out`/`norm_out`
