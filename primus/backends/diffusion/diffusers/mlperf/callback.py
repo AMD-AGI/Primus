@@ -129,6 +129,8 @@ class MLPerfCallback(BaseStepCallback):
                 f"(the objective is {getattr(trainer, 'objective_name', None)!r})"
             )
         cfg.check_objective_options()
+        # as _precisions does at train begin, but before the model is built
+        mllog_utils.check_understood(options.loaded_sections())
         from primus.backends.diffusion.diffusers.resilience.config import (
             ResilienceConfig,
         )
@@ -152,7 +154,6 @@ class MLPerfCallback(BaseStepCallback):
                 "primus_diffusion_mlperf.enable needs primus_diffusion_objective.name: flux_mlperf "
                 f"(the objective is {type(trainer.objective).__name__})"
             )
-        cfg.check_objective_options()
         if getattr(trainer.objective, "dtype", torch.bfloat16) != torch.bfloat16:
             raise ValueError(
                 "MLPerf mode draws sigma / t (and the latents' noise) in bfloat16 as native does; the objective dtype is "
@@ -170,6 +171,9 @@ class MLPerfCallback(BaseStepCallback):
             )
 
     def _precisions(self, trainer: Any) -> dict:
+        from primus.backends.diffusion.diffusers.attention import (
+            turbo as attention_turbo,
+        )
         from primus.backends.diffusion.diffusers.distributed import fsdp as fsdp_options
         from primus.backends.diffusion.diffusers.quantization.precision import Precision
 
@@ -177,7 +181,7 @@ class MLPerfCallback(BaseStepCallback):
         param_dtype = str(next(trainer.engine.module.parameters()).dtype).replace("torch.", "")
         return mllog_utils.derived_precisions(
             Precision.from_options().linear,
-            options.string("primus_diffusion_attention.backend", "sdpa"),
+            attention_turbo.installed_backend(),
             # blocks or all: the lowest gather dtype is bf16. The bf16 gather only happens when FSDP was built: at one
             # rank the mode stays in the options but is inert (nothing is gathered), so the fp32 params are the comm dtype.
             fsdp_options.bf16_gather_mode_from_options() != "off" and bool(trainer.engine._is_fsdp()),
@@ -194,7 +198,7 @@ class MLPerfCallback(BaseStepCallback):
             raise ValueError(
                 f"MLPerf mode does not resume: the loop restored a checkpoint (step {trainer.step}) and the log would "
                 "claim a fresh run with a nonzero samples_count; set checkpoint.resume: false and start from an empty "
-                "output_dir (an MLPerf run saves nothing)"
+                "output_dir"
             )
         if engine.config.autocast_dtype != torch.bfloat16:
             raise ValueError(

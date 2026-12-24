@@ -912,3 +912,87 @@ def test_trainer_built_through_the_runtime_merge_validates_and_trains(
     t.train()
     t.cleanup()
     assert (tmp_path / "out").exists()
+
+
+def test_load_gets_the_run_device_only_when_the_class_takes_one(tmp_path, fresh_options, tiny_source):
+    """The trainer hands its device to ``load`` of a class that declares ``device`` (Flux) and leaves the other
+    classes' ``load`` signatures alone (the tiny Wan has no ``device`` parameter)."""
+    from primus.backends.diffusion.diffusers import registry
+    from primus.backends.diffusion.diffusers.trainer.trainer import _load_kwargs
+
+    seen = []
+
+    class RecordsDevice(tm.TinyWan):
+        @classmethod
+        def load(cls, config, torch_dtype=None, device=None):
+            seen.append(device)
+            return super().load(config, torch_dtype=torch_dtype)
+
+    assert _load_kwargs(RecordsDevice, "cpu") == {"device": "cpu"} and _load_kwargs(tm.TinyWan, "cpu") == {}
+    registry.register_model(tm.WanTransformer3DModel, name="records-device")(RecordsDevice)
+    args = _args(tmp_path)
+    args.model["name"] = "records-device"
+    t = _trainer(args)
+    t.setup()
+    t.init()
+    assert seen == ["cpu"]  # the CPU container: the device the trainer chose in setup()
+
+
+def test_a_gloo_run_on_a_gpu_node_builds_the_flux_init_on_the_cpu(tmp_path, monkeypatch):
+    """A gloo group means CPU compute even when a GPU is visible: the random init of Flux follows it instead of
+    drawing on cuda:0 (the old default for a caller that passed no device)."""
+    import torch.distributed as dist
+
+    from primus.backends.diffusion.diffusers.models.flux.model import (
+        PrimusFluxTransformer,
+    )
+    from primus.backends.diffusion.diffusers.trainer.trainer import _load_kwargs
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    dist.init_process_group("gloo", init_method=f"file://{tmp_path / 'rendezvous'}", rank=0, world_size=1)
+    try:
+        device = DiffusersTrainer._select_device_type()
+        assert device == "cpu"
+        model = PrimusFluxTransformer.load(
+            {"arch": tm.FLUX_CONFIG, "seed": 0},
+            torch_dtype=torch.float32,
+            **_load_kwargs(PrimusFluxTransformer, device),
+        )
+    finally:
+        dist.destroy_process_group()
+    assert {p.device.type for p in model.parameters()} == {"cpu"}
+
+
+def test_the_fp8_readers_follow_the_installed_backend_with_the_key_unset(
+    tmp_path, fresh_options, tiny_source, monkeypatch
+):
+    """Key unset: the ring-attention refusal and the perf policy's ``quantized`` fact read the accessor, so a shipped
+    default of fp8 counts when Primus-Turbo can serve it and not when it cannot (the run then uses SDPA)."""
+    from primus.backends.diffusion.diffusers.attention import diffusers_backend as db
+    from primus.backends.diffusion.diffusers.attention import turbo
+    from primus.backends.diffusion.diffusers.perf import policy as perf_policy
+
+    def refuse(fp8=False):
+        raise ImportError("no Primus-Turbo")
+
+    turbo.reset_installed()
+    monkeypatch.setattr(turbo, "DEFAULT_BACKEND", "fp8")
+    facts = []
+    real_resolve = perf_policy.resolve
+    monkeypatch.setattr(
+        perf_policy, "resolve", lambda f, sections=None: facts.append(f) or real_resolve(f, sections)
+    )
+    args = _args(tmp_path)
+    monkeypatch.setattr(db, "check_turbo_attention", refuse)
+    _trainer(args)._resolve_perf_policy(args)
+    assert facts[-1].quantized is False
+    monkeypatch.setattr(db, "check_turbo_attention", lambda fp8=False: None)  # a fake Turbo imports
+    _trainer(args)._resolve_perf_policy(args)
+    assert facts[-1].quantized is True
+    ring = _args(tmp_path, parallelism={"sp_size": 2, "ring_degree": 2})
+    monkeypatch.setattr(db, "check_turbo_attention", refuse)
+    DiffusersTrainer._validate_run_options(ring)  # SDPA runs: ring attention is fine
+    monkeypatch.setattr(db, "check_turbo_attention", lambda fp8=False: None)
+    with pytest.raises(ValueError, match="ring_degree > 1 is not supported with .*fp8"):
+        DiffusersTrainer._validate_run_options(ring)

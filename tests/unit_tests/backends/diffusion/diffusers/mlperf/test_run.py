@@ -556,6 +556,11 @@ def test_on_setup_validates_early(train_ds, val_ds, fresh_options):
     options.load({SECTION: MLPERF, "primus_diffusion_objective": {"shift": 3.0}})
     with pytest.raises(ValueError, match="primus_diffusion_objective.shift"):
         cb.on_setup(ok)
+    options.load({SECTION: MLPERF, "primus_diffusion_parallel": {"reduce_dtype": "bfloat16"}})
+    with pytest.raises(
+        ValueError, match="primus_diffusion_parallel.reduce_dtype"
+    ):  # before the model is built
+        cb.on_setup(ok)
     options.load({SECTION: {"enable": False}})
     cb.on_setup(types.SimpleNamespace(objective_name="flow_matching"))  # off: inert
 
