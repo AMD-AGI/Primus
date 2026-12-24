@@ -24,7 +24,7 @@ from primus.backends.diffusion.diffusers import options  # noqa: E402
 from primus.backends.diffusion.diffusers.attention import (  # noqa: E402
     diffusers_backend as db,
 )
-from primus.backends.diffusion.diffusers.attention import varlen  # noqa: E402
+from primus.backends.diffusion.diffusers.attention import turbo, varlen  # noqa: E402
 from primus.backends.diffusion.diffusers.data import packing as pk  # noqa: E402
 from primus.backends.diffusion.diffusers.models.flux.model import (  # noqa: E402
     PrimusFluxTransformer,
@@ -345,6 +345,45 @@ def test_install_dispatch_needs_the_turbo_override_and_is_idempotent(turbo_route
     n = varlen.install_dispatch()
     assert n >= 1 and varlen.install_dispatch() == 0
     assert varlen.uninstall_dispatch() == n
+
+
+def test_key_unset_the_varlen_hook_installs_its_dispatch_when_the_attention_hook_installed_flash(
+    turbo_route, fresh_options, monkeypatch
+):
+    """The default backend is Turbo flash. A varlen hook that read its own ``sdpa`` default would leave the key-padding
+    mask to reach the Turbo override, which hands it to diffusers' FLASH function, and that raises on any mask.
+    """
+    from diffusers.models import attention_dispatch as ad
+
+    # set_attention_backend("flash") checks the package flag; the default is the one the flash-default change ships
+    monkeypatch.setattr(ad, "_CAN_USE_FLASH_ATTN", True, raising=False)
+    monkeypatch.setattr(turbo, "DEFAULT_BACKEND", "flash")
+    monkeypatch.setattr(db, "check_turbo_attention", lambda fp8=False: None)
+    # turbo_route owns the registry entries already
+    monkeypatch.setattr(db, "install_turbo_attention", lambda *a, **k: True)
+    assert not fresh_options.explicit("primus_diffusion_attention.backend")
+    model = make_wan()
+    turbo.AttentionBuildHook().apply(model, None)
+    assert turbo.installed_backend() == "flash"
+    apply_hook(model)
+    assert varlen.uninstall_dispatch() >= 1  # install_dispatch ran: its wrappers were in place
+
+
+def test_key_unset_and_turbo_unusable_varlen_stays_on_masked_sdpa(turbo_route, fresh_options, monkeypatch):
+    """The attention hook fell back to sdpa, so the varlen hook must not probe the Turbo kernel or wrap the registry."""
+
+    def refuse(fp8=False):
+        raise ImportError("no Primus-Turbo here")
+
+    monkeypatch.setattr(turbo, "DEFAULT_BACKEND", "flash")
+    monkeypatch.setattr(db, "check_turbo_attention", refuse)
+    probes = []
+    monkeypatch.setattr(varlen, "_probe_turbo_varlen", lambda: probes.append(1))
+    model = make_wan()
+    turbo.AttentionBuildHook().apply(model, None)
+    assert turbo.installed_backend() == "sdpa"
+    apply_hook(model)
+    assert probes == [] and varlen.uninstall_dispatch() == 0
 
 
 def test_install_dispatch_refuses_an_unowned_backend():

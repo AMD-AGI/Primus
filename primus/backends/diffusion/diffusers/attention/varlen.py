@@ -49,6 +49,7 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
 from primus.backends.diffusion.diffusers import options
 from primus.backends.diffusion.diffusers.attention import diffusers_backend as db
+from primus.backends.diffusion.diffusers.attention import turbo
 from primus.backends.diffusion.diffusers.data.packing import (
     CONDITIONING_KEY,
     KeyLayout,
@@ -118,7 +119,7 @@ def validate_options(sections: Dict[str, Any]) -> None:
             f"{SECTION}.enable is not supported with torch.compile (primus_diffusion_compile.enable: true): the "
             "per-forward varlen state and the host-built cu_seqlens are not traceable in v1. Set it to false"
         )
-    if options.string("primus_diffusion_attention.backend", "sdpa") == "fp8":
+    if turbo.configured_backend() == "fp8":
         raise ValueError(
             f"{SECTION}.enable is not supported with primus_diffusion_attention.backend: fp8: Primus-Turbo has no FP8 "
             "variable-length attention (flash_attn_varlen_func is bf16/fp16). Use backend flash or sdpa"
@@ -677,7 +678,8 @@ class VarlenBuildHook:
 
     def apply(self, model: Any, config: Any) -> Any:
         validate_model(type(model))
-        backend = options.string("primus_diffusion_attention.backend", "sdpa")
+        # the attention hook (order 100) ran first: this is what it really installed
+        backend = turbo.installed_backend()
         if backend == "fp8":
             raise ValueError(
                 f"{SECTION}.enable is not supported with primus_diffusion_attention.backend: fp8"
