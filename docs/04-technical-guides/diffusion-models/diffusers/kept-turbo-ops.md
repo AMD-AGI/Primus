@@ -62,9 +62,29 @@ that (once with `fused_qkv`); any other count logs a WARNING. The kinds of `kept
 The option is declared in `models/wan/ffn_down_fused.py`. `distributed/fsdp.py` calls the option and
 `selective_ac.prepare` because the fused block needs the selective-AC context.
 
+## Memory
+
+Every output that selective AC keeps for a checkpointed block costs `tokens x out_features x 2` bytes (bf16), where
+`tokens` is the tokens of one rank's micro-batch (the packed tokens of one sample times the micro-batch) and
+`out_features` the width of the linear that produced it:
+
+| Key | Kept per checkpointed block |
+|---|---|
+| `keep_self_attention_outputs` | the attention output: `tokens x dim x 2` bytes |
+| `keep_qkv_outputs` | `to_q`, `to_k`, `to_v`: three outputs, `3 x tokens x dim x 2` bytes together |
+| `keep_qkv_outputs` with `fused_qkv` | one `to_qkv` output of width `3 x dim`: the same bytes as the three outputs. `fused_qkv` changes the count of kept outputs, not their size |
+| `keep_ffn_up_outputs` | `tokens x ffn_dim x 2` bytes |
+| `ffn_down_fused` | nothing extra: the kept output is the next block's checkpoint input |
+
+Worked arithmetic for the Wan 14B shape (`dim` 5120, `ffn_dim` 13824), not a measurement: at 32,760 tokens (the Wan 2.1
+81-frame preset, micro-batch 1) one 5120-wide output is 32,760 x 5,120 x 2 bytes, q/k/v together are three times that, and
+the FFN up-projection is 13,824 / 5,120 = 2.7 times that. At 24,960 tokens (the A14B 480p29f cell, micro-batch 2) every
+size is 24,960 / 32,760 = 0.76 of the size at 32,760 tokens. Each size is per checkpointed block and adds to that block's
+checkpoint input.
+
 ## Performance
 
-Both options are opt-in and neither carries a performance claim. On an 8-GPU FSDP2 Wan 2.2 A14B run with compile,
+All four keys are opt-in and none carries a performance claim. On an 8-GPU FSDP2 Wan 2.2 A14B run with compile,
 `ffn_down_fused` kept 12 of 12 outputs, left the torch peak memory unchanged (as designed: the kept output is the next
 block's checkpoint input) and its step time was within the run-to-run spread of the unfused run, so it is not a
 measured speed-up. `keep_ffn_up_outputs` costs one bf16 output per checkpointed block; the memory is usually better
@@ -80,6 +100,11 @@ comparison exists.
   does), so they run without Turbo installed. The fake enforces the public v0.8.0 entry checks (bf16 `a` / `weight` /
   `resid`, shapes, gate size, `wgrad_dtype` in {fp32, bf16}). The `kept_linear` tests run against the real op on CPU
   (eager and compiled, kept-not-recomputed counts, deepcopy, fp32 masters under autocast, mutants).
+* Not run on a GPU: `primus_diffusion_wan.fused_qkv` and `primus_diffusion_parallel.keep_qkv_outputs`; both are
+  CPU-tested only (eager and Inductor on CPU). With `fused_qkv` the stock processor takes `to_qkv(h).chunk(3)`, so `v`
+  reaches the Turbo flash attention as a strided view (its last dimension stays contiguous); `keep_qkv_outputs` adds
+  `kept_linear` under compile. What a GPU step has to show: loss and gradient norm finite and equal to the unfused run
+  within bf16 noise, and one kept output per checkpointed block with `fused_qkv`.
 * Not run: `kept_linear` on GPU on this backend (so `keep_ffn_up_outputs` with `primus_diffusion_compile`, the default
   under the performance policy, is CPU-tested only), a fixed-seed fused-against-unfused comparison of the loss and the
   gradient norm at the 14B / A14B shape, a long convergence run with the fused block, a real tensor-parallel run, the
@@ -90,6 +115,18 @@ comparison exists.
 `ffn_down_fused` and `keep_ffn_up_outputs` are not validated with tensor or pipeline parallelism. When those modes land
 in this backend, each should refuse `ffn_down_fused` (the fused op takes plain bf16 weights; a pipeline-stage forward
 walks `model.blocks`, which may hold placeholders) and say that the kept linear is not validated on DTensor weights.
+
+`keep_qkv_outputs` and `fused_qkv` are refused at setup with context, tensor and pipeline parallelism, one row per key in
+`trainer.wan_key_refusals()` (the table that every key refused with a parallelism axis joins; `tp_size` and `pp_size` are
+read by name and exist only once the tensor and pipeline-parallel backends are merged). Each refusal lifts only together
+with a CPU parity test of the key under that axis:
+
+* context parallelism (`sp_size > 1`): a two-rank gloo parity test of the key against one process (a strided `v` into the
+  Ulysses all-to-all is untested);
+* tensor parallelism (`tp_size > 1`): a test with sharded (DTensor) q/k/v weights, which the fusion and the kept linear do
+  not accept today;
+* pipeline parallelism (`pp_size > 1`): a two-stage CPU pipeline test with `fused_qkv`, since a stage walks only its slice
+  of `model.blocks`.
 
 ## Changes to existing behaviour
 
