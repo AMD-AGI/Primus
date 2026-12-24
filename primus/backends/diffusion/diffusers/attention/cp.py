@@ -90,24 +90,6 @@ def require_even_split(model: Any, **lengths: int) -> None:
         )
 
 
-def require_sdpa_for_mask(model: Any) -> None:
-    """Under context parallelism, refuse an attention mask on a configured attention backend that cannot take one.
-
-    A masked call is served by the diffusers kernel behind ``primus_diffusion_attention.backend`` ``flash`` / ``fp8``
-    (the Primus-Turbo kernels take no mask), and that kernel raises an opaque ``attn_mask is not supported``
-    ``ValueError`` from inside attention. Only the default ``sdpa`` backend runs a masked call under CP.
-    """
-    from primus.backends.diffusion.diffusers import options
-
-    backend = options.string("primus_diffusion_attention.backend", "sdpa")
-    if backend != "sdpa":
-        raise ContextParallelUnsupported(
-            f"{type(model).__name__} needs an attention mask under context parallelism (a prompt mask, or the "
-            f"padding of a text length that does not divide by the CP degree), and primus_diffusion_attention.backend="
-            f"{backend!r} cannot run a masked call; set primus_diffusion_attention.backend to 'sdpa'"
-        )
-
-
 def enable_context_parallel(
     model: Any, ulysses_degree: int, ring_degree: int = 1, mesh: Optional[Any] = None
 ) -> Any:
