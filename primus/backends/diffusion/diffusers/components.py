@@ -43,6 +43,12 @@ CORE_PACKAGES = frozenset(
 OPTIONAL_PACKAGES: frozenset = frozenset()
 
 
+def _callback_kinds():
+    from primus.backends.diffusion.diffusers.protocols import extension_points
+
+    return {type(c).__name__ for c in extension_points.step_callbacks}
+
+
 def _sources():
     from primus.backends.diffusion.diffusers.trainer import data_source
 
@@ -74,6 +80,7 @@ REQUIRES = {
     "objectives": [("objective", _objectives, {"dpo"})],
     "samplers": [("sampler", _samplers, {"flow_match"})],
     "export": [("options", _export_options, {"dtype"})],
+    "generate": [("step callback", _callback_kinds, {"ValidationSampler"})],
 }
 
 
