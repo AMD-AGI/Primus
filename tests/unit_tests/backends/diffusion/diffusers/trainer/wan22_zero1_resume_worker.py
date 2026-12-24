@@ -59,6 +59,8 @@ def run(rank, world, port, root, out_file):
         LOCAL_RANK=str(rank),
         WORLD_SIZE=str(world),
     )
+    # four trainers share this process: the worker makes the group, so that no trainer's cleanup destroys it
+    torch.distributed.init_process_group("gloo", rank=rank, world_size=world)
     try:
         straight = _trainer(root, "out_straight", "low_noise", 5, 0)
         straight.train()

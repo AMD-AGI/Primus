@@ -142,6 +142,8 @@ def assert_sharded(engine: Any, pmesh: Any) -> None:
 class DiffusersTrainer(BaseTrainer, BaseModule):
     """Builds the model, engine, objective and data source from the diffusers-path args and runs the loop."""
 
+    _owns_process_group = False  # set by ``_build_parallel_mesh`` when it created the process group
+
     def __init__(self, backend_args: Any, *args, **kwargs):
         super().__init__(backend_args=backend_args, *args, **kwargs)
         # train_runtime's merge_namespace turned the mapping attributes into SimpleNamespaces
@@ -457,6 +459,7 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
             timeout = resilience_config.collective_timeout()  # None: the torch default
             kw = {"timeout": timeout} if timeout else {}
             dist.init_process_group("nccl" if self.device_type == "cuda" else "gloo", **kw)
+            self._owns_process_group = True  # ``cleanup`` destroys a group only when this trainer created it
         elif world > 1 and self.device_type == "cuda":
             torch.cuda.set_device(int(os.environ.get("LOCAL_RANK", "0")))
         pmesh = build_mesh(dims, self.device_type)
@@ -660,9 +663,19 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
 
     def cleanup(self, on_error: bool = False):
         """End and abort path (called by the runtime in both cases): the process-wide parallel mesh set by
-        ``setup`` must not leak into the next trainer or test of this process."""
+        ``setup`` must not leak into the next trainer or test of this process. The process group is destroyed only
+        when ``_build_parallel_mesh`` created it (a group the launcher or a test made stays), best effort."""
         from primus.backends.diffusion.diffusers.distributed.state import (
             set_parallel_mesh,
         )
 
         set_parallel_mesh(None)
+        if self._owns_process_group:
+            self._owns_process_group = False
+            try:
+                import torch.distributed as dist
+
+                if dist.is_available() and dist.is_initialized():
+                    dist.destroy_process_group()
+            except Exception as exc:  # noqa: BLE001 - cleanup must not mask the run's own outcome
+                log_rank_0(f"[diffusers] distributed cleanup failed: {type(exc).__name__}: {exc}")
