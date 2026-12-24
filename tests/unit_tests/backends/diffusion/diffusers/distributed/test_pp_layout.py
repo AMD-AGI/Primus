@@ -570,11 +570,16 @@ def test_the_accepted_neighbours_of_the_setup_conflicts(fresh_options, section):
 
 
 def test_the_new_keys_need_pp_size_above_one(fresh_options):
+    """The layout keys and ``split`` are refused without pipeline parallelism; ``schedule`` and ``stage_metadata`` are not."""
     _load(primus_diffusion_pp={"balance": "even"})
     with pytest.raises(ValueError, match="pp_size > 1"):
         _validate(pp=1)
-    _load(primus_diffusion_pp={"schedule": "1f1b"})
-    _validate(pp=1)  # an old key set alone keeps being ignored without pp
+    _load(primus_diffusion_pp={"split": [2, 2]})
+    with pytest.raises(ValueError, match="split.*pp_size > 1"):
+        _validate(pp=1)
+    _validate(pp=2)
+    _load(primus_diffusion_pp={"schedule": "1f1b", "stage_metadata": "dynamic"})
+    _validate(pp=1)  # these two keys set alone keep being ignored without pp
 
 
 def test_the_lighter_ends_example_config_gives_8_12_12_8_over_the_40_blocks_of_wan_14b():
