@@ -312,6 +312,45 @@ def test_from_pretrained_pins_one_commit(tmp_path):
         assert same(Model.from_pretrained("org/clip"), models[old])
         assert same(Model.from_pretrained("org/clip"), models[new])
         assert same(Model.from_pretrained("org/clip", _commit_hash=old), models[old])
+
+        # A config from another repo is read at that repo's own commit, not at the weights' commit.
+        other = cache / "models--org--config"
+        (other / "refs").mkdir(parents=True)
+        (other / "refs" / "main").write_text("c" * 40)
+        cfg.save_pretrained(other / "snapshots" / ("c" * 40))
+        for kwargs in ({{}}, {{"_commit_hash": old}}):
+            loaded = FlaxCLIPTextModel.from_pretrained("org/clip", config="org/config", **kwargs)
+            assert same(loaded, models[old if kwargs else new])
+        """,
+        SHIMS,
+    )
+
+
+@pytest.mark.skipif(not _has_real_stack(), reason="needs transformers>=5, JAX and Flax")
+def test_save_pretrained_replaces_an_older_format(tmp_path):
+    """Every format saved over every other one: the load must return the weights saved last."""
+    _run(
+        f"""
+        import itertools, os
+        import numpy as np
+        import transformers_flax_compat as c
+        assert c.install()
+        from transformers import CLIPTextConfig, FlaxCLIPTextModel
+
+        cfg = CLIPTextConfig(
+            vocab_size=32, hidden_size=16, intermediate_size=32, num_hidden_layers=1, num_attention_heads=2,
+            max_position_embeddings=8, eos_token_id=2, bos_token_id=0, pad_token_id=1)
+        first, second = FlaxCLIPTextModel(cfg, seed=1), FlaxCLIPTextModel(cfg, seed=2)
+        ids = np.array([[0, 5, 9, 2]])
+        formats = [
+            {{}}, {{"max_shard_size": "2KB"}}, {{"safe_serialization": True}},
+            {{"safe_serialization": True, "max_shard_size": "2KB"}}]
+        for i, (a, b) in enumerate(itertools.product(formats, formats)):
+            folder = os.path.join({str(tmp_path)!r}, str(i))
+            first.save_pretrained(folder, **a)
+            second.save_pretrained(folder, **b)
+            got = FlaxCLIPTextModel.from_pretrained(folder)(ids).last_hidden_state
+            np.testing.assert_allclose(got, second(ids).last_hidden_state, atol=1e-5, err_msg=f"{{a}} then {{b}}")
         """,
         SHIMS,
     )

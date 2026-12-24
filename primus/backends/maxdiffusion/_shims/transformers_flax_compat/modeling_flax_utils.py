@@ -670,7 +670,9 @@ class FlaxPreTrainedModel(PushToHubMixin, FlaxGenerationMixin):
             local_files_only = True
 
         # Primus: 4.x pinned the weights to the config's commit with `_commit_hash`. v5 pins through `revision`,
-        # so resolve it once here and the config, index and weights all come from the same commit.
+        # so resolve it once here and the config, index and weights all come from the same commit. A config from
+        # another repo keeps the revision the caller asked for: this commit does not exist there.
+        requested_revision = revision
         revision = commit_hash or resolve_revision(
             pretrained_model_name_or_path,
             revision,
@@ -690,7 +692,7 @@ class FlaxPreTrainedModel(PushToHubMixin, FlaxGenerationMixin):
                 proxies=proxies,
                 local_files_only=local_files_only,
                 token=token,
-                revision=revision,
+                revision=revision if config_path == pretrained_model_name_or_path else requested_revision,
                 subfolder=subfolder,
                 _from_auto=from_auto_class,
                 _from_pipeline=from_pipeline,
@@ -1174,10 +1176,14 @@ class FlaxPreTrainedModel(PushToHubMixin, FlaxGenerationMixin):
 
         shards, index = flax_shard_checkpoint(params if params is not None else self.params, max_shard_size)
         # Clean the folder from a previous save
+        # Primus: also when that save used msgpack and this one uses safetensors. `from_pretrained` looks for
+        # msgpack first, so a leftover file would be loaded instead of the weights saved here.
+        written = {SAFE_WEIGHTS_NAME} if safe_serialization and index is None else set(shards)
         for filename in os.listdir(save_directory):
             full_filename = os.path.join(save_directory, filename)
             weights_no_suffix = weights_name.replace(".bin", "").replace(".safetensors", "")
-            if filename.startswith(weights_no_suffix) and os.path.isfile(full_filename) and filename not in shards:
+            stale = filename.startswith(weights_no_suffix) or filename in (FLAX_WEIGHTS_NAME, FLAX_WEIGHTS_INDEX_NAME)
+            if stale and os.path.isfile(full_filename) and filename not in written:
                 os.remove(full_filename)
 
         if index is None:

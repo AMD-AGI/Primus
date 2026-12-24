@@ -32,7 +32,8 @@ so they stay diffable against upstream. Local changes, and nothing else:
   `_commit_hash` to `config_class.from_pretrained` (v5 would hand them back as
   unused kwargs to the model constructor).
 * `modeling_flax_utils.py`: `from_pretrained` pins config, index and weights to
-  one commit with v5's `resolve_revision`; 4.x did it with `_commit_hash`.
+  one commit with v5's `resolve_revision`; 4.x did it with `_commit_hash`. A
+  config from another repo keeps the requested revision.
 * `models/t5/modeling_flax_t5.py`: `jnp.clip(..., a_max=...)` ->
   `jnp.clip(..., max=...)` (JAX 0.10 removed `a_min`/`a_max`). This replaces
   the `sed` the jax_maxdiffusion image used to apply to site-packages.
@@ -45,6 +46,9 @@ so they stay diffable against upstream. Local changes, and nothing else:
     replaced by shape descriptors. They are now left out and recorded in
     `_missing_keys`, so `init_weights(rng, input_shape, params)` fills them in.
     `_missing_keys` is set on the model, not on its class.
+  * `save_pretrained(safe_serialization=True)` left an older
+    `flax_model.msgpack` (or its index) in the folder, and `from_pretrained`
+    loads that first; it is now removed.
   * `models/clip/modeling_flax_clip.py`: `FlaxCLIPEncoder` with
     `return_dict=False` dropped the requested hidden states / attentions.
 * Dead code removed (code-quality findings, no behaviour change): an unused
