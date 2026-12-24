@@ -50,7 +50,12 @@ primus_diffusion_metrics:
 - **Shared names.** With `canonical_names: true` the sinks also log the `perf/*` names of `primus.tools.metrics`
   (`perf/iteration_time_ms`, `perf/samples_per_sec_per_gpu`, `perf/tps_tokens_per_sec_per_gpu`,
   `perf/throughput_tflops_per_gpu`, `perf/max_memory_allocated_gb`) next to the existing keys; none is renamed or
-  dropped. The shared names are per GPU, so global samples/s and tokens/s are divided by the world size.
+  dropped. The shared names are per GPU, so global samples/s and tokens/s are divided by the world size. The TFLOP/s
+  figure counts model FLOPs (for DPO an estimate with a fixed factor), and the run parameters carry
+  `tflops_convention=model_flops` beside it whenever `canonical_names` is on. In the sync-free loop the step-time
+  values at step N, and every shared name built from them (`perf/iteration_time_ms`, `perf/samples_per_sec_per_gpu`,
+  `perf/tps_tokens_per_sec_per_gpu` and the FLOP-rate name), belong to an earlier step: `step_time_step` names it, and the
+  shared names do not carry it. Only `perf/max_memory_allocated_gb` is read at the current step.
 - **MLflow.** `sinks: [mlflow]` is the same as the legacy `mlflow: true`; the `mlflow_*` options are unchanged.
 
 ## Option names
