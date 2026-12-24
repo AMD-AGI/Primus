@@ -457,6 +457,10 @@ A6W4_FUSED_OPS = {
     "mlp_fp6": ("mlp_fp6_a6w4_fwd_impl", "mlp_fp6_a6w4_planes_fwd_impl"),
     "mlp_proj_fp6": ("mlp_proj_fp6_a6w4_fwd_impl", "mlp_proj_fp6_a6w4_planes_fwd_impl"),
     "linear_act_fp6": ("linear_act_fp6_a6w4_fwd_impl", "linear_act_fp6_a6w4_planes_fwd_impl"),
+    "mlp_proj_fp6 over a pending activation": (
+        "mlp_proj_fp6_a6w4_act_fwd_impl",
+        "mlp_proj_fp6_a6w4_act_planes_fwd_impl",
+    ),
 }
 
 
