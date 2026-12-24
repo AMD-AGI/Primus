@@ -12,8 +12,9 @@ and annotations). The wiring is the one of the AutoModel backend's FLUX patches
 (``primus/backends/automodel/models/flux/``), copied here so that this backend does not import that package (importing
 it registers the AutoModel adapter). The ops come from ``primus_turbo.pytorch.ops`` only. Turbo's shape predicates
 (``adaln_modulate_shape_error``, ``gated_residual_adaln_shape_error``) live in Turbo's private ``kernels`` package and are
-not imported; they are used when Turbo exports them from ``primus_turbo.pytorch.ops`` (a follow-up), otherwise a shape
-the op does not take fails in the op instead of falling back.
+not imported; they are used when Turbo exports them from ``primus_turbo.pytorch.ops`` (a follow-up). Without them the
+tile limits of the two adaLN ops are checked here (:data:`TILES`): a CUDA call whose sequence lengths or hidden size
+the op cannot tile raises, naming the key and the numbers, instead of failing inside the op.
 
 The ops are not autocast-aware: every Turbo op takes BF16 operands only. :func:`op_operands` is the one place where a
 forward hands its operands over. Under BF16 autocast (the trainer's default over FP32 master weights) it casts the
@@ -246,9 +247,37 @@ def single_block_mlp_out(block, ops, norm_hidden_states, attn_output, gate) -> t
 
 def _shape_ok(ops, name: str, *args) -> bool:
     """Turbo's own shape predicate, when Turbo exports it from its public ops (``<op>_shape_error`` returns None when the
-    op takes the shapes); without it every shape goes to the op."""
+    op takes the shapes); without it every shape goes to the op, after :func:`require_tiles`."""
     predicate = getattr(ops, name, None)
     return predicate is None or predicate(*args) is None
+
+
+#: The tile limits of the adaLN ops' FlyDSL kernels (they hold on every arch): ``op -> (key, multiple of the sequence
+#: lengths, multiple of the hidden size)``. ``adaln_modulate``: 128 rows per backward block, 64 lanes x 8 values
+#: per vector; ``gated_residual_adaln``: 32 rows per workgroup, three waves of 64 lanes x 8 values.
+TILES = {
+    "adaln_modulate": (ADALN_KEY, 128, 512),
+    "gated_residual_adaln": (ADALN_DUAL_KEY, 32, 1536),
+}
+
+
+def check_tiles(op: str, hidden: int, *tokens: int) -> None:
+    """``ValueError`` naming the key when ``op`` cannot tile a sequence length in ``tokens`` or the hidden size."""
+    key, token_tile, hidden_tile = TILES[op]
+    if hidden % hidden_tile or any(t % token_tile for t in tokens):
+        raise ValueError(
+            f"{key}: the {op} op takes sequence lengths that are multiples of {token_tile} and a hidden size that is "
+            f"a multiple of {hidden_tile}, got {', '.join(str(t) for t in tokens)} tokens and hidden size {hidden}: "
+            f"turn {key} off, or change the token counts / the model's hidden size"
+        )
+
+
+def require_tiles(op: str, *streams: torch.Tensor) -> None:
+    """:func:`check_tiles` for ``[B, S, C]`` streams on CUDA, the only place the ops run (a CPU call is a test with a fake
+    op and tiny shapes). Integer arithmetic on static shapes: it traces under ``torch.compile`` without a guard.
+    """
+    if streams[0].is_cuda:
+        check_tiles(op, streams[0].shape[-1], *(s.shape[1] for s in streams))
 
 
 # --- forwards ----------------------------------------------------------------------------------
@@ -340,6 +369,7 @@ def adaln_single_forward(ops, orig: Callable) -> Callable:
             return orig(
                 self, hidden_states, encoder_hidden_states, temb, image_rotary_emb, joint_attention_kwargs
             )
+        require_tiles("adaln_modulate", txt, img)
         text_seq_len = encoder_hidden_states.shape[1]
         _count("adaln_modulate")
         r_txt, r_img, norm_hidden_states = ops.adaln_modulate(txt, img, op_scale, op_shift, norm.norm.eps)
@@ -400,6 +430,7 @@ def dual_block_forward(ops, orig: Callable) -> Callable:
             return orig(
                 self, hidden_states, encoder_hidden_states, temb, image_rotary_emb, joint_attention_kwargs
             )
+        require_tiles("gated_residual_adaln", x_i, x_t)
         attn_output, context_attn_output = self.attn(
             hidden_states=norm_hidden_states,
             encoder_hidden_states=norm_encoder_hidden_states,
