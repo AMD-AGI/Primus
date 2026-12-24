@@ -51,6 +51,7 @@ REPLICATED = ("zero1", "ddp")
 FSDP_SHARDINGS = ("zero3", "zero2")
 KEY = "primus_diffusion_parallel.sharding"
 BUCKET_CAP_KEY = "primus_diffusion_parallel.ddp_bucket_cap_mb"
+REDUCE_DTYPE_KEY = "primus_diffusion_parallel.reduce_dtype"
 
 
 def _is_rank0() -> bool:
@@ -270,6 +271,14 @@ class DdpBuildHook:
                 "%s ignored: DDP is not applied (sharding is not ddp / zero1, or no device mesh)",
                 BUCKET_CAP_KEY,
             )
+        if (
+            not applies
+            and sharding_from_options() in REPLICATED
+            and options.explicit(REDUCE_DTYPE_KEY)
+            and _is_rank0()
+        ):
+            # the FSDP hook says the same for its own sharding values; here ddp / zero1 met no device mesh
+            _LOG.warning("%s ignored: DDP is not applied (no device mesh, single process)", REDUCE_DTYPE_KEY)
         return applies
 
     def apply(self, model: Any, config: Any) -> Any:
