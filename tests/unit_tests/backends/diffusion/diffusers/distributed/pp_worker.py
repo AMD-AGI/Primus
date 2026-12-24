@@ -60,10 +60,11 @@ WORLDS = {  # processes of the cases that are not in CASES
     "mesh": 4, "replay": 2, "buffer": 2, "bf16": 2, "nonfinite": 2, "export": 4, "ckpt": 4, "exhaust": 2,
     "trainer": 2, "trainer_shapes": 2, "shapes": 4, "fsdp_guard": 2, "ckpt_layout": 4,
 }  # fmt: skip
-#: what the 4-GPU RCCL replay runs (the CPU equivalence cases, plus the collective counts)
+#: what the 4-GPU RCCL replay runs (the CPU equivalence cases, plus the collective counts; ``trainer`` is the one case that
+#: builds the model through the attention hook, with the backend key unset, so on a GPU the pipeline runs the default backend)
 GPU_SMOKE = [
     "pp2_gpipe", "pp2_1f1b_m4", "pp4", "pp2_dp2", "pp2_dp2_m4", "pp2_hsdp", "pp2_ac", "pp2_dynamic", "ckpt",
-    "export", "nonfinite", "shapes", "fsdp_guard",
+    "export", "nonfinite", "shapes", "fsdp_guard", "trainer",
 ]  # fmt: skip
 
 
@@ -1039,6 +1040,9 @@ def _trainer_case(rank, world, result_dir, multi_shape=False):
     t.module_world_size = world
     try:
         t.setup()
+        # the case sets no primus_diffusion_attention.backend: the default backend runs (Turbo flash where Turbo serves it,
+        # as on a GPU; torch SDPA otherwise, as on the CPU)
+        assert not options.explicit("primus_diffusion_attention.backend")
         assert t.pmesh.dims.pp == 2 and t.pmesh.dp_rank == 0 and t.pmesh.dp_size == 1
         pv = t.perf
         assert pv.value(policy.K_FOLD) is False and pv.value(policy.K_SYNC) is False
@@ -1053,6 +1057,15 @@ def _trainer_case(rank, world, result_dir, multi_shape=False):
                 assert "exactly one latent shape" in str(exc), exc
             return
         t.init()
+        if rank == 0:
+            from primus.backends.diffusion.diffusers.attention import (
+                turbo as attention_turbo,
+            )
+
+            print(
+                f"[pp_worker] attention backend installed on {_DEVICE}: {attention_turbo.installed_backend()}",
+                flush=True,
+            )
         from primus.backends.diffusion.diffusers.distributed.pp import PipelineEngine
 
         assert isinstance(t.engine, PipelineEngine) and t.engine._microbatches == 2
