@@ -14,15 +14,14 @@ asks for the arguments of its linears and gets none when no linear is fused: the
 ``FUSED_WGRAD_FLAG``, so it gets none and its call sites stay as they are. The call sites and ``quantization/turbo.py`` import the
 names from here. Import-light: no torch and no Primus-Turbo.
 
-The flag is a seam: this module and its call sites read ``FUSED_WGRAD_FLAG``, and nothing in this branch sets it, so every
-call site takes the no-``main_grad`` branch here. The setter is ``flat_fused_wgrad`` (``sharding: zero1_flat``), a separate change
-that depends on this one; until it lands, the ``main_grad`` arguments are not exercised by a run, only by the unit tests that set the
-flag on a fake linear.
+The flag is a seam: this module and its call sites read ``FUSED_WGRAD_FLAG``, and ``distributed/flat_wgrad.py`` sets it at build
+(``primus_diffusion_parallel.flat_fused_wgrad`` on ``sharding: zero1_flat``). In a run without that key nothing sets it, and every
+call site takes the no-``main_grad`` branch.
 """
 
 #: Set (True) on every linear whose weight carries ``main_grad``, a view of the flat gradient buffer of ``sharding: zero1_flat``
-#: (``primus_diffusion_parallel.flat_fused_wgrad``, which is not in this branch). Static: read by the forward at trace time, so
-#: each call site compiles once, and absent (False) in every other run.
+#: (``primus_diffusion_parallel.flat_fused_wgrad``, set by ``distributed/flat_wgrad.py``). Static: read by the forward at trace
+#: time, so each call site compiles once, and absent (False) in every other run.
 FUSED_WGRAD_FLAG = "_primus_flat_fused_wgrad"
 
 

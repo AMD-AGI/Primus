@@ -352,11 +352,10 @@ GATHER_STREAM_PRIORITY = -1
 
 
 def gather_stream() -> Any:
-    """A new high-priority stream for the flat manager's copy-engine gathers, ``None`` without a GPU. Launched from the
-    compute stream, RCCL's copy-engine gather serialises with the compute kernels queued behind it (MEASURED with two
-    hardware queues; the trace shows the gather's batch memory operations on the compute stream; with four queues the
-    launch from the compute stream overlaps too); launched from a stream of its own it overlaps, as FSDP2's gathers do
-    from its all-gather stream."""
+    """A new high-priority stream for the flat manager's copy-engine gathers, ``None`` without a GPU. The design reason
+    for a stream of its own: a gather launched from the compute stream is ordered with the compute kernels queued behind
+    it, while one launched from a stream of its own can overlap them, as FSDP2's gathers do from its all-gather stream.
+    The copy-engine gather on ``zero1_flat`` has not run on a GPU, so no trace or run backs the difference."""
     import torch
 
     return torch.cuda.Stream(priority=GATHER_STREAM_PRIORITY) if torch.cuda.is_available() else None
