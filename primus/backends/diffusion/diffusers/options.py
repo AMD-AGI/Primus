@@ -127,8 +127,9 @@ def get(path: str, default: Any = None) -> Any:
 
 
 def explicit(path: str) -> bool:
-    """True when the user set ``section.key`` (a value that :func:`inject` wrote does not count)."""
-    return path not in _injected and get(path) is not None
+    """True when the user set ``section.key`` (a value that :func:`inject` wrote does not count, and an empty string
+    counts as unset, as it does for :func:`string`)."""
+    return path not in _injected and not _blank(get(path))
 
 
 def inject(path: str, value: Any) -> None:
