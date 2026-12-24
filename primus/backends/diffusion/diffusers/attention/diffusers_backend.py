@@ -91,32 +91,6 @@ def log_traced_messages() -> int:
     return logged
 
 
-def tp_active() -> bool:
-    """Whether tensor parallelism is on (``parallelism.tp_size > 1``) in this process."""
-    from primus.backends.diffusion.diffusers.distributed.state import get_parallel_mesh
-
-    mesh = get_parallel_mesh()
-    return mesh is not None and mesh.dims.tp > 1
-
-
-def _requires_grad(*tensors) -> bool:
-    return any(getattr(t, "requires_grad", False) for t in tensors)
-
-
-def refuse_fallback_under_tp(reason: str, where: str, *tensors) -> None:
-    """Under TP every attention call must run the Turbo kernel (``distributed/tp.py``): a fallback to the stock kernel
-    or SDPA under TP is not supported, so it raises instead of warning. A call that
-    computes no gradient (validation sampling) has no backward and may fall back."""
-    import torch
-
-    if tp_active() and torch.is_grad_enabled() and _requires_grad(*tensors):
-        raise RuntimeError(
-            f"{where}: attention would fall back from the Turbo kernel because {reason}; "
-            "parallelism.tp_size > 1 requires the Turbo flash kernel on every attention call "
-            "(see docs/04-technical-guides/diffusion-models/diffusers/tensor_parallel.md)"
-        )
-
-
 def unsupported_reason(
     attn_mask,
     dropout_p: float,
@@ -318,7 +292,6 @@ def make_override(
         if reason is None and unsupported is not None:
             reason = unsupported(query, key, value, is_causal)
         if reason is not None:
-            refuse_fallback_under_tp(reason, log_prefix, query, key, value)
             _warn_once(
                 f"{override_name}:{backend_value}:{reason}",
                 "%s falling back to %s on backend '%s' because %s.",
