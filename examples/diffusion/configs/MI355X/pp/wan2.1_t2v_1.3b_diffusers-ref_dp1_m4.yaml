@@ -10,8 +10,9 @@ platform:
 # Experimental: GPU validation pending, this config has not run on a GPU. Options flow from this YAML only (no environment switches).
 # Launch on 1 GPU. The pipeline run is wan2.1_t2v_1.3b_diffusers-pp4_dp1_m4.yaml (same data, noise and seeds).
 # Common to every config here: bf16, sdpa attention, compile off, conservative perf policy (a reference and its PP run
-# differ only in the pipeline), fixed seed, ONE latent shape (480x832x81f), drop_last true, zero3, activation
-# checkpointing, collective timeout 600 s (a hang becomes an error), peak memory in the step metrics.
+# differ only in the pipeline and the FSDP2 reshard default), fixed seed, ONE latent shape (480x832x81f), drop_last
+# true, zero3, activation checkpointing, collective timeout 600 s (a hang becomes an error), peak memory in the step
+# metrics.
 modules:
   pre_trainer:
     framework: diffusion

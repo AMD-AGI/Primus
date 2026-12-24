@@ -71,5 +71,5 @@ PP. A PP checkpoint resumes only under the same `pp_size`, block split and data-
 | PP 2 and 4 (also PP x data parallel, HSDP) against one-process gradient accumulation: gradients, global clip norm, loss, noise replay | tested on CPU (gloo) |
 | Checkpoint save and resume, export, bf16 autocast, a non-finite gradient on one stage, buffering and drop-last edge cases, an uneven stage split | tested on CPU (gloo) |
 | Mesh layout and group membership of the `pp` axis, each refusal above, the MLPerf refusal | tested on CPU |
-| NCCL / RCCL runs of the worker cases (`pp_worker.py --device cuda`; all but the uneven-split case, which ran on CPU only) and short trainer smokes on tiny Wan 2.1 / 2.2 A14B models (PP 2 and 4, with data parallel and HSDP), run in an earlier revision of this branch | run on GPU (tiny models) |
+| NCCL / RCCL runs of the worker cases (`pp_worker.py --device cuda` on 2 and 4 GPUs) and short trainer smokes on tiny Wan 2.1 / 2.2 A14B models (PP 2 and 4, with data parallel and HSDP) | meant for GPU; not run at this revision |
 | Real Wan sizes, memory, step time, convergence, the example configs in this guide | GPU validation pending |
