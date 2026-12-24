@@ -36,6 +36,10 @@ refused without autocast (run with bf16 parameters or the FSDP2
 mixed-precision policy); a projection that is neither a plain ``nn.Linear`` nor the MXFP6 ``Float6Linear`` is refused, and
 shapes the op does not take raise.
 
+With fp32 masters the cast rounds the q/k RMSNorm weights to bf16 at every call. That is by design (the op takes bf16
+operands), and it differs from the unfused path, which normalizes against the fp32 master weight. The key has not been
+validated for convergence: no convergence run with it has been made.
+
 ``primus_diffusion_flux.fused_qk_norm_rope_tables`` picks the dtype of the cos / sin tables handed to the op:
 ``float32`` (default: diffusers' own tables, exact) or ``bfloat16`` (Megatron's convention; the only case in which
 Turbo's FlyDSL backward (gfx950, bf16, head_dim 128, 16 to 64 heads, token counts a multiple of its row tile) applies,
