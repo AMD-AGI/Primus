@@ -47,7 +47,11 @@ _COLLECTED = pytest.StashKey[set]()  # config.stash: the modules that collected 
 
 #: Modules (relative to this directory) that must collect a test under ``--require-gpu``: in the CI image nothing
 #: they import is missing, so an empty module means a broken environment, not a machine without hardware.
-_MUST_COLLECT = ("e2e/test_smoke_gpu.py", "quantization/test_quantized_linear_vs_bf16.py")
+_MUST_COLLECT = (
+    "e2e/test_smoke_gpu.py",
+    "e2e/test_golden_gpu.py",
+    "quantization/test_quantized_linear_vs_bf16.py",
+)
 
 
 def pytest_addoption(parser):

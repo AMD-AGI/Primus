@@ -21,7 +21,6 @@ step's environment (the values depend on the stack).
 """
 
 import os
-import signal
 import socket
 import subprocess
 import sys
@@ -31,9 +30,9 @@ import pytest
 
 torch = pytest.importorskip("torch")
 # requires-diffusers: collected only when diffusers imports (see conftest.py)
-pytest.importorskip("peft")
 
-from ..hardware import require_gpus  # noqa: E402
+from ..hardware import require_gpus, require_peft  # noqa: E402
+from ..launch import run_group  # noqa: E402
 from . import golden  # noqa: E402
 from . import smoke_support as sm  # noqa: E402
 
@@ -48,8 +47,8 @@ def _free_port():
         return s.getsockname()[1]
 
 
-def _seed(case: golden.Case) -> int:
-    return int(sm.config_params(ROOT / case.config, Path("."), golden.STEPS)["training"]["seed"])
+def _case_params(case: golden.Case) -> dict:
+    return sm.config_params(ROOT / case.config, Path("."), golden.STEPS)
 
 
 def launch_worker(case: golden.Case, workdir: Path, index: int = 0) -> golden.Trace:
@@ -71,30 +70,18 @@ def launch_worker(case: golden.Case, workdir: Path, index: int = 0) -> golden.Tr
                "--master_port", str(_free_port()), str(WORKER), *args]  # fmt: skip
     else:
         cmd = [sys.executable, str(WORKER), *args]
-    proc = subprocess.Popen(
-        cmd,
-        env=env,
-        cwd=ROOT,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        start_new_session=True,
-    )
     try:
-        _, stderr = proc.communicate(timeout=TIMEOUT_S)
-        timed_out = False
-    except subprocess.TimeoutExpired:
-        os.killpg(proc.pid, signal.SIGKILL)
-        _, stderr = proc.communicate()
-        timed_out = True
-    finally:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
-            pass
-    if timed_out or proc.returncode != 0 or not out.is_file():
-        head = f"TIMEOUT after {TIMEOUT_S} s: workers killed" if timed_out else f"exit code {proc.returncode}"
-        raise AssertionError(f"{case.id}: worker failed ({head})\n" + "\n".join(stderr.splitlines()[-60:]))
+        proc = run_group(cmd, env=env, cwd=ROOT, timeout=TIMEOUT_S)  # kills the whole group on a timeout
+    except subprocess.TimeoutExpired as exc:
+        tail = "\n".join((exc.stderr or "").splitlines()[-60:])
+        raise AssertionError(
+            f"{case.id}: worker failed (TIMEOUT after {TIMEOUT_S} s: workers killed)\n{tail}"
+        ) from None
+    if proc.returncode != 0 or not out.is_file():
+        raise AssertionError(
+            f"{case.id}: worker failed (exit code {proc.returncode})\n"
+            + "\n".join(proc.stderr.splitlines()[-60:])
+        )
     return golden.load_trace(out.read_text())
 
 
@@ -109,7 +96,11 @@ def _params(case: golden.Case):
 def test_golden(case_id, tmp_path, request):
     case = golden.CASES[case_id]
     require_gpus(case.gpus)
-    header = golden.case_header(case, _seed(case))
+    require_peft()
+    params = _case_params(case)
+    header = golden.case_header(
+        case, int(params["training"]["seed"]), attention=golden.attention_backend(params)
+    )
 
     if request.config.getoption("--update-golden"):
         path, made = golden.regenerate(
