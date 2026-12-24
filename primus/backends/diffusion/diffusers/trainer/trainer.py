@@ -642,10 +642,10 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
         )
 
     def _write_census(self, census) -> None:
-        from primus.backends.diffusion.diffusers.sync_free.census import rank_world
-
         """Every rank writes ``<output_dir>/sync_census_rank<r>.json`` at the train end, and on an exception (best effort,
         no collective). The ``train_end`` bucket is closed here when the loop did not get that far."""
+        from primus.backends.diffusion.diffusers.sync_free.census import rank_world
+
         out = self.loop.output_dir
         if not out:
             return
