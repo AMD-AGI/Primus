@@ -86,6 +86,62 @@ def test_tp_refuses_lora():
         _ok(lora=True)
 
 
+def test_tp_refuses_validation_sampling():
+    _load()
+    with pytest.raises(ValueError, match="validation sampling"):
+        _ok(sampling=True)
+    _ok(tp=1, sampling=True)  # without TP the sampler is not this check's business
+
+
+def test_the_trainer_refuses_validation_sampling_under_tp_at_setup():
+    from primus.backends.diffusion.diffusers.trainer.trainer import DiffusersTrainer
+
+    trainer = DiffusersTrainer.__new__(DiffusersTrainer)
+    args = SimpleNamespace(sections={"parallelism": {"tp_size": 2}})
+    _load()
+    trainer._validate_tp(args)
+    _load(primus_diffusion_validation={"every_n_steps": 5})
+    with pytest.raises(ValueError, match="validation sampling"):
+        trainer._validate_tp(args)
+
+
+def test_the_validation_callback_refuses_a_tp_mesh_when_it_begins():
+    from primus.backends.diffusion.diffusers.generate.validation import (
+        ValidationSampler,
+    )
+
+    def trainer(tp):
+        dims = SimpleNamespace(cp=1, tp=tp)
+        return SimpleNamespace(engine=SimpleNamespace(_pmesh=lambda: SimpleNamespace(dims=dims)))
+
+    _load(primus_diffusion_validation={"every_n_steps": 5})
+    with pytest.raises(ValueError, match="tensor parallelism"):
+        ValidationSampler().on_train_begin(trainer(2))
+    ValidationSampler().on_train_begin(trainer(1))
+
+
+def test_the_trainer_reads_the_installed_attention_backend_for_the_fp8_refusal(monkeypatch):
+    """With the key unset the answer follows the shipped default only when Turbo can serve it: a fp8 default is
+    refused with a usable Turbo and runs torch SDPA, which TP accepts, without one."""
+    from primus.backends.diffusion.diffusers.attention import diffusers_backend as db
+    from primus.backends.diffusion.diffusers.attention import turbo
+    from primus.backends.diffusion.diffusers.trainer.trainer import DiffusersTrainer
+
+    trainer = DiffusersTrainer.__new__(DiffusersTrainer)
+    args = SimpleNamespace(sections={"parallelism": {"tp_size": 2}})
+    _load(primus_diffusion_attention={})
+    monkeypatch.setattr(turbo, "DEFAULT_BACKEND", "fp8")
+    monkeypatch.setattr(db, "check_turbo_attention", lambda fp8=False: None)  # a usable Turbo
+    with pytest.raises(ValueError, match="low-precision"):
+        trainer._validate_tp(args)
+
+    def refuse(fp8=False):
+        raise ImportError("no Primus-Turbo here")
+
+    monkeypatch.setattr(db, "check_turbo_attention", refuse)
+    trainer._validate_tp(args)
+
+
 @pytest.mark.parametrize(
     "attention",
     [
@@ -365,6 +421,9 @@ def test_the_single_mesh_optimizer_step_is_the_stock_clip_bit_for_bit(max_norm):
     stock_norm = torch.nn.utils.clip_grad_norm_(stock_params, max_norm)
 
     engine = eng.DiffusersEngine.__new__(eng.DiffusersEngine)
+    engine.module = (
+        torch.nn.Module()
+    )  # optimizer_step reads the module (TP-replicated sync; the flat-bucket check)
     engine.optimizer = torch.optim.SGD(params, lr=0.0)
     engine.config = SimpleNamespace(max_grad_norm=max_norm, sync_free=False, skip_nonfinite_grad=True)
     engine.fold_grad_clip, engine.global_step, engine.skipped_steps, engine._skipped = False, 0, 0, False
