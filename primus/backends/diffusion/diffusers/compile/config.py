@@ -5,7 +5,7 @@
 ###############################################################################
 
 """Options of the per-block compile (section ``primus_diffusion_compile``). Default: off (the ``performance`` perf
-policy turns it on for CP = 1, see ``perf/policy.py``)."""
+policy turns it on for CP = 1)."""
 
 from __future__ import annotations
 

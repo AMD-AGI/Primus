@@ -48,7 +48,7 @@ options.declare(
 options.declare_removed(
     SECTION,
     "raw_posterior_latents",
-    "removed together with the native_amdb objective profile; the data source holds model-space latents "
+    "removed: the data source holds model-space latents "
     "(use normalize_latents: true for a raw-posterior dataset)",
 )
 

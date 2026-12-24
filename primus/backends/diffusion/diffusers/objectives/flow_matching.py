@@ -41,8 +41,10 @@ class FlowMatchingObjective:
         weight_grid=None,
     ):
         """``noise_dtype``: ``"latent"`` (noise, xt and target in the latents' dtype) or ``"float32"`` (all fp32).
-        ``sigma_first`` draws sigma before the noise (native order). ``weighting: "bsmntw"`` needs ``weight_grid``
-        (see ``profiles.py``); the defaults are the behaviour before profiles existed."""
+        ``sigma_first`` draws sigma before the noise (native order). ``weighting: "bsmntw"`` needs a ``weight_grid``
+        (``weights`` and ``weights_at(index)``) and a sampler that records ``last_index``, the grid index of its
+        latest draw; the stock ``TimestepSampler`` has none, so an objective profile supplies both. The defaults
+        are the plain flow-matching behaviour."""
         if weighting not in ("none", "shift_linear", "bsmntw"):
             raise ValueError(f"unknown loss weighting {weighting!r}")
         if weighting == "bsmntw" and (weight_grid is None or weight_grid.weights is None):

@@ -5,9 +5,9 @@ A diffusers-based training path next to the native diffusion backend. The native
 
 * `model.impl: diffusers` is routed to this package, but the trainer is a placeholder: the prepare hook refuses the run
   (before `convert_config`, before any diffusers-specific install or download, before `env.PREPARED`) and the trainer
-  raises `DiffusersPathNotAvailable`, until the trainer change lands. Nothing calls `protocols`, `options`, `args` or
-  `distributed` at run time yet. What ships here is the contract: model interface,
-  registries, protocols, option declaration and the argument builder.
+  raises `DiffusersPathNotAvailable`, until the trainer change lands. What ships here is the contract (model interface,
+  registries, protocols, option declaration, argument builder) and the engine, training loop, data sources and the
+  Wan 2.1 and Qwen-Image models, which nothing calls at run time yet.
 * Inside this package `import diffusers` is still the external library; only the full path
   `primus.backends.diffusion.diffusers` names this package. Run Python from the repository root.
 * Pinned environment: `requirements.txt` holds the pins for this path. Nothing installs it yet; the existing diffusion
@@ -28,13 +28,21 @@ is to call it; the argument builder does not).
 |---|---|
 | `interface.py`, `registry.py`, `protocols.py` | the model contract, the registry, protocols for objective / sampler / engine / exporter / extension points |
 | `options.py`, `args.py` | declared `primus_diffusion_<area>` options and the argument builder |
+| `components.py` | discovery of the components that register themselves through a `register` module |
 | `attention/` | attention processor base (SDPA default) |
-| `distributed/` | device-mesh state |
-| `trainer/` | placeholder trainer |
-| `models/<name>/` | model classes |
+| `compile/` | options of the per-block compile (default off) |
+| `data/` | data sources `latents`, `online`, `synthetic_latents` and `preference_pairs`: shape bucketing, data-parallel slices, exact resume |
+| `distributed/` | device-mesh state and the DDP / ZeRO-1 wrapper |
+| `engine/` | the training engine: optimizer and LR schedule, checkpoint save and resume, `save_pretrained` |
+| `export/` | weight export with diffusers names |
+| `metrics/` | FLOPs and MFU |
+| `objectives/` | the flow-matching objective and the timestep sampler |
+| `resilience/` | checkpoint retention and its options |
+| `sync_free/` | device-resident step metrics for the sync-free loop |
+| `trainer/` | the training loop and the data-source registry (the trainer entry point is a placeholder) |
+| `models/<name>/` | model classes: Wan 2.1 and Qwen-Image |
 
-The data, engine, export, metrics, objectives, quantization, resilience and samplers packages are added by the changes
-that implement them.
+The quantization, samplers and perf packages are added by the changes that implement them.
 
 ## Add a model
 
