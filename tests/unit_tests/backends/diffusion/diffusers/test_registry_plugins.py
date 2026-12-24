@@ -172,6 +172,7 @@ def test_a_plugin_cannot_take_a_secondary_in_tree_name_when_the_package_fails(pl
 
 
 def test_in_tree_names_match_the_registry():
+    pytest.importorskip("diffusers")  # the in-tree models import diffusers
     models.load_all(strict=True, plugins=False)
     registered = {
         r.name
