@@ -7,7 +7,7 @@
 """The quantization model-build hook (order 200: after attention, before LoRA, checkpointing, FSDP).
 
 Applies when ``primus_diffusion_precision.linear`` asks for a precision. The model must declare the
-capability for it (``fp8`` for ``fp8``; ``mx`` for ``mxfp8`` and ``mxfp4``; a tw_fp8 MXFP4 band also ``fp8``), and ``model.quant_filters()``
+capability for it (``fp8`` for ``fp8``; ``mx`` for ``mxfp8``, ``mxfp6`` and ``mxfp4``; a tw_fp8 MXFP4 band also ``fp8``), and ``model.quant_filters()``
 says which linears may be swapped.
 
 LoRA (slot 250) runs after this hook and wraps the swapped linears: they are ``nn.Linear`` subclasses,
@@ -43,6 +43,10 @@ def make_chooser(p: prec.Precision, backend: Any, linear_names) -> Chooser:
     multiple = p.feature_multiple()
     if p.linear in ("fp8", "mxfp8"):
         choice = (p.linear, backend.fp8(p))
+        return lambda name, lin: choice if _aligned(lin, multiple) else None
+
+    if p.linear == "mxfp6":
+        choice = ("mxfp6", backend.fp6(p))
         return lambda name, lin: choice if _aligned(lin, multiple) else None
 
     main = ("mxfp4", backend.fp4(p))
@@ -103,6 +107,14 @@ def apply_precision(model: Any, p: prec.Precision, backend: Any) -> SwapReport:
             raise ValueError(
                 f"primus_diffusion_precision.linear={p.linear} needs capabilities.{need}=True, which "
                 f"{type(model).__name__} does not declare"
+            )
+    if "mxfp6" in p.modes_in_use():
+        # gemm_fp6 returns bf16 only: a float16 model would fail at the first forward, after load and sharding
+        half = next((n for n, q in model.named_parameters() if str(q.dtype) == "torch.float16"), None)
+        if half is not None:
+            raise ValueError(
+                f"primus_diffusion_precision: an mxfp6 linear computes in bf16, but parameter {half} is float16; "
+                "load the model in float32 or bfloat16"
             )
     for mode in p.modes_in_use():
         backend.check(replace(p, linear=mode) if mode != p.linear else p)
