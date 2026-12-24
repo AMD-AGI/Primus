@@ -32,8 +32,9 @@ recompute skips the down-projection GEMM (see ``distributed/selective_ac.py``). 
 module only calls it. The op needs Primus-Turbo >= v0.8.0; its ``wgrad_dtype`` stays at its fp32 default (not an option).
 
 The forward below is a copy of diffusers' for the ``[B, 6, D]`` timestep embedding (Wan 2.1 / 2.2 A14B) up to the tail;
-a test compares it with the installed diffusers block. The per-token ``[B, S, 6, D]`` embedding (Wan 2.2 TI2V 5B) has
-a per-token gate the op does not take: it is refused.
+a test compares it with the installed diffusers block, and setup refuses a diffusers whose ``WanTransformerBlock.forward``
+is not the code the copy was taken from (:data:`BLOCK_FORWARD_DIGEST`, see ``models/pinned_source.py``). The per-token
+``[B, S, 6, D]`` embedding (Wan 2.2 TI2V 5B) has a per-token gate the op does not take: it is refused.
 """
 
 from __future__ import annotations
@@ -44,6 +45,11 @@ from typing import Any, List
 import torch
 
 from primus.backends.diffusion.diffusers import options
+from primus.backends.diffusion.diffusers.models import pinned_source
+
+#: digest of diffusers' ``WanTransformerBlock.forward`` that :func:`fused_block_forward` copies (the same in diffusers
+#: 0.39.0, 0.40.0 and 0.43.0, the versions checked)
+BLOCK_FORWARD_DIGEST = "a093a1899b5854b6133a0295e5d388721d69a4dafafc928c3e6ac8e58f28584e"
 
 # declared here, next to the Wan option's code, not in distributed/fsdp.py
 options.declare(
@@ -52,13 +58,21 @@ options.declare(
 
 
 def check_blocks(blocks: List[Any]) -> None:
-    """Refuse, at build time, what the fused op cannot do: a non-plain or DTensor (tensor-parallel) FFN-down weight, a
-    frozen one (LoRA: the op's backward computes the weight gradient and its products regardless of
-    ``needs_input_grad``), an FFN with dropout or another layout than ``Linear -> activation -> Dropout -> Linear``.
+    """Refuse, at build time, what the fused op cannot do: a diffusers block forward that is not the copied one, a
+    non-plain or DTensor (tensor-parallel) FFN-down weight, a frozen one (LoRA: the op's backward computes the weight
+    gradient and its products regardless of ``needs_input_grad``), an FFN with dropout or another layout than
+    ``Linear -> activation -> Dropout -> Linear``.
     The parameter dtype is not checked here: the trainer loads fp32 masters and :func:`fused_block_forward` casts them
     to bf16 under bf16 autocast, like the stock ``F.linear``."""
     if not blocks:
         raise ValueError("primus_diffusion_wan.ffn_down_fused: the model has no blocks")
+    pinned_source.require(
+        "primus_diffusion_wan.ffn_down_fused",
+        "WanTransformerBlock.forward",
+        type(blocks[0]).forward,
+        BLOCK_FORWARD_DIGEST,
+        "0.39.0 to 0.43.0",
+    )
     for i, block in enumerate(blocks):
         if "forward" in vars(block) and not getattr(block, "_primus_ffn_down_fused", False):
             raise ValueError(
