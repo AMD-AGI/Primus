@@ -30,7 +30,9 @@ def _spawn(tmp_path, case):
 def test_loss_is_the_data_parallel_mean_on_every_rank_one_collective_per_window(tmp_path):
     r0, r1 = _spawn(tmp_path, "mean")
     for r in (r0, r1):
-        assert r["sf"] == r["want"]  # the mean of both ranks' (bitwise sync-loop) local losses
+        assert r["sf"] == r["want"]  # the fp64 mean of both ranks' own losses
+        # and within one fp32 ulp of the sync loop, which logs the same mean through an fp32 all-reduce
+        assert r["sf"] == pytest.approx(r["sync_loop"], rel=2**-23, abs=0)
         assert r["launched"] == 3  # 6 steps, windows of 2: three packed collectives
     assert r0["sf"] == r1["sf"] and r0["aux"] == r1["aux"]
     # the norm is taken as global (FSDP makes it so); without FSDP each replica's own norm differs and rank 0's is reported

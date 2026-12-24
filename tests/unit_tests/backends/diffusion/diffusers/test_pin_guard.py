@@ -8,6 +8,7 @@
 
 import warnings
 from importlib import metadata
+from types import SimpleNamespace
 
 from tests.unit_tests.backends.diffusion.diffusers import conftest as guard
 
@@ -78,9 +79,10 @@ def test_guard_skips_only_marked_modules_when_pins_unmet(monkeypatch, tmp_path):
     plain.write_text("import os\n")
     monkeypatch.setattr(guard, "_UNMET", ["peft>=0.22.0 (installed 0.21.2)"])
     monkeypatch.setattr(guard, "_WARNED", False)
+    config = SimpleNamespace(getoption=lambda name, default=False: default)  # no --require-diffusers
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
-        assert guard.pytest_ignore_collect(marked, None) is True
-        assert guard.pytest_ignore_collect(plain, None) is None
-        assert guard.pytest_ignore_collect(tmp_path / "data.json", None) is None
+        assert guard.pytest_ignore_collect(marked, config) is True
+        assert guard.pytest_ignore_collect(plain, config) is None
+        assert guard.pytest_ignore_collect(tmp_path / "data.json", config) is None
     assert len(caught) == 1 and "peft>=0.22.0" in str(caught[0].message)

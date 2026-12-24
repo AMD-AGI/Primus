@@ -21,6 +21,11 @@ import torch.distributed as dist
 from torch.distributed.device_mesh import init_device_mesh
 
 from primus.backends.diffusion.diffusers.distributed.fsdp import apply_fsdp
+from primus.backends.diffusion.diffusers.distributed.mesh import (
+    build_mesh,
+    resolve_dims,
+)
+from primus.backends.diffusion.diffusers.distributed.state import set_parallel_mesh
 from primus.backends.diffusion.diffusers.engine.engine import (
     DiffusersEngine,
     EngineConfig,
@@ -124,7 +129,10 @@ def run_all(result_dir):
 def run_rank(rank, world, port, result_dir):
     os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port))
     dist.init_process_group("gloo", rank=rank, world_size=world)
+    # the engine refuses several ranks without a parallel mesh (the trainer sets one)
+    set_parallel_mesh(build_mesh(resolve_dims(world), "cpu"))
     try:
         run_all(result_dir)
     finally:
+        set_parallel_mesh(None)
         dist.destroy_process_group()
