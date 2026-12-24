@@ -147,6 +147,8 @@ def _run(rank, world, result_dir, device, fake_quant, linear, heads, cp, attenti
 
     from primus.backends.diffusion.diffusers import components, options
     from primus.backends.diffusion.diffusers.distributed.mesh import (
+        ParallelDims,
+        ParallelMesh,
         build_mesh,
         resolve_dims,
     )
@@ -197,8 +199,9 @@ def _run(rank, world, result_dir, device, fake_quant, linear, heads, cp, attenti
     lr = 1e-3 if device == "cuda" else 1e-2
 
     def set_mesh(cp_degree):
-        if cp_degree < 0:  # no mesh at all: the single-device reference
-            set_parallel_mesh(None)
+        # cp_degree < 0: no device mesh, the single-device reference (the engine wants a layout on several ranks)
+        if cp_degree < 0:
+            set_parallel_mesh(ParallelMesh(ParallelDims(), None))
             return None
         pm = build_mesh(resolve_dims(world, cp=cp_degree), device)
         set_parallel_mesh(pm)
