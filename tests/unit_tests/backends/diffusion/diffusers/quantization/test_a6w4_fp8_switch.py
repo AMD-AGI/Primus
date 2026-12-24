@@ -458,6 +458,56 @@ def test_switch_at_step_n_flips_only_the_a6w4_linears(monkeypatch):
     )  # the model leaves the run as it entered it
 
 
+def test_a_linear_that_is_not_switched_holds_no_override_attribute(monkeypatch):
+    """Before the switch step, after a rollback to it and after the run, a linear holds no ``fprop_override`` instance attribute (the
+    class attribute is ``None``): Dynamo guards the compiled graphs of those steps on the absence, and a written ``None`` would fail the
+    guards and recompile every block class (``precompile_scope`` restores it the same way). The recompile count under ``fullgraph``
+    on a GPU is not run here."""
+    model = swapped(monkeypatch, **SWITCH)
+    sched, trainer = FpropSwitchSchedule(), trainer_for(model)
+    linears = [model.a, model.b]
+
+    def held():
+        return ["fprop_override" in m.__dict__ for m in linears]
+
+    sched.on_train_begin(trainer)
+    assert held() == [False, False]
+    sched.on_step_begin(trainer, 3)
+    assert held() == [True, True] and sched.switched
+    sched.on_step_begin(trainer, 2)  # a rollback to before the switch
+    assert held() == [False, False] and not sched.switched
+    assert [m.fprop_override for m in linears] == [None, None]
+    sched.on_step_begin(trainer, 3)
+    sched.on_train_end(trainer)
+    assert held() == [False, False] and [m.fprop_override for m in linears] == [None, None]
+
+
+def test_a_compiled_graph_of_the_steps_before_the_switch_survives_a_rollback_to_them(monkeypatch):
+    """The guard of a compiled forward on the override holds again after the schedule clears it: one graph per forward (before and from
+    the switch), not a third one after a rollback (an eager-backend graph count; the compiled Flux blocks on a GPU are not run here).
+    """
+    model = swapped(monkeypatch, **SWITCH)
+    sched, trainer = FpropSwitchSchedule(), trainer_for(model)
+    linear, graphs = model.a, []
+
+    def backend(gm, example_inputs):
+        graphs.append(gm)
+        return gm.forward
+
+    @torch.compile(backend=backend, fullgraph=True)
+    def forward(x):
+        return x * 2 if linear.fprop_override == "fp8" else x + 1
+
+    torch._dynamo.reset()
+    x = torch.zeros(2)
+    sched.on_train_begin(trainer)
+    for step in (0, 1, 3, 4, 2, 0, 3):  # the run, a rollback to before the switch, and forward again
+        sched.on_step_begin(trainer, step)
+        forward(x)
+    assert len(graphs) == 2
+    torch._dynamo.reset()
+
+
 def test_one_state_per_site_on_the_weight_device_made_before_the_first_step(monkeypatch):
     model = swapped(monkeypatch, **SWITCH)
     DelayedScalingStateOnUse.made.clear()  # the swap's setup check made its own scratch state
