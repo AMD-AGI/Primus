@@ -10,7 +10,8 @@ Cases (``run(case=...)``):
 
 * ``equivalence``: ddp / zero1 / zero2 / zero3 each train 10 steps; the data-parallel mean loss of every step equals
   the single-process run's (``rtol 1e-5``) and the final parameters agree. The single-process reference runs in the
-  same process with no mesh (the hooks do not wrap), one optimizer step on the mean of the per-sample gradients.
+  same process on a one-rank layout without a device mesh (no hook wraps), one optimizer step on the mean of the
+  per-sample gradients.
 * ``accumulation``: DDP with ``grad_accum=4`` and ``engine.no_sync()`` on the non-final micro-batches makes one
   gradient all-reduce per step (counted by a comm hook) and trains like one micro-batch of 4x the size.
 * ``ddp_ac_skip``: DDP with ``activation_checkpointing`` and ``activation_checkpointing_skip_last_blocks: 1`` trains 3
@@ -67,6 +68,10 @@ def run(rank, world, port, case, result_dir):
 
 def _engine(sharding, impl, pm, mesh_on=True, parallel_extra=None):
     from primus.backends.diffusion.diffusers import options
+    from primus.backends.diffusion.diffusers.distributed.mesh import (
+        ParallelDims,
+        ParallelMesh,
+    )
     from primus.backends.diffusion.diffusers.distributed.state import set_parallel_mesh
     from primus.backends.diffusion.diffusers.engine import DiffusersEngine, EngineConfig
 
@@ -76,7 +81,8 @@ def _engine(sharding, impl, pm, mesh_on=True, parallel_extra=None):
             "primus_diffusion_attention": {"backend": "sdpa"},
         }
     )
-    set_parallel_mesh(pm if mesh_on else None)
+    # without a device mesh no hook wraps; the engine still wants a layout when it runs on several ranks
+    set_parallel_mesh(pm if mesh_on else ParallelMesh(ParallelDims(), None))
     torch.manual_seed(0)
     model = tm.TinyWan(**dict(tm.WAN_CONFIG, num_attention_heads=2))
     cfg = EngineConfig(lr=LR, max_grad_norm=0.05, device="cpu", optimizer_impl=impl)
@@ -99,7 +105,7 @@ def _equivalence(rank, world, pm, result_dir):
 
     from primus.backends.diffusion.diffusers.distributed.ddp import ddp_of
 
-    ref = _engine("zero3", "torch", pm, mesh_on=False)  # no mesh: a plain single-process engine
+    ref = _engine("zero3", "torch", pm, mesh_on=False)  # no device mesh: a plain single-process engine
     assert not ref._is_ddp() and not ref._is_fsdp()
     ref_losses = []
     for step in range(STEPS):
