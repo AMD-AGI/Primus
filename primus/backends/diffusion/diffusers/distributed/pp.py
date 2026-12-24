@@ -64,6 +64,7 @@ from primus.backends.diffusion.diffusers.distributed.state import get_parallel_m
 from primus.backends.diffusion.diffusers.engine.engine import (
     DiffusersEngine,
     _mesh_groups,
+    _record_stock_class_name,
     _to_device,
 )
 
@@ -798,7 +799,8 @@ class PipelineEngine(DiffusersEngine):
                     yield name, (buf.cpu() if to_cpu else buf)
 
     def save_pretrained(self, path: str, dtype=None) -> None:
-        """Diffusers-format weights of the whole model, written by rank 0 from the gathered stages."""
+        """Diffusers-format weights of the whole model, written by rank 0 from the gathered stages. Every rank calls it
+        (the stage gathers are collectives); ``config.json`` names the stock diffusers class."""
         if dtype is None:
             from primus.backends.diffusion.diffusers.export.config import ExportConfig
 
@@ -817,6 +819,8 @@ class PipelineEngine(DiffusersEngine):
                     copy_settings(plain)
                 plain.load_state_dict(weights, assign=True)
                 plain.save_pretrained(path)
+                # config.json names the stock diffusers class, as in the engine's save
+                _record_stock_class_name(path, base)
             except BaseException as exc:  # noqa: BLE001 - re-raised after the barrier
                 error = exc
         del weights
