@@ -35,7 +35,14 @@ Same as AutoModel:
 Differences from AutoModel (not options; change them by passing ``reader`` / ``vae`` / ``text_encoder`` callables):
 
 * Wan VAE: a posterior *sample* from a seeded generator (see ``online.py``); AutoModel caches the posterior *mean* by
-  default (``encode_video(deterministic=True)``);
+  default (``encode_video(deterministic=True)``). Each latent differs from the AutoModel one by the posterior noise
+  ``exp(0.5 * logvar) * eps`` (before the channel normalization, ``eps`` fixed per seed and sample indices), so a run on
+  this route is not the same data as a run on an AutoModel cache of the same clips. The route keeps the sample; to
+  train on the mean, pass a ``vae`` callable that returns it;
+* Wan VAE tiling and slicing: AutoModel's Wan processor calls ``vae.enable_slicing()`` and ``vae.enable_tiling()``;
+  this route does not. ``AutoencoderKLWan`` tiles an input larger than 256 pixels in height or width (checked on
+  diffusers 0.44.0.dev0), so AutoModel's 480x832 cache entries are tiled encodes with blended seams and this route's
+  are not;
 * Wan frames: the first ``frames`` consecutive frames of a clip (a shorter clip repeats its last frame); AutoModel takes
   ``num_frames`` frames spread evenly over the whole clip (``np.linspace``);
 * resizing: ``torch`` bilinear with antialiasing, scale to cover and centre crop; AutoModel resizes with cv2
@@ -43,6 +50,11 @@ Differences from AutoModel (not options; change them by passing ``reader`` / ``v
 * FLUX VAE: the posterior ``mean`` / ``logvar`` (the MLPerf Flux contract, the objective samples each step) where
   AutoModel caches one scaled sample; the CLIP penultimate hidden state AutoModel also caches is not computed (Flux.1
   does not read it).
+
+Dtypes and host memory. ``vae_dtype`` and ``text_dtype`` apply on CUDA only: a role that runs off CUDA (the VAE on a
+CPU, and the text encoders with ``primus_diffusion_data.text_encoder_device: cpu``) is always float32 and an explicit
+dtype is ignored without a message. A UMT5-XXL encoder on the host therefore takes four bytes per parameter on every
+rank, twice what it takes in bfloat16 on the GPU, and each rank on the node holds its own copy.
 
 Defaults to know. FLUX ``t5_max_length`` defaults to the T5 tokenizer's ``model_max_length`` (512 for FLUX.1), as
 AutoModel; the MLPerf Flux data (``flux_precomputed``) use 256, so set ``t5_max_length: 256`` to match it. Wan
