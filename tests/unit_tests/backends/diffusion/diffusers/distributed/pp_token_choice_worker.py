@@ -174,6 +174,10 @@ def _reference(dp, M, spec):
     from primus.backends.diffusion.diffusers.distributed.ep_token_choice import (
         TokenChoiceCallback,
     )
+    from primus.backends.diffusion.diffusers.distributed.mesh import (
+        ParallelDims,
+        ParallelMesh,
+    )
     from primus.backends.diffusion.diffusers.distributed.state import set_parallel_mesh
     from primus.backends.diffusion.diffusers.engine import DiffusersEngine, EngineConfig
     from primus.backends.diffusion.diffusers.engine.engine import objective_loss
@@ -181,7 +185,8 @@ def _reference(dp, M, spec):
         FlowMatchingObjective,
     )
 
-    set_parallel_mesh(None)
+    # a one-rank layout without a device mesh: the engine wants a layout on several ranks, and no hook wraps it
+    set_parallel_mesh(ParallelMesh(ParallelDims(), None))
     _load_options(dict(spec, ac=False), 1, 1)
     eng = DiffusersEngine(ew._module(), EngineConfig(lr=LR, max_grad_norm=CLIP, device=_DEVICE))
     eng.initialize()
