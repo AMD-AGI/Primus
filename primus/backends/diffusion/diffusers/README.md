@@ -455,7 +455,7 @@ holds: with the A6W4 forward, an A6W4 shard weight under FSDP2, one more `Float6
 (the bias in the GEMM epilogue, padded from the MLP's `[F]` to `[N]` by Turbo); it is refused with `fprop_switch_step`, which switches to an FP8 forward the fused ops do not follow
 (see "A6W4 forward switch to FP8"). It refuses, as the other fused keys do, LoRA and tensor / pipeline /
 context parallelism, a missing `fused_single_mlp`, `fused_qkv`, `fused_qk_norm_rope` or `linear: mxfp6`, `mxfp6_backend` other than `flydsl_hybrid` with the A6W6 recipe, a to_qkv that is not an MXFP6 `Float6Linear` of
-`proj_mlp`'s config, and a Primus-Turbo without `linear_act_fp6`. It composes with `fused_single_act_pack`, `fused_gated_residual`, `fused_bias_colsum` (passed to
+`proj_mlp`'s config, and a Primus-Turbo without `linear_act_fp6` (with the A6W4 forward: without its A6W4 branch, or the A6W4 branch of `mlp_proj_fp6` over a pending activation, or, under the pre-quantized gather, their forms that read the gathered planes: the build checks that the dispatcher has the ops, as for `fused_mlp`). It composes with `fused_single_act_pack`, `fused_gated_residual`, `fused_bias_colsum` (passed to
 the producer), `joint_single_stream` and `fused_ln_modulate_bwd` (the block's modulated stream has one consumer then,
 so it is handed over as one alias, not as `ln_modulate_split`'s two; the residual halves belong to the split, so the residual stays one joined tensor
 and the joined-residual cost given for `fused_ln_modulate_bwd` above applies to the combination). Not bit-identical to the unfused block in
