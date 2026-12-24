@@ -896,7 +896,7 @@ sub-bucket's bf16 gradient buffer, reduce-scattered per sub-bucket, not coalesce
 `nn.Module.to` swaps its content and drops its post-accumulate-grad hook: the engine calls `FlatDataParallel.rearm_grad_hooks()` after its
 `model.to(device)`, which gives every weight a fresh `Parameter` and registers the hook on it (a hook that is missing when a gradient
 arrives raises in `finish_grad_sync` instead of training that weight on a zero gradient; call it after any other `module.to` too). `final/` and the export read a bf16 copy gathered
-from the masters at the call (a collective, dropped at the next step), not the planes. Refused at setup, in addition to the
+from the masters at the call (a collective, dropped at the next step, and made once between two steps however many readers there are), not the planes. Refused at setup, in addition to the
 recipe rules of the key: a weight whose out-features or in-features are not multiples of 256, a tied weight, a Turbo without the
 plane ops (`PLANE_FORMATS`, `MXFP6RangePacker`, `MXFP6PrequantizedWeight.from_planes`), and no eligible weight at all.
 Only the `a6w6` plane format is built. The global gradient norm sums the fp32 gradient store in the sub-bucket order, so it can

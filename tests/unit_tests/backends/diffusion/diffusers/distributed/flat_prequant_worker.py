@@ -374,6 +374,9 @@ def _export(rank, world, arg):
         assert type(state[n]) is torch.Tensor and state[n].dtype == torch.bfloat16, n
         assert torch.equal(state[n], masters[n].to(torch.bfloat16)), n
     assert flat._prequant.stats["exports"] == 1
+    copy = flat._prequant._export
+    flat.prepare_export()  # a second reader before any step (the exporter after the engine's wait): the copy is kept
+    assert flat._prequant.stats["exports"] == 1 and flat._prequant._export is copy
     for n, p in model.named_parameters():  # the bf16 parameters are the same as before
         if n not in names:
             assert torch.equal(state[n], p.detach())
