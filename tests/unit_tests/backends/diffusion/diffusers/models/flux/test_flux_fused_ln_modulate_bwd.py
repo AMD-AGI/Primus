@@ -615,11 +615,33 @@ def test_with_single_mlp_one_stream_for_both_consumers_when_the_split_is_off(
 
 
 def test_with_single_mlp_a_stream_the_op_does_not_take_keeps_the_stock_norm(
-    fresh_options, stack, monkeypatch
+    fresh_options, stack, monkeypatch, declines  # noqa: F811
 ):
     proj_calls, _, calls = stack
     model = build(flux(seed=4), **MXFP6, **SM_BOTH)
     monkeypatch.setattr(fused_forwards, "_bf16_cuda", lambda x: False)
+    fused_forwards.reset_counts()
+    sm_run(model)
     sm_run(model)
     assert calls[OP] == 0
-    assert len(proj_calls) == SINGLE_BLOCKS
+    assert len(proj_calls) == 2 * SINGLE_BLOCKS
+    # the decline of the single block is said once, as it is without fused_single_mlp
+    single = [m for m in declines if "single block, ln_modulate" in m]
+    assert len(single) == 1
+    assert "fused_ln_modulate_bwd" in single[0] and "a stream is not a BF16 CUDA tensor" in single[0]
+
+
+def test_with_single_mlp_a_norm_the_op_does_not_take_says_why_once(
+    fresh_options, stack, declines  # noqa: F811
+):
+    proj_calls, _, calls = stack
+    model = build(flux(seed=4), **MXFP6, **SM_BOTH)
+    model.single_transformer_blocks[0].norm.register_forward_hook(lambda module, args, output: None)
+    fused_forwards.reset_counts()
+    sm_run(model)
+    sm_run(model)
+    assert len(proj_calls) == 2 * SINGLE_BLOCKS
+    assert calls[SPLIT_OP] == 2 * (SINGLE_BLOCKS - 1)  # the other single blocks still take the op
+    single = [m for m in declines if "single block, ln_modulate" in m]
+    assert len(single) == 1
+    assert "norm is not a stock AdaLayerNormZeroSingle" in single[0]
