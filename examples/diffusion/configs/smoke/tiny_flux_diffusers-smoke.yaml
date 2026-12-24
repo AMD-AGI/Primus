@@ -71,6 +71,10 @@ modules:
       parallelism:
         sp_size: 1
 
+      # Pin torch SDPA: the smoke and the golden values do not follow the attention default.
+      primus_diffusion_attention:
+        backend: sdpa
+
       # The synthetic Flux layout carries the VAE posterior (mean / logvar): the MLPerf Flux objective samples it.
       primus_diffusion_objective:
         name: flux_mlperf
