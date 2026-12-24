@@ -877,7 +877,11 @@ forward pack, which FSDP2's own gather produces) and to the MXFP4 dgrad slabs `[
 hook returns as `torch.distributed.fsdp.experimental.AllGatherInput(dim=1)` records: FSDP2's copy-out concatenates them along dim 1 into the
 K-major dgrad pack, and the unsharded parameter is Turbo's `MXFP6A6W4PrequantizedWeight.gather` over the gathered bytes (`a6w4h16` planes,
 read in place). A torch without `AllGatherInput` gathers the slabs rank-major and Turbo regroups them into planes the weight owns (two
-copies, refilled after a reshard). The A6W4 weights pack one by one (no unit CUDA graph). A weight whose
+copies, refilled after a reshard). The K-major gather needs `torch.distributed.fsdp.experimental.AllGatherInput`, and the one-pass
+copy-out below needs FSDP2's all-gather output function (`_default_all_gather_output_fn` of `torch.distributed.fsdp._fully_shard._fsdp_collectives`).
+Both are in torch 2.16.0a0 (the ROCm 10.3 build the GPU evidence of this path was taken on) and neither is in a stock torch 2.11.0. On a torch
+without them the CPU tests of the K-major layout and of the one-pass copy-out skip (`pytest -rs` lists them), so only the rank-major fallback
+is covered there. The A6W4 weights pack one by one (no unit CUDA graph). A weight whose
 shard is not a multiple of 32 rows (whole MX blocks; 64 rows without the one-pass copy-out below: the bf16 payloads need an even number of scale-row
 bytes, which N = 3072 over 32 ranks does not give) or whose K is not a multiple of 1024 keeps the bf16 gather, and a Turbo without `A6W4ShardPacker` /
 `MXFP6A6W4PrequantizedWeight` / `mxfp6_a6w4_shard_unsupported` is refused at setup naming them; the backend needs no `flydsl_hybrid` (`default` or `flydsl`).
