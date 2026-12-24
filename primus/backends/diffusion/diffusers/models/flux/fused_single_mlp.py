@@ -72,7 +72,8 @@ run without the key and every other model in the process keep diffusers' code. T
 ``proj_out`` as one op; it clones its outputs when ``PrimusFluxTransformer.prepare_for_compile`` asks for it, as the other
 bound single blocks do.
 
-A request that cannot be honoured **raises** at model build: Primus-Turbo without ``mlp_proj_fp6`` (or, with
+A request that cannot be honoured **raises** at model build: Primus-Turbo without ``mlp_proj_fp6`` (with the A6W4 forward: without
+its A6W4 branch, or without the form that reads the pre-quantized weights when the gather is on; :func:`require_a6w4_fused_op`) (or, with
 ``fused_single_act_pack``, without its ``merged_act_pack`` argument, or a linear config that is not the MXFP4 backward on
 ``flydsl_hybrid``; under the A6W4 forward the hybrid backend is not needed, the MXFP4 backward is), ``fused_single_act_pack``
 without ``fused_single_mlp``, a diffusers single-block forward other than the pinned one, a block that is not
@@ -131,6 +132,7 @@ from primus.backends.diffusion.diffusers.quantization.turbo import (
     _compute,
     _pad_tokens,
     is_a6w4,
+    require_a6w4_fused_op,
 )
 from primus.backends.diffusion.diffusers.quantization.wgrad_args import (
     mlp_proj_wgrad_kwargs,
@@ -704,6 +706,8 @@ def enable(model: nn.Module) -> Dict[str, int]:
     whole = is_a6w4(
         ref_block.proj_mlp.config
     )  # the A6W4 forward contracts proj_out in one GEMM: it is not split
+    if whole:  # a Turbo with the config field may still lack the A6W4 branch of the op
+        require_a6w4_fused_op(KEY, "mlp_proj_fp6", prequantized=bool(ref_block.proj_mlp.prequantized_weights))
     merged_pack = pack_option()
     if merged_pack:
         check_act_pack(ops, ref_block.proj_mlp.config)
