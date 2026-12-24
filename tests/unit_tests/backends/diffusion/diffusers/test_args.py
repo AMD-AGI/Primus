@@ -197,11 +197,13 @@ def test_every_key_the_trainer_reads_is_accepted(clean_options):
     assert args.sections["parallelism"]["ring_degree"] == 2
 
 
-def test_every_hf_example_and_preset_config_validates(clean_options):
-    """Each example under examples/diffusion and each model preset of the diffusers path goes through the
-    argument builder (the Primus runtime's YAML merge is replaced by a plain merge of the module/model files).
+def test_every_diffusers_example_and_preset_config_validates(clean_options):
+    """Each example under examples/diffusion, each diffusers recipe YAML under examples/mlperf/flux1 and each
+    model preset of the diffusers path goes through the argument builder (the Primus runtime's YAML merge is
+    replaced by a plain merge of the module/model files).
     """
     yaml = pytest.importorskip("yaml")
+    import glob
     import os
     import re
 
@@ -213,24 +215,27 @@ def test_every_hf_example_and_preset_config_validates(clean_options):
         text = re.sub(r"\$\{[A-Za-z_0-9]+:([^}]*)\}", r"\1", open(path).read())  # ${VAR:default} -> default
         return yaml.safe_load(text)
 
+    configs = [
+        os.path.join(dirpath, f)
+        for dirpath, _, files in os.walk(examples)
+        for f in sorted(files)
+        if f.endswith(".yaml")
+    ]
+    # the MLPerf recipe YAMLs of the diffusers path (their ${VAR:default} defaults are the values the launcher uses)
+    configs += sorted(glob.glob(os.path.join(root, "examples", "mlperf", "flux1", "*diffusers*.yaml")))
     checked = 0
     stages = set()
-    for dirpath, _, files in os.walk(examples):
-        for f in sorted(files):
-            if not f.endswith(".yaml"):
-                continue
-            for mod in (load(os.path.join(dirpath, f)).get("modules") or {}).values():
-                preset = os.path.join(models, str((mod or {}).get("model", "")))
-                if not os.path.isfile(preset) or (load(preset).get("model") or {}).get("impl") != "diffusers":
-                    continue  # a native-backend example
-                params = {**load(preset), **(mod.get("overrides") or {})}
-                module_cfg = os.path.join(
-                    root, "primus", "configs", "modules", "diffusion", str(mod["config"])
-                )
-                params["stage"] = load(module_cfg)["stage"]  # pre_trainer: pretrain, post_trainer: posttrain
-                _validated(params)
-                checked += 1
-                stages.add(params["stage"])
+    for config in configs:
+        for mod in (load(config).get("modules") or {}).values():
+            preset = os.path.join(models, str((mod or {}).get("model", "")))
+            if not os.path.isfile(preset) or (load(preset).get("model") or {}).get("impl") != "diffusers":
+                continue  # a native-backend example
+            params = {**load(preset), **(mod.get("overrides") or {})}
+            module_cfg = os.path.join(root, "primus", "configs", "modules", "diffusion", str(mod["config"]))
+            params["stage"] = load(module_cfg)["stage"]  # pre_trainer: pretrain, post_trainer: posttrain
+            _validated(params)
+            checked += 1
+            stages.add(params["stage"])
     for f in sorted(os.listdir(models)):
         model = load(os.path.join(models, f))
         if (model.get("model") or {}).get("impl") == "diffusers":
