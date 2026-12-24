@@ -82,11 +82,13 @@ def flux(seed=0):
     return PrimusFluxTransformer(**CFG)
 
 
-def batch(seed=0, b=2):
+def batch(seed=0, b=2, img=16, txt=6):
+    """``img`` image tokens (a square grid) and ``txt`` text tokens per sample: the single blocks see ``b * (img + txt)``
+    tokens, padded to 256 for the op (the merged pack needs an even number of at least four 256-row tiles)."""
     g = torch.Generator().manual_seed(seed)
-    latents = torch.randn(b, 16, 64, generator=g)
+    latents = torch.randn(b, img, 64, generator=g)
     cond = {
-        "encoder_hidden_states": torch.randn(b, 6, 256, generator=g),
+        "encoder_hidden_states": torch.randn(b, txt, 256, generator=g),
         "pooled_projections": torch.randn(b, 256, generator=g),
     }
     return latents, torch.rand(b, generator=g), cond
@@ -106,26 +108,30 @@ def install_fake_ops(monkeypatch):
     ops = sys.modules["primus_turbo.pytorch.ops"]
     proj_calls = []
 
+    # the records are eager-only: a list that grows between two calls of a compiled block is a guard on its length, and every
+    # call would recompile
     def gemm_fp6(a, b, trans_a=False, trans_b=False, out_dtype=None, config=None, **kw):
-        mx.calls.append((tuple(a.shape), tuple(b.shape), trans_a, trans_b, out_dtype, config))
+        if not torch.compiler.is_compiling():
+            mx.calls.append((tuple(a.shape), tuple(b.shape), trans_a, trans_b, out_dtype, config))
         return (a.t() if trans_a else a) @ (b.t() if trans_b else b)
 
     def mlp_proj_fp6(x, w1, b1, o, w_o, w_2, b_out=None, config=None, *, merged_act_pack=False):
-        proj_calls.append(
-            dict(
-                merged_act_pack=merged_act_pack,
-                x=tuple(x.shape),
-                w1=tuple(w1.shape),
-                b1=None if b1 is None else tuple(b1.shape),
-                o=tuple(o.shape),
-                w_o=tuple(w_o.shape),
-                w_2=tuple(w_2.shape),
-                w_ptrs=(w_o.data_ptr(), w_2.data_ptr()),
-                b_out=b_out,
-                config=config,
-                dtypes=tuple(t.dtype for t in (x, w1, o, w_o, w_2) + (() if b1 is None else (b1,))),
+        if not torch.compiler.is_compiling():
+            proj_calls.append(
+                dict(
+                    merged_act_pack=merged_act_pack,
+                    x=tuple(x.shape),
+                    w1=tuple(w1.shape),
+                    b1=None if b1 is None else tuple(b1.shape),
+                    o=tuple(o.shape),
+                    w_o=tuple(w_o.shape),
+                    w_2=tuple(w_2.shape),
+                    w_ptrs=(w_o.data_ptr(), w_2.data_ptr()),
+                    b_out=b_out,
+                    config=config,
+                    dtypes=tuple(t.dtype for t in (x, w1, o, w_o, w_2) + (() if b1 is None else (b1,))),
+                )
             )
-        )
         y1 = gemm_fp6(x, w1, trans_b=True, config=config)
         act = F.gelu(y1 if b1 is None else y1 + b1, approximate="tanh")
         out = gemm_fp6(o, w_o, trans_b=True, config=config) + gemm_fp6(act, w_2, trans_b=True, config=config)
@@ -160,8 +166,8 @@ def build(model, **sections):
     return model
 
 
-def run(model, seed=0):
-    latents, t, cond = batch(seed)
+def run(model, seed=0, **tokens):
+    latents, t, cond = batch(seed, **tokens)
     out = model.predict(latents, t, cond)
     out.pow(2).mean().backward()
     return out.detach(), {n: p.grad.clone() for n, p in model.named_parameters() if p.grad is not None}
@@ -918,16 +924,20 @@ def test_act_pack_option_is_declared_default_off(fresh_options):
     options.validate()  # declared: no "unknown option" failure
 
 
+#: image tokens (b = 2, 6 text tokens) whose padded token count is 1, 3, 4, 5 and 6 tiles of 256 rows
+TILES_1, TILES_3, TILES_4, TILES_5, TILES_6 = 16, 324, 400, 576, 676
+
+
 def test_the_op_gets_merged_act_pack_only_with_the_key(fresh_options, turbo_fake):
     proj_calls, _ = turbo_fake
     plain = build(flux(seed=5), **MXFP6, **ON)
-    out_plain, grads_plain = run(plain)
+    out_plain, grads_plain = run(plain, img=TILES_4)
     assert len(proj_calls) == SINGLE and not any(call["merged_act_pack"] for call in proj_calls)
 
     options.reset_for_tests()
     proj_calls.clear()
     merged = build(flux(seed=5), **MXFP6, **ON_PACK)
-    out_merged, grads_merged = run(merged)
+    out_merged, grads_merged = run(merged, img=TILES_4)
     assert len(proj_calls) == SINGLE and all(call["merged_act_pack"] is True for call in proj_calls)
     assert all(fused_single_mlp.is_bound(b) for b in singles(merged))
     # the wiring changes nothing else: operands, outputs and gradients are the unmerged run's
@@ -935,6 +945,42 @@ def test_the_op_gets_merged_act_pack_only_with_the_key(fresh_options, turbo_fake
     assert grads_merged.keys() == grads_plain.keys()
     for name, g in grads_merged.items():
         torch.testing.assert_close(g, grads_plain[name], rtol=0, atol=0, msg=name)
+
+
+@pytest.mark.parametrize(
+    "img, tiles, takes",
+    [
+        (TILES_1, 1, False),  # fewer than four tiles
+        (TILES_3, 3, False),
+        (TILES_4, 4, True),
+        (TILES_5, 5, False),  # an odd number of tiles
+        (TILES_6, 6, True),
+    ],
+)
+def test_merged_act_pack_is_passed_only_when_the_padded_token_count_qualifies(
+    fresh_options, turbo_fake, img, tiles, takes
+):
+    """Turbo's merged pack raises unless the padded token count is an even number (at least four) of 256-row tiles; the
+    unmerged packs write the same bytes, so any other count keeps them: the argument is not passed, nothing raises, and the
+    output and every gradient are the run without the key."""
+    proj_calls, _ = turbo_fake
+    assert fused_single_mlp.merged_pack_takes(tiles * 256) is takes
+    ref_out, ref_grads = run(build(flux(seed=7), **MXFP6, **ON), img=img)
+    assert proj_calls[0]["x"][0] == tiles * 256  # the rows the op got: B x (text + image tokens), padded
+    options.reset_for_tests()
+    proj_calls.clear()
+    out, grads = run(build(flux(seed=7), **MXFP6, **ON_PACK), img=img)
+    assert len(proj_calls) == SINGLE and all(call["merged_act_pack"] is takes for call in proj_calls)
+    torch.testing.assert_close(out, ref_out, rtol=0, atol=0)
+    for name, g in grads.items():
+        torch.testing.assert_close(g, ref_grads[name], rtol=0, atol=0, msg=name)
+
+
+@pytest.mark.parametrize(
+    "rows, takes", [(0, False), (255, False), (512, False), (1024, True), (1280, False), (1536, True)]
+)
+def test_merged_pack_takes_is_the_even_tiles_of_at_least_four_rule(rows, takes):
+    assert fused_single_mlp.merged_pack_takes(rows) is takes
 
 
 def test_the_argument_is_not_passed_without_the_key(fresh_options, turbo_fake):

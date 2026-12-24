@@ -23,8 +23,9 @@ pack: Turbo's ``mlp_proj_fp6(..., merged_act_pack=True)`` runs one kernel that r
 bytes of the two packers it replaces (``quantize_mxfp6_dual`` of ``o`` and the ``BIAS_GELU`` fused packer), in the training
 forward. The operands and the results are bit for bit the same as without the key; one launch and one read fewer per single
 block. It needs the MXFP4 backward (``primus_diffusion_precision.mxfp6_backward: mxfp4``) and ``mxfp6_backend: flydsl_hybrid``,
-the layouts that kernel writes, and a token count whose 256-row tiles are even and at least four (Turbo checks the shape on the
-first call and raises).
+the layouts that kernel writes. The kernel takes a token count (padded to 256) whose tiles are even and at least four
+(:func:`merged_pack_takes`); the call passes ``merged_act_pack`` only then, and any other count keeps the two separate packs (the
+same bytes, one launch and one read more), so the key never raises on a shape.
 
 What is not bit-identical to the unfused block: the K split (two bf16-rounded GEMM outputs summed, not one accumulation over
 15360), the packer's GELU rounding (``2 / (1 + exp(-2u))``), fc1's bias gradient from the packer's column sums; so the
@@ -289,14 +290,28 @@ def _count_fallback() -> None:
         _FALLBACKS += 1
 
 
+#: the merged activation pack's tile rule (Turbo's ``mlp_proj_fp6``: the padded token count M with M / 256 even and at least 4,
+#: refused with an error otherwise)
+MERGED_PACK_TILE = 256
+MERGED_PACK_MIN_TILES = 4
+
+
+def merged_pack_takes(rows: int) -> bool:
+    """Whether Turbo's merged activation pack takes ``rows`` (the padded token count): ``rows / 256`` even and at least 4.
+    Any other count keeps the two separate packs, which write the same bytes (one launch and one read more), so the key
+    never raises on a shape. A static shape: it traces under ``torch.compile`` without a guard."""
+    tiles, rest = divmod(rows, MERGED_PACK_TILE)
+    return rest == 0 and tiles >= MERGED_PACK_MIN_TILES and tiles % 2 == 0
+
+
 def _proj_out(
     block: nn.Module, ops, norm_hidden_states, attn_output, colsum: bool, merged_pack: bool = False
 ):
     """The ``ops.mlp_proj_fp6`` of the block's MLP and out-projection as ``(out [tokens, H], dtype)`` without ``proj_out``'s
     bias (the caller adds it), or ``None`` when the op does not take the call: ``eval()`` mode with ``eval_precision: bf16``,
     a non-CUDA or non-BF16 activation, fewer tokens than ``min_tokens``. ``colsum`` is ``fused_bias_colsum``; ``merged_pack``
-    (``fused_single_act_pack``) has the op pack ``o`` with the activation (each argument is passed only when on, so a Turbo
-    without it serves every other run).
+    (``fused_single_act_pack``) has the op pack ``o`` with the activation, when the padded token count qualifies
+    (:func:`merged_pack_takes`) (each argument is passed only when on, so a Turbo without it serves every other run).
     """
     global _CALLS
     proj_mlp, attn_half, mlp_half = block.proj_mlp, block.proj_out_attn, block.proj_out_mlp
@@ -322,7 +337,7 @@ def _proj_out(
         weight_in(mlp_half, dtype),
         None,
         config=proj_mlp.config,
-        **({"merged_act_pack": True} if merged_pack else {}),
+        **({"merged_act_pack": True} if merged_pack and merged_pack_takes(padded_x.shape[0]) else {}),
         **({"triton_colsum": True} if colsum else {}),
         **mlp_proj_wgrad_kwargs(proj_mlp, attn_half, mlp_half),
     )
@@ -428,6 +443,16 @@ def single_gated_outputs(
     return (hidden_states[:, :text_seq_len], hidden_states[:, text_seq_len:]), False
 
 
+def _norm_decline(norm, hidden_states: torch.Tensor) -> str:
+    """Why ``fused_ln_modulate_bwd``'s op does not take this single block's norm: the reason :func:`single_block_forward` reports
+    once when the block keeps ``self.norm``."""
+    if not fwd.is_adaln_zero_single(norm):
+        return "norm is not a stock AdaLayerNormZeroSingle over an affine-free LayerNorm"
+    if not fwd._bf16_cuda(hidden_states):
+        return "a stream is not a BF16 CUDA tensor"
+    return "a stream is not a contiguous [B, S, H] tensor"
+
+
 def single_block_forward(
     ops, mod_ops=None, gbr_ops=None, colsum: bool = False, merged_pack: bool = False
 ) -> Callable:
@@ -481,6 +506,8 @@ def single_block_forward(
                 )
                 norm_hidden_mlp = norm_hidden_states
         else:
+            if mod_ops is not None:
+                fwd._declined("single block, ln_modulate", _norm_decline(self.norm, hidden_states))
             residual = hidden_states
             norm_hidden_states, gate = self.norm(hidden_states, emb=temb)
             norm_hidden_mlp = norm_hidden_states
