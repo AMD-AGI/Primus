@@ -65,8 +65,8 @@ modules:
       primus_diffusion_attention:
         backend: flash
 
-      # No `enable` here: whether the blocks compile is the run's policy, not this recipe's (set
-      # primus_diffusion_compile.enable: true for a compiled run); the mode applies when it is on.
+      # No `enable` here: whether the blocks compile is the run's policy, not this recipe's; the mode applies when it is
+      # on.
       primus_diffusion_compile:
         mode: max-autotune-no-cudagraphs
 
