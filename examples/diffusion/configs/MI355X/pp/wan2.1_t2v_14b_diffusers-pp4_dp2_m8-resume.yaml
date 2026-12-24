@@ -8,7 +8,7 @@ platform:
 
 # Wan 2.1 14B PP4 x dp_shard 2, M8, resume check (no export)
 # Experimental: GPU validation pending, this config has not run on a GPU. Options flow from this YAML only (no environment switches).
-# Launch twice on the same OUTPUT_DIR (8 GPUs): first with the default 10 steps (writes step_10), then with MAX_STEPS=12: the loop resumes from step_10 under the same layout and runs steps 11-12. Compare the losses of steps 11-12 with the straight run.
+# Launch twice on the same OUTPUT_DIR (8 GPUs): first with the default 10 steps (writes step_10), then with MAX_STEPS=12: the loop resumes from step_10 under the same layout and runs steps 11-12. Compare the losses of steps 11-12 with the straight run: they agree within attention-backward noise (the default attention backend's backward is non-deterministic).
 # Common to every config here: bf16, the default attention backend (Primus-Turbo flash), compile off, conservative perf
 # policy (a reference and its PP run differ only in the pipeline and the FSDP2 reshard default), fixed seed, ONE latent
 # shape (480x832x81f), drop_last true, zero3, activation checkpointing, collective timeout 600 s (a hang becomes an
