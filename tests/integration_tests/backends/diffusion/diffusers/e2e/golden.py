@@ -131,6 +131,11 @@ def golden_path(case: str, directory: Optional[Path] = None) -> Path:
     return Path(directory if directory is not None else GOLDEN_DIR) / f"{case}_{ARCH}.json"
 
 
+#: Cases whose golden file is not committed yet. The GPU test marks them ``weekly``, so the slim CI tier skips them instead
+#: of failing on the missing file; the full tier still runs them and fails with the regeneration command. Recording the file
+#: (``--update-golden`` in the CI image, see ``regenerate_command``) takes the case out of this set.
+UNRECORDED = frozenset({"g4_flux_mx6_reduced"})
+
 #: What the CI step exports before it runs the tests: the regeneration needs the same environment.
 CI_ENV = "HSA_NO_SCRATCH_RECLAIM=1 TORCH_DISABLE_NATIVE_JIT=1"
 
