@@ -77,4 +77,6 @@ pytest tests/unit_tests/backends/diffusion/diffusers -q
 ```
 
 CPU only. Without diffusers installed, the modules marked `# requires-diffusers` are not collected (pytest warns). The same applies when an installed distribution does not satisfy `requirements.txt`: only the marked modules are skipped, with one warning
-(`conftest.py`).
+(`conftest.py`). Add `--require-diffusers` to make that a collection error instead, for a run that must execute them
+(for example `pytest tests/unit_tests/backends/diffusion/diffusers --require-diffusers`; the option is known when that
+directory is a target of the run).
