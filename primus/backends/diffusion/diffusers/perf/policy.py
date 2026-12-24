@@ -74,8 +74,10 @@ COMPILE_DEFAULT_ON = True
 
 #: The quantized linear modes whose per-block fullgraph compile has been run: ``mxfp6`` (Flux, MXFP6
 #: forward + MXFP4 backward through Turbo's ``gemm_fp6``: every block compiled with fullgraph, no recompile, no graph break,
-#: plus the single-block fullgraph test; ``mxfp6_backward: mxfp6`` is the same ``gemm_fp6`` function with another
-#: ``Float6QuantConfig`` and has no compile run of its own). ``fp8`` / ``mxfp8`` / ``mxfp4`` linears, the fp8 attention
+#: plus the single-block fullgraph test). The policy keys on the mode name only, so every mxfp6 variant takes the
+#: compile default without a compile run of its own: ``mxfp6_backward: mxfp6`` (the same ``gemm_fp6`` function with
+#: another ``Float6QuantConfig``), each ``mxfp6_backend``, and any variant a later change adds to the mxfp6 linear
+#: (an MXFP4 forward weight, for one). ``fp8`` / ``mxfp8`` / ``mxfp4`` linears, the fp8 attention
 #: backend and a run that mixes ``mxfp6`` with one of them (``groups``) have no compile run on this backend, so the
 #: ``performance`` compile default stays pinned off for them (an explicit ``enable: true`` is honoured).
 COMPILE_EVIDENCE_MODES = frozenset({"mxfp6"})
@@ -136,7 +138,9 @@ class Facts:
 
     @property
     def compile_evidence(self) -> bool:
-        """Every low-precision component of the run has a compile run behind it (:data:`COMPILE_EVIDENCE_MODES`)."""
+        """Every linear mode of the run is in :data:`COMPILE_EVIDENCE_MODES`. The mode name is all that is compared, so
+        a variant of an ``mxfp6`` linear counts without a compile run of its own (the run behind the mode is MXFP6
+        forward with MXFP4 backward)."""
         return (
             bool(self.quant_modes)
             and not self.fp8_attention
