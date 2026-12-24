@@ -334,6 +334,16 @@ def test_a_torch_without_the_pieces_is_refused(monkeypatch):
         sdma_all_gather.require_runtime()
 
 
+def test_a_torch_without_the_symmetric_memory_pools_is_refused(monkeypatch):
+    """``pin_symm_mem_pools`` reads ``_symm_mem_pools`` and does nothing when it is gone, which would bring the abort at
+    interpreter exit back without a message: ``require_runtime`` names it instead."""
+    from torch.distributed import _symmetric_memory as symm_mem
+
+    monkeypatch.delattr(symm_mem, "_symm_mem_pools", raising=False)
+    with pytest.raises(RuntimeError, match=r"_symmetric_memory\._symm_mem_pools"):
+        sdma_all_gather.require_runtime()
+
+
 # ------------------------------------------------------------------------------------------------ apply_fsdp wiring
 
 
