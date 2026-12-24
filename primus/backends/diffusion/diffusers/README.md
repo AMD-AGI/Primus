@@ -703,7 +703,7 @@ native backend. Their CLIs need `tools/` on the path: `export PYTHONPATH=<repo>/
 `python -m diffusion_parity.<tool>`. Their tests: `pytest tools/diffusion_parity/tests -m "not gpu"` (CPU) and
 `pytest tools/diffusion_parity/tests -m gpu --require-gpu` (needs a GPU: the full-size Flux forward and the Wan block,
 census and trajectory checks). The CPU parity guard `test_parity_guard.py` (about 10 s) sits in the unit directory but is a
-`requires-diffusers` module, so an image without the pins skips it. `ci.yaml` does not run the tool suites.
+`requires-diffusers` module, so an image without the pins skips it. The gfx950 CI step runs the CPU tool tests (`-m "not gpu"`); no CI step runs the `gpu` ones.
 
 GPU tests live in `tests/integration_tests/backends/diffusion/diffusers/`. They carry the `gpu`, `gfx950` and
 `multi_gpu(n)` markers from that directory's `conftest.py` and skip when the hardware is missing, unless `--require-gpu` is given
@@ -723,12 +723,13 @@ The CI image carries the pins: `.github/workflows/docker/Dockerfile` installs di
 `docs/04-technical-guides/diffusion-models/diffusers/dependencies.md`), so those steps collect every module. On an image
 without the pins, such as the stock `rocm/primus:v26.8` image, the conftest skips every module marked `# requires-diffusers`
 (the trainer, engine, loop, model, objective, sampler, export, MLPerf and most resilience and sync-free tests). The gfx950 job
-also runs the integration directory in a step of its own (`-m "not weekly"`, all tests in the full tier). The step passes
+also runs the integration directory in a step of its own (`-m "not weekly"`, all tests in the full tier); a pull request runs it only when the change touches the diffusers path or
+code it shares (`RUN_DIFFUSERS` in `ci.yaml`), and the step also runs `tools/diffusion_parity/tests -m "not gpu"`. The step passes
 `--require-gpu` (an option defined in the integration conftest, so the directory must be on the command line), so missing GPUs,
-Turbo or diffusers fail it instead of skipping. The 8-GPU and hang cases carry the `weekly` marker, so only the full tier runs
-them. The CLI test on the stock Wan directory (`test_generate_cli_on_the_stock_wan_directory`) needs the stock
-Wan2.1-T2V-1.3B-Diffusers checkpoint; `ci.yaml` mounts no model directory, so it skips in CI, and `--require-gpu` does not turn
-that skip into a failure.
+Turbo or diffusers fail it instead of skipping, and `-rs`, so the log lists every skip. The 8-GPU and hang cases carry the
+`weekly` marker, so only the full tier runs them. Skips that are not hardware skips stay skips: the CLI test on the stock Wan
+directory (`test_generate_cli_on_the_stock_wan_directory`, needs the stock Wan2.1-T2V-1.3B-Diffusers checkpoint) and the three
+`test_loader_against_a_target_step_time_on_the_real_dataset` cases (need `/data/openvid_1m/...`); `ci.yaml` mounts neither.
 To install the pins locally without touching the image's torch: `pip install --no-deps --target <dir> -r
 primus/backends/diffusion/diffusers/requirements.txt` and `PYTHONPATH=<dir> pytest ...`.
 
