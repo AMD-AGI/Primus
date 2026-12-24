@@ -277,6 +277,30 @@ def test_the_cost_hook_reads_the_synthetic_grid_from_the_options(fresh_options):
     assert got.blocks == model.pp_block_costs(image_tokens=3 * 4 * 6, text_tokens=5).blocks != base.blocks
 
 
+def test_the_cost_hook_resolves_the_image_and_the_text_length_on_their_own(fresh_options):
+    """One length given, the other from the synthetic source: the missing text length is the source's ``text_len`` (0 without a
+    source), the missing image length is the source's grid. Neither is zeroed because the other was passed."""
+    model = _tiny(meta=True)
+    assert (
+        model.pp_block_costs(image_tokens=48).blocks
+        == model.pp_block_costs(image_tokens=48, text_tokens=0).blocks
+    )
+    fresh_options.load(
+        {
+            "primus_diffusion_data": {
+                "synthetic": dict(latent_c=4, latent_t=3, latent_h=8, latent_w=12, text_len=5, text_dim=48)
+            }
+        }
+    )
+    image_only = model.pp_block_costs(image_tokens=48).blocks
+    assert image_only == model.pp_block_costs(image_tokens=48, text_tokens=5).blocks
+    assert image_only != model.pp_block_costs(image_tokens=48, text_tokens=0).blocks
+    assert (
+        model.pp_block_costs(text_tokens=7).blocks
+        == model.pp_block_costs(image_tokens=3 * 4 * 6, text_tokens=7).blocks
+    )
+
+
 def test_the_attention_share_of_a_moe100b_block_grows_with_the_sequence_and_matches_the_arithmetic():
     """On the real moe100b shapes (meta): per-token attention FLOPs 4 x (S + 512) x 6144 against the block's linear + expert FLOPs."""
     cfg = yaml.safe_load(MODEL_YAML.read_text())["model"]["config"]
@@ -382,7 +406,7 @@ def test_the_presets_build_on_meta_at_tiny_width_and_cost_the_preset_sequence(fr
     tokens = PRESETS[name][1]
     got = model.pp_block_costs().blocks
     assert got == model.pp_block_costs(image_tokens=tokens, text_tokens=512).blocks
-    assert got[0] > model.pp_block_costs(image_tokens=1).blocks[0]
+    assert got[0] > model.pp_block_costs(image_tokens=1, text_tokens=0).blocks[0]
 
 
 def test_the_moe100b_model_preset_matches_the_plan_on_the_meta_device():
