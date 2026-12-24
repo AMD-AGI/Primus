@@ -75,6 +75,40 @@ def test_the_hook_does_not_apply_to_expert_choice_and_refuses_a_model_without_bl
         ep.TokenChoiceBackendHook().apply(torch.nn.Linear(2, 2), None)
 
 
+@pytest.mark.parametrize("key,value", [("top_k", 3), ("shared_expert", False)])
+def test_top_k_and_shared_expert_are_refused_for_a_model_without_the_swap(fresh_options, key, value):
+    _load(primus_diffusion_moe={**TC, key: value})
+    with pytest.raises(ValueError, match=f"{key} set, but Sequential has no to_token_choice"):
+        ep.TokenChoiceBackendHook().apply(torch.nn.Sequential(_moe(), _moe()), None)
+
+    class Swapped(torch.nn.Sequential):
+        def to_token_choice(self, top_k=None, shared_expert=None):
+            """the model's own swap would read both keys"""
+
+    ep.TokenChoiceBackendHook().apply(Swapped(_moe(), _moe()), None)
+    _load(primus_diffusion_moe=TC)  # not set: a model without the swap is fine
+    ep.TokenChoiceBackendHook().apply(torch.nn.Sequential(_moe(), _moe()), None)
+
+
+def test_router_dtype_does_not_reach_a_token_choice_gate_and_bf16_gather_is_not_refused_for_it(fresh_options):
+    class Planned(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.moe = _moe()
+
+        def ep_plan(self):
+            return [self.moe]
+
+    gate_class = type(_moe().gate)
+    model = ep.apply_fp32_router(Planned())
+    assert type(model.moe.gate) is gate_class  # the gate computes its own fp32 logits
+    _load(primus_diffusion_parallel={"bf16_all_gather": "blocks"}, primus_diffusion_moe=TC)
+    ep.validate_router(True)
+    _load(primus_diffusion_parallel={"bf16_all_gather": "blocks"})
+    with pytest.raises(ValueError, match="router weight would be gathered in bf16"):
+        ep.validate_router(True)
+
+
 def test_the_hook_is_registered_before_the_experts_are_distributed():
     from primus.backends.diffusion.diffusers import components
     from primus.backends.diffusion.diffusers.protocols import extension_points
