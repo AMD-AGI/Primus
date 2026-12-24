@@ -133,3 +133,14 @@ def test_bucket_cap_is_ignored_with_a_warning_when_ddp_is_not_applied(caplog):
         assert "ddp_bucket_cap_mb ignored" in caplog.text
     finally:
         options.reset_for_tests()
+
+
+@pytest.mark.parametrize("sharding", ["ddp", "zero1"])
+def test_reduce_dtype_is_ignored_with_a_warning_when_ddp_meets_no_mesh(sharding, caplog):
+    options.load({"primus_diffusion_parallel": {"sharding": sharding, "reduce_dtype": "bfloat16"}})
+    try:
+        with caplog.at_level("WARNING"):
+            assert ddp.DdpBuildHook().applies(_Model(), None) is False
+        assert "reduce_dtype ignored" in caplog.text
+    finally:
+        options.reset_for_tests()
