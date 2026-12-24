@@ -145,6 +145,11 @@ pre-quantized weight gather.
 > [!NOTE]
 > This recipe has not run on a GPU yet, and `zero1_flat` has not run on more than one node. Do not quote a time-to-train for it.
 
+A CPU test, `tests/unit_tests/backends/diffusion/diffusers/mlperf/test_recipe_setup.py`, sources each `config_*_diffusers_*.sh` and runs the
+trainer's setup checks on the recipe YAML it selects (every key declared, run options, sharding rules, MLPerf mode and its precision
+disclosure, compile options) and the batch, LR and warm-up the config sets (and `zero1_flat` for the A6W6 configs). It does not cover the Primus-Turbo `main_grad` API probe,
+which needs a GPU. Any other diffusers recipe with node configs of this name is picked up by it.
+
 Files (added):
 
 - `flux.1_schnell_t2i_diffusers-a6w6-pretrain.yaml` -- the recipe: precision, sharding, fused ops, compile, attention and the MLPerf harness
