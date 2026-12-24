@@ -8,7 +8,7 @@
 
 There is no GPU here. A sync-debug warning is emulated with the same text PyTorch uses ("called a synchronizing CUDA
 operation"); a pageable host-to-device copy is emulated by a ``Tensor.to`` that warns exactly where ATen would (a device move
-from a non-pinned tensor with ``non_blocking=False``). The real thing is the 1-GPU census of the review's protocol.
+from a non-pinned tensor with ``non_blocking=False``). The real thing is a 1-GPU run with ``sync_census: warn``.
 """
 
 import threading
