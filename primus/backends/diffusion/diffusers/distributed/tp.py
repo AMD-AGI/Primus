@@ -33,8 +33,10 @@ LoRA                  refused: PEFT wraps ``ffn.net.0.proj``; the plan's names m
 attention             accepted with any backend except fp8: each head is computed on one rank, so a
                       non-deterministic attention backward does not make the TP gradients vary run to run.
                       ``primus_diffusion_attention.deterministic: true`` stays an optional key (debugging
-                      reproducibility). An attention call that would fall back from the Turbo kernel (mask, GQA,
-                      dtype) raises (``attention/diffusers_backend.py refuse_fallback_under_tp``).
+                      reproducibility). An attention call the Turbo kernel cannot serve (mask, GQA, dtype) runs
+                      torch SDPA, as without TP; every peer takes the same branch.
+validation sampling   refused (``primus_diffusion_validation.every_n_steps > 0``): sampling through the TP-wrapped
+                      model has no test
 head sharding         ``heads % tp != 0`` and, with Ulysses, ``(heads / tp) % ulysses != 0`` refused; dropout p > 0
                       refused (TP peers share one RNG stream); fused QKV projections refused; a QK norm that is not a
                       plain ``nn.RMSNorm`` (a fused across-heads kernel op normalises the local slice only: silently
@@ -94,6 +96,7 @@ def validate_tp(
     cp: int,
     lora: bool,
     quantized: bool,
+    sampling: bool = False,
 ) -> None:
     """The composition table (module docstring), enforced at setup. Does nothing for ``tp == 1``."""
     if tp <= 1:
@@ -117,6 +120,11 @@ def validate_tp(
         raise ValueError(
             f"{where} is refused with LoRA (primus_diffusion_lora.rank > 0): PEFT wraps the FFN linears the plan "
             "names, and a plain LoRA branch added to a DTensor output fails"
+        )
+    if sampling:
+        raise ValueError(
+            f"{where} is refused with validation sampling (primus_diffusion_validation.every_n_steps > 0): sampling "
+            "through the TP-wrapped model has no test; set every_n_steps: 0"
         )
     from primus.backends.diffusion.diffusers.compile.config import (
         SECTION,

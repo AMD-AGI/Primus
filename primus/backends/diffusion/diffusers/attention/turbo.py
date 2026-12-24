@@ -111,7 +111,6 @@ class TurboProcessor(base.AttentionProcessor):
         )  # as the diffusers route does: fp32 QK norms hand over fp32 tensors
         reason = self._unsupported(q, k, v, attn_mask, is_causal)
         if reason is not None:
-            db.refuse_fallback_under_tp(reason, "TurboProcessor", q, k, v)
             db._warn_once(
                 f"processor:{self.mode}:{reason}",
                 "[PrimusTurboAttn] processor '%s' falling back to torch SDPA because %s.",
