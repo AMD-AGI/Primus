@@ -375,6 +375,12 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
             int(parallelism.get("sp_size", 1) or 1),
             resilience_config.ResilienceConfig.from_options().async_checkpoint,
         )
+        if ddp.sharding_from_options() in ddp.FLAT_SHARDINGS:
+            from primus.backends.diffusion.diffusers.distributed.flat_buckets import (
+                refuse_model_parallel,
+            )
+
+            refuse_model_parallel(parallelism)  # tp_size / pp_size / ep_size, read by name
 
     @staticmethod
     def _validate_context_parallel(args) -> None:
