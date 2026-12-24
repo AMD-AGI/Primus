@@ -29,30 +29,48 @@ class _Trainer:
     step = 0
 
 
+class _FakeClock:
+    """A clock the test moves. The watchdog thread reads it, so a slow or loaded runner cannot trip a watchdog
+    whose clock stands still, and a trip never depends on how long the test really slept."""
+
+    def __init__(self):
+        self.t = 1000.0
+
+    def __call__(self):
+        return self.t
+
+    def advance(self, seconds):
+        self.t += seconds
+
+
 def test_watchdog_trips_on_a_stalled_step_and_dumps_stacks(tmp_path):
+    clock = _FakeClock()
     tripped = threading.Event()
     msgs = []
-    wd = StepWatchdog(0.3, 0.05, str(tmp_path), on_hang=lambda m: (msgs.append(m), tripped.set()))
+    wd = StepWatchdog(30, 0.05, str(tmp_path), on_hang=lambda m: (msgs.append(m), tripped.set()), clock=clock)
     wd.on_train_begin(_Trainer())
     wd.on_step_begin(_Trainer(), 3)  # then nothing: the step never ends
-    t0 = time.monotonic()
-    assert tripped.wait(3), "watchdog did not fire"
-    assert time.monotonic() - t0 < 1.5  # within about the timeout, not much later
+    clock.advance(29)
+    assert wd._stalled_for(clock()) == 29 and not tripped.is_set()  # not yet past the timeout
+    clock.advance(2)
+    assert tripped.wait(10), "watchdog did not fire"  # only a ceiling: the thread polls many times a second
     wd.on_train_end(_Trainer())
-    assert "no step progress" in msgs[0] and "last step 3" in msgs[0]
+    assert "no step progress for 31.0s" in msgs[0] and "last step 3" in msgs[0]
     stacks = (tmp_path / "stacks_rank0.txt").read_text()
     assert "Thread" in stacks and "no step progress" in stacks
 
 
 def test_watchdog_stays_quiet_while_steps_progress(tmp_path):
+    clock = _FakeClock()
     tripped = []
-    wd = StepWatchdog(0.4, 0.05, str(tmp_path), on_hang=tripped.append)
+    wd = StepWatchdog(30, 0.05, str(tmp_path), on_hang=tripped.append, clock=clock)
     wd.on_train_begin(_Trainer())
     for step in range(1, 9):
-        time.sleep(0.1)  # each step is shorter than the timeout; the whole run is longer
+        clock.advance(10)  # each step is shorter than the timeout; the whole run is longer
+        assert wd._stalled_for(clock()) == 10
         wd.on_step_end(_Trainer(), step, {})
     wd.on_train_end(_Trainer())
-    assert tripped == [] and not wd.tripped
+    assert tripped == [] and not wd.tripped and clock() - 1000.0 > wd.timeout_s
 
 
 def test_heartbeat_file_reports_step_and_age(tmp_path):
@@ -74,14 +92,16 @@ def test_heartbeat_file_reports_step_and_age(tmp_path):
 
 
 def test_checkpoint_event_counts_as_progress(tmp_path):
+    clock = _FakeClock()
     tripped = []
-    wd = StepWatchdog(0.3, 0.05, str(tmp_path), on_hang=tripped.append)
+    wd = StepWatchdog(30, 0.05, str(tmp_path), on_hang=tripped.append, clock=clock)
     wd.on_train_begin(_Trainer())
     for _ in range(6):
-        time.sleep(0.1)
+        clock.advance(10)
         wd.on_checkpoint(_Trainer(), 1, "p")
+        assert wd._stalled_for(clock()) == 0
     wd.on_train_end(_Trainer())
-    assert tripped == []
+    assert tripped == [] and clock() - 1000.0 > wd.timeout_s
 
 
 class _LoopStub:
@@ -89,45 +109,49 @@ class _LoopStub:
     step = 0
 
     def __init__(self):
-        import time as _t
-
         self.busy_depth = 0
-        self.last_progress_time = _t.monotonic()
+        self.last_progress_time = time.monotonic()
 
 
-def test_busy_loop_pauses_the_watchdog_and_its_end_counts_as_progress(tmp_path):
-    tripped = []
+def _stall_check_of(tr, timeout_s=0.3):
+    """A watchdog on the real clock with no thread: the tests call ``_stalled_for(now)`` with the ``now`` they
+    choose, so no timing of the machine enters."""
+    wd = StepWatchdog(timeout_s, 0.05, None, on_hang=lambda m: None)
+    wd._trainer = tr
+    return wd
+
+
+def test_busy_loop_pauses_the_watchdog_and_its_end_counts_as_progress():
     tr = _LoopStub()
-    wd = StepWatchdog(0.3, 0.05, str(tmp_path), on_hang=tripped.append)
-    wd.on_train_begin(tr)
+    wd = _stall_check_of(tr)
+    t0 = tr.last_progress_time
     tr.busy_depth = 1  # a long save / reload / export
-    time.sleep(0.8)
-    assert tripped == []
+    assert wd._stalled_for(t0 + 3600) == 0.0
     tr.busy_depth = 0
-    tr.last_progress_time = time.monotonic()  # what loop.busy() does on exit
-    time.sleep(0.15)
-    assert tripped == []
-    wd.on_train_end(tr)
+    tr.last_progress_time = t0 + 3600  # what loop.busy() does on exit
+    assert wd._stalled_for(t0 + 3600.1) == pytest.approx(0.1)  # counted from the end of the busy period
+    assert wd._stalled_for(t0 + 3600.5) > wd.timeout_s  # and a stall after it is still a stall
 
 
-def test_loop_progress_marks_keep_a_long_accumulation_alive(tmp_path):
-    tripped = []
+def test_loop_progress_marks_keep_a_long_accumulation_alive():
     tr = _LoopStub()
-    wd = StepWatchdog(0.3, 0.05, str(tmp_path), on_hang=tripped.append)
-    wd.on_train_begin(tr)
-    for _ in range(8):  # one long step made of micro-batches shorter than the timeout
-        time.sleep(0.1)
-        tr.last_progress_time = time.monotonic()
-    wd.on_train_end(tr)
-    assert tripped == []
+    wd = _stall_check_of(tr)
+    t0 = tr.last_progress_time
+    for i in range(1, 9):  # one long step made of micro-batches shorter than the timeout
+        tr.last_progress_time = t0 + 0.1 * i
+        assert wd._stalled_for(t0 + 0.1 * i + 0.1) == pytest.approx(0.1)
+    assert wd._stalled_for(t0 + 0.9) < wd.timeout_s < 0.9  # the step took 3x the timeout; no stall in it
+    assert wd._stalled_for(t0 + 1.2) > wd.timeout_s  # without a mark it is one
 
 
 def test_abort_stops_the_watchdog_thread_and_nothing_fires_later(tmp_path):
+    clock = _FakeClock()
     tripped = []
-    wd = StepWatchdog(0.2, 0.05, str(tmp_path), on_hang=tripped.append)
+    wd = StepWatchdog(20, 0.05, str(tmp_path), on_hang=tripped.append, clock=clock)
     wd.on_train_begin(_Trainer())
     wd.on_train_abort(_Trainer())  # the loop raised
-    time.sleep(0.6)
+    clock.advance(600)  # far past the timeout; a thread that was left running would fire now
+    time.sleep(0.2)
     assert tripped == [] and wd._thread is None
 
 
