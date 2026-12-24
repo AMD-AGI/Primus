@@ -148,10 +148,12 @@ def test_mutant_without_validate_token_choice_ep1_accepts_dpo(fresh_options, mon
 
 
 def test_the_policy_pins_compile_and_sync_free_off_for_token_choice_at_ep1(fresh_options):
-    _load(primus_diffusion_perf={"policy": "performance"})
+    # the default turns sync-free on (SYNC_FREE_DEFAULT_ON) only while per-block compile is off
+    _load(primus_diffusion_perf={"policy": "performance"}, primus_diffusion_compile={"enable": False})
     plain = pol.resolve(pol.Facts(fsdp=True), {})
+    assert plain.value(pol.K_SYNC) is True
+    _load(primus_diffusion_perf={"policy": "performance"})
     tcf = pol.resolve(pol.Facts(fsdp=True, token_choice=True), {})
-    assert plain.value(pol.K_SYNC) is True  # the default turns sync-free on (SYNC_FREE_DEFAULT_ON)
     assert tcf.value(pol.K_SYNC) is False and pol.K_SYNC in tcf.pinned()
     assert tcf.value(pol.K_FOLD) is False and tcf.value(pol.K_COMPILE) is False
 
