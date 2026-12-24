@@ -21,7 +21,7 @@ Torch-free, so the choices are validated (and a typo fails) before Primus-Turbo 
                       ``dgrad_format`` / ``wgrad_format`` on Turbo's ``Float6QuantConfig`` (it needs a Primus-Turbo that has
                       them); the MXFP4 operands are written by Turbo's MXFP6 packers (round to nearest, no preshuffle
                       choice), so ``mxfp4_gradient_sr`` and ``mxfp4_preshuffle`` do not apply to them
-``mxfp6_fprop_weight`` ``mxfp6`` (default, the A6W6 forward) | ``mxfp4``: format of the weight in the forward GEMM of an ``mxfp6``
+``mxfp6_fprop_weight`` (experimental, like Turbo's ``fprop_weight_format`` it sets) ``mxfp6`` (default, the A6W6 forward) | ``mxfp4``: format of the weight in the forward GEMM of an ``mxfp6``
                       linear. ``mxfp4`` is the A6W4 forward (an MXFP6 activation by an MXFP4 weight, both on Turbo's 16-point
                       Hadamard along K), expressed as ``fprop_weight_format=E2M1_X2`` on Turbo's ``Float6QuantConfig`` (it
                       needs a Primus-Turbo that has the field). The recipe's backward is MXFP4 on the same Hadamard, so it
