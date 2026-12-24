@@ -78,7 +78,8 @@ rank's tokens, so their gradients are partial sums and are summed over the TP gr
 weights); results equal the run without it. It saves block-input activation memory and elementwise work; **no speedup is
 claimed** (GPU validation pending). Refused: `tp_size` 1 (nothing to shard), context parallelism (`sp_size > 1`), a token count
 `tp_size` does not divide (at the first forward; the tiny-model count is 8), Wan 2.2 TI2V per-token timesteps, and every
-model other than Wan. Composes with activation checkpointing, FSDP2 / HSDP and the TP replica check. At setup, a parameter in a
+model other than Wan. Validation sampling is refused with it, as with any TP run. Composes with activation checkpointing, FSDP2 /
+HSDP and the TP replica check. At setup, a parameter in a
 block that sees only this rank's tokens and is not in the plan's summed list raises (a model change that adds one would
 otherwise train with that gradient scaled by `1 / tp`).
 
