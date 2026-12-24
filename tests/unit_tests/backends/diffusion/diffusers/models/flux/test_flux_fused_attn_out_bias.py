@@ -223,6 +223,75 @@ def test_outputs_and_every_gradient_equal_the_model_without_the_key(turbo):
         torch.testing.assert_close(got[1][name], grad, rtol=1e-3, atol=1e-5, msg=name)
 
 
+@pytest.fixture
+def strict_turbo(monkeypatch, fresh_options):
+    """The strict CPU stand-in of ``test_flux_fused_ops`` (the real guard and operand rule, CUDA's FP32 ``layer_norm`` policy,
+    BF16-only operands) with ``gated_residual_adaln`` taking the two biases (every operand BF16, the biases included) and
+    ``dit_qk_norm_rope``; returns the op's call records."""
+    fo.strict_turbo_on_cpu(monkeypatch)
+    # ``fused_qk_norm_rope``'s operand rule asks CUDA autocast, which a CPU run does not have: it is reported on, and only for
+    # "cuda", while CPU autocast (``fo.run_autocast``) runs the rest of the model
+    enabled, dtype_of = torch.is_autocast_enabled, torch.get_autocast_dtype
+    monkeypatch.setattr(
+        torch,
+        "is_autocast_enabled",
+        lambda device_type=None: (
+            True if device_type == "cuda" else enabled() if device_type is None else enabled(device_type)
+        ),
+    )
+    monkeypatch.setattr(
+        torch,
+        "get_autocast_dtype",
+        lambda device_type: torch.bfloat16 if device_type == "cuda" else dtype_of(device_type),
+    )
+    ops = sys.modules["primus_turbo.pytorch.ops"]
+    rec = []
+    plain = gated_residual_adaln_with_biases(rec)
+
+    def gated_residual_adaln(
+        x_i, a_i, g_i, s_i, h_i, x_t, a_t, g_t, s_t, h_t, eps, bias_img=None, bias_txt=None
+    ):
+        operands = dict(
+            x_i=x_i, a_i=a_i, g_i=g_i, s_i=s_i, h_i=h_i, x_t=x_t, a_t=a_t, g_t=g_t, s_t=s_t, h_t=h_t
+        )
+        for name, t in {**operands, "bias_img": bias_img, "bias_txt": bias_txt}.items():
+            if t is not None and t.dtype != torch.bfloat16:
+                raise ValueError(f"gated_residual_adaln: {name} must be BF16, got {t.dtype}")
+        return plain(*operands.values(), eps, bias_img, bias_txt)
+
+    ops.gated_residual_adaln = gated_residual_adaln
+    ops.dit_qk_norm_rope = RefOp()
+    return rec
+
+
+def test_fp32_masters_under_bf16_autocast_give_the_op_bf16_biases_and_the_gradients_reach_the_masters(
+    strict_turbo,
+):
+    """The trainer's default precision (FP32 master weights under BF16 autocast): the op gets the out-projections' biases as
+    BF16 (the strict fake raises on anything else), the cast is differentiable so every bias gradient lands on its FP32 master,
+    and outputs and gradients agree with the model without the key to BF16 rounding."""
+    want_out, want_grads = fo.run_autocast(build(seed=8, keys=without_key()))
+    assert (
+        all(c["bias_img"] is None and c["bias_txt"] is None for c in strict_turbo) and len(strict_turbo) == 2
+    )
+    options.reset_for_tests()
+    strict_turbo.clear()
+    model = build(seed=8)
+    assert all(p.dtype == torch.float32 for p in model.parameters())
+    out, grads = fo.run_autocast(model)
+    assert len(strict_turbo) == 2  # one op call per double block: no silent fallback
+    for block, call in zip(model.transformer_blocks, strict_turbo):
+        assert call["bias_img"].dtype == call["bias_txt"].dtype == torch.bfloat16
+        torch.testing.assert_close(call["bias_img"].float(), block.attn.to_out[0].bias.bfloat16().float())
+        torch.testing.assert_close(call["bias_txt"].float(), block.attn.to_add_out.bias.bfloat16().float())
+    assert out.dtype == want_out.dtype == torch.bfloat16 and fo.rel_err(out, want_out) < fo.TOL
+    assert grads.keys() == want_grads.keys()
+    assert all(g.dtype == torch.float32 for g in grads.values())
+    bias_grads = [n for n in grads if "to_out.0.bias" in n or "to_add_out.bias" in n]
+    assert len(bias_grads) == 4 and all(grads[n].abs().sum() > 0 for n in bias_grads)
+    assert not [n for n in want_grads if fo.rel_err(grads[n], want_grads[n]) >= fo.TOL]
+
+
 def test_the_key_off_passes_no_bias_and_keeps_the_biased_attention(turbo):
     model = build(seed=3, keys=without_key())
     run(model)
