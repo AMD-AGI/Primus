@@ -9,8 +9,10 @@
 The convergence test is only as good as its reading of the logs: a parser that
 drops validation points, misplaces a run boundary, or silently falls back to an
 older run produces a plausible curve for the wrong run. These pin down the
-MaxText and Megatron log shapes, the TensorBoard reader, the baseline verdict,
-MaxText's config precedence, and the MaxText dataset writer.
+MaxText and Megatron log shapes, the native diffusion and diffusers backend step
+lines (including logs captured from the diffusers trainer), the TensorBoard
+reader, the baseline verdict, MaxText's config precedence, and the MaxText
+dataset writer.
 
 Pure CPU; no GPU, JAX, or Primus runtime required.
 """
@@ -208,7 +210,8 @@ def test_directory_input_finds_diffusion_logs(tmp_path):
         plot_loss.resolve_log(empty)
 
 
-# Lines in the diffusers backend log format, logger prefix included.
+# Synthetic lines in the diffusers backend log format, logger prefix included (edge cases built by hand: restarts,
+# repeated steps, a missing loss). The captured trainer logs further down are the real thing.
 _DIFFUSERS_LINES = (
     "[INFO] [---------trainer.py:521] : [diffusers] step 1 loss=2.3338 sigma_mean=0.46435 grad_norm=1.6816 "
     "lr=0.001 data_wait_ms=0.1 step_time_ms=100.0 tokens_per_s=1.0 step_time_s=0.1\n"
@@ -298,18 +301,34 @@ def test_diffusers_backend_duplicate_step_line_is_dropped(tmp_path):
 
 
 def test_diffusers_backend_validation_lines_are_skipped(tmp_path):
+    """A validation line has no training loss: a bare val/eval word marks it, or it has only an eval_loss."""
     log = tmp_path / "log.txt"
     log.write_text(
         "[INFO] [diffusers] step 1 loss=1.0\n"
-        "[INFO] [diffusers] step 2 val_loss=0.5 loss=0.5\n"
         "[INFO] [diffusers] step 2 validation loss=0.5\n"
+        "[INFO] [diffusers] step 2 eval loss=0.5\n"
         "[INFO] [diffusers] step 2 eval_loss=0.4\n"
         "[INFO] [diffusers] step 2 loss=0.9 value=3\n"
     )
 
-    ((train, _),) = plot_loss.parse_log(log)
+    ((train, valid),) = plot_loss.parse_log(log)
 
     assert [(r["iteration"], r["loss"]) for r in train] == [(1, 1.0), (2, 0.9)]
+    assert valid == []
+
+
+def test_diffusers_backend_val_and_eval_pairs_do_not_replace_the_training_fields(tmp_path):
+    """val*/eval* key=value pairs are not the training loss, gradient norm or lr, in any order on the line."""
+    log = tmp_path / "log.txt"
+    log.write_text(
+        "[INFO] [diffusers] step 1 val_loss=7.0 eval_grad_norm=8.0 loss=1.0 grad_norm=0.5 lr=0.001\n"
+        "[INFO] [diffusers] step 2 eval_loss=2.5 loss=0.9 grad_norm=0.4 lr=0.001\n"
+    )
+
+    ((train, valid),) = plot_loss.parse_log(log)
+
+    assert [(r["iteration"], r["loss"], r["grad_norm"]) for r in train] == [(1, 1.0, 0.5), (2, 0.9, 0.4)]
+    assert valid == [{"iteration": 2, "loss": 2.5}]  # only eval_loss is a validation point
 
 
 def test_native_step_loss_nan_inf_is_anchored(tmp_path):
@@ -337,6 +356,137 @@ def test_diffusers_backend_directory_input(tmp_path):
     (run / "info.log").write_text(_DIFFUSERS_LINES)
 
     assert plot_loss.resolve_log(tmp_path / "logs") == run / "info.log"
+
+
+# ---------------------------------------------------------------------------
+# Logs captured from the diffusers backend trainer
+# ---------------------------------------------------------------------------
+# Copied verbatim from CPU runs in the CPU container: DiffusersTrainer setup / init / train on a tiny Wan model with
+# the sync loop and with the sync-free loop, and, for the evaluation steps, the MLPerf callback on a tiny Flux model
+# logging through the trainer's own log function (the trainer of the diffusers backend PRs, branch
+# feat/diffusion/diffusers-logging-sinks, trainer/trainer.py and mlperf/callback.py). The trainer step lines and the
+# mlperf_validation lines are kept as they were written, logger prefix and ANSI colours included. The key order
+# differs between the loops (loss first with the sync loop, last with sync-free), and an evaluation step prints
+# eval_loss on its training step line: after grad_norm and lr in the sync loop, before loss in the sync-free loop.
+_TRAINER_LOG_SYNC = (
+    "[\x1b[32m20261224 18:27:58\x1b[0m][\x1b[36mrank-0/1\x1b[0m]\x1b[1m[INFO]     \x1b[0m\x1b[1m[---------trainer.py:541] : [diffusers] step 1 loss=0.34338 sigma_mean=0.36506 grad_norm=1.0082 lr=0.001 data_wait_ms=0.04875 step_time_ms=59.088 tokens_per_s=270.78 step_time_s=0.059128 samples_per_s=33.825 tflops_per_gpu=4.1824e-05\x1b[0m\n"
+    "[\x1b[32m20261224 18:27:58\x1b[0m][\x1b[36mrank-0/1\x1b[0m]\x1b[1m[INFO]     \x1b[0m\x1b[1m[---------trainer.py:541] : [diffusers] step 2 loss=2.3047 sigma_mean=0.65161 grad_norm=1.9377 lr=0.001 data_wait_ms=0.04226 step_time_ms=5.0845 tokens_per_s=3146.8 step_period_ms=60.174 step_period_step=1 step_time_s=0.0051103 samples_per_s=391.37 tflops_per_gpu=0.00048392\x1b[0m\n"
+    "[\x1b[32m20261224 18:27:58\x1b[0m][\x1b[36mrank-0/1\x1b[0m]\x1b[1m[INFO]     \x1b[0m\x1b[1m[---------trainer.py:541] : [diffusers] step 3 loss=2.2125 sigma_mean=0.76719 grad_norm=1.7697 lr=0.001 data_wait_ms=0.02424 step_time_ms=4.4892 tokens_per_s=3564.1 step_period_ms=5.259 step_period_step=2 step_time_s=0.0045065 samples_per_s=443.8 tflops_per_gpu=0.00054875\x1b[0m\n"
+)
+
+_TRAINER_LOG_SYNC_FREE = (
+    "[INFO] [---------trainer.py:541] : [diffusers] step 1 lr=0.001 data_wait_ms=0.02987 step_time_ms=5.8127 tokens_per_s=2752.6 step_time_s=0.0058127 samples_per_s=344.07 tflops_per_gpu=0.00042544 loss=0.34338 grad_norm=1.0082 sigma_mean=0.36506\n"
+    "[INFO] [---------trainer.py:541] : [diffusers] step 2 lr=0.001 data_wait_ms=0.020319 step_time_ms=4.3516 tokens_per_s=3676.8 step_period_ms=6.202 step_period_step=1 step_time_s=0.0043516 samples_per_s=459.6 tflops_per_gpu=0.00056828 loss=2.3047 grad_norm=1.9377 sigma_mean=0.65161\n"
+    "[INFO] [---------trainer.py:541] : [diffusers] step 3 lr=0.001 data_wait_ms=0.02006 step_time_ms=4.3687 tokens_per_s=3662.4 step_period_ms=4.4831 step_period_step=2 step_time_s=0.0043687 samples_per_s=457.8 tflops_per_gpu=0.00056606 loss=2.2125 grad_norm=1.7697 sigma_mean=0.76719\n"
+)
+
+_TRAINER_LOG_MLPERF_EVAL = (
+    "[\x1b[32m20261224 18:28:21\x1b[0m][\x1b[36mrank-0/1\x1b[0m]\x1b[1m[INFO]     \x1b[0m\x1b[1m[---------trainer.py:541] : [diffusers] step 1 grad_norm=0.93657 lr=0.00066667 loss=1.6803\x1b[0m\n"
+    "[\x1b[32m20261224 18:28:21\x1b[0m][\x1b[36mrank-0/1\x1b[0m]\x1b[1m[INFO]     \x1b[0m\x1b[1m[--------callback.py:384] : mlperf_validation step=2 loss=2.354314 target=0.586000\x1b[0m\n"
+    "[\x1b[32m20261224 18:28:21\x1b[0m][\x1b[36mrank-0/1\x1b[0m]\x1b[1m[INFO]     \x1b[0m\x1b[1m[---------trainer.py:541] : [diffusers] step 2 grad_norm=0.99404 lr=0.001 loss=1.7784 eval_loss=2.3543\x1b[0m\n"
+    "[\x1b[32m20261224 18:28:21\x1b[0m][\x1b[36mrank-0/1\x1b[0m]\x1b[1m[INFO]     \x1b[0m\x1b[1m[---------trainer.py:541] : [diffusers] step 3 grad_norm=0.91505 lr=0.001 loss=1.6386\x1b[0m\n"
+    "[\x1b[32m20261224 18:28:21\x1b[0m][\x1b[36mrank-0/1\x1b[0m]\x1b[1m[INFO]     \x1b[0m\x1b[1m[--------callback.py:384] : mlperf_validation step=4 loss=2.216013 target=0.586000\x1b[0m\n"
+    "[\x1b[32m20261224 18:28:21\x1b[0m][\x1b[36mrank-0/1\x1b[0m]\x1b[1m[INFO]     \x1b[0m\x1b[1m[---------trainer.py:541] : [diffusers] step 4 grad_norm=0.87898 lr=0.001 loss=1.6676 eval_loss=2.216\x1b[0m\n"
+)
+
+_TRAINER_LOG_MLPERF_EVAL_SYNC_FREE = (
+    "[\x1b[32m20261224 18:28:48\x1b[0m][\x1b[36mrank-0/1\x1b[0m]\x1b[1m[INFO]     \x1b[0m\x1b[1m[---------trainer.py:541] : [diffusers] step 1 lr=0.00066667 loss=1.6803 grad_norm=0.93657\x1b[0m\n"
+    "[\x1b[32m20261224 18:28:48\x1b[0m][\x1b[36mrank-0/1\x1b[0m]\x1b[1m[INFO]     \x1b[0m\x1b[1m[--------callback.py:384] : mlperf_validation step=2 loss=2.354314 target=0.586000\x1b[0m\n"
+    "[\x1b[32m20261224 18:28:48\x1b[0m][\x1b[36mrank-0/1\x1b[0m]\x1b[1m[INFO]     \x1b[0m\x1b[1m[---------trainer.py:541] : [diffusers] step 2 lr=0.001 eval_loss=2.3543 loss=1.7784 grad_norm=0.99404\x1b[0m\n"
+    "[\x1b[32m20261224 18:28:48\x1b[0m][\x1b[36mrank-0/1\x1b[0m]\x1b[1m[INFO]     \x1b[0m\x1b[1m[---------trainer.py:541] : [diffusers] step 3 lr=0.001 loss=1.6386 grad_norm=0.91505\x1b[0m\n"
+    "[\x1b[32m20261224 18:28:48\x1b[0m][\x1b[36mrank-0/1\x1b[0m]\x1b[1m[INFO]     \x1b[0m\x1b[1m[--------callback.py:384] : mlperf_validation step=4 loss=2.216013 target=0.586000\x1b[0m\n"
+    "[\x1b[32m20261224 18:28:48\x1b[0m][\x1b[36mrank-0/1\x1b[0m]\x1b[1m[INFO]     \x1b[0m\x1b[1m[---------trainer.py:541] : [diffusers] step 4 lr=0.001 eval_loss=2.216 loss=1.6676 grad_norm=0.87898\x1b[0m\n"
+)
+
+
+def _captured(tmp_path, text):
+    log = tmp_path / "log.txt"
+    log.write_text(text)
+    return plot_loss.parse_log(log)
+
+
+def test_captured_sync_trainer_log(tmp_path):
+    ((train, valid),) = _captured(tmp_path, _TRAINER_LOG_SYNC)
+
+    assert [r["iteration"] for r in train] == [1, 2, 3]
+    assert [r["loss"] for r in train] == [0.34338, 2.3047, 2.2125]
+    assert [r["grad_norm"] for r in train] == [1.0082, 1.9377, 1.7697]
+    assert [r["lr"] for r in train] == [0.001] * 3
+    assert set(train[0]) == {"iteration", "loss", "grad_norm", "lr"}
+    assert valid == []
+
+
+def test_captured_sync_free_trainer_log(tmp_path):
+    ((train, valid),) = _captured(tmp_path, _TRAINER_LOG_SYNC_FREE)
+
+    assert [r["iteration"] for r in train] == [1, 2, 3]
+    assert [r["loss"] for r in train] == [0.34338, 2.3047, 2.2125]
+    assert [r["grad_norm"] for r in train] == [1.0082, 1.9377, 1.7697]
+    assert set(train[0]) == {"iteration", "loss", "grad_norm", "lr"}
+    assert valid == []
+
+
+@pytest.mark.parametrize(
+    "captured", [_TRAINER_LOG_MLPERF_EVAL, _TRAINER_LOG_MLPERF_EVAL_SYNC_FREE], ids=["sync", "sync_free"]
+)
+def test_captured_mlperf_eval_steps_keep_the_training_fields_and_give_validation_points(tmp_path, captured):
+    ((train, valid),) = _captured(tmp_path, captured)
+
+    # the evaluation steps (2 and 4) are training steps too: their loss, gradient norm and lr are not dropped
+    assert [r["iteration"] for r in train] == [1, 2, 3, 4]
+    assert [r["loss"] for r in train] == [1.6803, 1.7784, 1.6386, 1.6676]
+    assert [r["grad_norm"] for r in train] == [0.93657, 0.99404, 0.91505, 0.87898]
+    assert [r["lr"] for r in train] == [0.00066667, 0.001, 0.001, 0.001]
+    assert set(train[1]) == {"iteration", "loss", "grad_norm", "lr"}
+    # the validation point is the eval_loss of that step; the mlperf_validation lines are not steps
+    assert valid == [{"iteration": 2, "loss": 2.3543}, {"iteration": 4, "loss": 2.216}]
+    # an MLPerf run stops at the evaluation step that reaches the target: the last logged step is an eval step
+    assert plot_loss.stopped_early(train, 4) == 0
+
+
+def test_captured_logs_are_found_in_a_run_directory(tmp_path):
+    run = tmp_path / "logs" / "pre_trainer" / "rank-0"
+    run.mkdir(parents=True)
+    (run / "info.log").write_text(_TRAINER_LOG_MLPERF_EVAL)
+    (run.parent / "rank-1").mkdir()
+    (run.parent / "rank-1" / "info.log").write_text("[INFO] nothing to see\n")
+
+    assert plot_loss.resolve_log(tmp_path / "logs") == run / "info.log"
+
+
+def test_the_substring_prefilter_does_not_change_which_lines_count(tmp_path):
+    lines = (
+        maxtext_run(4, 11.0, 2)
+        + [
+            _TRAINER_LOG_SYNC,
+            _TRAINER_LOG_SYNC_FREE,
+            _TRAINER_LOG_MLPERF_EVAL,
+            _TRAINER_LOG_MLPERF_EVAL_SYNC_FREE,
+        ]
+        + [_NATIVE_LINES, _DIFFUSERS_LINES, _DIFFUSERS_SYNC_LINES]
+        + [
+            " iteration        1/      10 | consumed samples: 128 | lm loss: 1.0E+01 | grad norm: 1.0 |\n",
+            "[INFO] STEP=3 LOSS=0.5 mem=1/2GB\n",  # the native and diffusers regexes ignore case
+            "[INFO] [DIFFUSERS] STEP 7 LOSS=0.5\n",
+            "[INFO] nothing here\n",
+            "[INFO] [diffusers] perf policy: conservative (default)\n",
+        ]
+    )
+    log = tmp_path / "log.txt"
+    log.write_text("".join(lines))
+    parsers = (
+        plot_loss.parse_megatron_line,
+        plot_loss.parse_maxtext_line,
+        plot_loss.parse_diffusers_line,
+        plot_loss.parse_diffusion_line,
+    )
+    expected = sum(
+        1
+        for raw in log.read_text().splitlines(keepends=True)
+        if any(parse(plot_loss.ANSI_RE.sub("", raw)) for parse in parsers)
+    )
+
+    assert plot_loss._count_iteration_lines(log) == expected > 20
 
 
 def test_megatron_end_of_training_evaluation(tmp_path):
