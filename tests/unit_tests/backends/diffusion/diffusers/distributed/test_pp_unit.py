@@ -453,6 +453,30 @@ def test_pp_options_are_validated(fresh_options):
         options.validate()
 
 
+def test_dynamic_stage_metadata_is_refused_with_token_choice(fresh_options):
+    from primus.backends.diffusion.diffusers import options
+
+    options.load(
+        {
+            "primus_diffusion_pp": {"stage_metadata": "dynamic"},
+            "primus_diffusion_moe": {"router": "token_choice"},
+        }
+    )
+    with pytest.raises(
+        ValueError, match="stage_metadata: dynamic and primus_diffusion_moe.router: token_choice"
+    ):
+        _validate()
+    options.load(
+        {
+            "primus_diffusion_pp": {"stage_metadata": "static"},
+            "primus_diffusion_moe": {"router": "token_choice"},
+        }
+    )
+    _validate()  # static metadata: the dry run is under no_grad
+    options.load({"primus_diffusion_pp": {"stage_metadata": "dynamic"}})
+    _validate()  # expert-choice routing counts nothing
+
+
 # ---------------------------------------------------------------- trainer wiring, capability, policy pins
 
 
