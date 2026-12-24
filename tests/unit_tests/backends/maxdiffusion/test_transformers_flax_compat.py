@@ -116,7 +116,7 @@ def test_second_copy_and_reload_share_one_finder(fake_site):
         other = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(other)
         assert other.install() and importlib.reload(c).install()
-        assert sum(type(f).__name__ == "_Finder" for f in sys.meta_path) == 1
+        assert sum(hasattr(f, "_transformers_flax_compat_finder") for f in sys.meta_path) == 1
         import transformers  # used to recurse forever with two finders
         """,
         fake_site(),
