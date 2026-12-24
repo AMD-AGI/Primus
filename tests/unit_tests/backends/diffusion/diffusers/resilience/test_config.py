@@ -68,7 +68,7 @@ def test_out_of_range_values_are_refused(fresh_options, key, value):
         config.ResilienceConfig.from_options()
 
 
-def test_zero_is_valid_where_it_means_off(fresh_options):
+def test_zero_is_accepted_for_the_timeouts_and_counts(fresh_options):
     zero = {"hang_timeout_s": 0, "straggler_interval": 0, "spike_min_steps": 0, "max_rollbacks": 0}
     options.load({config.SECTION: zero})
     c = config.ResilienceConfig.from_options()
