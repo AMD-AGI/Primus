@@ -53,7 +53,8 @@ UNDERSTOOD_KEYS = {
     "primus_diffusion_attention": {"backend", "deterministic"},
 }  # fmt: skip
 _RANK = {"fp32": 1, "bfloat16": 0}  # lower = lower precision
-#: gradients are reduce-scattered in float32 (``distributed/fsdp.py``: ``reduce_dtype=torch.float32``, not an option)
+#: gradients are reduced in float32 (the ``reduce_dtype`` default); ``primus_diffusion_parallel.reduce_dtype`` is an
+#: option now but is not in ``UNDERSTOOD_KEYS``, so a run that sets it (e.g. bfloat16) is refused, not derived
 REDUCE_DTYPE = "fp32"
 
 

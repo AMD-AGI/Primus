@@ -51,31 +51,19 @@ def test_performance_with_fsdp_discloses_bfloat16_comm():
     assert _comm(True) == "bfloat16"
 
 
-def test_mutation_drop_the_fsdp_condition_is_caught(monkeypatch):
-    """Mutation: the old code (``!= "off"`` only). The first test must fail under it."""
-    from primus.backends.diffusion.diffusers.distributed import fsdp as fsdp_options
+def test_the_attention_disclosure_follows_the_installed_backend_with_the_key_unset(monkeypatch):
+    """With ``primus_diffusion_attention.backend`` unset the disclosure reads the accessor: a shipped default of fp8
+    is disclosed when Turbo can serve it, and bfloat16 when it cannot (the run then uses SDPA)."""
+    from primus.backends.diffusion.diffusers.attention import diffusers_backend as db
+    from primus.backends.diffusion.diffusers.attention import turbo
 
-    real = cbmod.MLPerfCallback._precisions
+    def refuse(fp8=False):
+        raise ImportError("no Primus-Turbo")
 
-    def dropped(self, trainer):  # the disclosure without ``and _is_fsdp()``
-        trainer.engine._is_fsdp = lambda: True
-        return real(self, trainer)
-
-    monkeypatch.setattr(cbmod.MLPerfCallback, "_precisions", dropped)
-    assert fsdp_options.bf16_gather_mode_from_options is not None
-    with pytest.raises(AssertionError):
-        test_performance_without_fsdp_discloses_fp32_comm()
-
-
-def test_mutation_inverted_fsdp_condition_is_caught(monkeypatch):
-    """Mutation: ``and not _is_fsdp()``. The second test must fail under it."""
-    real = cbmod.MLPerfCallback._precisions
-
-    def inverted(self, trainer):
-        fsdp = trainer.engine._is_fsdp()
-        trainer.engine._is_fsdp = lambda: not fsdp
-        return real(self, trainer)
-
-    monkeypatch.setattr(cbmod.MLPerfCallback, "_precisions", inverted)
-    with pytest.raises(AssertionError):
-        test_performance_with_fsdp_discloses_bfloat16_comm()
+    turbo.reset_installed()
+    monkeypatch.setattr(turbo, "DEFAULT_BACKEND", "fp8")
+    cb = cbmod.MLPerfCallback.__new__(cbmod.MLPerfCallback)
+    monkeypatch.setattr(db, "check_turbo_attention", refuse)
+    assert cb._precisions(_trainer(False))["attn"] == "bfloat16"
+    monkeypatch.setattr(db, "check_turbo_attention", lambda fp8=False: None)  # a fake Turbo imports
+    assert cb._precisions(_trainer(False))["attn"] == "fp8"

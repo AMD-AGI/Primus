@@ -59,16 +59,6 @@ options.declare(SECTION, *KEYS)
 
 DIVISIONS = ("closed", "open")
 STATUSES = ("onprem", "cloud", "research")
-#: options of ``primus_diffusion_objective`` the ``flux_mlperf`` objective does not read (its timestep scheme is fixed)
-_OBJECTIVE_KEYS_IGNORED = (
-    "profile",
-    "timestep_draw",
-    "timestep_scheme",
-    "shift",
-    "logit_mean",
-    "logit_std",
-    "weighting",
-)
 
 
 @dataclass(frozen=True)
@@ -170,12 +160,10 @@ class MlperfConfig:
             )
 
     def check_objective_options(self) -> None:
-        """The objective options the Flux MLPerf objective ignores must not be set next to it."""
-        stray = [
-            k for k in _OBJECTIVE_KEYS_IGNORED if options.get("primus_diffusion_objective." + k) is not None
-        ]
-        if stray:
-            raise ValueError(
-                f"primus_diffusion_objective.{', '.join(stray)} set, but the flux_mlperf objective draws t from the "
-                "native uniform scheme and ignores them: remove them"
-            )
+        """The objective options the Flux MLPerf objective ignores must not be set next to it. The objective's own
+        check (it refuses the same keys whenever it is built); this call is the early one, at setup."""
+        from primus.backends.diffusion.diffusers.models.flux.objective import (
+            check_objective_options,
+        )
+
+        check_objective_options()
