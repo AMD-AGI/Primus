@@ -79,12 +79,14 @@ its A6W4 branch, or without the form that reads the pre-quantized weights when t
 without ``fused_single_mlp``, a diffusers single-block forward other than the pinned one, a block that is not
 ``proj_mlp`` -> tanh GELU -> concat -> ``proj_out`` (whose attention and MLP widths are not multiples of 256, which the op's
 GEMMs need; of 1024 with the A6W4 forward),
-a linear that is not a ``Float6Linear`` (precision other than ``mxfp6``), a ``Float6Linear`` with a forward-precision switch
-(``heal_config`` / ``fprop_override``, which the fused forward would not follow), blocks whose
+a linear that is not a ``Float6Linear`` (precision other than ``mxfp6``), a ``Float6Linear`` whose forward override
+(``fprop_override``) is already set at build (the A6W4 -> FP8 switch sets it later, at ``fprop_switch_step``, and the fused forward
+follows it on every call), blocks whose
 ``Float6Linear`` configs differ (a group of ``primus_diffusion_precision.groups`` in another mode: all single blocks share one
 config, or the key is refused), a frozen, hooked or DTensor linear, an instance ``forward`` already on the block, LoRA, and
 tensor / pipeline / context parallelism (trainer setup). What is decided per call stays a fallback to the stock expression:
-a non-CUDA or non-BF16 activation, fewer tokens than ``min_tokens``, and ``eval()`` mode with ``eval_precision: bf16``.
+a non-CUDA or non-BF16 activation, fewer tokens than ``min_tokens``, ``eval()`` mode with ``eval_precision: bf16``, and the
+forward of the A6W4 -> FP8 switch (``forward_switched``, read on every call).
 
 Tokens are zero-padded to 256 and sliced back, as ``Float6Linear`` does. The padded rows of the activation's operand hold
 ``gelu(b1)`` rather than zero (the activation is computed after the padding); their output gradient is zero, so no gradient
@@ -282,10 +284,10 @@ def check_block(where: str, block: nn.Module) -> None:
                 "MXFP6 MLP and needs primus_diffusion_precision.linear: mxfp6 on every single-block linear "
                 "(a group of primus_diffusion_precision.groups in another mode is refused too; turn the key off)"
             )
-        if getattr(mod, "heal_config", None) is not None or getattr(mod, "fprop_override", None) is not None:
+        if getattr(mod, "fprop_override", None) is not None:
             raise ValueError(
-                f"{KEY}: {label} has a forward-precision switch (heal_config / fprop_override) that the "
-                "fused single block would not follow; keep this block in mxfp6 or turn the key off"
+                f"{KEY}: {label} already holds a forward override (fprop_override) at build; the fused single block "
+                "follows the A6W4 -> FP8 switch per call, but not an override set before it is built; turn the key off"
             )
         if _is_dtensor(mod.weight):
             raise ValueError(

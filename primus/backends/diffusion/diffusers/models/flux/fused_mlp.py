@@ -43,14 +43,14 @@ summation, and the activation is never rounded to a BF16 tensor. Run the precisi
 A request that cannot be honoured **raises** at model build: Primus-Turbo without ``mlp_fp6`` (with the A6W4 forward: without its
 A6W4 branch, or without the form that reads the pre-quantized weights when the gather is on; :func:`require_a6w4_fused_op`), a diffusers
 ``FeedForward`` / ``GELU`` forward other than the pinned one, a feed-forward that is not Linear -> tanh GELU -> Dropout(0)
--> Linear, a linear that is not a ``Float6Linear`` (precision other than ``mxfp6``), a ``Float6Linear`` with a
-forward-precision switch (``heal_config`` / ``fprop_override``, which the fused forward would not
-follow), streams whose ``Float6Linear`` configs differ (a group of ``primus_diffusion_precision.groups`` in another
+-> Linear, a linear that is not a ``Float6Linear`` (precision other than ``mxfp6``), a ``Float6Linear`` whose forward
+override (``fprop_override``) is already set at build (the A6W4 -> FP8 switch sets it later, at ``fprop_switch_step``, and the fused
+forward follows it on every call), streams whose ``Float6Linear`` configs differ (a group of ``primus_diffusion_precision.groups`` in another
 mode: all 38 streams share one config, or the key is refused), a frozen, hooked or DTensor linear, LoRA, an instance
 ``forward`` already on the feed-forward (``fused_gelu``, which needs stock BF16 linears and is refused with any
 quantized precision anyway). What is decided per call stays a fallback to diffusers' forward (the stock
-``Float6Linear`` path): extra arguments, a non-CUDA or non-BF16 activation, fewer tokens than ``min_tokens``, and
-``eval()`` mode with ``eval_precision: bf16``.
+``Float6Linear`` path): extra arguments, a non-CUDA or non-BF16 activation, fewer tokens than ``min_tokens``, ``eval()`` mode
+with ``eval_precision: bf16``, and the forward of the A6W4 -> FP8 switch (``forward_switched``, read on every call).
 
 Tokens are zero-padded to 256 and sliced back, as ``Float6Linear`` does. The padded rows of fc2's operand hold
 ``gelu(b1)`` rather than zero (the activation is computed after the padding); their output gradient is zero, so no
@@ -212,10 +212,10 @@ def check_stream(where: str, ff: nn.Module) -> None:
                 "MLP and needs primus_diffusion_precision.linear: mxfp6 on every double-block feed-forward linear "
                 "(a group of primus_diffusion_precision.groups in another mode is refused too; turn the key off)"
             )
-        if getattr(mod, "heal_config", None) is not None or getattr(mod, "fprop_override", None) is not None:
+        if getattr(mod, "fprop_override", None) is not None:
             raise ValueError(
-                f"{KEY}: {name} has a forward-precision switch (heal_config / fprop_override) that the "
-                "fused MLP would not follow; keep this stream in mxfp6 or turn the key off"
+                f"{KEY}: {name} already holds a forward override (fprop_override) at build; the fused MLP follows the "
+                "A6W4 -> FP8 switch per call, but not an override set before it is built; turn the key off"
             )
         if _is_dtensor(mod.weight):
             raise ValueError(
