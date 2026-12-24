@@ -30,8 +30,8 @@ raises with a did-you-mean hint and the accepted list):
 | `checkpoint` | `resume` |
 
 * Context parallelism is configured in one place: `parallelism.sp_size` is the total degree, `parallelism.ring_degree` the ring part
-  (Ulysses degree = `sp_size / ring_degree`). `primus_diffusion_attention.cp_ulysses_degree` / `cp_ring_degree` were removed (no
-  example used them) and fail with a message naming the new keys.
+  (Ulysses degree = `sp_size / ring_degree`). `primus_diffusion_attention.cp_ulysses_degree` / `cp_ring_degree` do not exist (use the
+  two keys above); they fail validation as unknown keys.
 * TP, PP and EP are not supported on this path: `tp_size`, `pp_size`, `ep_size` (and the Megatron long names) raise.
 * `runtime` and `metrics` top-level sections were never read and are rejected; use `primus_diffusion_resilience.*` and
   `primus_diffusion_metrics.*`.
@@ -95,7 +95,7 @@ defaults; `trainer_state.pt` stores the resolved record of the run that saved it
 | `optimizer.impl` | `torch` (foreach) | `auto`: `local_shard` under FSDP2, `fused` for plain tensors (on one GPU `auto` -> `fused` is not bitwise equal to `torch`, the foreach AdamW) | at build: DTensor Shard/Replicate params, or fused supported; else `torch` with the reason |
 | Gradient clip (`perf.fold_grad_clip`) | explicit `clip_grad_norm_` (grads multiplied) | folded: the fused kernel divides the grads by `grad_scale = 1/c` (c = the clip coefficient) and writes the clipped gradient back into `p.grad`; the post-step state matches the explicit clip | `impl` is `local_shard` or `fused` on plain tensors; fp32 gradients checked at every step; else the explicit clip |
 | Compile (`compile.enable`) | off; at the recompile limit `fullgraph: true` raises, `fullgraph: false` falls back to eager | per-block compile for CP = 1 (`perf.policy.COMPILE_DEFAULT_ON` is true) | CP > 1, single-process (no FSDP) and `parallel.sharding: ddp` / `zero1` runs are pinned off (an explicit `compile.enable: true` with `ddp` / `zero1` is refused) (an explicit enable with CP > 1 is still refused); `keep_ffn_up_outputs` set pins compile off (an explicit `compile.enable: true` with it is refused); a quantized linear or fp8 attention backend pins the compile default off (logged; an explicit `true` is honoured): quantized + compile has no 8-GPU check yet. The recompile at the `fprop_switch_step` (the forward changes precision, so the graph changes) is expected but not validated |
-| Sync-free loop (`perf.sync_free`) | off | on (`perf.policy.SYNC_FREE_DEFAULT_ON` is true; evidence: the census on the Flux tiny config only; no Wan or full-size evidence yet) | `optimizer.impl` is not `torch` (the fused kernel's `found_inf` gates the update); `parallel.sharding` is not `ddp` / `zero1` (pinned off; an explicit `true` is refused); no loss-spike guard with `spike_action: skip`; else pinned off. An explicit `true` that fails the condition is refused at setup |
+| Sync-free loop (`perf.sync_free`) | off | on (`perf.policy.SYNC_FREE_DEFAULT_ON` is true) | `optimizer.impl` is not `torch` (the fused kernel's `found_inf` gates the update); `parallel.sharding` is not `ddp` / `zero1` (pinned off; an explicit `true` is refused); no loss-spike guard with `spike_action: skip`; per-block compile is not on (the default does not combine the two, because the loop has not been run together with compile; an explicit `true` is honoured next to compile); else pinned off. An explicit `true` that fails one of the first three conditions is refused at setup |
 
 Known compile caveat: `compile/config.py` uses `fullgraph: true`, `dynamic: false`, so a run whose batch shapes vary
 (multi-shape or bucketed data) recompiles per shape and raises at the recompile limit; set `compile.enable: false` or
@@ -510,7 +510,7 @@ straggler keys are in the metrics before throughput and MLflow see them.
 | `hang_timeout_s` | 0 (off) | watchdog: no progress within this many seconds -> faulthandler stack dump (`<output_dir>/heartbeat/stacks_rank<r>.txt`, stderr) and abort with exit status 86. Progress is a step begin/end, every micro-batch, and the end of a long operation; the watchdog is **paused** while the loop saves, waits for a save, reloads (resume, rollback) or does the final save and export, so those never trip it (a hang inside them is left to `collective_timeout_s`). Stall sources to size the timeout for: the first step (kernel warm-up, compile), one step of a large gradient accumulation if micro-batches are slow, a slow data loader, a stuck collective, a dead peer. The thread stops at train end and on an exception. A heartbeat file `heartbeat_rank<r>.json` (wall time, step, seconds since progress) is rewritten every `heartbeat_interval_s` (10). |
 | `collective_timeout_s` | torch default | timeout of the process group, applied when the trainer creates it (and of the checkpoint group). |
 | `straggler_interval` | 0 (off) | every N steps all-gather each rank's mean step time (one scalar, only with more than one rank), log the slowest rank and the spread, add `straggler_max_s`/`straggler_spread` to the metrics. Under FSDP every layer synchronizes the ranks, so step times converge to the slowest rank's: the spread mostly shows host and data-loading jitter before the first collective, **not** slow GPUs (a per-rank compute time with CUDA events is a follow-up). |
-| `spike_factor` | 0 (off) | a loss above `spike_factor` x the running median (`spike_window`=50 accepted losses, `spike_min_steps`=10 before any decision, 0 = no warm-up) or a non-finite loss is a spike. With 0 nothing here acts and a NaN loss is left to the engine's non-finite-gradient skip. `spike_action: skip` drops the step (gradients zeroed, no optimizer or LR step, `skipped=1`); `rollback` restores model, optimizer and LR schedule from the last complete checkpoint, **skips the data of the steps since it, up to and including the spiking step**, and reseeds the noise (offset from the rollback count), so the replay does not meet the same batch and noise; after `max_rollbacks`=3 consecutive rollbacks without getting past the spike the run stops with an error. Rollback needs a repositionable data source (see below) and a checkpoint, else the step is skipped. The checkpoint is the loop's `last_checkpoint`, known on every rank; at startup rank 0's choice of the latest checkpoint is broadcast. |
+| `spike_factor` | 0 (off) | a loss above `spike_factor` x the running median (`spike_window`=50 accepted losses, `spike_min_steps`=10 before any decision, 0 = no warm-up) or a non-finite loss is a spike (a non-finite loss is one even during the warm-up). With 0 nothing here acts and a NaN loss is left to the engine's non-finite-gradient skip. `spike_action: skip` drops the step (gradients zeroed, no optimizer or LR step, `skipped=1`); `rollback` restores model, optimizer and LR schedule from the last complete checkpoint, **skips the data of the steps since it, up to and including the spiking step**, and reseeds the noise (offset from the rollback count), so the replay does not meet the same batch and noise; after `max_rollbacks`=3 consecutive rollbacks without getting past the spike the run stops with an error (`max_rollbacks: 0` stops at the first spike). Rollback needs a repositionable data source (see below) and a checkpoint, else the step is skipped. The checkpoint is the loop's `last_checkpoint`, known on every rank; at startup rank 0's choice of the latest checkpoint is broadcast. |
 | `max_consecutive_skips` | 20 | with `spike_action: skip`: the run stops with an error after this many skipped steps in a row (an accepted loss resets the count), so a permanent shift of the loss level, or a loss that stays NaN, cannot skip every later step. 0 = no cap. |
 
 Retention notes: use **one run per `output_dir`** on a filesystem that every rank sees (rank 0 alone deletes, and the
@@ -611,7 +611,7 @@ key fails `options.validate()`.
 ```yaml
 primus_diffusion_precision:
   linear: mxfp4            # bf16 (default, no swap) | fp8 | mxfp8 | mxfp4
-  fp8_granularity: tensorwise # fp8 only: tensorwise (the only one; rowwise and blockwise were removed)
+  fp8_granularity: tensorwise # fp8 only: tensorwise (the only one; rowwise and blockwise are not supported)
   fp8_format: e4m3         # fp8 and mxfp8: e4m3 (default) | e5m2 | hybrid
   mxfp4_backward: fp8      # mxfp4: mxfp4 (default) | fp8 | bf16 (precision of both backward GEMMs)
   mxfp4_sensitive_layers: true   # optional band of first/last blocks kept above MXFP4
@@ -638,8 +638,9 @@ Only plain `nn.Linear` is swapped, not subclasses with their own `forward`.
 
 Rowwise and blockwise FP8 are not on the option surface: Primus-Turbo's rowwise FP8 GEMM can fault (illegal memory
 access) for small K or a single token, and blockwise FP8 was never validated on this path. `fp8_granularity:
-rowwise|blockwise` fails in `setup()` (`Precision.from_options`), and `fp8_block_size` / `fp8_rowwise_experimental` fail
-`options.validate()`, both with a "removed" message that suggests `tensorwise`, `mxfp8` or `mxfp4`.
+rowwise|blockwise` fails in `setup()` (`Precision.from_options`) with a "not supported" message that suggests
+`tensorwise`, `mxfp8` or `mxfp4`; `fp8_block_size` and `fp8_rowwise_experimental` are not options and fail
+`options.validate()` as unknown keys.
 
 **Composition.** The model-build hooks run in this order (the engine applies LoRA between the two halves):
 attention 100, quantization 200, LoRA 250, context parallelism 260, activation checkpointing 300, FSDP 400.
