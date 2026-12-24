@@ -10,7 +10,8 @@
 Every rank runs the sampling (a sharded forward is a collective: FSDP2, HSDP, DDP); only the first data-parallel
 rank that holds the model outputs writes files. The noise of sample ``i`` is the same at every validation
 (``seed + i``), so successive validations are comparable. The conditioning comes from ``conditioning_path`` (a
-``torch.save`` of a list of conditioning dicts, or a dict ``{"conditioning": [...], "negative_conditioning": {...}}``)
+``torch.save`` of a list of conditioning dicts, or a dict ``{"conditioning": [...], "negative_conditioning": {...}}``,
+holding plain tensors, dicts, lists, tuples, strings and numbers only: it is read with ``weights_only=True``)
 or, when it is unset, from the first samples of the latest training batch (each data-parallel rank takes its own slice, so
 the ranks sample different prompts; rank 0's are written). The latent shape is that batch's. Files:
 ``<output_dir>/validation/step_<N>/sample_<i>_latents.pt`` always, and PNGs (frames for video) when ``decode`` names a
@@ -123,8 +124,9 @@ def _one(cond: Mapping[str, Any], i: int, batch: int) -> dict:
 
 
 def load_conditioning(path: str):
-    """``(list of conditioning dicts, negative or None)`` from a ``torch.save`` file."""
-    data = torch.load(path, map_location="cpu", weights_only=False)
+    """``(list of conditioning dicts, negative or None)`` from a ``torch.save`` file of plain tensors, dicts,
+    lists, tuples, strings and numbers (read with ``weights_only=True``: any other object is refused)."""
+    data = torch.load(path, map_location="cpu", weights_only=True)
     neg = None
     if isinstance(data, Mapping):
         neg = data.get("negative_conditioning")
