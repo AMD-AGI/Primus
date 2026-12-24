@@ -76,8 +76,9 @@ diffusers' ``apply_tensor_parallel`` is never called); ``attn.heads`` stays the 
 head dim from it); the Flux single-block ``proj_out`` is ``TpPackedRowLinear``.
 
 **Status:** TP 2 is supported in the configurations listed under "Support levels" in
-docs/04-technical-guides/diffusion-models/diffusers/tensor_parallel.md (Wan 2.2 A14B, Flux, Qwen-Image); every other use is
-experimental. No speedup is claimed. That page lists what was and was not tested.
+docs/04-technical-guides/diffusion-models/diffusers/tensor_parallel.md (Wan 2.2 A14B on a loss-curve check; Flux on step-1
+gradients and the optimizer path; Qwen-Image on step-1 gradients with synthetic input; the last two not on training steps);
+every other use is experimental. No speedup is claimed. That page lists what was and was not tested.
 
 Full activation checkpointing, ``keep_self_attention_outputs``, FSDP2 (zero2 / zero3, HSDP), ``optimizer.impl``
 ``auto`` (DTensor -> ``local_shard``), gradient clipping, DCP checkpoints and export compose and are covered by the CPU
