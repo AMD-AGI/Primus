@@ -46,6 +46,7 @@ keep_ffn_up_outputs   refused: the selective-AC GEMM count sees DTensor dispatch
 model without tp      refused by the capability check (``Capabilities.tp``)
 sequence parallel     opt-in (``parallelism.tp_sequence_parallel: true``, default false), Wan only; refused with
                       ``tp_size`` 1, with context parallelism and with a model that has no ``tp_sequence_plan()``;
+                      validation sampling is refused with it as with any TP run;
                       composes with activation checkpointing, FSDP2 and the TP replica check
 ====================  ==========================================================================================
 
