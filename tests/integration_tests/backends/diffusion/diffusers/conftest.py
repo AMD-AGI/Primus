@@ -20,7 +20,9 @@ xfail is never converted. The precision gate's ``GATE_SKIP`` ("this Turbo / GPU 
 ``HardwareSkip``: the CI image's Turbo is expected to run every gated mode, so a probe failure must be visible.
 The option is registered here, so pass this directory (or a path below it) on the pytest command line.
 An installed diffusers that fails to import is not skipped: modules marked ``# requires-diffusers``
-are collected and error. The diffusers/requirements.txt pins must be installed (see docs/04-technical-guides/diffusion-models/diffusers/dependencies.md).
+are collected and error. A module that vanishes at collection (a module-level skip, or no diffusers) has no item
+to convert, so under ``--require-gpu`` the modules in ``_MUST_COLLECT`` that the command line covers must collect
+at least one test, or the session stops. The diffusers/requirements.txt pins must be installed (see docs/04-technical-guides/diffusion-models/diffusers/dependencies.md).
 """
 
 import importlib.util
@@ -40,6 +42,11 @@ _REQUIRES_DIFFUSERS = re.compile(r"^# requires-diffusers", re.MULTILINE)
 
 
 _HW_SKIP = pytest.StashKey[str]()  # item.stash: the reason of a collection-time hardware skip
+_COLLECTED = pytest.StashKey[set]()  # config.stash: the modules that collected at least one test
+
+#: Modules (relative to this directory) that must collect a test under ``--require-gpu``: in the CI image nothing
+#: they import is missing, so an empty module means a broken environment, not a machine without hardware.
+_MUST_COLLECT = ("e2e/test_smoke_gpu.py", "quantization/test_quantized_linear_vs_bf16.py")
 
 
 def pytest_addoption(parser):
@@ -75,6 +82,39 @@ def apply_require_gpu(report, item, call, require_gpu: bool) -> None:
 def pytest_runtest_makereport(item, call):
     outcome = yield
     apply_require_gpu(outcome.get_result(), item, call, item.config.getoption("--require-gpu"))
+
+
+def pytest_itemcollected(item):
+    item.config.stash.setdefault(_COLLECTED, set()).add(Path(str(item.path)).resolve())
+
+
+def modules_without_tests(root: Path, targets, collected) -> list:
+    """The ``_MUST_COLLECT`` modules under ``root`` that exist, are covered by ``targets`` (the command-line paths,
+    a file or a directory above it) and are not in ``collected``. Tests deselected later (``-m``, ``-k``) still
+    count as collected."""
+    missing = []
+    for rel in _MUST_COLLECT:
+        module = (root / rel).resolve()
+        if not module.exists() or module in collected:
+            continue
+        if any(t == module or t in module.parents for t in targets):
+            missing.append(rel)
+    return missing
+
+
+def pytest_collection_finish(session):
+    config = session.config
+    if not config.getoption("--require-gpu"):
+        return
+    base = Path(str(config.invocation_params.dir))
+    targets = [(base / str(arg).split("::")[0]).resolve() for arg in config.args]
+    missing = modules_without_tests(_HERE, targets, config.stash.get(_COLLECTED, set()))
+    if missing:
+        pytest.exit(
+            f"--require-gpu: {', '.join(missing)} collected no tests (a module-level skip or a missing "
+            "dependency; pip install -r diffusers/requirements.txt), so nothing in it can pass or fail",
+            returncode=int(pytest.ExitCode.TESTS_FAILED),
+        )
 
 
 def pytest_ignore_collect(collection_path, config):
