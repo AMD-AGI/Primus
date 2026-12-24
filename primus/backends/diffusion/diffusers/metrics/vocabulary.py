@@ -16,6 +16,9 @@ Conversions (the shared names are per GPU, ours are not):
     tokens_per_s / world    -> perf/tps_tokens_per_sec_per_gpu     (ours is global)
     tflops_per_gpu          -> perf/throughput_tflops_per_gpu      (model FLOPs, as ours)
     mem_peak_allocated_gb   -> perf/max_memory_allocated_gb        (already the max over ranks)
+
+A TFLOP/s figure is meaningless without its convention, so the run parameters carry ``tflops_convention=model_flops``
+whenever the shared names are on (:func:`run_parameters`).
 """
 
 from __future__ import annotations
@@ -24,13 +27,23 @@ from typing import Any, Dict, Mapping
 
 from primus.backends.diffusion.diffusers import options
 from primus.backends.diffusion.diffusers.metrics.config import SECTION
-from primus.tools.metrics.schema import canonical_metrics
+from primus.tools.metrics.schema import (
+    TFLOPS_CONVENTION_MODEL,
+    TFLOPS_CONVENTION_TAG,
+    canonical_metrics,
+)
 
 BACKEND = "diffusers"
 
 
 def enabled() -> bool:
     return options.flag(SECTION + ".canonical_names", False)
+
+
+def run_parameters() -> Dict[str, str]:
+    """The run parameter that goes beside the shared names: the TFLOP/s figure counts model FLOPs. Empty when the
+    shared names are off."""
+    return {TFLOPS_CONVENTION_TAG: TFLOPS_CONVENTION_MODEL} if enabled() else {}
 
 
 def world(trainer: Any) -> int:
