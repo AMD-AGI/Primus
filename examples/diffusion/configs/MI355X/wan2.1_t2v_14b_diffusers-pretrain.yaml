@@ -52,8 +52,9 @@ modules:
         backend: flash
 
       # Activation checkpointing ON (the unset default is off). At 480x832, 81 frames (32,760 tokens/sample) the
-      # activations of the 40 blocks do not fit on one MI355X GPU without it (the Wan 2.2 A14B preset, same block
-      # shape, sets it for the same reason); AC on fits at some step-time cost.
+      # activations of the 40 blocks are expected not to fit on one MI355X GPU without it (an estimate from the
+      # per-block activation memory; AC off has not been run). The Wan 2.2 A14B preset, same block shape, sets it
+      # for the same reason; AC on costs some step time.
       primus_diffusion_parallel:
         activation_checkpointing: true
 
