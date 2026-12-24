@@ -24,7 +24,10 @@ Options (``primus_diffusion_attention``): ``backend`` (``sdpa`` | ``flash`` | ``
 
 Which backend runs is answered in one place. :func:`configured_backend` is the choice the options make (the hook's own
 decision) and :func:`installed_backend` is what the hook installed once it has run; setup code that needs to know
-reads :func:`installed_backend`, never the option.
+reads :func:`installed_backend`, never the option. Both take the model (or its class) the answer is for: a model that
+sets ``attention_dispatch = False`` (its attention processor calls torch SDPA directly, as Mochi's does) runs ``sdpa``
+whenever the key is unset, whatever the default is; an explicit ``flash`` / ``fp8`` stands and fails at setup, in the
+model's own ``set_attention_backend``. A reader that runs before the hook and knows the model passes it.
 """
 
 from __future__ import annotations
@@ -53,18 +56,21 @@ ATTENTION_HOOK_ORDER = 100
 _installed: Optional[str] = None
 
 
-def configured_backend() -> str:
+def configured_backend(model: Any = None) -> str:
     """The attention backend the options select, as the build hook decides it (``sdpa``, ``flash`` or ``fp8``).
 
     An explicit value stands; a name outside :data:`BACKENDS` is a ``ValueError`` here, so a setup reader reports the
     wrong name instead of something that follows from it. With the key unset (or empty) the answer is
     :data:`DEFAULT_BACKEND` when Primus-Turbo can serve it, and ``sdpa`` when it cannot (it does not import, or finds
-    no GPU)."""
+    no GPU) or when ``model`` (an instance or a class) does not use diffusers' attention dispatch
+    (``attention_dispatch = False``)."""
     backend = options.string(_BACKEND_KEY, DEFAULT_BACKEND)
     if backend not in BACKENDS:
         raise ValueError(f"{_BACKEND_KEY} must be one of {BACKENDS}, got {backend!r}")
     if backend == "sdpa" or options.explicit(_BACKEND_KEY):
         return backend
+    if model is not None and not getattr(model, "attention_dispatch", True):
+        return "sdpa"
     try:
         db.check_turbo_attention(backend == "fp8")
     except (ImportError, RuntimeError):  # RuntimeError: Primus-Turbo imports but finds no GPU
@@ -72,12 +78,13 @@ def configured_backend() -> str:
     return backend
 
 
-def installed_backend() -> str:
+def installed_backend(model: Any = None) -> str:
     """The attention backend this run uses. After :meth:`AttentionBuildHook.apply` ran, what it really installed:
     ``flash`` or ``fp8`` only when :func:`diffusers_backend.install_turbo_attention` succeeded, ``sdpa`` when the hook
-    did not install Turbo. Before the hook ran (setup code), :func:`configured_backend`, so both answers agree.
+    did not install Turbo. Before the hook ran (setup code), :func:`configured_backend` for ``model``, so both answers
+    agree.
     """
-    return _installed if _installed is not None else configured_backend()
+    return _installed if _installed is not None else configured_backend(model)
 
 
 def reset_installed() -> None:
@@ -167,7 +174,7 @@ class AttentionBuildHook:
 
     def apply(self, model: Any, config: Any) -> Any:
         global _installed
-        backend = configured_backend()
+        backend = configured_backend(model)
         if backend == "sdpa":
             _installed = "sdpa"
             return model

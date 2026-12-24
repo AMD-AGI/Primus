@@ -17,16 +17,27 @@ At equal sigma the per-sample loss of the generic flow-matching objective is the
 The timestep is passed in float32 (the pipeline rounds it to the latent dtype).
 
 Latents are ``[B, 12, F, H, W]`` and are used unpacked. Mochi has no stock ``_cp_plan``, so ``cp`` is not declared in v1.
+Normalizing a raw VAE posterior is ``(x - mean) * scaling_factor / std``, as the pipeline's decode step inverts it
+(``x * std / scaling_factor + mean``); ``vae_scaling_factor`` is read from ``vae/config.json`` next to the transformer
+in a pipeline directory (``load``) and is 1.0 otherwise (a bare transformer directory, random init, a missing file).
 
-**``fp8`` covers the linears only.** ``MochiAttnProcessor2_0`` calls ``F.scaled_dot_product_attention`` directly and has no
-``_attention_backend``, so diffusers' ``set_attention_backend`` would silently change nothing. ``set_attention_backend``
-therefore raises for every backend but ``native`` (the Turbo / FP8 attention request then fails at setup).
+**FP8 is not declared.** The block-linear swap (``quant_filters``) is CPU-tested with a fake backend only, so ``fp8`` is
+left out of ``capabilities`` until a gradient check against the real Primus-Turbo FP8 linear passes; a ``linear: fp8`` or
+``attention.backend: fp8`` request fails at config validation. Attention could not run FP8 anyway:
+``MochiAttnProcessor2_0`` calls ``F.scaled_dot_product_attention`` directly and has no ``_attention_backend``, so
+diffusers' ``set_attention_backend`` would silently change nothing. ``set_attention_backend`` therefore raises for every
+backend but ``native`` (a Turbo attention request then fails at setup).
+
+**Attention backend default.** The class sets ``attention_dispatch = False``, so with ``primus_diffusion_attention.backend``
+unset the run records ``sdpa`` for Mochi (``attention.turbo.configured_backend(model)``), whatever the default backend of
+the other models is. An explicit ``backend: flash`` or ``fp8`` is not silenced: it fails at setup in
+``set_attention_backend`` above.
 """
 
 from __future__ import annotations
 
 import torch
-from diffusers import MochiTransformer3DModel
+from diffusers import AutoencoderKLMochi, MochiTransformer3DModel
 
 from primus.backends.diffusion.diffusers.interface import (
     Capabilities,
@@ -53,6 +64,18 @@ LATENTS_STD = [0.9263795028493863, 0.9248894543193766, 0.9393059390890617, 0.959
                0.881393668867029, 0.9168315692124348, 0.9185249279345552, 0.9274757570805041]  # fmt: skip
 
 
+def read_vae_scaling_factor(path, subfolder) -> float:
+    """``scaling_factor`` of the VAE next to the transformer (``<path>/vae/config.json``, local or hub); 1.0 (the
+    diffusers default) for a bare transformer directory or when the pipeline has no readable VAE config."""
+    if subfolder != "transformer":
+        return 1.0
+    try:
+        config = AutoencoderKLMochi.load_config(path, subfolder="vae")
+    except OSError:  # EnvironmentError: no vae/config.json, or the repo is unreachable
+        return 1.0
+    return float(config.get("scaling_factor", 1.0))
+
+
 def _stats(channels: int, like: torch.Tensor):
     if channels != len(LATENTS_MEAN):
         raise ValueError(f"no latent statistics for {channels}-channel latents (the Mochi VAE has 12)")
@@ -66,11 +89,16 @@ def _stats(channels: int, like: torch.Tensor):
 class PrimusMochiTransformer(PrimusDiffusionModel, MochiTransformer3DModel):
     INTERFACE_VERSION = 1
     # Declare only what is tested. No ``cp``: the stock class has no ``_cp_plan`` (forward hooks would be needed).
-    # ``fp8``: block linears swap only, not attention (see ``set_attention_backend``; CPU-tested with a fake backend). ``lora``: PEFT on the diffusers linears (CPU-tested).
+    # ``lora``: PEFT on the diffusers linears (CPU-tested). ``fp8`` is not declared: the block-linear swap
+    # (``quant_filters``) is CPU-tested with a fake backend only, no gradient check against the real Primus-Turbo FP8
+    # linear has been run, and attention could not run FP8 anyway (see ``set_attention_backend``).
     capabilities = Capabilities(
-        fp8=True,
         lora=True,
     )
+    # The attention processor calls torch SDPA directly: with the backend key unset the run uses sdpa.
+    attention_dispatch = False
+    # ``scaling_factor`` of the VAE config; set by ``load`` from a pipeline directory.
+    vae_scaling_factor = 1.0
 
     def set_attention_backend(self, backend: str) -> None:
         """Refuse any attention backend but the native SDPA: the Mochi processor does not dispatch on a backend, so
@@ -79,8 +107,7 @@ class PrimusMochiTransformer(PrimusDiffusionModel, MochiTransformer3DModel):
             raise ValueError(
                 f"Mochi-1 cannot use the attention backend {backend!r}: its attention processor calls "
                 "torch scaled_dot_product_attention directly and ignores backend selection, so the request would "
-                "silently do nothing. Mochi `fp8` covers the linears only: set "
-                "primus_diffusion_attention.backend to sdpa."
+                "silently do nothing. Set primus_diffusion_attention.backend to sdpa (or leave it unset)."
             )
         super().set_attention_backend(backend)
 
@@ -97,13 +124,13 @@ class PrimusMochiTransformer(PrimusDiffusionModel, MochiTransformer3DModel):
 
     # ---- latents ---------------------------------------------------------------------------------
     def normalize_latents(self, latents):
-        """Raw VAE posterior ``[B, 12, F, H, W]`` -> ``(x - mean) / std`` per channel."""
+        """Raw VAE posterior ``[B, 12, F, H, W]`` -> ``(x - mean) * scaling_factor / std`` per channel."""
         mean, std = _stats(latents.shape[1], latents)
-        return ((latents.float() - mean) / std).to(latents.dtype)
+        return ((latents.float() - mean) * self.vae_scaling_factor / std).to(latents.dtype)
 
     def denormalize_latents(self, latents):
         mean, std = _stats(latents.shape[1], latents)
-        return (latents.float() * std + mean).to(latents.dtype)
+        return (latents.float() * std / self.vae_scaling_factor + mean).to(latents.dtype)
 
     def conditioning_adapter(self, normalize_latents: bool = False) -> MochiConditioningAdapter:
         """Encoded datasets hold model-space latents; ``normalize_latents=True`` for a raw-posterior dataset."""
@@ -161,7 +188,9 @@ class PrimusMochiTransformer(PrimusDiffusionModel, MochiTransformer3DModel):
                 )
             subfolder = resolve_subfolder(path, config.get("subfolder"))
             kwargs = {"torch_dtype": torch_dtype} if torch_dtype is not None else {}
-            return cls.from_pretrained(path, subfolder=subfolder, **kwargs)
+            model = cls.from_pretrained(path, subfolder=subfolder, **kwargs)
+            model.vae_scaling_factor = read_vae_scaling_factor(path, subfolder)
+            return model
         if "arch" not in config:
             raise ValueError(
                 "model.config needs load_from_pretrained_path, or `arch` for a random-init model"
