@@ -17,7 +17,6 @@ The example dataset is skipped when /data/openvid_1m is not mounted.
 
 import json
 import os
-import subprocess
 import sys
 from pathlib import Path
 
@@ -26,6 +25,7 @@ import pytest
 torch = pytest.importorskip("torch")
 
 from ..hardware import require_gpus  # noqa: E402
+from ..launch import run_group  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[6]
 HERE = Path(__file__).resolve().parent
@@ -45,7 +45,7 @@ def _torchrun(worker, world, cfg):
 
 
 def _run(cmd, timeout=1200):
-    return subprocess.run(cmd, env=_env(), capture_output=True, text=True, timeout=timeout, cwd=str(ROOT))
+    return run_group(cmd, env=_env(), timeout=timeout, cwd=str(ROOT))
 
 
 def _tail(proc):
