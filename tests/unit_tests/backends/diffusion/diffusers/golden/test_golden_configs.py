@@ -96,3 +96,10 @@ def test_the_smoke_configs_have_no_env_block():
 def test_g5_runs_the_g1_model():
     assert g.CASES["g5_flux_tiny_fsdp2"].config == g.CASES["g1_flux_tiny"].config
     assert g.CASES["g5_flux_tiny_fsdp2"].gpus == 2
+
+
+def test_a_case_with_a_committed_golden_file_is_not_marked_unrecorded():
+    """The weekly mark of an unrecorded case is dropped by recording it: a committed file and the mark cannot coexist."""
+    assert set(g.UNRECORDED) <= set(g.CASES)
+    recorded = {c.id for c in g.CASES.values() if g.golden_path(c.id).is_file()}
+    assert not recorded & set(g.UNRECORDED), sorted(recorded & set(g.UNRECORDED))
