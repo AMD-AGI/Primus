@@ -737,8 +737,6 @@ class FlaxPreTrainedModel(PushToHubMixin, FlaxGenerationMixin):
                     os.path.join(pretrained_model_name_or_path, SAFE_WEIGHTS_INDEX_NAME)
                 ):
                     # Load from a sharded safetensors checkpoint
-                    archive_file = os.path.join(pretrained_model_name_or_path, SAFE_WEIGHTS_INDEX_NAME)
-                    is_sharded = True
                     raise NotImplementedError("Support for sharded checkpoints using safetensors is coming soon!")
                 elif os.path.isfile(os.path.join(pretrained_model_name_or_path, subfolder, WEIGHTS_NAME)):
                     raise OSError(
@@ -818,7 +816,6 @@ class FlaxPreTrainedModel(PushToHubMixin, FlaxGenerationMixin):
                             "local_files_only": local_files_only,
                         }
                         if has_file(pretrained_model_name_or_path, SAFE_WEIGHTS_INDEX_NAME, **has_file_kwargs):
-                            is_sharded = True
                             raise NotImplementedError(
                                 "Support for sharded checkpoints using safetensors is coming soon!"
                             )
@@ -1068,7 +1065,6 @@ class FlaxPreTrainedModel(PushToHubMixin, FlaxGenerationMixin):
                 logger.info(
                     "Generation config file not found, using a generation config created from the model config."
                 )
-                pass
 
         if _do_init:
             # set correct parameters

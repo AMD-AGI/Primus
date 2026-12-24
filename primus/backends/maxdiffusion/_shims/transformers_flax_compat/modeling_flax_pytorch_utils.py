@@ -40,6 +40,12 @@ if is_safetensors_available():
 logger = logging.get_logger(__name__)
 
 
+def _reference_params(flax_model):
+    # Primus: the conversion only needs the expected keys/shapes. `model.params`
+    # raises for a model built with `_do_init=False`, so use the shape tree there.
+    return flax_model.params if flax_model._is_initialized else flax_model.params_shape_tree
+
+
 #####################
 # PyTorch => Flax #
 #####################
@@ -165,15 +171,15 @@ def convert_pytorch_state_dict_to_flax(pt_state_dict, flax_model):
     model_prefix = flax_model.base_model_prefix
 
     # use params dict if the model contains batch norm layers
-    if "params" in flax_model.params:
-        flax_model_params = flax_model.params["params"]
+    if "params" in _reference_params(flax_model):
+        flax_model_params = _reference_params(flax_model)["params"]
     else:
-        flax_model_params = flax_model.params
+        flax_model_params = _reference_params(flax_model)
     random_flax_state_dict = flatten_dict(flax_model_params)
 
     # add batch_stats keys,values to dict
-    if "batch_stats" in flax_model.params:
-        flax_batch_stats = flatten_dict(flax_model.params["batch_stats"])
+    if "batch_stats" in _reference_params(flax_model):
+        flax_batch_stats = flatten_dict(_reference_params(flax_model)["batch_stats"])
         random_flax_state_dict.update(flax_batch_stats)
 
     flax_state_dict = {}
@@ -213,7 +219,7 @@ def convert_pytorch_state_dict_to_flax(pt_state_dict, flax_model):
                 )
 
         # add batch stats if the model contains batchnorm layers
-        if "batch_stats" in flax_model.params:
+        if "batch_stats" in _reference_params(flax_model):
             if "mean" in flax_key[-1] or "var" in flax_key[-1]:
                 flax_state_dict[("batch_stats",) + flax_key] = jnp.asarray(flax_tensor)
                 continue
@@ -257,13 +263,13 @@ def convert_pytorch_sharded_state_dict_to_flax(shard_filenames, flax_model):
         model_prefix = flax_model.base_model_prefix
 
         # use params dict if the model contains batch norm layers and then add batch_stats keys,values to dict
-        if "batch_stats" in flax_model.params:
-            flax_model_params = flax_model.params["params"]
+        if "batch_stats" in _reference_params(flax_model):
+            flax_model_params = _reference_params(flax_model)["params"]
 
             random_flax_state_dict = flatten_dict(flax_model_params)
-            random_flax_state_dict.update(flatten_dict(flax_model.params["batch_stats"]))
+            random_flax_state_dict.update(flatten_dict(_reference_params(flax_model)["batch_stats"]))
         else:
-            flax_model_params = flax_model.params
+            flax_model_params = _reference_params(flax_model)
             random_flax_state_dict = flatten_dict(flax_model_params)
 
         load_model_with_head_into_base_model = (model_prefix not in flax_model_params) and (
@@ -299,7 +305,7 @@ def convert_pytorch_sharded_state_dict_to_flax(shard_filenames, flax_model):
                     )
 
             # add batch stats if the model contains batchnorm layers
-            if "batch_stats" in flax_model.params:
+            if "batch_stats" in _reference_params(flax_model):
                 if "mean" in flax_key[-1]:
                     flax_state_dict[("batch_stats",) + flax_key] = jnp.asarray(flax_tensor)
                     continue

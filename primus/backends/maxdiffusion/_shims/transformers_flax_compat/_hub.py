@@ -17,12 +17,16 @@ from typing import Any, Dict
 from transformers.utils import hub as _v5_hub
 
 try:
-    from huggingface_hub import is_offline_mode
+    from huggingface_hub import is_offline_mode as _hf_is_offline_mode
 except ImportError:  # older huggingface_hub
     from huggingface_hub import constants as _hf_constants
 
-    def is_offline_mode() -> bool:
+    def _hf_is_offline_mode() -> bool:
         return bool(_hf_constants.HF_HUB_OFFLINE)
+
+
+def is_offline_mode() -> bool:
+    return bool(_hf_is_offline_mode())
 
 
 # Removed from transformers.utils in v5 together with the Flax classes.

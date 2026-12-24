@@ -39,10 +39,11 @@ def _jax_types():
 
 
 class ModelOutput(_TransformersModelOutput):
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         class_fields = fields(self)
         if not class_fields or not isinstance(getattr(self, class_fields[0].name), _jax_types()):
-            return super().__post_init__()
+            super().__post_init__()
+            return
         # transformers 4.57.3 ModelOutput.__post_init__, `is_tensor(first_field)` branch.
         if not all(field.default is None for field in class_fields[1:]):
             raise ValueError(f"{self.__class__.__name__} should not have more than one required field.")

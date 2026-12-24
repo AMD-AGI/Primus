@@ -33,11 +33,10 @@ from ...modeling_flax_utils import (
     overwrite_call_docstring,
 )
 from ..._outputs import ModelOutput
-from transformers.utils import add_start_docstrings, logging
+from transformers.utils import add_start_docstrings
 from transformers.models.clip.configuration_clip import CLIPConfig, CLIPTextConfig, CLIPVisionConfig
 
 
-logger = logging.get_logger(__name__)
 
 CLIP_START_DOCSTRING = r"""
 
@@ -474,7 +473,9 @@ class FlaxCLIPLayerCollection(nn.Module):
         if output_hidden_states:
             all_hidden_states += (hidden_states,)
 
-        outputs = (hidden_states,)
+        # Primus: 4.57.3 dropped all_hidden_states/all_attentions here, so tuple
+        # outputs (return_dict=False) silently lost them.
+        outputs = (hidden_states, all_hidden_states, all_attentions)
 
         if not return_dict:
             return tuple(v for v in outputs if v is not None)

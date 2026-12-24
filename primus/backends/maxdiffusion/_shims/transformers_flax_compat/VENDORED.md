@@ -31,6 +31,16 @@ so they stay diffable against upstream. Local changes, and nothing else:
 * `models/t5/modeling_flax_t5.py`: `jnp.clip(..., a_max=...)` ->
   `jnp.clip(..., max=...)` (JAX 0.10 removed `a_min`/`a_max`). This replaces
   the `sed` the jax_maxdiffusion image used to apply to site-packages.
+* Upstream bug fixes (marked `# Primus:` in the code):
+  * `modeling_flax_pytorch_utils.py`: converting PyTorch weights (`from_pt=True`
+    or `format="pt"` safetensors) read `model.params`, which raises for a model
+    built with `_do_init=False`; it now uses `params_shape_tree` in that mode.
+  * `models/clip/modeling_flax_clip.py`: `FlaxCLIPEncoder` with
+    `return_dict=False` dropped the requested hidden states / attentions.
+* Dead code removed (code-quality findings, no behaviour change): an unused
+  module-level `logger` (and its `logging` import) in the CLIP and T5 files, a
+  stray `pass`, and `archive_file` / `is_sharded` assignments made right
+  before a `raise` in `modeling_flax_utils.py`.
 
 Upstream transformers 4.x will not receive fixes for these files, so there is
 nothing to re-sync. Drop this package once MaxDiffusion no longer imports the
