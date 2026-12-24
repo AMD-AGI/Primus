@@ -11,7 +11,7 @@ native diffusion backend is untouched and remains the default; the package is
 | [support_matrix.md](support_matrix.md) | which model declares which capability (generated from the registry) |
 | [dependencies.md](dependencies.md) | pinned versions, how they are installed, who owns what |
 | [context_parallel.md](context_parallel.md) | Ulysses / ring context parallelism: modes, YAML keys, constraints, supported models |
-| [tensor_parallel.md](tensor_parallel.md) | tensor parallelism (supported at TP 2 for Wan 2.2 A14B, Flux and Qwen-Image in the configurations it lists, everything else experimental): support levels, models, plans, composition, opt-ins (compile, sequence parallelism), refusals, evidence |
+| [tensor_parallel.md](tensor_parallel.md) | tensor parallelism (supported at TP 2 in the configurations it lists: Wan 2.2 A14B on a loss-curve check, Flux and Qwen-Image on step-1 gradients, not on training steps; everything else experimental): support levels, models, plans, composition, opt-ins (compile, sequence parallelism), refusals, evidence |
 | `primus/backends/diffusion/diffusers/README.md` | every option section, defaults and limits |
 | `examples/diffusion/configs/` | runnable configs per hardware (`MI355X/` recipes, `smoke/generate/` a generation example) |
 
