@@ -10,8 +10,9 @@ platform:
 # Experimental: GPU validation pending, this config has not run on a GPU. Options flow from this YAML only (no environment switches).
 # Launch on 8 GPUs (whole node). The straight run: checkpoint at step 10 (save_steps 10), final export once (primus_diffusion_export). Step time is recorded, not gated. The resume pair is the -resume config (steps 1-10, then MAX_STEPS=12 on the same OUTPUT_DIR).
 # Common to every config here: bf16, sdpa attention, compile off, conservative perf policy (a reference and its PP run
-# differ only in the pipeline), fixed seed, ONE latent shape (480x832x81f), drop_last true, zero3, activation
-# checkpointing, collective timeout 600 s (a hang becomes an error), peak memory in the step metrics.
+# differ only in the pipeline and the FSDP2 reshard default), fixed seed, ONE latent shape (480x832x81f), drop_last
+# true, zero3, activation checkpointing, collective timeout 600 s (a hang becomes an error), peak memory in the step
+# metrics.
 modules:
   pre_trainer:
     framework: diffusion
