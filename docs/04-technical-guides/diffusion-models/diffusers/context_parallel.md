@@ -26,7 +26,7 @@ parallelism:
 
 The launched world size must be divisible by `sp_size`; the remaining factor is the data-parallel size. Ranks of one CP
 group read the same samples, and different data-parallel ranks read different ones. Attention must run on a CP-capable kernel:
-`primus_diffusion_attention.backend: flash` (Primus-Turbo) or the default `sdpa`, which supports Ulysses and ring.
+`primus_diffusion_attention.backend: flash` (Primus-Turbo) or `sdpa`, which support Ulysses and ring.
 
 The parallel layout is one device mesh `(dp_replicate, dp_shard, ring, ulysses)`. `ulysses` is the innermost axis (consecutive
 ranks, so the all-to-all stays inside a node first) and `ring` sits outside it. `cp` (ring x ulysses) and `dp_shard_cp`
@@ -45,8 +45,8 @@ sums over the sequence shards; they are summed over the CP ranks and averaged ov
 | `primus_diffusion_compile.enable` with `sp_size > 1` | `ValueError` at setup (`torch.compile` with CP is not supported) |
 | Ulysses degree does not divide the number of attention heads | `ContextParallelUnsupported` when CP is enabled |
 | Flux and Qwen-Image: an image or text sequence length that does not divide by `sp_size` | `ContextParallelUnsupported` naming the axis, before the forward. Image tokens are never padded; choose a resolution whose token count divides. (Qwen-Image text is padded under Ulysses, see below.) |
-| Wan: a video or text sequence length that does not divide by `sp_size` | Not checked by Primus: diffusers' split hook fails with its own unlabelled assertion. Choose sizes that divide. |
-| Qwen-Image: a prompt mask, or text that needs padding, with `primus_diffusion_attention.backend` other than `sdpa` | `ContextParallelUnsupported` naming the backend; set `backend: sdpa` |
+| Wan: a video token count that does not divide by `sp_size` | Not checked by Primus: diffusers' split hook fails with its own unlabelled assertion. Choose sizes that divide. The text context is not split, so its length is unconstrained. |
+| Qwen-Image: a prompt mask, or an uneven text length that would need one, with `ring_degree > 1` | `ContextParallelUnsupported` (the ring loop has no mask path); use Ulysses only |
 | The model does not declare CP support | `ContextParallelUnsupported` |
 | CP degrees in the model hook differ from the parallel layout, or the launched world differs from the CP group without the parallel mesh | `ValueError` |
 
@@ -55,10 +55,10 @@ Model-specific notes:
 - Flux: the unfused attention layout only. If `fuse_qkv_projections` was applied before CP is enabled, CP is refused.
 - Qwen-Image: a prompt mask is supported under Ulysses only (the ring loop has no mask path, so ring refuses a mask). Text that
   does not divide by the CP degree is zero-padded to the next multiple under a mask, which leaves the attention result
-  unchanged; this also applies when every prompt of a batch has the same length and no mask was passed. Masks under CP
-  need the `sdpa` attention backend: the Primus-Turbo kernels take no mask. With `backend: flash` or `fp8` a masked call falls back
-  to a diffusers kernel that rejects a mask, so those backends refuse a mask (or the padding mask) with an error naming the backend. With `sdpa`, a batch
-  that needs a mask can run a different SDPA kernel than a batch that does not, so step time can vary between batches. The default 1328x1328 resolution has
+  unchanged; this also applies when every prompt of a batch has the same length and no mask was passed. A masked call runs on
+  torch SDPA whichever `primus_diffusion_attention.backend` is set: the Primus-Turbo kernels take no mask, so the Turbo override
+  hands such a call to diffusers' native SDPA backend. A batch that needs a mask can therefore run a different SDPA kernel than a
+  batch that does not, so step time can vary between batches. The default 1328x1328 resolution has
   83x83 = 6889 packed tokens and does not split; use for example 1024x1024 (4096 tokens) or 1664x928 (6032 tokens, divisible
   by 4).
 
@@ -66,7 +66,7 @@ Model-specific notes:
 
 | Model | Split | Output |
 |---|---|---|
-| Wan | video tokens, text tokens | gathered before the loss |
+| Wan | video tokens (the text context is not split: every rank attends to the full text) | gathered before the loss |
 | Qwen-Image | image and text tokens, their rope tables, the prompt mask (Ulysses only) | `proj_out` gathered |
 | Flux | image and text tokens, `img_ids`, `txt_ids` | `proj_out` gathered |
 
