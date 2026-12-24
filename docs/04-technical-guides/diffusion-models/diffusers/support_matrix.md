@@ -13,8 +13,8 @@ Model interface version 1. Rows: `model.name` in a config; the diffusers class i
 | `model.name` | Primus class | diffusers class | `cp` | `tp` | `ep` | `pp` | `fp8` | `mx` | `lora` | `varlen` | `reference_objective_profiles` |
 |---|---|---|---|---|---|---|---|---|---|---|---|
 | `flux` | `PrimusFluxTransformer` | `FluxTransformer2DModel` | - | - | - | - | yes | yes | yes | - | - |
-| `flux2` | `PrimusFlux2Transformer` | `Flux2Transformer2DModel` | yes | - | - | - | yes | - | yes | - | - |
-| `mochi` | `PrimusMochiTransformer` | `MochiTransformer3DModel` | - | - | - | - | yes | - | yes | - | - |
+| `flux2` | `PrimusFlux2Transformer` | `Flux2Transformer2DModel` | yes | - | - | - | - | - | yes | - | - |
+| `mochi` | `PrimusMochiTransformer` | `MochiTransformer3DModel` | - | - | - | - | - | - | yes | - | - |
 | `qwen_image` | `PrimusQwenImageTransformer` | `QwenImageTransformer2DModel` | - | - | - | - | yes | - | yes | - | - |
 | `wan` | `PrimusWanTransformer` | `WanTransformer3DModel` | yes | - | - | - | yes | yes | yes | - | yes |
 | `wan2_2_a14b` | `PrimusWan22A14BTransformer` | `WanTransformer3DModel` | yes | - | - | - | yes | yes | yes | - | - |
