@@ -136,6 +136,12 @@ gather and, from the switch step, the delayed tensorwise FP8 forward.
 > `all_gather_backend: rccl_sdma`: from the switch step the copy-engine gather carries the FP8 payloads, and that pair is accepted
 > by the setup checks and has not run on a GPU either. Do not quote a time-to-train for it.
 
+A CPU test, `tests/unit_tests/backends/diffusion/diffusers/mlperf/test_recipe_setup_a6w4.py` (run in the `--dist-only` pass, as it starts a
+shell), sources each `config_*_diffusers_a6w4.sh` and runs the trainer's setup checks on the recipe YAML it selects (every key declared, run
+options, sharding rules, MLPerf mode and its precision disclosure, the FP8 switch and the copy-engine gather it accepts, compile options)
+and the batch, LR and warm-up the config sets. It does not cover the Primus-Turbo A6W4 op probe, which runs at model build and needs a
+GPU, or the copy-engine gather itself.
+
 Files (added):
 
 - `flux.1_schnell_t2i_diffusers-a6w4-pretrain.yaml` -- the recipe: precision, sharding, fused ops, compile, attention and the MLPerf harness
