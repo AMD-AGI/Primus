@@ -11,7 +11,9 @@ Only wiring: the numerics (quantization recipes, GEMMs, FP8/FP4 autograd) are Pr
 (``__class__`` assignment), so Parameter objects, names and state_dict keys are untouched.
 
 * :class:`Float8Linear` runs FP8 (tensorwise) and MXFP8.
-* :class:`Float4Linear` runs MXFP4 (Turbo ships only the ``gemm_fp4`` op).
+* :class:`Float4Linear` runs MXFP4 (Turbo ships only the ``gemm_fp4`` op). With ``mxfp4_backward: fp8`` its
+  backward is tensorwise FP8 with the output gradient in E5M2 and the weight and the activation in E4M3, the
+  recipe of ``Format.HYBRID`` in the backward of ``gemm_fp8``, which is what runs after ``fprop_switch_step``.
 
 Two runtime switches, both plain attributes the schedule / eval mode read, no new op: ``fprop_override`` (set by
 ``quantization/schedule.py`` at ``fprop_switch_step``) runs a Float4Linear in tensorwise FP8 or bf16 through the
@@ -60,9 +62,27 @@ def _fp4_forward(x, weight, out_dtype, config):
     return out[:real] if real != padded.shape[0] else out
 
 
+def _quantize_grad_e5m2(grad: torch.Tensor):
+    """The output gradient as a pre-quantized tensorwise E5M2 operand of ``gemm_fp8``.
+
+    ``gemm_fp8`` called on plain tensors quantizes both operands for the forward stage, which is E4M3 for
+    ``Format.HYBRID``; the gradient is quantized here so that it gets the E5M2 that ``HYBRID`` gives it in the
+    backward of ``gemm_fp8``. ``QuantizedTensor.quantize`` is Turbo's public path to ``quantize_fp8``.
+    """
+    from primus_turbo.pytorch.core import QuantizedTensor
+    from primus_turbo.pytorch.core.low_precision import ScalingGranularity, float8_e5m2
+
+    return QuantizedTensor.quantize(grad, float8_e5m2, ScalingGranularity.TENSORWISE)
+
+
 # Primus-Turbo could provide this: backward_precision on Float4QuantConfig and dW skip via needs_input_grad in Turbo
 class _Fp4HighPrecisionBackward(torch.autograd.Function):
     """MXFP4 forward; backward in tensorwise FP8 (``fp8_config``) or bf16 (``fp8_config`` None).
+
+    The FP8 backward is the recipe of the ``HYBRID`` backward of ``gemm_fp8``: the output gradient is quantized as
+    E5M2 (:func:`_quantize_grad_e5m2`, once, for both GEMMs), the weight and the activation as E4M3 (``fp8_config``
+    is ``HYBRID``, whose forward stage is E4M3). After ``fprop_switch_step`` the forward goes through ``gemm_fp8``'s
+    own autograd, whose backward is that recipe, so the backward does not change at the switch.
 
     Saves the bf16 activation and weight and re-quantizes at backward time, which trades the
     activation-memory saving of a 4-bit forward for a more mature backward GEMM.
@@ -93,6 +113,8 @@ class _Fp4HighPrecisionBackward(torch.autograd.Function):
             from primus_turbo.pytorch.ops import gemm_fp8
 
             kw = dict(out_dtype=ctx.out_dtype, config=ctx.fp8_config)
+            if need_x or need_w:
+                grad = _quantize_grad_e5m2(grad)
             if need_x:
                 grad_x = gemm_fp8(grad, weight, trans_a=False, trans_b=False, **kw)
             if need_w:
@@ -102,13 +124,17 @@ class _Fp4HighPrecisionBackward(torch.autograd.Function):
 
 # Primus-Turbo could provide this: a Turbo Float4Linear
 class Float4Linear(nn.Linear):
-    """Linear whose matmul runs in MXFP4 (bias outside the GEMM, in the compute dtype)."""
+    """Linear whose matmul runs in MXFP4 (bias outside the GEMM, in the compute dtype).
+
+    ``backward_precision`` is ``mxfp4`` (Turbo's own backward), ``fp8`` (output gradient E5M2, weight and activation
+    E4M3, see :class:`_Fp4HighPrecisionBackward`) or ``bf16``."""
 
     fp4_config = None
     backward_precision = "mxfp4"
     fp8_backward_config = None
     #: None, ``"fp8"`` or ``"bf16"``: the forward precision after ``fprop_switch_step`` (backward already is that
-    #: precision, which the options enforce); see ``quantization/schedule.py``
+    #: precision, which the options enforce; for fp8 the same recipe, E5M2 gradient and E4M3 weight and activation);
+    #: see ``quantization/schedule.py``
     fprop_override = None
     eval_bf16 = False
 
