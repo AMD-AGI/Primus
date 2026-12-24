@@ -18,6 +18,8 @@ from packaging.requirements import Requirement
 # Modules that need the pinned diffusers carry a ``# requires-diffusers`` line. They are not collected (one warning)
 # when diffusers is missing or an installed distribution named in requirements.txt does not satisfy it. Every other
 # module (routing, options, registry, protocols, prepare hook) imports no diffusers and is always collected.
+# ``--require-diffusers`` turns the skip into a collection error, for the CI step that must run these modules. The
+# option is registered when this directory (or a file in it) is a command-line target of the pytest run.
 _HERE = Path(__file__).resolve().parent
 _REQUIREMENTS = _HERE.parents[4] / "primus" / "backends" / "diffusion" / "diffusers" / "requirements.txt"
 _REQUIRES_DIFFUSERS = re.compile(r"^# requires-diffusers", re.MULTILINE)
@@ -49,6 +51,19 @@ _UNMET = unmet_pins()
 _WARNED = False
 
 
+def pytest_addoption(parser):
+    parser.addoption(
+        "--require-diffusers",
+        action="store_true",
+        default=False,
+        help=(
+            "fail collection, instead of skipping the modules marked requires-diffusers with a warning, "
+            "when diffusers is missing or an installed package does not satisfy "
+            "primus/backends/diffusion/diffusers/requirements.txt"
+        ),
+    )
+
+
 def pytest_ignore_collect(collection_path, config):
     """Skip only the modules marked ``# requires-diffusers`` when the pinned diffusers is not available."""
     global _WARNED
@@ -58,19 +73,25 @@ def pytest_ignore_collect(collection_path, config):
         needs = bool(_REQUIRES_DIFFUSERS.search(collection_path.read_text(errors="replace")))
     except OSError:
         return None
-    if needs and not _WARNED:
-        _WARNED = True
-        reason = (
-            "installed packages do not satisfy primus/backends/diffusion/diffusers/requirements.txt: "
-            + "; ".join(_UNMET)
-            if _UNMET
-            else "diffusers is not installed (pip install -r primus/backends/diffusion/diffusers/requirements.txt)"
+    if not needs:
+        return None
+    reason = (
+        "installed packages do not satisfy primus/backends/diffusion/diffusers/requirements.txt: "
+        + "; ".join(_UNMET)
+        if _UNMET
+        else "diffusers is not installed (pip install -r primus/backends/diffusion/diffusers/requirements.txt)"
+    )
+    if config.getoption("--require-diffusers", default=False):
+        raise pytest.Collector.CollectError(
+            f"--require-diffusers: the diffusers backend tests cannot run here, {reason}"
         )
+    if not _WARNED:
+        _WARNED = True
         warnings.warn(
             f"diffusers backend test modules marked requires-diffusers are not collected: {reason}",
             stacklevel=1,
         )
-    return True if needs else None
+    return True
 
 
 @pytest.fixture
