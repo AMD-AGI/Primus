@@ -45,14 +45,16 @@ without TP.
 ## Attention under TP
 
 `tp_size > 1` works with any `primus_diffusion_attention.backend` except `fp8`. `deterministic: true` stays an optional
-existing key for debugging reproducibility. Under TP an attention call that would fall back from the Primus-Turbo kernel (an
-attention mask, grouped-query attention, a dtype other than bf16/fp16, CP without a CP kernel, a non-GPU input) raises
-`RuntimeError` instead of warning (`attention/diffusers_backend.py: refuse_fallback_under_tp`), so a run never silently mixes
-kernels across TP peers. A Qwen-Image run with padded text batches stops at the first masked call; its text must be fixed length.
+existing key for debugging reproducibility. A call the Primus-Turbo kernel cannot serve (an attention mask, grouped-query
+attention, a dtype other than bf16/fp16, a non-GPU input) runs torch SDPA, as it does without TP; every TP peer computes its own
+heads and takes the same branch, because the mask, the dtype and the shapes are the same on all of them. Set
+`primus_diffusion_attention.backend: sdpa` to run torch SDPA for every call. A Qwen-Image run with padded text batches takes
+the SDPA path for its masked calls.
 
 ## Composition
 
-Refused at setup: `sharding: ddp` or `zero1`, quantized linears, the fp8 attention backend, LoRA, `primus_diffusion_compile.enable:
+Refused at setup: `sharding: ddp` or `zero1`, quantized linears, the fp8 attention backend, LoRA, validation sampling
+(`primus_diffusion_validation.every_n_steps > 0`), `primus_diffusion_compile.enable:
 true`, `keep_ffn_up_outputs`, and models without the `tp` capability. The performance policy
 turns compile off under TP.
 
