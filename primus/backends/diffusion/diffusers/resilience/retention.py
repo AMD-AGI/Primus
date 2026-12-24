@@ -6,6 +6,9 @@
 
 """Checkpoint retention: keep the newest N complete ``step_N`` directories (plus every M-th step), delete the rest.
 
+The loop applies it right after a synchronous save, so N directories exist once the save returns, and before the next
+save after an async one: while an async save is in flight (not COMPLETE yet) N + 1 directories exist.
+
 Safety rules, in the order they matter:
 
 * Only directories with the COMPLETE marker are ever candidates. A directory without it is an in-flight async save
