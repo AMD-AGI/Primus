@@ -10,7 +10,7 @@ The reference is each sample run alone with only its real text tokens. The batch
 random values, so any attention to them shows) with the varlen hook's processors and ``text_packing``. The Turbo
 varlen kernel does not exist on CPU: a torch stand-in with the kernel's contract (THD tensors, ``cu_seqlens`` per
 sequence) is injected, so the packing, gather and ``cu_seqlens`` of the Turbo route are checked against the same
-reference. The real kernel is a GPU step (NOT RUN here).
+reference. The real kernel is checked on a GPU by ``test_varlen_gpu.py``.
 """
 
 import pytest

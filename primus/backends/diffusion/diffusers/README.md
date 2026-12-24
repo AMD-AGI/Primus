@@ -54,6 +54,11 @@ raises with a did-you-mean hint and the accepted list):
 | `generate` | read by the generation CLI only: `python -m primus.backends.diffusion.diffusers.generate --config gen.yaml [--set key=value]` (prompt -> image / video from a diffusers-format export or `final/` directory, optionally a LoRA-only checkpoint; `model` flux or wan, `model_path`, `pipeline_path`, `lora_path`, `prompt`, `negative_prompt`, `height`, `width`, `frames`, `num_steps`, `guidance_scale`, `cfg_scale`, `seed`, `dtype`, `device`, `output_dir`, `save_latents`). Deterministic ODE sampler: a seed reproduces the output. Wan uses Euler on the pipeline's `flow_shift` (not UniPC); Wan 2.2 A14B is refused; DCP step checkpoints are not read |
 | `sampler` | **no consumer in the trainer loop** (it builds samplers for `DiffusersEngine(sampler=...)` / RL callers): setting it logs one warning |
 
+**`primus_diffusion_varlen.enable`** (default `false`): packed variable-length text batches for Wan 2.1 / 2.2 A14B and Qwen-Image (Flux is refused at setup); the
+text padding of a batch is ignored by attention. For Wan this changes the model function against the stock
+padding behaviour. Refused with context, tensor, pipeline and expert parallelism, `torch.compile`, fp8 attention and
+validation sampling. See `docs/04-technical-guides/diffusion-models/diffusers/varlen.md`.
+
 **`primus_diffusion_objective.profile`** (flow matching only; `dpo` and `flux_mlperf` refuse a profile other than `generic`):
 the recipe that draws the timestep and builds the noise, target and loss weight. It defaults to `generic` for every
 model; the Wan 2.1 example presets set `wan_reference`, so a config that extends one of them (the 14B preset, a
@@ -64,11 +69,6 @@ torch SDPA. The Flux and all Wan 2.1 diffusers example presets set `flash` (Prim
 diffusers' FLASH backend). `flash` requires Primus-Turbo: if it does not import, or another attention override owns the
 diffusers backends, model build fails with an error (there is no silent fallback to SDPA; individual calls Turbo cannot
 serve do fall back). To run a preset on SDPA, set `backend: sdpa` in the config.
-
-**`primus_diffusion_varlen.enable`** (default `false`): packed variable-length text batches for Wan 2.1 / 2.2 A14B and Qwen-Image (Flux is refused at setup); the
-text padding of a batch is ignored by attention. For Wan this changes the model function against the stock
-padding behaviour. Refused with context, tensor, pipeline and expert parallelism, `torch.compile`, fp8 attention and
-validation sampling. See `docs/04-technical-guides/diffusion-models/diffusers/varlen.md`.
 
 | Profile | What it does |
 |---|---|
