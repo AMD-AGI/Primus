@@ -138,20 +138,39 @@ def build_seeded(factory, seed: int, device="cpu", dtype: Optional[torch.dtype] 
 # --------------------------------------------------------------------------------------------- checkpoint files
 
 
-def checkpoint_files(directory: str) -> Optional[Dict[str, str]]:
-    """``{tensor key: safetensors file}`` of a local diffusers directory, or ``None`` when it holds no safetensors."""
+def _index_table(directory: str) -> Optional[Dict[str, str]]:
+    """``{tensor key: shard file}`` of the sharded checkpoint's index in ``directory``, or ``None`` without an index."""
     index = os.path.join(directory, "diffusion_pytorch_model.safetensors.index.json")
-    if os.path.isfile(index):
-        with open(index) as f:
-            table = {k: os.path.join(directory, v) for k, v in json.load(f)["weight_map"].items()}
-        # a partial snapshot (an interrupted download, a pruned cache) must fail here, not after the sharded build
-        return table if all(os.path.isfile(f) for f in set(table.values())) else None
+    if not os.path.isfile(index):
+        return None
+    with open(index) as f:
+        return {k: os.path.join(directory, v) for k, v in json.load(f)["weight_map"].items()}
+
+
+def missing_shards(directory: str) -> List[str]:
+    """The shard files the checkpoint index of ``directory`` names that are not on disk (sorted names; empty without an index)."""
+    table = _index_table(directory)
+    return (
+        []
+        if table is None
+        else sorted(os.path.basename(f) for f in set(table.values()) if not os.path.isfile(f))
+    )
+
+
+def checkpoint_files(directory: str) -> Optional[Dict[str, str]]:
+    """``{tensor key: safetensors file}`` of a local diffusers directory, or ``None`` when it holds no safetensors or when
+    its index names a shard file that is not there (``missing_shards`` lists them)."""
+    table = _index_table(directory)
+    if table is not None:
+        # a partial snapshot (an interrupted download, a pruned cache) must not reach the sharded build: it is no source
+        # (None), and pretrained_on_meta names the missing shards where it refuses or falls back
+        return table if not missing_shards(directory) else None
     files = sorted(glob.glob(os.path.join(directory, "*.safetensors")))
     if not files:
         return None
     from safetensors import safe_open
 
-    table: Dict[str, str] = {}
+    table = {}
     for path in files:
         with safe_open(path, framework="pt") as f:
             table.update({k: path for k in f.keys()})
@@ -170,13 +189,20 @@ def _hub_cache_dir(repo_id: str) -> Optional[str]:
         return None
 
 
-def resolve_checkpoint(path: Any, subfolder: Optional[str]) -> Optional[Tuple[str, Dict[str, str]]]:
-    """``(directory, files)`` of a local safetensors checkpoint, or ``None`` (a hub id, a ``.bin`` checkpoint)."""
+def _checkpoint_directory(path: Any, subfolder: Optional[str]) -> Optional[str]:
+    """The local directory a checkpoint path (or a hub id in the local cache) and subfolder name, or ``None``."""
     root = str(path)
     if not os.path.isdir(root):
         root = _hub_cache_dir(root) or root  # a hub id that is in the local HF cache is a local directory
     directory = os.path.join(root, subfolder) if subfolder else root
-    if not os.path.isdir(directory):
+    return directory if os.path.isdir(directory) else None
+
+
+def resolve_checkpoint(path: Any, subfolder: Optional[str]) -> Optional[Tuple[str, Dict[str, str]]]:
+    """``(directory, files)`` of a local safetensors checkpoint, or ``None`` (a hub id, a ``.bin`` checkpoint, a snapshot
+    with missing shards)."""
+    directory = _checkpoint_directory(path, subfolder)
+    if directory is None:
         return None
     files = checkpoint_files(directory)
     return None if files is None else (directory, files)
@@ -207,15 +233,19 @@ def pretrained_on_meta(
     context-manager factory the construction runs inside (the local-expert build)."""
     found = resolve_checkpoint(path, subfolder)
     if found is None:
+        directory = _checkpoint_directory(path, subfolder)
+        gone = missing_shards(directory) if directory is not None else []
+        partial = f" (the snapshot lacks the shard files {gone[:4]})" if gone else ""
         if mode == "meta":
             raise ValueError(
                 f"primus_diffusion_pp.build: meta needs a local safetensors checkpoint directory, but {str(path)!r} "
-                "is not one (a hub id or a .bin checkpoint): use build: auto or full"
+                f"is not one (a hub id or a .bin checkpoint){partial}: use build: auto or full"
             )
         _LOG.warning(
             "meta build NOT used: %r is neither a local safetensors directory nor a hub id in the local cache (or holds only a .bin "
-            "checkpoint); every rank builds the whole model, then trims (primus_diffusion_pp.build: meta refuses this case)",
+            "checkpoint)%s; every rank builds the whole model, then trims (primus_diffusion_pp.build: meta refuses this case)",
             str(path),
+            partial,
         )
         return None
     directory, files = found
