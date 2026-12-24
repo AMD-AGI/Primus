@@ -352,6 +352,21 @@ def report_calls() -> None:
     )
 
 
+def report_after_first_forward(model: nn.Module, report: Callable[[], None]) -> None:
+    """Call ``report`` once, after the first forward of ``model`` (a forward hook on the root, so the logger runs in an
+    eager frame and never inside a compiled block, where a logger call is an error under ``fullgraph``). The hook stays but
+    does nothing after the first call; a deep copy of the model shares that state, so it never reports again.
+    """
+    done = []
+
+    def hook(module, args, output):
+        if not done:
+            done.append(True)
+            report()
+
+    model.register_forward_hook(hook)
+
+
 def lora_active(config: Any) -> bool:
     return (options.integer("primus_diffusion_lora.rank", 0) or 0) > 0 or int(
         getattr(getattr(config, "lora", None), "rank", 0) or 0
