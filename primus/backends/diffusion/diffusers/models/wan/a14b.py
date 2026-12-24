@@ -63,10 +63,10 @@ from primus.backends.diffusion.diffusers.registry import register_model
 HIGH_NOISE = "high_noise"
 LOW_NOISE = "low_noise"
 STAGES = (HIGH_NOISE, LOW_NOISE)
-#: the pipeline subfolder of each expert (stock diffusers' names)
 #: ``truncate``: the draw is conditioned on the expert window; ``clamp``: AutoModel / PAM (out-of-window draws are put
 #: on the boundary sigma)
 WINDOW_MODES = ("truncate", "clamp")
+#: the pipeline subfolder of each expert (stock diffusers' names)
 SUBFOLDER = {HIGH_NOISE: "transformer", LOW_NOISE: "transformer_2"}
 
 

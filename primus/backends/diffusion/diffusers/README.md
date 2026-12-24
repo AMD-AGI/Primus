@@ -24,13 +24,14 @@ is to call it; the argument builder does not).
 | `options.py`, `args.py` | declared `primus_diffusion_<area>` options and the argument builder |
 | `components.py` | discovery of the components that register themselves through a `register` module |
 | `attention/` | attention processor base (SDPA default) |
-| `compile/` | options of the per-block compile (default off) |
+| `compile/` | per-block `torch.compile` as a model-build hook that runs after FSDP, and its options (default off) |
 | `data/` | data sources `latents`, `online`, `synthetic_latents` and `preference_pairs`: shape bucketing, data-parallel slices, exact resume |
-| `distributed/` | device-mesh state and the DDP / ZeRO-1 wrapper |
+| `distributed/` | device-mesh state, the DDP / ZeRO-1 wrapper, FSDP2 / HSDP wrapping and activation checkpointing (full, or keeping chosen outputs) |
 | `engine/` | the training engine: optimizer and LR schedule, checkpoint save and resume, `save_pretrained` |
-| `export/` | weight export with diffusers names |
+| `export/` | weight export with diffusers names and the end-of-training safetensors writer |
 | `metrics/` | FLOPs and MFU |
 | `objectives/` | the flow-matching objective and the timestep sampler |
+| `perf/` | `primus_diffusion_perf.policy` (`conservative` by default, or `performance`): resolves the performance defaults |
 | `resilience/` | checkpoint retention and its options |
 | `sync_free/` | device-resident step metrics for the sync-free loop |
 | `trainer/` | the trainer, the training loop and the data-source registry |
