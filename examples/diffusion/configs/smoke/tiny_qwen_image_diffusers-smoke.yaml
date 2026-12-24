@@ -58,5 +58,9 @@ modules:
       parallelism:
         sp_size: 1
 
+      # Pin torch SDPA: the smoke and the golden values do not follow the attention default.
+      primus_diffusion_attention:
+        backend: sdpa
+
       primus_diffusion_objective:
         timestep_scheme: uniform
