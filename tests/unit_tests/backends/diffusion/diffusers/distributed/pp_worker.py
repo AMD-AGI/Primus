@@ -213,6 +213,10 @@ def _own_params(eng):
 
 def _reference(dp, M, steps=STEPS, max_norm=CLIP, layers=LAYERS):
     """One process, the whole model: every dp rank's micro-batches with the generators the loop would hold."""
+    from primus.backends.diffusion.diffusers.distributed.mesh import (
+        ParallelDims,
+        ParallelMesh,
+    )
     from primus.backends.diffusion.diffusers.distributed.state import set_parallel_mesh
     from primus.backends.diffusion.diffusers.engine import DiffusersEngine, EngineConfig
     from primus.backends.diffusion.diffusers.engine.engine import objective_loss
@@ -220,7 +224,8 @@ def _reference(dp, M, steps=STEPS, max_norm=CLIP, layers=LAYERS):
         FlowMatchingObjective,
     )
 
-    set_parallel_mesh(None)
+    # a one-rank layout without a device mesh: the engine wants a layout on several ranks, and no hook wraps it
+    set_parallel_mesh(ParallelMesh(ParallelDims(), None))
     eng = DiffusersEngine(_module(layers), EngineConfig(lr=LR, max_grad_norm=max_norm, device=_DEVICE))
     eng.initialize()
     obj = FlowMatchingObjective()
@@ -710,6 +715,10 @@ def _bf16(rank, world, result_dir):
     """CPU autocast bf16: the stage metadata comes from the real dry run under autocast (a dtype mismatch would
     raise in torch's runtime validation); the loss and gradients are finite and match a one-process bf16 run.
     """
+    from primus.backends.diffusion.diffusers.distributed.mesh import (
+        ParallelDims,
+        ParallelMesh,
+    )
     from primus.backends.diffusion.diffusers.distributed.state import set_parallel_mesh
     from primus.backends.diffusion.diffusers.engine import DiffusersEngine, EngineConfig
     from primus.backends.diffusion.diffusers.engine.engine import objective_loss
@@ -719,7 +728,7 @@ def _bf16(rank, world, result_dir):
 
     M = 2
     spec = CASES["pp2_1f1b"]
-    set_parallel_mesh(None)
+    set_parallel_mesh(ParallelMesh(ParallelDims(), None))  # the one-process reference: a one-rank layout
     ref = DiffusersEngine(_module(), EngineConfig(lr=LR, device=_DEVICE))
     ref.config.autocast_dtype = torch.bfloat16
     ref.initialize()
