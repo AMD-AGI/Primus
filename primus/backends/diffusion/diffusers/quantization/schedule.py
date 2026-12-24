@@ -66,6 +66,18 @@ _LOG = logging.getLogger(__name__)
 
 _ABSENT = object()  #: "the linear holds no ``fprop_override`` instance attribute" (``precompile_scope``)
 
+
+def _set_override(module: Any, value: Optional[str]) -> None:
+    """Set ``module.fprop_override`` to ``value``, or with ``None`` drop the instance attribute (the class attribute is ``None``).
+    Before the switch step a linear holds no instance attribute, and Dynamo guards the graphs of the steps before the switch on that
+    absence: writing ``None`` would create it and fail those guards (a recompile of every block class after a rollback or a run's
+    end), as ``precompile_scope`` avoids on exit."""
+    if value is None:
+        module.__dict__.pop("fprop_override", None)
+    else:
+        module.fprop_override = value
+
+
 #: the swap label of the linears whose forward can be switched
 SWITCHABLE_LABEL = "mxfp4"
 #: the swap label of the A6W4 linears (``Float6Linear``); one switches when the swap gave it an ``fp8_config``
@@ -360,7 +372,7 @@ class FpropSwitchSchedule(BaseStepCallback):
         if self.switch_step == 0 or (want == self.switched and not (want and self._stale())):
             return
         for _, m in self._modules:
-            m.fprop_override = self.after if want else None
+            _set_override(m, self.after if want else None)
         if want != self.switched:
             _log(
                 f"[precision] step {step}: MXFP4 forward -> {self.after}"
@@ -382,14 +394,14 @@ class FpropSwitchSchedule(BaseStepCallback):
         )
 
     def _stale(self) -> bool:
-        return any(m.fprop_override != self.after for _, m in self._modules)
+        return any(getattr(m, "fprop_override", None) != self.after for _, m in self._modules)
 
     def _clear(self) -> None:
         gather, self._gather = self._gather, None
         if gather is not None:
             gather.restore()
         for _, m in self._modules:
-            m.fprop_override = None
+            _set_override(m, None)
             if getattr(m, "fp8_state", None) is not None:
                 m.fp8_state = None
         self.switched = False
