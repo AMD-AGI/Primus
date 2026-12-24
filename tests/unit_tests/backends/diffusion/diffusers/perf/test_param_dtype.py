@@ -6,7 +6,8 @@
 
 """``primus_diffusion_parallel.param_dtype`` through the trainer on the tiny Wan (CPU): absent and ``float32`` are bit for bit the old
 fp32-master run; ``bfloat16`` stores parameters, gradients and AdamW state in bf16 without autocast, ``optimizer.impl: auto`` still
-resolves, the folded clip pins off with its reason, and an explicit ``sync_free: true`` stays active."""
+resolves, the folded clip pins off with its reason, and an explicit ``sync_free: true`` stays active. FSDP refuses a model with
+mixed trainable dtypes, MLPerf mode refuses ``bfloat16``, and a checkpoint resumes only under the ``param_dtype`` it was written with."""
 
 import pytest
 
@@ -14,8 +15,16 @@ torch = pytest.importorskip("torch")
 # requires-diffusers: collected only when diffusers imports (see conftest.py)
 pytest.importorskip("peft")
 
+from primus.backends.diffusion.diffusers import options  # noqa: E402
 from primus.backends.diffusion.diffusers.distributed import fsdp  # noqa: E402
+from primus.backends.diffusion.diffusers.engine import (  # noqa: E402
+    DiffusersEngine,
+    EngineConfig,
+)
 from primus.backends.diffusion.diffusers.perf import policy as pp  # noqa: E402
+from tests.unit_tests.backends.diffusion.diffusers.fixtures import (  # noqa: E402
+    tiny_models as tm,
+)
 from tests.unit_tests.backends.diffusion.diffusers.perf.test_trainer_policy import (  # noqa: E402
     history,
     run,
@@ -115,3 +124,112 @@ def test_the_flux_model_loads_in_bf16_with_every_parameter_in_bf16():
     assert all(p.dtype is torch.bfloat16 for p in m.parameters())
     m32 = PrimusFluxTransformer.load({"arch": CFG, "seed": 0}, torch_dtype=torch.float32)
     assert all(p.dtype is torch.float32 for p in m32.parameters())
+
+
+# ---- FSDP: one trainable dtype per wrap unit ------------------------------------------------------------------
+
+
+def _bf16_wan(tmp_path):
+    """A tiny Wan loaded in bf16: diffusers keeps ``scale_shift_table``, the time embedder and ``norm2`` in fp32."""
+    tm.tiny_wan().save_pretrained(tmp_path / "wan")
+    return tm.TinyWan.load({"load_from_pretrained_path": str(tmp_path / "wan")}, torch_dtype=torch.bfloat16)
+
+
+def test_fsdp_refuses_a_bf16_model_that_keeps_fp32_modules_naming_the_key(tmp_path, fresh_options):
+    fresh_options.load({"primus_diffusion_parallel": {"param_dtype": "bfloat16"}})
+    model = _bf16_wan(tmp_path)
+    assert {p.dtype for p in model.parameters()} == {torch.bfloat16, torch.float32}
+    with pytest.raises(
+        ValueError, match=r"primus_diffusion_parallel\.param_dtype: bfloat16 cannot be used with FSDP"
+    ):
+        fsdp.check_uniform_param_dtype(model)
+
+
+def test_fsdp_accepts_float32_masters_a_uniform_bf16_model_and_frozen_fp32_parameters(
+    tmp_path, fresh_options
+):
+    model = _bf16_wan(tmp_path)
+    fresh_options.load({})
+    fsdp.check_uniform_param_dtype(model)  # float32 (default): the model's dtypes are not looked at
+    fresh_options.load({"primus_diffusion_parallel": {"param_dtype": "bfloat16"}})
+    for p in model.parameters():  # LoRA freezes the base: only the trainable parameters count
+        p.requires_grad_(p.dtype is torch.bfloat16)
+    fsdp.check_uniform_param_dtype(model)
+    from primus.backends.diffusion.diffusers.models.flux.model import (
+        PrimusFluxTransformer,
+    )
+    from tests.unit_tests.backends.diffusion.diffusers.models.flux.test_flux import CFG
+
+    fsdp.check_uniform_param_dtype(
+        PrimusFluxTransformer.load({"arch": CFG, "seed": 0}, torch_dtype=torch.bfloat16)
+    )
+
+
+# ---- MLPerf mode keeps the fp32 masters -----------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("param_dtype,refused", [("bfloat16", True), ("float32", False)])
+def test_mlperf_mode_refuses_bfloat16_storage(fresh_options, param_dtype, refused):
+    from types import SimpleNamespace
+
+    from primus.backends.diffusion.diffusers import components
+    from primus.backends.diffusion.diffusers.trainer.trainer import DiffusersTrainer
+
+    components.load_all()
+    options.load(
+        {
+            "primus_diffusion_parallel": {"param_dtype": param_dtype},
+            "primus_diffusion_mlperf": {"enable": True},
+        }
+    )
+    args = SimpleNamespace(sections={"parallelism": {}, "data": {}, "training": {}})
+    if not refused:
+        DiffusersTrainer._validate_run_options(args)
+        return
+    with pytest.raises(
+        ValueError, match=r"primus_diffusion_parallel\.param_dtype: bfloat16 is not allowed in MLPerf mode"
+    ):
+        DiffusersTrainer._validate_run_options(args)
+
+
+# ---- a checkpoint resumes under the dtype it was written with -------------------------------------------------
+
+
+def _engine(param_dtype):
+    model = tm.tiny_wan(0)
+    if param_dtype == "bfloat16":
+        model = model.to(torch.bfloat16)
+    eng = DiffusersEngine(model, EngineConfig(lr=1e-3, autocast_dtype=None, param_dtype=param_dtype))
+    eng.initialize()
+    return eng
+
+
+def _saved(tmp_path, param_dtype):
+    path = tmp_path / f"ckpt_{param_dtype}"
+    _engine(param_dtype).save_checkpoint(str(path), global_step=1, async_save=False)
+    return path
+
+
+@pytest.mark.parametrize("written,resumed", [("float32", "bfloat16"), ("bfloat16", "float32")])
+def test_a_resume_under_another_param_dtype_is_refused_naming_the_key(tmp_path, written, resumed):
+    path = _saved(tmp_path, written)
+    with pytest.raises(ValueError, match=rf"param_dtype: {written}, this run has {resumed}"):
+        _engine(resumed).load_checkpoint(str(path))
+
+
+@pytest.mark.parametrize("param_dtype", ["float32", "bfloat16"])
+def test_a_resume_under_the_same_param_dtype_loads(tmp_path, param_dtype):
+    path = _saved(tmp_path, param_dtype)
+    meta = torch.load(path / "trainer_state.pt", weights_only=True)
+    assert meta["param_dtype"] == param_dtype
+    assert _engine(param_dtype).load_checkpoint(str(path))["param_dtype"] == param_dtype
+
+
+def test_a_checkpoint_without_the_record_counts_as_float32(tmp_path):
+    path = _saved(tmp_path, "float32")
+    meta = torch.load(path / "trainer_state.pt", weights_only=True)
+    del meta["param_dtype"]  # written before the key existed
+    torch.save(meta, path / "trainer_state.pt")
+    _engine("float32").load_checkpoint(str(path))
+    with pytest.raises(ValueError, match="param_dtype: float32, this run has bfloat16"):
+        _engine("bfloat16").load_checkpoint(str(path))
