@@ -15,9 +15,11 @@ arguments and its constraints stay as they are. A stock diffusers pipeline can t
     from primus.backends.diffusion.diffusers.attention import diffusers_backend as db
     db.install_turbo_attention("flash")           # then model.set_attention_backend("flash")
 
-Calls the kernel cannot serve (additive mask, dropout, sliding window, ``return_lse``, and context
-parallelism without ``flash_attn_usp_func``) fall back to the original kernel with a one-time warning,
-so enabling the override never changes results for a call it does not handle.
+Calls the kernel cannot serve (additive mask, dropout, grouped-query heads, an unsupported dtype, and context
+parallelism without ``flash_attn_usp_func``) fall back, with a one-time warning, to torch SDPA: diffusers' native
+backend, which takes every such call. They do not go to the original FLASH function, which raises on any mask.
+Two kinds of call SDPA cannot express (``return_lse`` and a sliding window) keep the original kernel. Enabling the
+override therefore never changes the result of a call it does not handle.
 
 Import-light: torch, diffusers and Primus-Turbo are imported when installing or running.
 """
@@ -39,31 +41,52 @@ TARGET_BACKENDS: Tuple[Tuple[str, bool], ...] = (("FLASH", True), ("AITER", Fals
 
 _warned: Set[str] = set()
 _announced: Set[str] = set()
+#: Messages that were due while dynamo traced a call, by once-only key: ``(level, message, args)``. A tracing call
+#: cannot log (see :func:`_tracing`), and when every attention call runs inside a compiled block no eager call
+#: follows, so they are logged by :func:`log_traced_messages` (the step callback does it after each step).
+_traced: dict = {}
 
 
 def _tracing() -> bool:
     """True while dynamo traces the call (an attention processor runs inside a compiled block): a ``logging.Logger``
-    method is not traceable (``Unsupported`` under ``fullgraph=True``), so the once-only messages are skipped there
-    and, not being marked as seen, are logged by the first eager call."""
+    method is not traceable (``Unsupported`` under ``fullgraph=True``), so the once-only messages are recorded in
+    ``_traced`` there and, not being marked as seen, are logged by the first eager call or by
+    :func:`log_traced_messages`."""
     import torch
 
     return torch.compiler.is_compiling()
 
 
-def _warn_once(key: str, msg: str, *args) -> None:
+def _once(seen: Set[str], level: int, key: str, msg: str, args: tuple) -> None:
     if _tracing():
+        _traced.setdefault(key, (level, msg, args))
         return
-    if key not in _warned:
-        _warned.add(key)
-        logger.warning(msg, *args)
+    if key not in seen:
+        seen.add(key)
+        _traced.pop(key, None)
+        logger.log(level, msg, *args)
+
+
+def _warn_once(key: str, msg: str, *args) -> None:
+    _once(_warned, logging.WARNING, key, msg, args)
 
 
 def _info_once(key: str, msg: str, *args) -> None:
-    if _tracing():
-        return
-    if key not in _announced:
-        _announced.add(key)
-        logger.info(msg, *args)
+    _once(_announced, logging.INFO, key, msg, args)
+
+
+def log_traced_messages() -> int:
+    """Log the once-only messages that were due while dynamo traced (call after a compiled step); returns how many
+    were logged. A message already logged by an eager call is dropped."""
+    logged = 0
+    for key, (level, msg, args) in list(_traced.items()):
+        del _traced[key]
+        seen = _warned if level == logging.WARNING else _announced
+        if key not in seen:
+            seen.add(key)
+            logger.log(level, msg, *args)
+            logged += 1
+    return logged
 
 
 def unsupported_reason(
@@ -79,12 +102,13 @@ def unsupported_reason(
 
     Correctness first: the overrides serve the plain, no-mask, dropout-free,
     single-output call, which is what the diffusion forwards use. Anything else
-    falls back to the original kernel, so enabling an override never changes
-    results for a call it does not handle.
+    falls back (torch SDPA where it can serve the call, else the original kernel;
+    see ``make_override``), so enabling an override never changes results for a
+    call it does not handle.
 
     Context parallelism is served only by an override that brings a CP kernel
-    (``cp_capable``); for the others a run raised to ``cp_size > 1`` gets the
-    original kernel, with a warning.
+    (``cp_capable``); for the others a run raised to ``cp_size > 1`` takes the
+    fallback, with a warning.
     """
     if parallel_config is not None and not cp_capable:
         return "context parallelism is active"
@@ -133,6 +157,35 @@ def cp_unsupported_reason(query, is_causal: bool, parallel_config, key=None) -> 
     return None
 
 
+def _sdpa_can_serve(window_size, return_lse: bool, extra) -> bool:
+    """Whether torch SDPA (diffusers' native backend) can take a call the Turbo kernel refused: it has no sliding
+    window, returns no log-sum-exp and takes no other keyword. Masks, dropout, grouped-query heads and context
+    parallelism are all served by it."""
+    return not return_lse and not extra and window_size in ((-1, -1), None)
+
+
+def _native_sdpa(query, key, value, *, attn_mask, dropout_p, is_causal, scale, parallel_config):
+    """The call on diffusers' native attention backend (``torch.nn.functional.scaled_dot_product_attention``, and its
+    context-parallel variants when ``parallel_config`` is set), looked up in the registry at call time."""
+    from diffusers.models.attention_dispatch import (
+        AttentionBackendName,
+        _AttentionBackendRegistry,
+    )
+
+    native = _AttentionBackendRegistry._backends[AttentionBackendName.NATIVE]
+    return native(
+        query=query,
+        key=key,
+        value=value,
+        attn_mask=attn_mask,
+        dropout_p=dropout_p,
+        is_causal=is_causal,
+        scale=scale,
+        enable_gqa=key.shape[2] != query.shape[2],
+        _parallel_config=parallel_config,
+    )
+
+
 def make_override(
     orig_fn: Callable,
     backend_value: str,
@@ -145,6 +198,11 @@ def make_override(
     cp_kernel: Optional[Callable] = None,
 ) -> Callable:
     """Wrap ``orig_fn`` so the plain path runs ``kernel`` and the rest falls back.
+
+    A call the kernel refuses goes to torch SDPA (diffusers' native backend, see :func:`_native_sdpa`), not to
+    ``orig_fn``: diffusers' FLASH function raises on any attn_mask, so a masked call (a padded text batch) would
+    otherwise fail the moment the override is installed. Only a call SDPA cannot express (:func:`_sdpa_can_serve`)
+    still goes to ``orig_fn``.
 
     Args:
         kernel: ``(q, k, v, softmax_scale=, causal=) -> out``, in the (B, S, H, D)
@@ -173,6 +231,17 @@ def make_override(
         parallel_config,
         extra,
     ):
+        if _sdpa_can_serve(window_size, return_lse, extra):
+            return _native_sdpa(
+                query,
+                key,
+                value,
+                attn_mask=attn_mask,
+                dropout_p=dropout_p,
+                is_causal=is_causal,
+                scale=scale,
+                parallel_config=parallel_config,
+            )
         kwargs = dict(
             query=query,
             key=key,
@@ -218,8 +287,9 @@ def make_override(
         if reason is not None:
             _warn_once(
                 f"{override_name}:{backend_value}:{reason}",
-                "%s falling back to the original kernel on backend '%s' because %s.",
+                "%s falling back to %s on backend '%s' because %s.",
                 log_prefix,
+                "torch SDPA" if _sdpa_can_serve(window_size, return_lse, extra) else "the original kernel",
                 backend_value,
                 reason,
             )
@@ -519,6 +589,42 @@ def _unsupported_fp8(q, k, v, is_causal) -> Optional[str]:
     return None
 
 
+def check_turbo_attention(fp8: bool = False) -> None:
+    """Import the Primus-Turbo attention kernel of a mode. Raises ``ImportError`` when Primus-Turbo is missing and
+    ``RuntimeError`` when it imports but finds no GPU (Turbo initializes CUDA at import)."""
+    if fp8:
+        from primus_turbo.pytorch.ops import flash_attn_fp8_func  # noqa: F401
+    else:
+        from primus_turbo.pytorch.ops import flash_attn_func  # noqa: F401
+
+
+def static_fallback_reasons(model, fp8: bool = False) -> List[str]:
+    """Fallback conditions that hold for every attention call of ``model`` and can be read when the model is built:
+    grouped-query heads (the key/value width of a diffusers ``Attention`` differs from the query width) and a
+    parameter dtype the kernel does not serve. Autocast is not known yet, and it casts q, k and v to its own dtype
+    (:func:`_autocast_inputs`), so a float32 model is reported as a condition, not as a certainty."""
+    import torch
+
+    if not isinstance(model, torch.nn.Module):
+        return []
+    reasons = []
+    gqa = [
+        name
+        for name, m in model.named_modules()
+        if getattr(m, "inner_kv_dim", None) is not None and m.inner_kv_dim != getattr(m, "inner_dim", None)
+    ]
+    if gqa:
+        reasons.append(f"grouped-query attention in {len(gqa)} modules (for example {gqa[0]})")
+    dtype = next((p.dtype for p in model.parameters() if p.is_floating_point()), None)
+    if dtype is not None and dtype not in _supported_dtypes(fp8):
+        names = ", ".join(str(d).replace("torch.", "") for d in _supported_dtypes(fp8))
+        reasons.append(
+            f"the parameters are {str(dtype).replace('torch.', '')} and the kernel serves {names}: calls "
+            "fall back unless the run casts q, k and v under autocast"
+        )
+    return reasons
+
+
 def install_turbo_attention(
     mode: str = "flash", *, deterministic: bool = False, configured_backend: Optional[str] = None
 ) -> bool:
@@ -526,21 +632,22 @@ def install_turbo_attention(
 
     Returns whether anything was rebound; ``False`` means another override owns the backends (the caller
     must not assume Turbo runs). Raises when Primus-Turbo does not import (nothing is rebound).
-    Installing the same mode again replaces the earlier install, so a changed ``deterministic`` applies."""
+    Installing the same mode again replaces the earlier install, so a changed ``deterministic`` applies, and
+    installing the other mode replaces that mode's install."""
     if mode not in MODES:
         raise ValueError(f"unknown turbo attention mode {mode!r}; expected one of {MODES}")
     fp8 = mode == "fp8"
     name = OVERRIDE_FP8 if fp8 else OVERRIDE_FLASH
 
     def probe() -> None:
-        if fp8:
-            from primus_turbo.pytorch.ops import flash_attn_fp8_func  # noqa: F401
-        else:
-            from primus_turbo.pytorch.ops import flash_attn_func  # noqa: F401
+        check_turbo_attention(fp8)
 
     cp_kernel = _cp_kernel_if_available(fp8, deterministic)
     probe()  # fail before touching an existing install
     uninstall_override(name)  # re-install with the new settings
+    # the other Turbo mode, installed earlier in this process, is ours too: without this its marker reads as a foreign
+    # override and the install is refused
+    uninstall_override(OVERRIDE_FLASH if fp8 else OVERRIDE_FP8)
     ok = install_override(
         kernel=(_fp8_kernel if fp8 else _flash_kernel)(deterministic),
         override_name=name,
@@ -554,7 +661,7 @@ def install_turbo_attention(
     )
     if ok and cp_kernel is None:
         logger.warning(
-            "[PrimusTurboAttn] this Primus-Turbo has no usp attention; CP calls keep the original kernel"
+            "[PrimusTurboAttn] this Primus-Turbo has no usp attention; CP calls fall back to torch SDPA"
         )
     return ok
 
