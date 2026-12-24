@@ -469,6 +469,15 @@ def test_sizes_must_be_positive_and_wan_frames_4k_plus_1():
     assert OnlineEncoderConfig.from_mapping({"route": "flux", "frames": 4}).frames == 4  # only Wan is 4k + 1
 
 
+def test_reader_sizes_must_be_multiples_of_16():
+    for route_name, k in (("wan", "height"), ("wan", "width"), ("flux", "size")):
+        with pytest.raises(ValueError, match=f"{k} must be a multiple of 16"):
+            OnlineEncoderConfig.from_mapping({"route": route_name, k: 850})
+    c = OnlineEncoderConfig.from_mapping({"route": "wan", "height": 480, "width": 832})
+    assert (c.height, c.width) == (480, 832)
+    assert OnlineEncoderConfig.from_mapping({"route": "flux", "size": 16}).size == 16
+
+
 def test_route_is_not_checked_when_callables_replace_every_role(opts, pipelines, clips):
     opts(online=route("flux", pipelines["flux"], clips))
     spec = "tests.unit_tests.backends.diffusion.diffusers.data.test_online_encoders:fake_vae"
