@@ -6,7 +6,7 @@
 
 """``primus_diffusion_parallel.sharding``: ``zero3`` (default) | ``zero2`` | ``zero1`` | ``ddp``.
 
-* ``zero3``: FSDP2 as always (``distributed/fsdp.py``).
+* ``zero3``: FSDP2 as always (the FSDP build hook).
 * ``zero2``: FSDP2 with ``reshard_after_forward: false`` on every unit and the root (parameters stay gathered
   between forward and backward; gradients and optimizer state stay sharded).
 * ``ddp``: ``DistributedDataParallel`` over the data-parallel group, replicated parameters and optimizer.
@@ -16,7 +16,7 @@
 ``ddp`` / ``zero1`` are small-model modes (a replica of the fp32 masters plus Adam state per rank). They are
 refused with ``dp_replicate > 1`` (HSDP has no meaning here) and with ``sp_size > 1`` (the CP gradients are partial
 sums: the DDP mean would divide by dp x cp), and ``zero1`` with an async checkpoint. Compile stays pinned off
-(``perf/policy.py``).
+(the perf policy).
 
 The DDP build hook (order 400) and the FSDP build hook are mutually exclusive: each applies for its own values.
 DDP's reducer hooks run in ``DistributedDataParallel.forward``, so the engine's ``module.predict`` is routed
