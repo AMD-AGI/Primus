@@ -24,9 +24,8 @@ import pytest
 
 torch = pytest.importorskip("torch")
 # requires-diffusers: collected only when diffusers imports (see conftest.py)
-pytest.importorskip("peft")
 
-from ..hardware import require_gpus  # noqa: E402
+from ..hardware import require_gpus, require_peft  # noqa: E402
 from . import smoke_support as sm  # noqa: E402
 
 #: Mount points tried for the stock Wan 2.1 1.3B diffusers directory (a data volume of the CI / GPU node).
@@ -37,6 +36,7 @@ WAN_STOCK_DIRS = (
 
 
 def check_smoke(kind: str, tmp_path: Path, rel: float) -> None:
+    require_peft()
     straight = sm.run_smoke(kind, tmp_path / "straight", sm.STEPS)
     assert sorted(straight) == list(range(1, sm.STEPS + 1))
     assert all(v == v and abs(v) < 1e6 for v in straight.values()), straight  # finite

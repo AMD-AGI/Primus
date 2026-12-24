@@ -29,6 +29,12 @@ No reference curve is checked in: a reference is produced from real runs with `c
 `reference_curves/<model>_<config>_<steps>step.json`. A short curve should say so in `metadata.label`; it proves the
 tool and the format, not convergence. The unit tests build their curves synthetically.
 
+## Tests
+
+From the repository root: `pytest tools/diffusion_parity/tests -m "not gpu"` runs the CPU tests, and
+`pytest tools/diffusion_parity/tests -m gpu --require-gpu` the GPU tests. `--require-gpu` turns a missing GPU into a
+failure. A test that needs the real Wan weights skips when they are not on the machine, with or without the option.
+
 ## Intended use (no CI job runs it yet)
 
 1. Per migrated model, one 1000-step fixed-seed run on the reference stack (BF16 path first) is stored as
