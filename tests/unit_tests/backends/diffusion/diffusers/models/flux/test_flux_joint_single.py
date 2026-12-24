@@ -25,10 +25,16 @@ import pytest
 torch = pytest.importorskip("torch")
 pytest.importorskip("diffusers")
 
+from torch._dynamo.backends.common import aot_autograd  # noqa: E402
+
 from primus.backends.diffusion.diffusers import (  # noqa: E402
     components,
     models,
     options,
+)
+from primus.backends.diffusion.diffusers.compile import hook as chook  # noqa: E402
+from primus.backends.diffusion.diffusers.compile.config import (  # noqa: E402
+    CompileConfig,
 )
 from primus.backends.diffusion.diffusers.models.flux import (  # noqa: E402
     fused_forwards,
@@ -61,13 +67,14 @@ JOINT = {**BASE, "joint_single_stream": True}
 JOINT_GLUE = {**GLUE, "joint_single_stream": True}
 
 
-def build(model, **sections):
-    """The quantization, double-block, single-block and joint-stream hooks in order (what the trainer runs)."""
+def build(model, names=HOOKS, **sections):
+    """The quantization, double-block, single-block and joint-stream hooks in order (what the trainer runs); ``names`` adds
+    others (``activation_checkpointing``)."""
     options.load(sections)
     models.load_all(strict=True)
     components.load_all()
-    hooks = sorted((h for h in extension_points.model_build_hooks if h.name in HOOKS), key=lambda h: h.order)
-    assert [h.name for h in hooks] == list(HOOKS)
+    hooks = sorted((h for h in extension_points.model_build_hooks if h.name in names), key=lambda h: h.order)
+    assert [h.name for h in hooks] == list(names)
     for h in hooks:
         if h.applies(model, None):
             h.apply(model, None)
@@ -308,3 +315,65 @@ def test_the_joint_stream_with_fused_ln_modulate_bwd_equals_the_pair_mode(
     torch.testing.assert_close(out, ref_out, rtol=0, atol=0)
     for name, g in grads.items():
         torch.testing.assert_close(g, ref_grads[name], rtol=0, atol=0, msg=name)
+
+
+def test_the_joint_stream_traces_under_fullgraph_per_block_compile(fresh_options, glue_fake):
+    """Per-block ``torch.compile(fullgraph=True)`` with the joint stream and the folded gated residual: one graph for the double
+    blocks and one for the single blocks (a graph break raises), none again on the second step, and the output and every
+    gradient equal the eager joint model's."""
+    ref_out, ref_grads = run(build(flux(seed=13), **MXFP6, **{FLUX: JOINT_GLUE}))
+    options.reset_for_tests()
+    torch._dynamo.reset()
+    graphs = []
+
+    def backend(gm, example_inputs):
+        graphs.append(1)
+        return aot_autograd(fw_compiler=lambda g, _: g.forward)(gm, example_inputs)
+
+    model = build(flux(seed=13), **MXFP6, **{FLUX: JOINT_GLUE})
+    assert joint_single.is_installed(model)
+    model.prepare_for_compile()
+    chook.apply_compile(model, CompileConfig(enable=True, backend=backend, fullgraph=True, dynamic=False))
+    model.train()
+    out, grads = run(model)
+    assert len(graphs) == 2  # the double blocks, the single blocks
+    torch.testing.assert_close(out, ref_out, rtol=1e-5, atol=1e-6)
+    assert grads.keys() == ref_grads.keys()
+    for name, g in grads.items():
+        torch.testing.assert_close(g, ref_grads[name], rtol=1e-4, atol=1e-6, msg=name)
+    run(model)
+    assert len(graphs) == 2  # nothing compiles again
+
+
+def test_the_joint_stream_runs_under_activation_checkpointing_and_equals_the_run_without(
+    fresh_options, glue_fake
+):
+    """``primus_diffusion_parallel.activation_checkpointing`` wraps every double and single block in a checkpoint: the
+    single blocks still get the one joint tensor (the wrapper passes ``encoder_hidden_states=None`` on), the recompute runs
+    the folded gated residual again, and the output and every gradient equal the run without checkpointing."""
+    from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import (
+        CheckpointWrapper,
+    )
+
+    ref_out, ref_grads = run(build(flux(seed=14), **MXFP6, **{FLUX: JOINT_GLUE}))
+    options.reset_for_tests()
+    glue_fake["gbr"].clear()
+    names = (*HOOKS, "activation_checkpointing")
+    model = build(
+        flux(seed=14),
+        names,
+        **MXFP6,
+        **{FLUX: JOINT_GLUE},
+        primus_diffusion_parallel={"activation_checkpointing": True},
+    )
+    assert all(isinstance(b, CheckpointWrapper) for b in model.single_transformer_blocks)
+    assert joint_single.is_installed(model)
+    out, grads = run(model)
+
+    joint_calls = [c for c in glue_fake["gbr"] if c["resid"][1] == 22 and c["split"] is None]
+    assert len(joint_calls) >= len(model.single_transformer_blocks)  # the recompute calls the op again
+    torch.testing.assert_close(out, ref_out, rtol=1e-5, atol=1e-6)
+    stripped = {name.replace("_checkpoint_wrapped_module.", ""): g for name, g in grads.items()}
+    assert stripped.keys() == ref_grads.keys()
+    for name, g in stripped.items():
+        torch.testing.assert_close(g, ref_grads[name], rtol=1e-4, atol=1e-6, msg=name)
