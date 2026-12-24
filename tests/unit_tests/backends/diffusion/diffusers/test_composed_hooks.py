@@ -12,7 +12,7 @@ swapped linears, activation checkpointing, FSDP2, checkpoint save + resume into 
 What is only ordering and config validation on CPU: the attention hook (it runs on every build and, on CPU, leaves
 sdpa in place and records it; the Turbo backends need CUDA and Primus-Turbo) and context parallelism (Ulysses needs
 the Turbo attention backend). Both run for real in the GPU test
-(tests/integration_tests/backends/diffusion/diffusers/test_composed_gpu.py).
+(tests/integration_tests/backends/diffusion/diffusers/distributed/test_composed_gpu.py).
 """
 
 import ast
