@@ -66,6 +66,7 @@ class ResilienceCallback(BaseStepCallback):
         self.guard.action = cfg.spike_action
         self.guard.min_steps = cfg.spike_min_steps
         self.guard.max_rollbacks = cfg.max_rollbacks
+        self.guard.max_consecutive_skips = cfg.max_consecutive_skips
         self.guard.reset_run_state(cfg.spike_window)
         for part in self.parts:
             part.on_train_begin(trainer)
@@ -116,6 +117,11 @@ class _SpikeGuardAdapter:
     def check(self, trainer: Any, step: int, loss: float):
         guard = self._cb.guard
         return guard.check(trainer, step, loss) if guard.factor > 0 else None
+
+    def on_rollback(self, restored_step: int) -> None:
+        """The loop calls this on the registered guards: without it the median window keeps the losses of the
+        dropped steps and sees the replayed steps twice."""
+        self._cb.guard.on_rollback(restored_step)
 
 
 if not any(isinstance(c, ResilienceCallback) for c in extension_points.step_callbacks):

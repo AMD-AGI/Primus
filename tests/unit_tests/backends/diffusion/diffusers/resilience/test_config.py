@@ -42,6 +42,39 @@ def test_values_and_collective_timeout(fresh_options):
     assert config.collective_timeout() == timedelta(seconds=120)
 
 
+def test_defaults_cap_consecutive_skips(fresh_options):
+    assert config.ResilienceConfig.from_options().max_consecutive_skips == 20
+    options.load({config.SECTION: {"max_consecutive_skips": 0}})
+    assert config.ResilienceConfig.from_options().max_consecutive_skips == 0  # 0 = no cap
+
+
+@pytest.mark.parametrize(
+    "key, value",
+    [
+        ("hang_timeout_s", -1),
+        ("straggler_interval", -5),
+        ("heartbeat_interval_s", 0),
+        ("heartbeat_interval_s", -2),
+        ("spike_window", 0),
+        ("spike_window", -3),
+        ("spike_min_steps", -1),
+        ("max_rollbacks", -1),
+        ("max_consecutive_skips", -1),
+    ],
+)
+def test_out_of_range_values_are_refused(fresh_options, key, value):
+    options.load({config.SECTION: {key: value}})
+    with pytest.raises(ValueError, match=config.SECTION + "." + key):
+        config.ResilienceConfig.from_options()
+
+
+def test_zero_is_valid_where_it_means_off(fresh_options):
+    zero = {"hang_timeout_s": 0, "straggler_interval": 0, "spike_min_steps": 0, "max_rollbacks": 0}
+    options.load({config.SECTION: zero})
+    c = config.ResilienceConfig.from_options()
+    assert (c.hang_timeout_s, c.straggler_interval, c.spike_min_steps, c.max_rollbacks) == (0, 0, 0, 0)
+
+
 def test_bad_values_raise(fresh_options):
     options.load({config.SECTION: {"spike_action": "ignore"}})
     with pytest.raises(ValueError):
