@@ -137,7 +137,7 @@ class ThroughputCallback(BaseStepCallback):
         return value
 
     def flops_per_sample(self, trainer: Any) -> Optional[float]:
-        return self._batch_flops(trainer, trainer.last_batch)
+        return self._batch_flops(trainer, getattr(trainer, "last_batch", None))
 
     def compute(self, trainer: Any, dt: float) -> Dict[str, float]:
         out: Dict[str, float] = {"step_time_s": dt}

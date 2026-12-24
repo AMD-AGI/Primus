@@ -147,7 +147,7 @@ class RunSummaryCallback(BaseStepCallback):
 
     def _flops_per_sample(self, trainer: Any) -> Optional[float]:
         """The figure behind the logged ``tflops_per_gpu`` (the DPO pair factor included)."""
-        value = self.throughput._batch_flops(trainer, getattr(trainer, "last_batch", None))
+        value = self.throughput.flops_per_sample(trainer)
         return None if value is None else float(value)
 
     def _sync_census(self, trainer: Any) -> Optional[Dict[str, Any]]:

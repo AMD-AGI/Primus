@@ -4,7 +4,7 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""Heartbeat, watchdog (short timeout) and the straggler report."""
+"""Heartbeat, watchdog (fake clock, and real-clock stall checks) and the straggler report."""
 
 import json
 import os
@@ -118,6 +118,7 @@ def _stall_check_of(tr, timeout_s=0.3):
     choose, so no timing of the machine enters."""
     wd = StepWatchdog(timeout_s, 0.05, None, on_hang=lambda m: None)
     wd._trainer = tr
+    wd._last_progress = tr.last_progress_time  # not the clock at construction: no real time enters the checks
     return wd
 
 

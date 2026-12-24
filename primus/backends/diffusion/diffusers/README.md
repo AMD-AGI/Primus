@@ -47,16 +47,17 @@ The quantization, samplers and perf packages are added by the changes that imple
 ## Loss-spike guard
 
 Off by default (`primus_diffusion_resilience.spike_factor: 0`). A loss above `spike_factor` x the running median of the
-accepted losses, or a non-finite loss, is a spike; skipped losses never enter the median. Both actions are bounded, so a
-permanent shift of the loss level ends the run with an error instead of skipping every later step.
+accepted losses, or a non-finite loss, is a spike; skipped losses never enter the median. Both actions are bounded
+(unless `max_consecutive_skips` is 0), so a permanent shift of the loss level ends the run with an error instead of
+skipping every later step.
 
 | Key | Default | Effect |
 |---|---|---|
 | `spike_factor` | 0 (off) | spike threshold, must be > 1 |
 | `spike_action` | `skip` | `skip` drops the step (no optimizer or LR step); `rollback` restores the last complete checkpoint and skips the data since it |
 | `spike_window` | 50 | accepted losses in the running median, at least 1 |
-| `spike_min_steps` | 10 | no decision before this many accepted losses (0 = no warm-up) |
-| `max_rollbacks` | 3 | consecutive rollbacks without getting past the spike before the run stops with an error |
+| `spike_min_steps` | 10 | no decision before this many accepted losses (0 = no warm-up); a non-finite loss is a spike even during warm-up |
+| `max_rollbacks` | 3 | consecutive rollbacks without getting past the spike before the run stops with an error; 0 = stop at the first spike |
 | `max_consecutive_skips` | 20 | consecutive skipped spikes before the run stops with an error; an accepted loss resets the count; 0 = no cap |
 
 ## Add a model
