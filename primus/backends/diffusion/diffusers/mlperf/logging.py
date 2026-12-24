@@ -54,6 +54,8 @@ UNDERSTOOD_KEYS = {
         "sharding",
         # the gradient reduce-scatter dtype, read by the derivation
         "reduce_dtype",
+        # zero1_flat bucket layout and the batched gradient copy-in: the same bf16 bytes, no value is rounded differently
+        "flat_bucket_size_mb", "flat_small_grad_bytes",
     },
     "primus_diffusion_precision": {
         "linear", "fp8_granularity", "fp8_format", "mxfp4_backward", "mxfp6_backward", "mxfp6_backend", "mxfp4_gradient_sr", "mxfp4_preshuffle",

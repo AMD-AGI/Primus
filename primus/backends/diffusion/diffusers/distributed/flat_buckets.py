@@ -225,6 +225,7 @@ class FlatDataParallel:
         self.stats = {"rs": 0, "ag": 0, "waits": 0}
         self._sync = True  #: False inside ``no_sync()``: gradients accumulate, no reduce-scatter
         self._synced = False  #: ``finish_grad_sync`` ran for this step
+        self._reported_no_grad = False  #: the first parameter without a gradient was logged (once per run)
         self._next = 0  #: first bucket whose reduce-scatter is not launched yet (strict bucket order)
         self._handles: List[Any] = []
         self._opt: Optional[Any] = None
@@ -404,9 +405,16 @@ class FlatDataParallel:
         averaged over the data-parallel group. Idempotent within a step."""
         if self._synced:
             return
-        for info in self.params:  # a parameter that got no gradient: its view holds last step's values
-            if not info.has_grad:
-                info.view.zero_()
+        missing = [info for info in self.params if not info.has_grad]
+        for info in missing:  # a parameter that got no gradient: its view holds last step's values
+            info.view.zero_()
+        if missing and not self._reported_no_grad:
+            self._reported_no_grad = True
+            _log_rank_0(
+                f"zero1_flat: parameter {missing[0].name} got no gradient in this step ({len(missing)} parameters in all). "
+                "Its bucket never completes in the backward, so its reduce-scatter and those of every later bucket (strict "
+                "bucket order) start when the backward ends instead of overlapping it. Logged once per run"
+            )
         for b in self.buckets[self._next :]:
             b.ready = True
         self._launch_ready()
@@ -674,6 +682,25 @@ def _log_rank_0(message: str) -> None:
         log_rank_0(f"[diffusers] {message}")
     except Exception:  # logging must never fail a build
         _LOG.debug("rank-0 log line not written", exc_info=True)
+
+
+#: ``(parallelism key, axis)`` of the model-parallel degrees ``zero1_flat`` has not been run with: the buckets and the
+#: data-parallel group of the flat optimizer are laid out for plain data parallelism
+_MODEL_PARALLEL_AXES = (("tp_size", "tensor"), ("pp_size", "pipeline"), ("ep_size", "expert"))
+
+
+def refuse_model_parallel(parallelism: Any) -> None:
+    """``sharding: zero1_flat`` with tensor, pipeline or expert parallelism (degree > 1) is refused at setup.
+
+    The keys are read by name, like ``sp_size``: they exist only once those parallelism backends are merged, so on a
+    base without them this check is inert. The refusal lifts only together with a CPU parity test of the flat buckets
+    under that axis."""
+    for axis, name in _MODEL_PARALLEL_AXES:
+        if int(parallelism.get(axis, 1) or 1) > 1:
+            raise ValueError(
+                f"primus_diffusion_parallel.sharding: {FLAT} is refused with {name} parallelism (parallelism.{axis} > 1): "
+                "the flat buckets and the sharded optimizer are not tested with it; use sharding: zero2 / zero3"
+            )
 
 
 def validate_flat(dp_replicate: int, cp: int) -> None:
