@@ -636,8 +636,8 @@ def test_fp32_master_weights_are_cast_to_the_autocast_dtype_for_the_op(monkeypat
 
 
 # ``fused_attn_out_bias`` (the double blocks' out-projection biases inside ``gated_residual_adaln``) is refused the same way; its test sits
-# here, after ``test_flux_fused_ops`` in the collection order, because importing the trainer imports the real Primus-Turbo, which
-# ``test_flux_fused_ops::test_turbo_shape_predicate_is_used_only_when_exported_publicly`` must not see
+# here with the other trainer-setup tests of this module (importing the trainer imports the real Primus-Turbo; the collection order does
+# not matter to ``test_flux_fused_ops::test_turbo_shape_predicate_is_used_only_when_exported_publicly``)
 @pytest.mark.parametrize("key", ["fused_qk_norm_rope", "fused_attn_out_bias"])
 def test_trainer_setup_refuses_the_key_with_context_tensor_pipeline_parallelism_and_lora(fresh_options, key):
     from primus.backends.diffusion.diffusers.trainer.trainer import DiffusersTrainer
