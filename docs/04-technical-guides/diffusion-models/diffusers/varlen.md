@@ -77,12 +77,14 @@ packing; teaching `generate/validation.py` and `samplers/batching.py` about `tex
 (`flux_precomputed*`, `preference_pairs`), a model without `Capabilities(varlen=True)` (Flux today), image-to-video Wan (an image cross-attention branch prepends the image context to the text keys; refused at build, and at the first forward when the conditioning carries `encoder_hidden_states_image`). An all-zero cached text
 embedding stops the run; the error names the sample path.
 
-## Status and the GPU check (not run)
+## Status and the GPU check
 
 CPU tests (fp32, masked SDPA reference, a torch stand-in for the Turbo kernel) cover packed vs unpacked outputs, loss and
-all-parameter gradients for the three models, and AC equality. The Primus-Turbo kernel path has **not** run on a GPU.
+all-parameter gradients for the three models, and AC equality. The Primus-Turbo kernel path is checked on a GPU by
+`tests/unit_tests/backends/diffusion/diffusers/attention/test_varlen_gpu.py`, which passes. It fails (it does not skip)
+on a GPU host where Primus-Turbo's `flash_attn_varlen_func` is unavailable; without a GPU it is skipped.
 
-The check compares the right pairs (`tests/unit_tests/backends/diffusion/diffusers/attention/test_varlen_gpu.py`):
+The check compares the right pairs:
 
 * **Numerics**: varlen-flash vs varlen-masked-SDPA (same semantics), forward **and** backward: dq, dk, dv through the
   gather (lengths including 1 and the full width, key extra 0 and 64), then a multi-layer tiny Wan and Qwen-Image
