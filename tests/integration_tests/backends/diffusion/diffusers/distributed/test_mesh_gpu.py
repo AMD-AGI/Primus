@@ -13,7 +13,6 @@ gradient reduction, a wrong divide factor or an unsummed CP partial gradient fai
 
 import json
 import os
-import subprocess
 import sys
 from pathlib import Path
 
@@ -22,6 +21,7 @@ import pytest
 torch = pytest.importorskip("torch")
 
 from ..hardware import require_gpus  # noqa: E402
+from ..launch import run_group  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[6]
 WORKER = ROOT / "tests/unit_tests/backends/diffusion/diffusers/distributed/dist_worker.py"
@@ -63,7 +63,7 @@ def test_matches_single_device(name, world, dims, heads, variant):
         sys.executable, "-m", "torch.distributed.run", f"--nproc_per_node={world}",
         "--master_port", str(29600 + world), str(WORKER), json.dumps(kw), "4", str(heads), variant,
     ]  # fmt: skip
-    proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=900)
+    proc = run_group(cmd, env=env, timeout=900)
     errors = [
         ln for ln in proc.stderr.splitlines() if "Error" in ln or "assert" in ln or "rank" in ln.lower()
     ]
