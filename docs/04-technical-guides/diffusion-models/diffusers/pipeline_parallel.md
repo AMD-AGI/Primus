@@ -51,8 +51,8 @@ the default rule, unchanged.
 Costs are forward FLOPs of the linear and convolution layers of each block, read from the module shapes (no data, works on
 a `meta` model); attention matmuls are not counted, and a model can provide a `pp_block_costs()` method (no arguments, returns a `PpCosts`) when its blocks
 differ in more than their linear layers. `balance: cost` is refused for blocks whose parameters sit mostly in 3-D tensors the
-counter cannot see (expert weights run by bmm / grouped_mm) unless the model provides `pp_block_costs()`. The layout keys are
-refused without `pp_size > 1`; `split` together with `first_stage_blocks` / `last_stage_blocks` / `balance` /
+counter cannot see (expert weights run by bmm / grouped_mm) unless the model provides `pp_block_costs()`. `split` and the layout keys
+are refused without `pp_size > 1` (`schedule` and `stage_metadata` are ignored without PP); `split` together with `first_stage_blocks` / `last_stage_blocks` / `balance` /
 `prologue_cost` / `epilogue_cost`, and `prologue_cost` / `epilogue_cost` without `balance: cost`, fail at setup; a split of the
 wrong length or sum, a stage with no block and `first_stage_blocks` + `last_stage_blocks` leaving a stage empty fail once the
 block count is known.
