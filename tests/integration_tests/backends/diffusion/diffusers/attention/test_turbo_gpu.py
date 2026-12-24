@@ -8,7 +8,6 @@
 
 import json
 import os
-import subprocess
 import sys
 from pathlib import Path
 
@@ -17,6 +16,7 @@ import pytest
 torch = pytest.importorskip("torch")
 
 from ..hardware import require_gpus, require_turbo  # noqa: E402
+from ..launch import run_group  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[6]
 WORKER = Path(__file__).with_name("cp_worker.py")
@@ -88,7 +88,7 @@ def _run_cp(world, backend, tmp_path, cp=None):
         str(WORKER),
         str(out),
     ]
-    subprocess.run(cmd, check=True, env=env, cwd=ROOT, timeout=600)
+    run_group(cmd, env=env, cwd=ROOT, timeout=600, capture_output=False).check_returncode()
     return json.loads(out.read_text())
 
 

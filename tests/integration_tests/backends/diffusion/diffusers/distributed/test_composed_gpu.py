@@ -17,7 +17,6 @@ set for the subprocess only (torch settings, not Primus options).
 
 import json
 import os
-import signal
 import socket
 import subprocess
 import sys
@@ -28,6 +27,7 @@ import pytest
 torch = pytest.importorskip("torch")
 
 from ..hardware import require_gpus  # noqa: E402
+from ..launch import run_group  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[6]
 WORKER = ROOT / "tests/unit_tests/backends/diffusion/diffusers/distributed/composed_worker.py"
@@ -68,21 +68,11 @@ def run_case(spec, tmp_path, timeout=TIMEOUT_S):
         sys.executable, "-m", "torch.distributed.run", "--nproc_per_node=2",
         "--master_port", str(_free_port()), str(WORKER), json.dumps(spec), str(tmp_path),
     ]  # fmt: skip
-    proc = subprocess.Popen(
-        cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True
-    )
     try:
-        out, err = proc.communicate(timeout=timeout)
-        return proc.returncode, out, err
-    except subprocess.TimeoutExpired:
-        os.killpg(proc.pid, signal.SIGKILL)  # the whole group: torchrun and both workers
-        out, err = proc.communicate()
-        return None, out, err
-    finally:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
-            pass
+        proc = run_group(cmd, env=env, timeout=timeout)
+    except subprocess.TimeoutExpired as exc:  # run_group killed the whole group: torchrun and both workers
+        return None, exc.stdout or "", exc.stderr or ""
+    return proc.returncode, proc.stdout, proc.stderr
 
 
 def failure_text(code, err):

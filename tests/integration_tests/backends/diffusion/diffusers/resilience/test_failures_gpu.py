@@ -13,7 +13,6 @@ Each case launches ``fail_worker.py`` under torchrun. Measured numbers are print
 
 import json
 import os
-import subprocess
 import sys
 import time
 from pathlib import Path
@@ -23,6 +22,7 @@ import pytest
 torch = pytest.importorskip("torch")
 
 from ..hardware import require_gpus  # noqa: E402
+from ..launch import run_group  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[6]
 WORKER = Path(__file__).resolve().parent / "fail_worker.py"
@@ -49,7 +49,7 @@ def _wrapped(world, cfg, max_restarts=3):
 
 
 def _run(cmd, timeout=900):
-    return subprocess.run(cmd, env=_env(), capture_output=True, text=True, timeout=timeout, cwd=str(ROOT))
+    return run_group(cmd, env=_env(), timeout=timeout, cwd=str(ROOT))
 
 
 def _losses(path):

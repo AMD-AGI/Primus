@@ -9,7 +9,6 @@ a crash that leaves the newest save incomplete, the restart that resumes from th
 dtype export. The worker is the one the CPU tests spawn on gloo (``retention_worker.py``), under torchrun here."""
 
 import os
-import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -19,6 +18,7 @@ import pytest
 torch = pytest.importorskip("torch")
 
 from ..hardware import require_gpus  # noqa: E402
+from ..launch import run_group  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[6]
 WORKER = ROOT / "tests/unit_tests/backends/diffusion/diffusers/resilience/retention_worker.py"
@@ -30,7 +30,7 @@ def _torchrun(mode, steps, out):
         str(WORKER), mode, str(steps), out,
     ]  # fmt: skip
     env = dict(os.environ, PYTHONPATH=f"{ROOT}:{os.environ.get('PYTHONPATH', '')}")
-    proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=600, cwd=str(ROOT))
+    proc = run_group(cmd, env=env, timeout=600, cwd=str(ROOT))
     assert proc.returncode == 0, proc.stdout[-2000:] + proc.stderr[-3000:]
     assert "RETENTION_WORKER_OK" in proc.stdout
 
