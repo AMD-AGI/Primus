@@ -23,8 +23,14 @@ from primus.backends.diffusion.diffusers.metrics.config import SECTION  # noqa: 
 from primus.backends.diffusion.diffusers.metrics.mlflow_logger import (  # noqa: E402
     MLflowCallback,
 )
+from primus.backends.diffusion.diffusers.metrics.summary import (  # noqa: E402
+    RunSummaryCallback,
+)
 from primus.backends.diffusion.diffusers.metrics.throughput import (  # noqa: E402
     ThroughputCallback,
+)
+from primus.backends.diffusion.diffusers.metrics.timing import (  # noqa: E402
+    StepTimingCallback,
 )
 from tests.unit_tests.backends.diffusion.diffusers.fixtures import (  # noqa: E402
     tiny_models as tm,
@@ -414,6 +420,20 @@ def test_a_dpo_batch_counts_three_times_the_per_sample_flops():
     loop.step_batches = [loop.last_batch]
     dpo = cb.compute(loop, dt=1.0)["tflops_per_gpu"]
     assert dpo == pytest.approx(3.0 * plain) and ThroughputCallback.DPO_PAIR_FACTOR == 3.0
+
+
+def test_run_summary_counts_the_dpo_pair_factor_like_the_throughput_figure():
+    """A DPO batch: run_summary.json holds the hook's count times the pair factor, as the logged TFLOPs do."""
+    throughput = ThroughputCallback(peak_tflops=1.0)
+    summary = RunSummaryCallback(StepTimingCallback(), throughput=throughput, git=lambda: {})
+    loop = _Loop(tm.tiny_wan())
+    assert summary.build(loop)["flops_per_sample"] == WAN_TRAIN
+    loop.last_batch["rejected_latents"] = loop.last_batch["latents"]
+    loop.step_batches = [loop.last_batch]
+    recorded = summary.build(loop)["flops_per_sample"]
+    assert recorded == pytest.approx(ThroughputCallback.DPO_PAIR_FACTOR * WAN_TRAIN)
+    logged = throughput.compute(loop, dt=1.0)["tflops_per_gpu"]
+    assert logged == pytest.approx(recorded * 2 / 1e12)  # the batch holds 2 samples, one GPU, dt 1 s
 
 
 def test_throughput_divides_by_world_size_with_data_parallel():
