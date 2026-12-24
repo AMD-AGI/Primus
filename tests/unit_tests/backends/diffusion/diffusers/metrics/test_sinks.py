@@ -125,6 +125,10 @@ def test_mlflow_callback_starts_from_the_sinks_list_without_the_legacy_flag(fres
         ({"sinks": ["wandb", "wandb"]}, "twice"),
         ({"sinks": ["mlflow"], "mlflow": False}, "drop one"),
         ({"sinks": [], "wandb_mode": "cloud"}, "wandb_mode"),
+        ({"sinks": ["wandb"], "sinks_log_interval": 0}, "sinks_log_interval must be at least 1, got 0"),
+        ({"sinks": ["wandb"], "sinks_log_interval": -3}, "sinks_log_interval must be at least 1, got -3"),
+        ({"sinks": ["wandb"], "sinks_log_interval": "often"}, "sinks_log_interval must be an integer"),
+        ({"sinks": ["wandb"], "sinks_log_interval": 2.5}, "sinks_log_interval must be an integer"),
     ],
 )
 def test_bad_sinks_options_are_refused(fresh_options, section, match):
@@ -537,6 +541,17 @@ def test_canonical_names_are_off_by_default_and_additive_when_on(fresh_options, 
     assert bool(perf) is on
     if on:
         assert logged["perf/samples_per_sec_per_gpu"] == 4.0 and len(perf) == 5
+
+
+@pytest.mark.parametrize("on", [False, True])
+def test_the_run_parameters_carry_the_tflops_convention_with_the_shared_names(fresh_options, on):
+    from primus.backends.diffusion.diffusers.metrics.sinks.base import run_params
+
+    options.load({SECTION: {"sinks": ["wandb"], **({"canonical_names": True} if on else {})}})
+    params = run_params(Trainer())
+    assert ("tflops_convention" in params) is on
+    if on:
+        assert params["tflops_convention"] == "model_flops"
 
 
 def test_mlflow_gets_the_same_canonical_names(fresh_options):

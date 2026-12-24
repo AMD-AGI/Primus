@@ -66,6 +66,10 @@ def parse_sinks() -> Tuple[str, ...]:
     mode = options.get(SECTION + ".wandb_mode")
     if mode is not None and mode not in _WANDB_MODES:
         raise ValueError(f"{SECTION}.wandb_mode must be one of {list(_WANDB_MODES)}, got {mode!r}")
+    if options.integer(SECTION + ".sinks_log_interval", 1) < 1:
+        raise ValueError(
+            f"{SECTION}.sinks_log_interval must be at least 1, got {options.get(SECTION + '.sinks_log_interval')!r}"
+        )
     # a bad value raises here, at setup on every rank, not later on rank 0 only
     options.flag(SECTION + ".canonical_names", False)
     return tuple(raw)
