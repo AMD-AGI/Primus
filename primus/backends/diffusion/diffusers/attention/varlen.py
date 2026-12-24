@@ -34,7 +34,8 @@ backward (``torch._C._current_graph_task_id() != -1``), so a direct ``model(...)
 forward must be followed by its backward before the next ``predict`` (gradient accumulation does that).
 
 Image token counts must still be equal inside a batch (the data source buckets by shape); only the text is variable.
-The Primus-Turbo kernel path has not run on a GPU (see docs/04-technical-guides/diffusion-models/diffusers/varlen.md).
+The Primus-Turbo kernel path is checked on a GPU by ``tests/unit_tests/backends/diffusion/diffusers/attention/test_varlen_gpu.py``,
+which passes (see docs/04-technical-guides/diffusion-models/diffusers/varlen.md).
 """
 
 from __future__ import annotations

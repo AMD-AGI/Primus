@@ -4,9 +4,10 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""GPU check of the Primus-Turbo variable-length route (skipped without a GPU and ``flash_attn_varlen_func``).
+"""GPU check of the Primus-Turbo variable-length route (skipped without a GPU; on a GPU a Primus-Turbo without
+``flash_attn_varlen_func`` fails the tests).
 
-Not run on a GPU yet; the pairs it compares are described in ``docs/04-technical-guides/diffusion-models/diffusers/varlen.md``.
+The pairs it compares are described in ``docs/04-technical-guides/diffusion-models/diffusers/varlen.md``.
 
 What is compared, and why for Wan and Flux the varlen model function differs from stock padded
 attention (stock attends to the padding), so padded-vs-varlen is NOT a numerics check. The numerics check is the
