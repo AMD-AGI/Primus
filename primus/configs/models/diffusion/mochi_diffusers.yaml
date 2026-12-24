@@ -4,7 +4,12 @@
 # a path that does not exist is a hub id ("transformer").
 # The model takes sigma in [0, 1] and returns a noise - x0 velocity; the stock network's reversed timestep and sign are
 # handled inside the model. No context parallelism in v1 (the stock class has no _cp_plan).
-# genmo/mochi-1-preview is a gated repo: a hub token is needed. Mochi fp8 covers linears only (no FP8 attention).
+# genmo/mochi-1-preview is a gated repo: a hub token is needed. `fp8` is not declared for Mochi (no gradient check against
+# the real Primus-Turbo FP8 linear has run), so `linear: fp8` and `attention.backend: fp8` fail at config validation.
+# Attention: the Mochi processor calls torch SDPA directly, so no Turbo attention backend can apply. With
+# primus_diffusion_attention.backend unset the run uses and records sdpa for Mochi, whatever the default is for other
+# models; an explicit `backend: flash` or `fp8` is not silenced, it fails at setup.
+# The VAE scaling_factor is read from vae/config.json of a pipeline directory (1.0 for a bare transformer directory).
 # For a random-init model drop load_from_pretrained_path and give `arch` (`{}` is the stock Mochi-1 shape).
 model:
   name: mochi
