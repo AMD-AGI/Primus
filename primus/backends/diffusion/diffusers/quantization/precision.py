@@ -205,13 +205,13 @@ class Precision:
                 f"{SECTION}.mxfp6_backend={self.mxfp6_backend} but no linear runs mxfp6 (set linear: "
                 "mxfp6 or a groups entry with mxfp6)"
             )
-        if self.mxfp6_backward == "mxfp4" and self.mxfp4_gradient_sr and not self._other_fp4_backward():
+        modes = self.modes_in_use()
+        if self.mxfp4_gradient_sr and "mxfp6" in modes and not self._other_fp4_backward():
             raise ValueError(
                 f"{SECTION}.mxfp4_gradient_sr applies to the MXFP4 backward of mxfp4 linears; "
-                "the MXFP4 backward of an mxfp6 linear is written by Turbo's MXFP6 packers with "
-                "round-to-nearest, so no linear would use it"
+                "the backward of an mxfp6 linear (MXFP6, or the MXFP4 operands Turbo's MXFP6 packers write) "
+                "rounds to nearest, so no linear would use it"
             )
-        modes = self.modes_in_use()
         if "mxfp6" in modes and "mxfp4" not in modes:
             # these keys act on mxfp4 linears only; accepting them next to mxfp6 would silently do nothing
             ignored = [
@@ -223,9 +223,7 @@ class Precision:
                     "mxfp4_sensitive_precision",
                     "mxfp4_preshuffle",
                 )
-                if options.get(f"{SECTION}.{k}") not in (None, False)
-                or k == "mxfp4_preshuffle"
-                and options.get(f"{SECTION}.{k}") is not None
+                if options.explicit(f"{SECTION}.{k}")
             ]
             if ignored:
                 raise ValueError(
