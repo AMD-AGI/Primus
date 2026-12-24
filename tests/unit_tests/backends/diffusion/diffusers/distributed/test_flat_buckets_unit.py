@@ -370,7 +370,15 @@ def test_policy_keeps_the_compile_default_for_flat_and_marks_the_fsdp_knobs_iner
     res = pp.resolve(pp.Facts(fsdp=False, sharding="zero1_flat"), {})
     assert "flat buckets" in res.items[pp.K_BF16].note
     sync = res.items[pp.K_SYNC]
-    assert sync.value is True  # sync-free is not pinned off for flat
+    # the policy default keeps the sync-free loop off while per-block compile is on, whatever the sharding; zero1_flat is not
+    # what pins it
+    assert sync.value is False and "compile" in sync.note and "zero1_flat" not in sync.note
+    # an explicit true is accepted for zero1_flat (it is not a sync-free blocker, as ddp and zero1 are)
+    options.load({"primus_diffusion_perf": {"policy": "performance", "sync_free": True}})
+    explicit = pp.resolve(pp.Facts(fsdp=False, sharding="zero1_flat"), {}).items[pp.K_SYNC]
+    assert explicit.value is True and explicit.source == "explicit"
+    with pytest.raises(ValueError, match="not safe here"):
+        pp.resolve(pp.Facts(fsdp=False, sharding="ddp"), {})
 
 
 def test_compile_goes_through_forward_for_a_model_with_a_flat_manager_and_through_the_module_otherwise(
@@ -518,9 +526,9 @@ def test_a_parameter_without_a_gradient_gets_zeros_not_last_steps_values_and_no_
 def test_the_first_parameter_without_a_gradient_is_logged_once_with_its_name(group, monkeypatch):
     """A parameter that gets no gradient keeps its bucket (and every later one) from launching during the backward:
     correct, but the overlap is lost, so rank 0 says which parameter it was, once per run."""
-    lines = []
-    monkeypatch.setattr(flat_buckets, "_log_rank_0", lines.append)
     net, flat, _ = _build(group)
+    lines = []  # collected after the build: its summary line is not under test
+    monkeypatch.setattr(flat_buckets, "_log_rank_0", lines.append)
     x = torch.randn(3, 4, generator=torch.Generator().manual_seed(2)).to(torch.bfloat16)
     flat.zero_grad()
     net(x).float().square().mean().backward()
