@@ -19,9 +19,12 @@ The forward is bound to the ``FeedForward`` *instances* (``module.forward = Meth
 a run without the key and every other model in the process keep diffusers' code.
 
 Scope: the double blocks only. A single block's ``proj_mlp`` output is concatenated with the attention output and read
-by one ``proj_out`` GEMM over the joint width, so fusing the GELU into an fc2-side pack needs a GEMM that reads two
-operands in two segments (not in Turbo's MXFP6 stack); Inductor already fuses that block's bias + GELU + concat into one
-kernel.
+by one ``proj_out`` GEMM over the joint width; that block is ``fused_single_mlp``'s (``models/flux/fused_single_mlp.py``),
+which splits ``proj_out`` by columns and runs Turbo's ``mlp_proj_fp6`` over the two parts.
+
+Not bit-identical to the unfused chain, as Turbo's ``mlp_fp6`` documents: the packer evaluates the GELU as
+``2 / (1 + exp(-2u))`` (a few packed codes per million differ by one step), fc1's bias gradient is a different fp32
+summation, and the activation is never rounded to a BF16 tensor. Run the precision gate before relying on the key.
 
 A request that cannot be honoured **raises** at model build: Primus-Turbo without ``mlp_fp6``, a diffusers
 ``FeedForward`` / ``GELU`` forward other than the pinned one, a feed-forward that is not Linear -> tanh GELU -> Dropout(0)
@@ -36,8 +39,8 @@ quantized precision anyway). What is decided per call stays a fallback to diffus
 
 Tokens are zero-padded to 256 and sliced back, as ``Float6Linear`` does. The padded rows of fc2's operand hold
 ``gelu(b1)`` rather than zero (the activation is computed after the padding); their output gradient is zero, so no
-gradient changes, and only the scale of a 32-token column block that straddles the padding differs from the unfused
-chain's. Training shapes are multiples of 256 and take no padding.
+gradient changes, and the scale of a 32-token column block that straddles the padding differs from the unfused chain's (on
+top of the differences above). Training shapes are multiples of 256 and take no padding.
 
 The build hook runs at order 210: after quantization (200, which makes the ``Float6Linear``s), before the LoRA slot
 (250), context parallelism, activation checkpointing, compile preparation and FSDP.
@@ -57,6 +60,7 @@ from primus.backends.diffusion.diffusers import options
 from primus.backends.diffusion.diffusers.models.flux import fused_forwards as fwd
 from primus.backends.diffusion.diffusers.models.flux.fused_ops import (
     lora_active,
+    report_after_first_forward,
     turbo_ops,
 )
 from primus.backends.diffusion.diffusers.quantization.precision import MXFP6_ALIGN
@@ -76,10 +80,13 @@ FUSED_MLP_HOOK_ORDER = 210
 _FLAG = "_primus_flux_fused_mlp"  # on every FeedForward that was bound
 STREAMS = ("ff", "ff_context")
 
-#: how many times the fused op was called by an eager (not compiled) forward since :func:`reset_calls`; a compiled
-#: forward is traced once and not counted (the profiler trace is the evidence there). No logging inside the forward:
-#: under ``fullgraph`` a logger call in a compiled frame is an error.
+#: how many times the fused op was called by an eager (not compiled) forward since :func:`reset_calls`, and how many
+#: calls the per-call guard sent to diffusers' forward (the stock ``Float6Linear`` path) instead; a compiled forward is
+#: traced once and not counted (the profiler trace is the evidence there). No logging inside the forward: under
+#: ``fullgraph`` a logger call in a compiled frame is an error, so both are logged by :func:`report_calls` after the
+#: model's first forward.
 _CALLS = 0
+_FALLBACKS = 0
 
 
 def option() -> bool:
@@ -100,9 +107,23 @@ def call_count() -> int:
     return _CALLS
 
 
+def fallback_count() -> int:
+    return _FALLBACKS
+
+
 def reset_calls() -> None:
-    global _CALLS
-    _CALLS = 0
+    global _CALLS, _FALLBACKS
+    _CALLS = _FALLBACKS = 0
+
+
+def report_calls() -> None:
+    """Rank-0 line after the first forward: how many feed-forward calls ran Turbo's op and how many took the stock path,
+    so a run whose calls all fell back shows it (the build line only says what was bound). A compiled block is traced,
+    not run eagerly, so it counts 0 here; count the Turbo kernels in a profiler trace instead."""
+    log(
+        "fused Flux MLP, calls in the first forward (eager only; compiled blocks are not counted): "
+        f"{_CALLS} ran Turbo's mlp_fp6, {_FALLBACKS} took the stock Float6Linear path"
+    )
 
 
 def taken(hidden_states: torch.Tensor, dtype: torch.dtype) -> bool:
@@ -198,12 +219,16 @@ def feed_forward_forward(ops, orig: Callable) -> Callable:
 
     @functools.wraps(orig)
     def forward(self, hidden_states, *args, **kwargs):
-        global _CALLS
+        global _CALLS, _FALLBACKS
         fc1, fc2 = self.net[0].proj, self.net[2]
         if args or kwargs or (fc1.eval_bf16 and not self.training):
+            if not torch.compiler.is_compiling():
+                _FALLBACKS += 1
             return orig(self, hidden_states, *args, **kwargs)
         x2d, w1, dtype = _compute(hidden_states, fc1)
         if not taken(hidden_states, dtype) or x2d.shape[0] < fc1.min_tokens:
+            if not torch.compiler.is_compiling():
+                _FALLBACKS += 1
             return orig(self, hidden_states, *args, **kwargs)
         if not torch.compiler.is_compiling():
             _CALLS += 1
@@ -263,6 +288,7 @@ def enable(model: nn.Module) -> Dict[str, int]:
     for _, ff in streams:
         _bind(ff, forward)
     reset_calls()
+    report_after_first_forward(model, report_calls)
     log(
         f"fused Flux MLP: {len(streams)} double-block feed-forwards run Turbo's mlp_fp6 (the MXFP6 linears' config)"
     )
