@@ -30,6 +30,11 @@ from tests.unit_tests.backends.diffusion.diffusers.fixtures import (  # noqa: E4
 )
 
 
+@pytest.fixture(autouse=True)
+def _flash_attn_installed(flash_attn_present):
+    """Every test here starts with the flash_attn flag set (conftest ``flash_attn_present``)."""
+
+
 @pytest.fixture
 def fake_turbo(monkeypatch):
     """An importable ``primus_turbo.pytorch.ops`` with flash attention kernels (plain SDPA math), so the probe passes
@@ -299,30 +304,117 @@ def test_processors_registered():
     assert isinstance(base.get_processor("flash"), turbo.TurboProcessor)
 
 
-def test_attention_hook_installs_only_when_configured(clean_options, monkeypatch):
+def test_attention_hook_defaults_to_flash_and_sdpa_is_explicit_off(clean_options, monkeypatch, fake_turbo):
     hook = turbo.AttentionBuildHook()
     clean_options.declare("primus_diffusion_attention", "backend", "deterministic")
+    assert turbo.DEFAULT_BACKEND == "flash"
+    assert hook.capability_requests() == {"fp8": False}
     seen = {}
     monkeypatch.setattr(
         db, "install_turbo_attention", lambda mode, **kw: seen.update(mode=mode, **kw) or True
     )
     assert hook.applies(None, None)  # every build goes through apply, so the backend it leaves is recorded
-    hook.apply(None, None)
-    assert (
-        seen == {} and turbo.installed_backend() == "sdpa"
-    )  # key unset, Turbo not the default: nothing installed
-    clean_options.load({"primus_diffusion_attention": {"backend": "flash"}})
-    assert hook.applies(None, None)
 
     class M:
         def set_attention_backend(self, name):
             seen["set"] = name
 
-    hook.apply(M(), None)
+    hook.apply(M(), None)  # key unset and Turbo usable: the default, Turbo flash, is installed
     assert seen == {"mode": "flash", "deterministic": False, "configured_backend": "flash", "set": "flash"}
+    assert turbo.installed_backend() == "flash"
+    seen.clear()
+    turbo.reset_installed()
+    clean_options.load({"primus_diffusion_attention": {"backend": "sdpa"}})
+    hook.apply(M(), None)  # explicit sdpa: nothing installed, torch SDPA
+    assert seen == {} and turbo.installed_backend() == "sdpa"
     clean_options.load({"primus_diffusion_attention": {"backend": "bogus"}})
     with pytest.raises(ValueError, match="must be one of"):
         hook.apply(M(), None)
+
+
+def _turbo_missing(*a, **k):
+    raise ModuleNotFoundError("No module named 'primus_turbo'")
+
+
+def _turbo_no_gpu(*a, **k):
+    raise RuntimeError("No CUDA GPUs are available")  # what importing primus_turbo raises on a CPU-only host
+
+
+def _foreign_owner(monkeypatch, **_):
+    """Another override (AutoModel's, say) owns diffusers' FLASH entry."""
+    from diffusers.models.attention_dispatch import AttentionBackendName
+    from diffusers.models.attention_dispatch import _AttentionBackendRegistry as reg
+
+    def foreign(*a, **k):
+        raise AssertionError("not called")
+
+    setattr(foreign, db.MARKER, "automodel-turbo-fp8")
+    monkeypatch.setitem(reg._backends, AttentionBackendName.FLASH, foreign)
+
+
+def _flash_attn_missing(monkeypatch, **_):
+    from diffusers.models import attention_dispatch as ad
+
+    monkeypatch.setattr(ad, "_CAN_USE_FLASH_ATTN", False)
+
+
+def _turbo_import_fails(monkeypatch, **_):
+    monkeypatch.setattr(db, "check_turbo_attention", _turbo_missing)
+
+
+def _turbo_finds_no_gpu(monkeypatch, **_):
+    monkeypatch.setattr(db, "check_turbo_attention", _turbo_no_gpu)
+
+
+KEY_UNSET_FALLBACKS = [
+    pytest.param(_turbo_import_fails, "primus_turbo", id="turbo-missing"),
+    pytest.param(_turbo_finds_no_gpu, "No CUDA GPUs", id="turbo-no-gpu"),
+    pytest.param(_foreign_owner, "automodel-turbo-fp8", id="another-override-owns-flash"),
+    pytest.param(_flash_attn_missing, "flash_attn", id="flash-attn-missing"),
+]
+
+
+@pytest.mark.parametrize("make_blocker,reason", KEY_UNSET_FALLBACKS)
+def test_key_unset_fallback_runs_sdpa_and_the_accessor_agrees_before_and_after_the_hook(
+    make_blocker, reason, clean_options, monkeypatch, fake_turbo, caplog
+):
+    """Each condition that stops the default Turbo flash: setup readers (``configured_backend``, and
+    ``installed_backend`` before the hook) say sdpa, the hook installs nothing and warns, and ``installed_backend``
+    says sdpa afterwards, so no reader hears ``flash`` for a run that is on torch SDPA."""
+    _declare(clean_options)
+    make_blocker(monkeypatch)
+    installs = []
+    monkeypatch.setattr(db, "install_turbo_attention", lambda *a, **k: installs.append(a) or True)
+    assert turbo.configured_backend() == turbo.installed_backend() == "sdpa"
+    assert turbo.AttentionBuildHook().capability_requests() == {"fp8": False}
+
+    class M:
+        def set_attention_backend(self, name):
+            raise AssertionError("must not select a backend that was not installed")
+
+    model = M()
+    with caplog.at_level("WARNING"):
+        assert turbo.AttentionBuildHook().apply(model, None) is model
+    assert installs == []
+    assert turbo._installed == "sdpa" and turbo.installed_backend() == "sdpa"
+    assert "not set" in caplog.text and "torch SDPA" in caplog.text and reason in caplog.text
+
+
+@pytest.mark.parametrize("make_blocker,reason", KEY_UNSET_FALLBACKS)
+def test_explicit_flash_is_never_downgraded_by_those_conditions(
+    make_blocker, reason, clean_options, monkeypatch, fake_turbo
+):
+    _declare(clean_options)
+    clean_options.load({"primus_diffusion_attention": {"backend": "flash"}})
+    make_blocker(monkeypatch)
+    # the hook then fails loudly, or diffusers does at set_backend
+    assert turbo.configured_backend() == "flash"
+    if make_blocker in (_turbo_import_fails, _turbo_finds_no_gpu):
+        with pytest.raises((ImportError, RuntimeError)):
+            turbo.AttentionBuildHook().apply(object(), None)
+    elif make_blocker is _foreign_owner:
+        with pytest.raises(RuntimeError, match="could not be installed"):
+            turbo.AttentionBuildHook().apply(object(), None)
 
 
 def test_cp_plan_resolution():
@@ -436,11 +528,16 @@ def _declare(opts):
     opts.declare("primus_diffusion_attention", "backend", "deterministic")
 
 
-def test_accessor_key_unset_follows_the_shipped_default(clean_options, turbo_unusable):
+def _import_error(fp8=False):
+    raise ImportError("no Primus-Turbo here")
+
+
+def test_accessor_key_unset_follows_the_shipped_default(clean_options, monkeypatch, fake_turbo):
     _declare(clean_options)
-    assert (
-        turbo.configured_backend() == turbo.installed_backend() == "sdpa" or turbo.DEFAULT_BACKEND != "sdpa"
-    )
+    assert turbo.DEFAULT_BACKEND == "flash"
+    assert turbo.configured_backend() == turbo.installed_backend() == "flash"  # Turbo usable: the default
+    monkeypatch.setattr(db, "check_turbo_attention", _import_error)
+    assert turbo.configured_backend() == turbo.installed_backend() == "sdpa"  # Turbo unusable: torch SDPA
 
 
 def test_accessor_key_unset_turbo_unusable_gives_sdpa_and_fake_turbo_gives_the_default(

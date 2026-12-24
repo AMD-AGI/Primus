@@ -965,7 +965,7 @@ def test_a_gloo_run_on_a_gpu_node_builds_the_flux_init_on_the_cpu(tmp_path, monk
 
 
 def test_the_fp8_readers_follow_the_installed_backend_with_the_key_unset(
-    tmp_path, fresh_options, tiny_source, monkeypatch
+    tmp_path, fresh_options, tiny_source, monkeypatch, flash_attn_present
 ):
     """Key unset: the ring-attention refusal and the perf policy's ``quantized`` fact read the accessor, so a shipped
     default of fp8 counts when Primus-Turbo can serve it and not when it cannot (the run then uses SDPA)."""

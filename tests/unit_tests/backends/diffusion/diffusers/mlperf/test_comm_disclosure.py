@@ -51,7 +51,9 @@ def test_performance_with_fsdp_discloses_bfloat16_comm():
     assert _comm(True) == "bfloat16"
 
 
-def test_the_attention_disclosure_follows_the_installed_backend_with_the_key_unset(monkeypatch):
+def test_the_attention_disclosure_follows_the_installed_backend_with_the_key_unset(
+    monkeypatch, flash_attn_present
+):
     """With ``primus_diffusion_attention.backend`` unset the disclosure reads the accessor: a shipped default of fp8
     is disclosed when Turbo can serve it, and bfloat16 when it cannot (the run then uses SDPA)."""
     from primus.backends.diffusion.diffusers.attention import diffusers_backend as db
