@@ -40,7 +40,8 @@ Not bit-identical to the unfused chain, as Turbo's ``mlp_fp6`` documents: the pa
 ``2 / (1 + exp(-2u))`` (a few packed codes per million differ by one step), fc1's bias gradient is a different fp32
 summation, and the activation is never rounded to a BF16 tensor. Run the precision gate before relying on the key.
 
-A request that cannot be honoured **raises** at model build: Primus-Turbo without ``mlp_fp6``, a diffusers
+A request that cannot be honoured **raises** at model build: Primus-Turbo without ``mlp_fp6`` (with the A6W4 forward: without its
+A6W4 branch, or without the form that reads the pre-quantized weights when the gather is on; :func:`require_a6w4_fused_op`), a diffusers
 ``FeedForward`` / ``GELU`` forward other than the pinned one, a feed-forward that is not Linear -> tanh GELU -> Dropout(0)
 -> Linear, a linear that is not a ``Float6Linear`` (precision other than ``mxfp6``), a ``Float6Linear`` with a
 forward-precision switch (``heal_config`` / ``fprop_override``, which the fused forward would not
@@ -87,6 +88,7 @@ from primus.backends.diffusion.diffusers.quantization.turbo import (
     _compute,
     _pad_tokens,
     is_a6w4,
+    require_a6w4_fused_op,
 )
 from primus.backends.diffusion.diffusers.quantization.wgrad_args import (
     mlp_wgrad_kwargs,
@@ -356,6 +358,9 @@ def enable(model: nn.Module) -> Dict[str, int]:
         )
     check_glue_keys()
     ops = turbo_ops(KEY, "mlp_fp6")
+    ref_linear = ref_ff.net[0].proj
+    if is_a6w4(ref_linear.config):  # a Turbo with the config field may still lack the A6W4 branch of the op
+        require_a6w4_fused_op(KEY, "mlp_fp6", prequantized=bool(ref_linear.prequantized_weights))
     colsum = options.flag(BIAS_COLSUM_KEY, False)
     if colsum:
         require_colsum(ops.mlp_fp6, "mlp_fp6")

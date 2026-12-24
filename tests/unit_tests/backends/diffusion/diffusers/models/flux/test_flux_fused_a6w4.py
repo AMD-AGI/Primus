@@ -282,6 +282,9 @@ def a6w4_fake(monkeypatch):
     ops.gated_bias_residual_shape_error = lambda *args: rec.error
     monkeypatch.setattr(fused_single_mlp, "taken", lambda hidden_states, dtype: True)
     monkeypatch.setattr(fused_mlp, "taken", lambda hidden_states, dtype: True)
+    # the dispatcher ops a Turbo with the A6W4 branches (and their pre-quantized forms) registers: the build probe reads them
+    rec.registered = {name for names in turbo.A6W4_FUSED_OPS.values() for name in names}
+    monkeypatch.setattr(turbo, "turbo_registers", lambda name: name in rec.registered)
     fused_single_mlp.reset_calls()
     fused_mlp.reset_calls()
     rec.format = lp.Format.E2M1_X2
@@ -753,6 +756,52 @@ def _a6w4_config(lp, **fields):
         fprop_weight_format=lp.Format.E2M1_X2,
         **fields,
     )
+
+
+@pytest.mark.parametrize(
+    "key, op, keys",
+    [("fused_mlp", "mlp_fp6", {FLUX: {"fused_mlp": True}}), ("fused_single_mlp", "mlp_proj_fp6", SINGLE_KEY)],
+)
+def test_a_turbo_without_the_a6w4_branch_of_the_op_is_refused_at_build(
+    fresh_options, a6w4_fake, key, op, keys
+):
+    """A Turbo that has ``fprop_weight_format`` but not the A6W4 branch of the fused op would build and fail at the first step: the
+    build probes for the op's registered A6W4 custom op and names it."""
+    branch, planes = turbo.A6W4_FUSED_OPS[op]
+    a6w4_fake.registered.discard(branch)
+    with pytest.raises(
+        ValueError, match=rf"{key} with the A6W4 forward.*{op} runs the A6W4 recipe.*primus_turbo::{branch}"
+    ):
+        build(flux(seed=40), **A6W4, **keys)
+    a6w4_fake.registered.add(branch)
+    build(flux(seed=40), **A6W4, **keys)  # the op is there: accepted, with or without the planes form
+    a6w4_fake.registered.discard(planes)
+    build(flux(seed=40), **A6W4, **keys)
+
+
+@pytest.mark.parametrize(
+    "key, op, keys",
+    [("fused_mlp", "mlp_fp6", {FLUX: {"fused_mlp": True}}), ("fused_single_mlp", "mlp_proj_fp6", SINGLE_KEY)],
+)
+def test_the_prequantized_gather_needs_the_planes_form_of_the_a6w4_op(
+    fresh_options, prequant_fake, key, op, keys
+):
+    """Under the pre-quantized FSDP2 gather the op reads A6W4 weight planes: a Turbo with the A6W4 branch but without that form is
+    refused at build, naming the missing op (a Turbo without the gather's weights is not asked for it)."""
+    branch, planes = turbo.A6W4_FUSED_OPS[op]
+    prequant_fake.registered.discard(planes)
+    with pytest.raises(
+        ValueError, match=rf"{key} with the A6W4 forward.*pre-quantized weights.*primus_turbo::{planes}"
+    ):
+        build(flux(seed=41), **A6W4_GATHER, **keys)
+    prequant_fake.registered.add(planes)
+    build(flux(seed=41), **A6W4_GATHER, **keys)
+
+
+def test_the_a6w6_forward_is_not_probed_for_the_a6w4_ops(fresh_options, a6w4_fake):
+    """The probe is for the A6W4 recipe only: with no A6W4 op registered an A6W6 build of the same keys is as before."""
+    a6w4_fake.registered.clear()
+    build(flux(seed=42), **A6W6, **BOTH_KEYS)
 
 
 def test_check_act_pack_takes_the_a6w4_recipe_without_the_hybrid_backend(fresh_options, a6w4_fake):
