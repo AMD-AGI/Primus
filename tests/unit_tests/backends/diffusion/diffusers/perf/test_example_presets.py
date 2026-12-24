@@ -110,6 +110,8 @@ def test_the_user_presets_pin_sync_free_off_and_resolve_it_so(fresh_options, nam
     "name",
     [
         "wan2.1_t2v_14b_diffusers-pretrain.yaml",
+        "wan2.1_t2v_14b_diffusers-synthetic-12480tok-pretrain.yaml",
+        "wan2.1_t2v_14b_diffusers-synthetic-37440tok-pretrain.yaml",
         "wan2.2_t2v_a14b_diffusers-pretrain.yaml",
         "wan2.2_t2v_a14b_diffusers-synthetic-480p29f-pretrain.yaml",
     ],
