@@ -10,16 +10,19 @@ a short training run, stored as JSON next to the tests and compared on every run
 Standard library only (no torch, no pytest), so the compare / write logic is unit-tested on CPU.
 
 * A golden file is ``golden/<case>_gfx950.json`` (only a gfx950 value exists). It holds the per-step values and a
-  header (case, config, seed, torch / ROCm / Primus-Turbo / triton / diffusers / transformers / aiter versions, GPU
-  architecture string). The header is for the reviewer: the values decide pass or fail, and a mismatch message prints
+  header (case, config, seed, the attention backend the config pins, torch / ROCm / Primus-Turbo / triton /
+  diffusers / transformers / aiter versions, GPU architecture string). The header is for the reviewer: the values decide pass or fail, and a mismatch message prints
   both headers, so "the image moved" can be told from "the code changed".
 * The tolerance is fixed when the golden is made, from ``REPEATS`` fresh-process repeats of the case
   (:func:`regenerate`): all repeats bit-equal -> ``exact`` (compared with ``==``); otherwise ``band`` with a per-step,
   per-metric relative tolerance of 2 x the relative spread of the repeats, at least ``FLOOR_RTOL`` and at most
   ``CAP_RTOL`` (the 2e-2 of the smoke tests' resume check). A case that needs more is :class:`NotGoldenable`.
 * Regeneration is ``pytest <e2e dir> -m gpu --update-golden`` (a pytest option, see ``../conftest.py``), in the CI
-  image with the CI step's environment: the values depend on the torch / ROCm / kernel stack, so a golden made on
-  another image fails the first CI run. Commit the JSON; its diff is the review artifact.
+  image with the CI step's environment (``HSA_NO_SCRATCH_RECLAIM=1 TORCH_DISABLE_NATIVE_JIT=1`` exported): the values
+  depend on the torch / ROCm / kernel stack, so a golden made on another image fails the first CI run. Commit the
+  JSON; its diff is the review artifact.
+* The trace has ``loss`` on every step and ``grad_norm`` when the loop reports it: a case on the sync-free loop,
+  which does not report ``grad_norm``, has a golden of ``loss`` only (the golden file holds the metrics its trace had).
 """
 
 from __future__ import annotations
@@ -120,14 +123,24 @@ def golden_path(case: str, directory: Optional[Path] = None) -> Path:
     return Path(directory if directory is not None else GOLDEN_DIR) / f"{case}_{ARCH}.json"
 
 
+#: What the CI step exports before it runs the tests: the regeneration needs the same environment.
+CI_ENV = "HSA_NO_SCRATCH_RECLAIM=1 TORCH_DISABLE_NATIVE_JIT=1"
+
+
 def regenerate_command(case: str) -> str:
-    return f"pytest {_E2E}/test_golden_gpu.py -m gpu --update-golden -k {case}"
+    return f"{CI_ENV} pytest {_E2E}/test_golden_gpu.py -m gpu --update-golden -k {case}"
 
 
 def _fnum(x: Any, what: str) -> float:
     if isinstance(x, bool) or not isinstance(x, (int, float)):
         raise GoldenError(f"{what}: {x!r} is not a number")
     return float(x)
+
+
+def _metrics_of(trace: Mapping[int, Mapping[str, float]]) -> "tuple[str, ...]":
+    """The metrics a trace holds (read from its first step), in ``METRICS`` order."""
+    first = trace[min(trace)] if trace else {}
+    return tuple(m for m in METRICS if m in first)
 
 
 @dataclass
@@ -138,6 +151,11 @@ class Golden:
     steps: Trace
     #: band only: ``{step: {metric: relative tolerance}}``
     rtol: Dict[int, Dict[str, float]]
+
+    @property
+    def metrics(self) -> "tuple[str, ...]":
+        """The metrics this golden holds: ``loss``, and ``grad_norm`` when its trace had it."""
+        return _metrics_of(self.steps)
 
     def tolerance(self, step: int, metric: str) -> float:
         return 0.0 if self.mode == "exact" else self.rtol[step][metric]
@@ -158,9 +176,9 @@ def dumps(golden: Golden) -> str:
     lines.append('  "steps": {')
     rows = []
     for step in sorted(golden.steps):
-        row = {m: golden.steps[step][m] for m in METRICS}
+        row = {m: golden.steps[step][m] for m in golden.metrics}
         if golden.mode == "band":
-            row.update({f"{m}_rtol": golden.rtol[step][m] for m in METRICS})
+            row.update({f"{m}_rtol": golden.rtol[step][m] for m in golden.metrics})
         rows.append(f'    "{step}": {json.dumps(row)}')
     lines.append(",\n".join(rows))
     lines += ["  }", "}"]
@@ -179,9 +197,14 @@ def loads(text: str, source: str = "<string>") -> Golden:
         rtol: Dict[int, Dict[str, float]] = {}
         for key, row in doc["steps"].items():
             step = int(key)
-            steps[step] = {m: _fnum(row[m], f"{source} step {step} {m}") for m in METRICS}
+            held = [m for m in METRICS if m in row]
+            if "loss" not in held or (steps and held != list(_metrics_of(steps))):
+                raise GoldenError(
+                    f"{source} step {step}: has {held}, expected loss on every step and one metric set"
+                )
+            steps[step] = {m: _fnum(row[m], f"{source} step {step} {m}") for m in held}
             if mode == "band":
-                rtol[step] = {m: _fnum(row[f"{m}_rtol"], f"{source} step {step} {m}_rtol") for m in METRICS}
+                rtol[step] = {m: _fnum(row[f"{m}_rtol"], f"{source} step {step} {m}_rtol") for m in held}
         if not steps:
             raise GoldenError(f"{source}: no steps")
         return Golden(doc["case"], mode, dict(doc["header"]), steps, rtol)
@@ -213,19 +236,21 @@ def write_golden(golden: Golden, directory: Optional[Path] = None) -> Path:
 
 
 def trace_from_metrics(metrics: Mapping[int, Mapping[str, float]], steps: int = STEPS) -> Trace:
-    """The golden trace of a run's ``{step: metrics}``: steps 1..``steps``, both metrics, finite. ``grad_norm`` is
-    absent on the sync-free path, so the golden configs keep it off."""
+    """The golden trace of a run's ``{step: metrics}``: steps 1..``steps``, ``loss`` on every step, finite. ``grad_norm``
+    is kept when the first step has it and must then be on every step; the sync-free loop does not report it, and its
+    trace is ``loss`` only."""
     if sorted(metrics) != list(range(1, steps + 1)):
         raise ValueError(f"expected steps 1..{steps}, got {sorted(metrics)}")
+    held = _metrics_of(metrics)
+    if "loss" not in held:
+        raise ValueError("step 1 has no loss")
     trace: Trace = {}
     for step in sorted(metrics):
-        missing = [m for m in METRICS if m not in metrics[step]]
+        missing = [m for m in held if m not in metrics[step]]
         if missing:
-            raise ValueError(
-                f"step {step} has no {missing} (the sync-free loop does not report grad_norm: keep it off in golden configs)"
-            )
-        trace[step] = {m: float(metrics[step][m]) for m in METRICS}
-        bad = [m for m in METRICS if not math.isfinite(trace[step][m])]
+            raise ValueError(f"step {step} has no {missing}, which step 1 has")
+        trace[step] = {m: float(metrics[step][m]) for m in held}
+        bad = [m for m in held if not math.isfinite(trace[step][m])]
         if bad:
             raise ValueError(f"step {step}: non-finite {bad}: {trace[step]}")
     return trace
@@ -237,7 +262,7 @@ def dump_trace(trace: Trace) -> str:
 
 
 def load_trace(text: str) -> Trace:
-    return {int(s): {m: float(v[m]) for m in METRICS} for s, v in json.loads(text).items()}
+    return {int(s): {m: float(v[m]) for m in METRICS if m in v} for s, v in json.loads(text).items()}
 
 
 # ----------------------------------------------------------------------------------------------- tolerance
@@ -255,14 +280,18 @@ def decide(case: str, header: Mapping[str, Any], repeats: Sequence[Trace]) -> Go
     for i, r in enumerate(repeats):
         if sorted(r) != steps:
             raise ValueError(f"repeat {i} has steps {sorted(r)}, repeat 0 has {steps}")
-    if all(r[s][m] == repeats[0][s][m] for r in repeats for s in steps for m in METRICS):
+    metrics = _metrics_of(repeats[0])
+    for i, r in enumerate(repeats):
+        if _metrics_of(r) != metrics:
+            raise ValueError(f"repeat {i} has metrics {list(_metrics_of(r))}, repeat 0 has {list(metrics)}")
+    if all(r[s][m] == repeats[0][s][m] for r in repeats for s in steps for m in metrics):
         return Golden(case, "exact", dict(header), {s: dict(repeats[0][s]) for s in steps}, {})
     values: Trace = {}
     rtol: Dict[int, Dict[str, float]] = {}
     too_wide: List[str] = []
     for s in steps:
         values[s], rtol[s] = {}, {}
-        for m in METRICS:
+        for m in metrics:
             xs = sorted(r[s][m] for r in repeats)
             median = xs[len(xs) // 2] if len(xs) % 2 else 0.5 * (xs[len(xs) // 2 - 1] + xs[len(xs) // 2])
             spread = xs[-1] - xs[0]
@@ -344,7 +373,14 @@ def compare(trace: Trace, golden: Golden) -> List[Mismatch]:
             Mismatch(0, "", math.nan, math.nan, 0.0, f"steps differ: missing {miss}, unexpected {extra}")
         )
     for step in sorted(got_steps & want_steps):
-        for m in METRICS:
+        for m in golden.metrics:
+            if m not in trace[step]:
+                out.append(
+                    Mismatch(
+                        step, m, math.nan, golden.steps[step][m], 0.0, f"step {step}: the run has no {m}"
+                    )
+                )
+                continue
             got, want, tol = trace[step][m], golden.steps[step][m], golden.tolerance(step, m)
             if golden.mode == "exact":
                 ok = got == want
@@ -355,11 +391,11 @@ def compare(trace: Trace, golden: Golden) -> List[Mismatch]:
     return out
 
 
-def metric_summary(mismatches: Sequence[Mismatch], steps: int) -> str:
+def metric_summary(mismatches: Sequence[Mismatch], steps: int, metrics: Sequence[str] = METRICS) -> str:
     """One line per run: how many steps of each metric differ, and by what factor of the golden, so a scaling bug
     (every step off by the same ratio) reads differently from numerics drift (a few steps, ratios near 1)."""
     parts = []
-    for metric in METRICS:
+    for metric in metrics:
         bad = [m for m in mismatches if m.metric == metric]
         if not bad:
             parts.append(f"{metric} 0/{steps} differ")
@@ -390,8 +426,8 @@ def failure_message(
     """What a failing comparison prints: the mismatches, both headers, and the two ways out."""
     head = [
         f"{case}: {len(mismatches)} value(s) outside the golden ({golden.mode} mode, "
-        f"{len(golden.steps)} steps x {len(METRICS)} metrics):",
-        f"  per metric: {metric_summary(mismatches, len(golden.steps))}",
+        f"{len(golden.steps)} steps x {len(golden.metrics)} metrics):",
+        f"  per metric: {metric_summary(mismatches, len(golden.steps), golden.metrics)}",
     ]
     head += [f"  {m.line()}" for m in mismatches[:shown]]
     if len(mismatches) > shown:
@@ -453,13 +489,21 @@ def environment_header() -> Dict[str, Any]:
     return h
 
 
-def case_header(case: Case, seed: int, steps: int = STEPS) -> Dict[str, Any]:
-    """Case part (config, seed, steps, GPUs) then the stack part of :func:`environment_header`."""
+def attention_backend(params: Mapping[str, Any]) -> str:
+    """The attention backend a case's config pins (``primus_diffusion_attention.backend``), ``unset`` when it does
+    not: the backend then follows the code default and the machine, and a change of the default moves the values.
+    """
+    return str((params.get("primus_diffusion_attention") or {}).get("backend", "unset"))
+
+
+def case_header(case: Case, seed: int, steps: int = STEPS, attention: str = "unset") -> Dict[str, Any]:
+    """Case part (config, seed, steps, GPUs, attention backend) then the stack part of :func:`environment_header`."""
     return {
         "case": case.id,
         "config": case.config,
         "seed": seed,
         "steps": steps,
         "gpus": case.gpus,
+        "attention_backend": attention,
         **environment_header(),
     }

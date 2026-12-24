@@ -174,6 +174,7 @@ def test_missing_golden_fails_clearly_and_says_how_to_make_it(tmp_path):
         and f"-k {CASE}" in msg
     )
     assert "in the CI image" in msg  # the values depend on the stack: not any gfx950 machine
+    assert "HSA_NO_SCRATCH_RECLAIM=1 TORCH_DISABLE_NATIVE_JIT=1 pytest" in msg  # the CI step's exports
 
 
 @pytest.mark.parametrize(
@@ -205,12 +206,57 @@ def test_trace_round_trip_and_validation():
     assert (
         g.trace_from_metrics({s: {**m, "lr": 1e-3} for s, m in t.items()}, 3) == t
     )  # other metrics are dropped
-    with pytest.raises(ValueError, match="sync-free"):
-        g.trace_from_metrics({s: {"loss": m["loss"]} for s, m in t.items()}, 3)
+    loss_only = {s: {"loss": m["loss"]} for s, m in t.items()}  # the sync-free loop reports no grad_norm
+    assert g.trace_from_metrics(loss_only, 3) == loss_only
+    assert g.load_trace(g.dump_trace(loss_only)) == loss_only
+    with pytest.raises(ValueError, match="no \\['grad_norm'\\], which step 1 has"):
+        g.trace_from_metrics({**t, 2: {"loss": 1.0}}, 3)
+    with pytest.raises(ValueError, match="no loss"):
+        g.trace_from_metrics({s: {"grad_norm": 1.0} for s in t}, 3)
     with pytest.raises(ValueError, match="non-finite"):
         g.trace_from_metrics({**t, 2: {"loss": math.inf, "grad_norm": 1.0}}, 3)
     with pytest.raises(ValueError, match="expected steps 1..4"):
         g.trace_from_metrics(t, 4)
+
+
+# ---------------------------------------------------------------------------------------- loss-only golden
+def loss_only(steps=3, loss=1.0):
+    return {s: {"loss": loss + 0.1 * s} for s in range(1, steps + 1)}
+
+
+def test_a_loss_only_trace_makes_a_loss_only_golden_that_round_trips(tmp_path):
+    base = loss_only()
+    golden = g.decide(CASE, HEADER, [base, base])
+    assert golden.mode == "exact" and golden.metrics == ("loss",)
+    path = g.write_golden(golden, tmp_path)
+    assert "grad_norm" not in path.read_text()
+    back = g.load_golden(CASE, tmp_path)
+    assert back.steps == base and back.metrics == ("loss",)
+    assert g.compare(base, back) == []
+    assert [m.metric for m in g.compare({1: {"loss": 1.1}, 2: {"loss": 9.0}, 3: {"loss": 1.3}}, back)] == [
+        "loss"
+    ]
+    band = g.decide(CASE, HEADER, spread_repeats(base, 1e-3))
+    assert band.mode == "band" and list(band.rtol[1]) == ["loss"]
+    assert g.load_golden(CASE, g.write_golden(band, tmp_path).parent).rtol == band.rtol
+
+
+def test_a_loss_only_failure_message_counts_one_metric():
+    base = loss_only()
+    golden = g.decide(CASE, HEADER, [base, base])
+    msg = g.failure_message(CASE, golden, g.compare(scaled(base, 2.0), golden), HEADER)
+    assert "3 steps x 1 metrics" in msg and "per metric: loss 3/3 differ" in msg and "grad_norm" not in msg
+
+
+def test_a_run_without_a_metric_the_golden_holds_is_a_mismatch_not_a_pass():
+    golden = g.decide(CASE, HEADER, [trace(), trace()])
+    mismatches = g.compare(loss_only(), golden)
+    assert len(mismatches) == 3 and all("the run has no grad_norm" in m.line() for m in mismatches)
+
+
+def test_repeats_with_different_metrics_cannot_make_a_golden():
+    with pytest.raises(ValueError, match="repeat 1 has metrics"):
+        g.decide(CASE, HEADER, [trace(), loss_only()])
 
 
 # ---------------------------------------------------------------------------------------- failure text
@@ -294,6 +340,16 @@ def test_the_case_table_holds_the_golden_cases_each_with_its_config():
     root = Path(g.__file__).resolve().parents[6]
     for c in g.CASES.values():
         assert (root / c.config).is_file(), c.config
+
+
+def test_the_header_records_the_attention_backend_the_config_pins():
+    case = g.CASES[CASE]
+    assert g.attention_backend({"primus_diffusion_attention": {"backend": "sdpa"}}) == "sdpa"
+    assert (
+        g.attention_backend({"training": {}}) == "unset"
+    )  # a config that pins nothing is named, not guessed
+    assert g.case_header(case, 7, attention="sdpa")["attention_backend"] == "sdpa"
+    assert g.case_header(case, 7)["attention_backend"] == "unset"
 
 
 def test_pin_device_rotates_over_the_devices_the_caller_sees():
