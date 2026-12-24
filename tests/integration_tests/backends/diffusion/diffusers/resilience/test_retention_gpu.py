@@ -35,6 +35,8 @@ def _torchrun(mode, steps, out):
     assert "RETENTION_WORKER_OK" in proc.stdout
 
 
+@pytest.mark.gpu
+@pytest.mark.multi_gpu(2)
 def test_two_gpus_async_retention_crash_restart_and_dtype():
     require_gpus(2)
     from primus.backends.diffusion.diffusers.resilience.restart import (

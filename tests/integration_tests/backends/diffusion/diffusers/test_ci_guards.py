@@ -219,3 +219,43 @@ def test_fixture_reraises_other_errors_and_passes_when_healthy(monkeypatch):
     with pytest.raises(RuntimeError, match="out of memory"):
         _fixture_body(monkeypatch, oom)
     _fixture_body(monkeypatch, lambda: None)
+
+
+def test_modules_without_tests_names_the_covered_empty_modules(tmp_path, monkeypatch):
+    monkeypatch.setattr(guards, "_MUST_COLLECT", ("e2e/test_a.py", "quant/test_b.py", "gone/test_c.py"))
+    for rel in ("e2e/test_a.py", "quant/test_b.py"):
+        (tmp_path / rel).parent.mkdir(exist_ok=True)
+        (tmp_path / rel).write_text("")
+    a, b = (tmp_path / "e2e/test_a.py").resolve(), (tmp_path / "quant/test_b.py").resolve()
+    # a directory above both covers them: the one that collected nothing is named, a file that does not exist is not
+    assert guards.modules_without_tests(tmp_path, [tmp_path.resolve()], {a}) == ["quant/test_b.py"]
+    # a command line that does not cover the empty module (a single file, another directory) says nothing
+    assert guards.modules_without_tests(tmp_path, [a], {a}) == []
+    assert guards.modules_without_tests(tmp_path, [(tmp_path / "other").resolve()], set()) == []
+    assert guards.modules_without_tests(tmp_path, [b], set()) == ["quant/test_b.py"]
+
+
+def test_collection_finish_stops_the_session_only_under_require_gpu(tmp_path, monkeypatch):
+    monkeypatch.setattr(guards, "_HERE", tmp_path)
+    monkeypatch.setattr(guards, "_MUST_COLLECT", ("test_x.py",))
+    (tmp_path / "test_x.py").write_text("")
+
+    def session(require_gpu, collected=()):
+        stash = {guards._COLLECTED: {Path(p).resolve() for p in collected}}
+        config = SimpleNamespace(
+            getoption=lambda name: require_gpu,
+            invocation_params=SimpleNamespace(dir=tmp_path),
+            args=["."],
+            stash=stash,
+        )
+        return SimpleNamespace(config=config)
+
+    guards.pytest_collection_finish(session(False))  # without the option nothing is checked
+    guards.pytest_collection_finish(session(True, [tmp_path / "test_x.py"]))  # collected: fine
+    with pytest.raises(pytest.exit.Exception) as info:
+        guards.pytest_collection_finish(session(True))
+    assert (
+        info.value.returncode == 1
+        and "test_x.py" in info.value.msg
+        and "collected no tests" in info.value.msg
+    )
