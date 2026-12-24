@@ -60,11 +60,12 @@ model; the Wan 2.1 example presets set `wan_reference`, so a config that extends
 measurement recipe) inherits it.
 
 **`primus_diffusion_attention.backend`** (`sdpa` | `flash` | `fp8`, default `flash`): `flash` is Primus-Turbo bf16 flash
-attention, rebinding diffusers' FLASH backend; calls Turbo cannot serve (masks, odd shapes) fall back to SDPA, and it is
-refused under tensor parallelism. It is the default because torch SDPA's backward runs AOTriton kernels, which are much
-slower than the aiter backward behind Turbo flash for Wan 2.1 14B self-attention. `sdpa` leaves the Turbo hook off and runs plain torch
-SDPA. With the key unset, a Primus-Turbo that does not import or finds no GPU (or another override owning the diffusers backends) logs a
-warning and runs SDPA; an explicit `flash` / `fp8` raises at model build instead (there is no silent fallback).
+attention, rebinding diffusers' FLASH backend. Calls Turbo cannot serve (a mask, dropout, odd shapes) run on torch SDPA,
+diffusers' native backend. It is the default because torch SDPA's backward runs AOTriton kernels, which are much slower
+than the aiter backward behind Turbo flash for Wan 2.1 14B self-attention. `sdpa` leaves the Turbo hook off and runs
+plain torch SDPA. With the key unset, a Primus-Turbo that cannot be used (it does not import, finds no GPU, another
+override owns the diffusers backends, or diffusers has no `flash_attn` for its FLASH name) logs a warning and runs torch
+SDPA; an explicit `flash` / `fp8` raises at model build instead (there is no silent fallback).
 
 | Profile | What it does |
 |---|---|
