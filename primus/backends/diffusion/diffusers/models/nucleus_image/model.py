@@ -382,8 +382,9 @@ class PrimusNucleusMoEImageTransformer(PrimusDiffusionModel, NucleusMoEImageTran
         token (QK^T and PV; the projections are in the linear count). At 32,760 tokens of a 6144-wide MoE block the attention is about
         half of the block's FLOPs (about two-thirds at 75,600), so a layout balanced on the linear count alone misjudges the blocks. The
         lengths are the arguments, else the synthetic source's ``(F, H/2, W/2)`` grid and ``text_len``
-        (``primus_diffusion_data.synthetic``); with neither the term is zero (the linear-only count, which is also the behaviour
-        before this term).
+        (``primus_diffusion_data.synthetic``), each resolved on its own: an argument that is given wins, the other comes from the
+        synthetic source (0 text tokens without one); with no image length the term is zero (the linear-only count, which is also
+        the behaviour before this term).
 
         **Multiplicity.** Once the lengths are known every layer is counted at its real multiplicity per image token: the
         modulation (``img_mod``, ``time_text_embed``, ``norm_out``) runs once per sample, so it weighs ``1 / image_tokens``; the
@@ -395,8 +396,9 @@ class PrimusNucleusMoEImageTransformer(PrimusDiffusionModel, NucleusMoEImageTran
         ``S / cp``."""
         from primus.backends.diffusion.diffusers.metrics.flops import layer_flops
 
-        if image_tokens is None:
-            image_tokens, synthetic_text = _synthetic_tokens()
+        if image_tokens is None or text_tokens is None:
+            synthetic_image, synthetic_text = _synthetic_tokens()
+            image_tokens = synthetic_image if image_tokens is None else image_tokens
             text_tokens = synthetic_text if text_tokens is None else text_tokens
         keys = int(image_tokens) + int(text_tokens or 0) if image_tokens else 0
         # multiplicity per image token of the per-sample and per-text-token layers (1.0 each when the length is unknown)
