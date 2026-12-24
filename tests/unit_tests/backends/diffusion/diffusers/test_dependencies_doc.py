@@ -9,7 +9,7 @@
 import re
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[6]
+ROOT = Path(__file__).resolve().parents[5]
 DOCS = ROOT / "docs/04-technical-guides/diffusion-models/diffusers"
 REQ = ROOT / "primus/backends/diffusion/diffusers/requirements.txt"
 

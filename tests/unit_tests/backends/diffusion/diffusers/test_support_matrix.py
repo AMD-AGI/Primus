@@ -14,7 +14,7 @@ import pytest
 # requires-diffusers: collected only when diffusers imports (see conftest.py)
 pytest.importorskip("diffusers")
 
-ROOT = Path(__file__).resolve().parents[6]
+ROOT = Path(__file__).resolve().parents[5]
 GEN = ROOT / "docs/04-technical-guides/diffusion-models/diffusers/gen_support_matrix.py"
 
 

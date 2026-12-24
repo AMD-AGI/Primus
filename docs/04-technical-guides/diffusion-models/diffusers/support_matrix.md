@@ -2,7 +2,7 @@
 
 What each model of the diffusers path (`model.impl: diffusers`) declares. The capability table below is generated from
 the model registry by `docs/04-technical-guides/diffusion-models/diffusers/gen_support_matrix.py`; a test
-(`tests/integration_tests/backends/diffusion/diffusers/e2e/test_support_matrix.py`) fails when it is stale, so the page
+(`tests/unit_tests/backends/diffusion/diffusers/test_support_matrix.py`) fails when it is stale, so the page
 cannot disagree with the code. Requests for a capability a model does not declare fail at config validation with a message,
 they are never ignored.
 

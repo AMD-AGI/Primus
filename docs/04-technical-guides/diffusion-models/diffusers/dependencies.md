@@ -7,7 +7,7 @@ Megatron, TorchTitan and native diffusion backends use.
 ## Pins
 
 Source of truth: `primus/backends/diffusion/diffusers/requirements.txt`. The table is checked against it by
-`tests/integration_tests/backends/diffusion/diffusers/e2e/test_dependencies_doc.py`.
+`tests/unit_tests/backends/diffusion/diffusers/test_dependencies_doc.py`.
 
 | Package | Pin | Why |
 |---|---|---|
