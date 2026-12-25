@@ -1,0 +1,181 @@
+# Expert parallelism on the diffusers path (experimental)
+
+`parallelism.ep_size` (default 1) spreads the experts of a mixture-of-experts diffusion transformer over `ep` ranks of
+the data-parallel group. It is opt-in and **experimental**: it is validated by CPU tests (gloo, fp32) and exercised on a GPU only at small scale
+(unit-size workers and 20-step smokes on tiny models, below); real model sizes, multi-node runs, performance and convergence are not
+validated. The shipped Nucleus configs use the expert-choice router. The code is plain torch plus Primus-Turbo's public `grouped_gemm` for the
+optional grouped backend; no kernel lives in Primus. The implementation is `distributed/ep.py` (placement, dispatch,
+refusals), `distributed/ep_token_choice.py` (token-choice routing) and `models/nucleus_image/` (the model adapter).
+
+## What it does
+
+* Model: the Nucleus-Image MoE (`nucleus_moe`, diffusers `NucleusMoEImageTransformer2DModel`) declares
+  `Capabilities(ep=True, pp=True)`, an `ep_plan()` (its MoE layers). Another model joins the same way.
+* Experts: the packed expert weights become DTensors `Shard(0)` on an `ep` mesh axis. FSDP2 shards them again over
+  `ep_shard = dp * cp / ep` and divides their gradients by the data-parallel size, so the result is the mean over all
+  samples. Every other parameter (router, shared expert, attention, embedders) stays replicated and is sharded as a
+  dense parameter.
+* Mesh: `ep` re-uses the data-parallel ranks (and the context-parallel ranks when the token-choice router is used) of each
+  pipeline stage; an EP group is `ep` consecutive ranks of one stage. `ep` must divide `dp_replicate * dp_shard * sp_size`, the
+  ranks of one stage (the whole world without pipeline parallelism).
+* Expert-choice routing (default, Nucleus-Image): every expert takes the same number of tokens, so one equal-split
+  all-to-all in each direction per MoE layer and a batched matmul over the local experts are enough: no split sizes and no
+  host synchronisation.
+* Router precision: `primus_diffusion_moe.router_dtype: float32` (default) computes the router logits and scores in fp32 for
+  every model with an `ep_plan()`, also at `ep_size: 1`, so an EP1 run and an EP>1 run route the same tokens.
+  `router_dtype: model` keeps the stock router (bf16 under autocast). It is refused with `bf16_all_gather`, and the
+  performance policy pins that off. The key applies to the expert-choice router only: a token-choice gate always computes
+  its logits in fp32 from its own weight, so `router_dtype` changes nothing for it and `bf16_all_gather` is not refused with
+  `router: token_choice` (the gate then reads the weight as gathered in bf16, and computes the logits from it in fp32).
+* Init and load: under EP each rank builds only its local expert slice (meta device, then real `[E/ep, ...]` tensors). Expert
+  init draws one generator per global expert, so a slice equals the same rows of the full-model init at any `ep_size`. A
+  local safetensors checkpoint reads only the local expert rows; a hub id or `.bin` file falls back to the full build, which is
+  then sliced. The dense parameters are still built in full on every rank before FSDP2 shards them, so size the host memory
+  for the full model.
+
+## Options
+
+All options flow from the YAML (no environment variables).
+
+| Key | Default | Meaning |
+|---|---|---|
+| `parallelism.ep_size` | 1 | expert-parallel degree |
+| `primus_diffusion_moe.router` | `expert_choice` | `expert_choice` or the opt-in `token_choice` |
+| `primus_diffusion_moe.router_dtype` | `float32` | `float32` or `model` |
+| `primus_diffusion_moe.expert_backend` | `bmm` for expert-choice, `loop` for token-choice | `bmm`, `loop` or `grouped_mm` (token-choice only) |
+| `primus_diffusion_moe.aux_loss_coeff`, `bias_update_factor` | off (the Nucleus-Image preset sets `bias_update_factor` 1e-3) | token-choice load balancing |
+| `primus_diffusion_moe.top_k`, `shared_expert` | the model's preset (Nucleus-Image: `top_k` 8, `shared_expert` true) | token-choice only: experts per token and the shared expert; read by the model's `to_token_choice()` swap, so a model that builds its own token-choice blocks refuses them |
+| `primus_diffusion_moe.metrics`, `metrics_interval` | `off` | token-choice load-balance metrics |
+
+Example configs for a reduced Nucleus-Image MoE (random init, synthetic latents, one node, dp 8) at EP 1, 2, 4 and 8 are
+`examples/diffusion/configs/MI355X/nucleus_moe_reduced_diffusers-ep{1,2,4,8}_dp8.yaml`.
+
+## Refusals (at setup)
+
+Expert-parallel runs are refused with: HSDP (`dp_replicate > 1`), `ddp` / `zero1` sharding, quantization, LoRA, compile,
+in-loop validation sampling, selective AC (`keep_*`), `optimizer.impl: fused`, an explicit folded clip, any objective but
+`flow_matching`, `drop_last: false`, and a data index with several latent shapes (the equal-split contract: every
+expert-parallel rank runs the same local batch shape). Context parallelism is refused with expert-choice routing (it picks the
+top tokens over a sample's whole sequence) and allowed with token-choice. Tensor parallelism is refused with a named setup error (the experts would run on every tensor-parallel rank, and no
+expert-parallel model has a tensor-parallel plan; see "What EP x TP would take" below). Pipeline parallelism is allowed with
+expert-choice and token-choice routing (see "Pipeline parallelism" and "Token-choice for Nucleus-Image"). The MLPerf mode refuses `ep_size > 1`. Var-len packing changes the token count per step and must not be
+combined with EP. A local batch shape that changes after the first call is caught on the rank that sees it, but its peers then
+wait in the all-to-all: `primus_diffusion_resilience.collective_timeout_s` is the backstop.
+
+## Pipeline parallelism (EP x PP)
+
+`parallelism.pp_size > 1` together with `ep_size > 1` is supported for the Nucleus-Image MoE with the expert-choice router
+(experimental: CPU-tested only, no GPU run yet, see the status below).
+
+* The expert mesh is built per pipeline stage and per tensor-parallel coordinate (the flattened `dp x cp` ranks of one stage,
+  unflattened into `(ep_shard, ep)`), so every EP group and every `ep_shard` group stays inside one stage. Each stage holds the
+  experts of its own MoE layers, split over its own `(ep_shard, ep)`. The expert init is the full-model one at any `pp_size` and
+  `ep_size`, so a run starts from the same weights.
+* A stage with no MoE layer (for example stage 0 of a 4-stage cut when the first blocks are dense) holds no experts and has no
+  expert FSDP unit; the check that a run has experts applies only without pipeline parallelism.
+* `ep_size` must divide the ranks of one stage (`world / pp_size`), not the world. `ep_size` 8 with `pp_size` 2 on 8 ranks is
+  refused.
+* The Nucleus rotary table needs the image shapes and the text mask on every stage, which the carried activations do not give.
+  The model's `PpPlan` therefore sets the generic `stage_kwargs` hook: per-micro-batch, non-carried inputs that every stage
+  computes from its own copy of the micro-batch.
+* `router: token_choice` with `pp_size > 1` is allowed (see "Token-choice for Nucleus-Image"). Refused with it: `primus_diffusion_moe.metrics: detailed`
+  (the per-layer keys are numbered inside a stage; `brief` folds the values over the pipeline group) and
+  `primus_diffusion_pp.stage_metadata: dynamic` (torch's own metadata inference can run a stage forward with autograd on, which
+  the gates would count as a training step; use `static`). Everything refused with PP alone (see [pipeline_parallel.md](pipeline_parallel.md)) stays refused.
+* Example configs: `examples/diffusion/configs/MI355X/nucleus_moe_reduced_diffusers-pp2_ep2_dp2_m2.yaml` (4 GPUs) and its
+  reference `...-ref_ep2_dp2_m2.yaml` (2 GPUs, dp 2, the same two micro-batches per step, no pipeline).
+
+## What EP x TP would take (refused today)
+
+* The expert mesh is already correct for tensor parallelism (an EP group is per tensor-parallel coordinate), so the refusal is
+  a product decision, not a mesh limit.
+* The model needs a `tp_plan()` and a `tp_head_plan()` for grouped-query attention, the per-block text projection, the dense
+  FFN and the shared expert; the router and the packed experts stay replicated over TP.
+* As designed the MoE input is replicated across TP after a row-parallel output, so every TP rank would dispatch the same
+  tokens and run the same experts: `tp` times the expert compute and expert memory.
+* The efficient design splits the tokens over TP before the dispatch (sequence parallel into EP, or an expert-tensor axis). That
+  is a new design, not a flag.
+
+## Token-choice routing (opt-in)
+
+`primus_diffusion_moe.router: token_choice` selects a generic token-choice mode for a model that declares
+`Capabilities(ep_routers=("token_choice",))` and either builds `TokenChoiceMoE` blocks itself or swaps its layers with a
+`to_token_choice()` method (Nucleus-Image does the latter, see "Token-choice for Nucleus-Image" below); a tiny model in the unit
+tests that builds its own blocks exercises the mode end to end. Every token picks its top-k experts, so the tokens per expert are
+data dependent: a count all-to-all, one `.tolist()` per MoE layer and variable-split all-to-alls. It works at any `ep_size`,
+including 1. `top_k` and `shared_expert` are read by `to_token_choice()` only, so they are refused for a model without it.
+
+* `aux_loss_coeff` adds a load-balancing loss; `bias_update_factor` enables an aux-loss-free selection bias, updated after the
+  optimizer step from the loads summed over the data-parallel and context-parallel ranks (not on a step the optimizer skipped).
+* `expert_backend: grouped_mm` runs the expert GEMMs through Primus-Turbo's `grouped_gemm`; it is refused at setup without Turbo,
+  casts activations to the autocast dtype and refuses fp32 with autocast off. With one local expert that receives no row,
+  the Primus-Turbo pull request `AMD-AGI/Primus-Turbo#764` (a dense hipBLASLt path that aborts on M = 0) is needed and `grouped_mm` raises a clear error.
+* Under activation checkpointing the routing of a block is saved in its own checkpoint frame and replayed by the recompute; the
+  recompute neither counts loads nor repeats the aux loss. The recompute re-issues the count all-to-all and its `.tolist()`.
+* Refused at any `ep_size`: objectives other than `flow_matching`, compile, selective AC. The performance policy pins sync-free,
+  compile and the folded clip off, and the metrics callback refuses the sync-free loop.
+* Metrics (`moe/...`): `brief` logs the worst-layer imbalance, the coefficient of variation, the dead-expert fraction, the aux
+  value and the bias magnitude; `detailed` adds per-layer statistics and the busiest and least busy experts, with a bounded number
+  of keys independent of the number of experts. One host read per report step.
+
+## Validation status and what to read carefully
+
+* CPU (gloo, fp32): equivalence of EP2, EP4 and EP8 against one-process gradient accumulation (loss, gradients, routing, noise
+  state, final weights), expert FSDP over `ep_shard`, activation checkpointing, resume under another expert placement (EP2 to EP4
+  or no EP), token-choice and EP x CP equivalence with mutant tests, and a trainer-level end-to-end run of each example config.
+  Run it with `pytest tests/unit_tests/backends/diffusion/diffusers/distributed -q`.
+* The worker cases also run on GPU with a `--device cuda` worker argument (fp32, TF32 off), and
+  `tools/diffusion_parity/grouped_mm_probe.py` checks Turbo `grouped_gemm` against the loop. The worker cases (EP2, EP4,
+  EP8, EP x CP, resume under another placement), the `grouped_gemm` check tool and 20-step trainer smokes on tiny models at EP2,
+  EP4 and EP8 passed on a GPU, on an earlier revision of this branch; they were not repeated on this base. Not run on a GPU:
+  `grouped_mm` inside the EP trainer or the workers (the workers refuse it on a GPU), the `ep_band_gate.py` band at trainer
+  level, real model sizes, multi-node, step time and convergence.
+* EP x PP: CPU (gloo, fp32) equivalence of PP2 x dp2 x EP2 (1F1B and GPipe, with activation checkpointing), PP2 x dp4 x EP2 and EP4,
+  and PP4 with a dense-only first stage against one-process gradient accumulation (loss, global norm, every gradient, weights,
+  noise state), the Nucleus stage glue against the stock forward bit for bit, checkpoint resume, export, a trainer run, and the
+  expert mesh membership of every rank for 13 layouts. **Not yet run: any GPU run of EP x PP**, real model size, step time, memory and convergence.
+* In bf16, EP versus EP1 is not bit-identical (all-to-all reduction order, `scatter_add_` atomics, top-k ties). Judge a trainer
+  run with `tools/diffusion_parity/ep_band_gate.py`, which compares per-step grad-norm and loss differences against the
+  run-to-run band of two identical EP1 runs instead of a fixed first-step tolerance.
+* Reading step times: by default EP1 runs the diffusers per-expert loop (a host sync per MoE layer) while EP>1 runs `bmm`, so an
+  EP1 versus EP>1 delta is not the pure all-to-all cost; `expert_backend: bmm` set explicitly at `ep_size: 1` runs the same `bmm`
+  experts without the all-to-all.
+* The safetensors fast path bypasses diffusers' `from_pretrained` key conversions and `_keep_in_fp32_modules` (the strict key and
+  shape check turns a mismatch into an error); the `local_experts` context patches `SwiGLUExperts.__init__` class-wide (restored on
+  exceptions, not thread-safe).
+
+
+## Token-choice for Nucleus-Image
+
+`primus_diffusion_moe.router: token_choice` swaps every MoE layer of the Nucleus-Image model to a token-choice layer in place
+(`models/nucleus_image/token_choice.py`; same parameter objects and names, plus the fp32 bias buffer `gate.e_score_correction_bias`).
+The preset is DeepSeek-V3 style: sigmoid scores, `top_k` 8, the selected scores renormalised and scaled by the layer's `route_scale` (2.5), an
+aux-loss-free selection bias (`bias_update_factor` 1e-3) and the shared expert. YAML keys: `top_k`, `shared_expert` (default true),
+`aux_loss_coeff` (default 0), `bias_update_factor`; they are refused with the expert-choice router. The router weight keeps its name
+(`img_mlp.gate.weight`); with `shared_expert: false` the shared-expert weights are not in the model.
+
+Under pipeline parallelism the gate statistics stay stage-local. The expert counts and the aux values are summed over the stage's
+`dp_replicate x dp_shard x cp` group (the bias update and the metrics), the same on every rank of a stage; with `metrics: brief` the folded values are
+combined over the pipeline group at report steps. The auxiliary loss reaches the router through `AuxLossAutoScaler`, whose scale is
+`DiffusersEngine.aux_loss_scale`: `1 / gradient_accumulation_steps`, and for the pipeline engine `M / gradient_accumulation_steps`, because the
+schedule divides every gradient by `M` again (with `M == gradient_accumulation_steps` the scale is 1 and the net weight is `1 / M`, as for the main loss).
+
+Further notes on the token-choice swap:
+
+* **Preset.** The preset forces sigmoid scores (the layer's own `use_sigmoid` is not read). `top_k` is one value for every layer; the per-layer
+  `capacity_factors` list of the expert-choice model has no counterpart, so the per-layer FLOPs no longer match the expert-choice model's.
+* **Router init.** A random-init model with `router: token_choice` draws each router weight (`[E, 2 * hidden]`) from `N(0, 0.02)` in fp32 with one
+  CPU generator per MoE layer, seeded by `expert_seed(seed, layer, "router", 0)` where `layer` is the index in the model's global MoE-layer order. The
+  values do not depend on the pipeline split or on `ep_size`. The expert-choice init keeps the stock `nn.Linear` weights.
+* **Exports are not loadable as the stock model.** A token-choice export carries the bias buffers
+  (`img_mlp.gate.e_score_correction_bias`) and, with `shared_expert: false`, no shared-expert weights. Stock diffusers loads the expert-choice
+  architecture: it drops the bias and re-initialises a missing shared expert, with a warning only, and routes with another router. The export
+  therefore carries a marker file `primus_nucleus_token_choice.json` (router, `top_k`, shared expert) next to the weights. Primus' `load` reads it,
+  swaps the model before loading (with or without an expert slice) and restores the bias; it is refused when `primus_diffusion_moe.router` is not
+  `token_choice`, when the YAML `shared_expert` disagrees with the checkpoint, or when the directory has no local safetensors. A YAML `top_k` replaces
+  the checkpoint's.
+* **Counting.** The gate counts the expert loads and the aux value only for a forward with autograd enabled (a training forward). A no-grad forward
+  is not a step forward: this skips the pipeline engine's stage-metadata dry run and, in the non-pipeline engine, no-grad forwards such as an RL old-policy
+  pass. Activation checkpointing is non-reentrant (`CheckpointImpl.NO_REENTRANT`, `routed_checkpoint`); a reentrant checkpoint runs its first forward
+  without autograd and would count nothing, so the wrappers must stay non-reentrant (a test asserts it).
+* **Refused:** `router: token_choice` with LoRA (the swap replaces the router and the experts' class under the adapters).

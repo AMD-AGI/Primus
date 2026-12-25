@@ -212,6 +212,66 @@ def test_trim_rejects_a_model_without_a_plan_and_a_double_trim():
         trim_to_stage(_tiny(layers=2), 0, 4)
 
 
+class _TwoLists(torch.nn.Module):
+    """A Flux-like model: two block lists that run one after the other, a prologue and an epilogue."""
+
+    def __init__(self, n_joint=2, n_solo=3, dim=4):
+        super().__init__()
+        self.embed = torch.nn.Linear(dim, dim)
+        self.joint = torch.nn.ModuleList([torch.nn.Linear(dim, dim) for _ in range(n_joint)])
+        self.solo = torch.nn.ModuleList([torch.nn.Linear(dim, dim) for _ in range(n_solo)])
+        self.head = torch.nn.Linear(dim, dim)
+
+    def pp_plan(self):
+        from primus.backends.diffusion.diffusers.interface import PpPlan
+
+        def forward(model, blocks, carry, shape, first, last, scale=1.0):
+            x = model.embed(carry[0]) if first else carry[0]
+            for b in blocks:
+                x = b(x) * scale
+            return model.head(x) if last else (x,)
+
+        return PpPlan(
+            blocks=("joint", "solo"),
+            prologue=("embed",),
+            epilogue=("head",),
+            forward=forward,
+            first_args=lambda m, latents, t, c: (latents,),
+            stage_kwargs=lambda m, latents, t, c: {"scale": 0.5},
+        )
+
+
+def test_a_plan_with_several_block_lists_is_cut_over_their_concatenation_and_keeps_every_name():
+    names = set(_TwoLists().state_dict())
+    union, seen = set(), []
+    for k in range(2):
+        m = _TwoLists()
+        trim_to_stage(m, k, 2, [3, 2])  # global blocks 0..2 = joint 0, 1, solo 0; 3..4 = solo 1, 2
+        assert m.pp_layout == [[0, 1, 2], [3, 4]]
+        seen.append((list(m.joint), list(m.solo)))
+        union |= set(m.state_dict())
+    assert seen == [(["0", "1"], ["0"]), ([], ["1", "2"])]  # original index within each list
+    assert union == names
+    one = _TwoLists()
+    trim_to_stage(one, 1, 2, [3, 2])
+    out = one(torch.zeros(1, 4), shape=(1,), scale=0.5)  # stage_kwargs reach the stage forward as keywords
+    assert out.shape == (1, 4)
+
+
+def test_a_plan_naming_a_block_list_twice_or_not_a_module_list_is_refused():
+    from primus.backends.diffusion.diffusers.distributed.pp import _block_lists
+
+    class P:
+        blocks = ("a", "a")
+
+    with pytest.raises(ValueError, match="distinct"):
+        _block_lists(P())
+    m = _TwoLists()
+    m.solo = torch.nn.Linear(4, 4)
+    with pytest.raises(ValueError, match="nn.ModuleList"):
+        trim_to_stage(m, 0, 2)
+
+
 # ---------------------------------------------------------------- mesh arithmetic with a pipeline axis
 
 
@@ -393,6 +453,30 @@ def test_pp_options_are_validated(fresh_options):
         options.validate()
 
 
+def test_dynamic_stage_metadata_is_refused_with_token_choice(fresh_options):
+    from primus.backends.diffusion.diffusers import options
+
+    options.load(
+        {
+            "primus_diffusion_pp": {"stage_metadata": "dynamic"},
+            "primus_diffusion_moe": {"router": "token_choice"},
+        }
+    )
+    with pytest.raises(
+        ValueError, match="stage_metadata: dynamic and primus_diffusion_moe.router: token_choice"
+    ):
+        _validate()
+    options.load(
+        {
+            "primus_diffusion_pp": {"stage_metadata": "static"},
+            "primus_diffusion_moe": {"router": "token_choice"},
+        }
+    )
+    _validate()  # static metadata: the dry run is under no_grad
+    options.load({"primus_diffusion_pp": {"stage_metadata": "dynamic"}})
+    _validate()  # expert-choice routing counts nothing
+
+
 # ---------------------------------------------------------------- trainer wiring, capability, policy pins
 
 
@@ -466,10 +550,13 @@ def test_the_trainer_reads_the_installed_attention_backend_for_the_fp8_refusal(f
     trainer._validate_pp(args)
 
 
-def test_only_wan_21_and_a14b_declare_pp():
+def test_only_wan_21_a14b_and_nucleus_declare_pp():
     from primus.backends.diffusion.diffusers import registry
     from primus.backends.diffusion.diffusers.models.flux.model import (
         PrimusFluxTransformer,
+    )
+    from primus.backends.diffusion.diffusers.models.nucleus_image.model import (
+        PrimusNucleusMoEImageTransformer,
     )
     from primus.backends.diffusion.diffusers.models.wan.a14b import (
         PrimusWan22A14BTransformer,
@@ -477,6 +564,9 @@ def test_only_wan_21_and_a14b_declare_pp():
 
     registry.validate_requests(tm.TinyWan, {"pp": 2})
     registry.validate_requests(PrimusWan22A14BTransformer, {"pp": 2})
+    registry.validate_requests(
+        PrimusNucleusMoEImageTransformer, {"pp": 2}
+    )  # with ep: see test_nucleus_pp_unit
     registry.validate_requests(tm.TinyWan, {"pp": 1})
     with pytest.raises(registry.RegistryError, match="pp"):
         registry.validate_requests(PrimusFluxTransformer, {"pp": 2})
@@ -637,3 +727,16 @@ def test_the_fsdp_root_guard_names_the_problem():
 
     with pytest.raises(RuntimeError, match="not an FSDPModule"):
         require_fsdp_root(torch.nn.Linear(2, 2))
+
+
+def test_wrap_units_must_be_modules():
+    """A unit list of non-modules would be matched against ``model.modules()`` by identity and wrap nothing, silently."""
+    from types import SimpleNamespace
+
+    from primus.backends.diffusion.diffusers.distributed.fsdp import _units
+
+    model = SimpleNamespace(fsdp_wrap_units=lambda: ["transformer_blocks.0"])
+    with pytest.raises(TypeError, match="must return nn.Module"):
+        _units(model, "fsdp_wrap_units")
+    ok = SimpleNamespace(fsdp_wrap_units=lambda: [torch.nn.Linear(1, 1)])
+    assert len(_units(ok, "fsdp_wrap_units")) == 1

@@ -31,7 +31,16 @@ from __future__ import annotations
 
 import fnmatch
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, ClassVar, Mapping, Optional, Sequence
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    ClassVar,
+    Mapping,
+    Optional,
+    Sequence,
+    Tuple,
+    Union,
+)
 
 if TYPE_CHECKING:  # pragma: no cover
     import torch
@@ -64,6 +73,8 @@ class Capabilities:
     cp: bool = False  #: context (sequence) parallelism
     tp: bool = False  #: tensor parallelism
     ep: bool = False  #: expert parallelism
+    #: router kinds the model's MoE layers support under ``primus_diffusion_moe.router``
+    ep_routers: Tuple[str, ...] = ("expert_choice",)
     pp: bool = False  #: pipeline parallelism
     fp8: bool = False  #: FP8 linears / attention
     mx: bool = False  #: MXFP8 / MXFP4 linears
@@ -152,8 +163,10 @@ class TpSequencePlan:
 class PpPlan:
     """How a model is cut into pipeline stages (a plain description; the splitting code is ``distributed/pp.py``).
 
-    ``blocks`` names the ``nn.ModuleList`` of repeated blocks; the stage that owns blocks ``i..j`` keeps them in a
-    ``nn.ModuleDict`` under their original index, so every parameter keeps its full-model name. ``prologue`` names the
+    ``blocks`` names the ``nn.ModuleList`` of repeated blocks (a tuple of names for a model with several lists that run
+    one after the other, e.g. Flux's double and single blocks; the cut is over their concatenation); the stage that
+    owns blocks ``i..j`` keeps them in a ``nn.ModuleDict`` under their original index (the index within its own list),
+    so every parameter keeps its full-model name. ``prologue`` names the
     submodules and parameters only the first stage keeps (embedders), ``epilogue`` the ones only the last stage keeps
     (output norm and projection). Everything else (parameter-free modules such as rotary tables) stays on every stage.
 
@@ -162,13 +175,19 @@ class PpPlan:
     (the first stage gets ``first_args``); a non-last stage returns the tuple the next stage takes, the last stage
     returns the prediction. ``first_args(model, latents, timestep, conditioning)`` is what ``predict`` would pass to
     the stock forward, as the first stage's positional arguments. ``shape`` is the latent shape (a per-stage kwarg).
+
+    ``stage_kwargs(model, latents, timestep, conditioning)`` (optional) returns a dict of per-micro-batch inputs that are
+    not carried between stages and need no gradient (a model whose glue needs more than the latent shape on every stage, for
+    example the image shapes and the text mask a rotary table is built from). Every stage computes it from its own copy of
+    the micro-batch and ``forward`` receives it as extra keyword arguments. ``None`` (default): ``forward`` gets none.
     """
 
-    blocks: str
+    blocks: Union[str, Tuple[str, ...]]
     prologue: Sequence[str]
     epilogue: Sequence[str]
     forward: Any
     first_args: Any
+    stage_kwargs: Any = None
 
 
 @dataclass(frozen=True)
@@ -244,10 +263,17 @@ class PrimusDiffusionModel:
         raise NotImplementedError(f"{type(self).__name__}.conditioning_adapter is not implemented")
 
     @classmethod
-    def load(cls, config: Mapping[str, Any], torch_dtype: Any = None) -> "PrimusDiffusionModel":
+    def load(
+        cls, config: Mapping[str, Any], torch_dtype: Any = None, ep_slice: Optional[Tuple[int, int]] = None
+    ) -> "PrimusDiffusionModel":
         """Build the model from ``model.config``. Default: ``from_pretrained`` on
         ``load_from_pretrained_path`` (a diffusers-format directory or hub id), so a checkpoint saved
-        by this path loads in stock diffusers and back. Override for random init or weight conversion."""
+        by this path loads in stock diffusers and back. Override for random init or weight conversion.
+
+        ``ep_slice=(ep_rank, ep_size)`` is passed by the trainer under ``parallelism.ep_size > 1`` for a model that declares
+        ``Capabilities.ep``: a model that can build only its slice of the experts (see the Nucleus-Image ``load``) may use it. The default
+        ``load`` ignores it and returns the full model; ``apply_ep`` / ``apply_token_choice_ep`` then slice the full experts.
+        """
         path = config.get("load_from_pretrained_path")
         if not path:
             raise ValueError("model.config.load_from_pretrained_path is required by the default load()")
@@ -293,6 +319,12 @@ class PrimusDiffusionModel:
 
     def pp_plan(self) -> "Optional[PpPlan]":
         """Pipeline-parallel plan, or ``None`` (default; ``capabilities.pp`` must then be False)."""
+        return None
+
+    def ep_plan(self) -> "Optional[Sequence[nn.Module]]":
+        """Expert-parallel plan: the mixture-of-experts layers of the model (each exposing ``.experts``, the packed expert
+        weights, and ``.gate``, the router), or ``None`` (default; ``capabilities.ep`` must then be False). The generic
+        placement, dispatch and sharding code is ``distributed/ep.py``."""
         return None
 
     def quant_filters(self) -> QuantFilters:

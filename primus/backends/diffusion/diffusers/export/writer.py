@@ -62,6 +62,11 @@ def write_export(engine, directory: str) -> Optional[str]:
         try:
             os.makedirs(directory, exist_ok=True)
             path = os.path.join(directory, LORA_FILE if peft_cfg is not None else FULL_FILE)
+            # a model whose export stock loading would silently change (token-choice Nucleus-Image) gets its marker FIRST: weights that
+            # landed always have their marker next to them (a failed weight write leaves a marker without weights, which loads nothing)
+            marker = getattr(engine._base_model(), "write_token_choice_marker", None)
+            if marker is not None:
+                marker(directory)
             _write_atomic(state, path)
         except BaseException as exc:  # noqa: BLE001 - re-raised after the barrier
             error = exc

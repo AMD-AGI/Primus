@@ -273,6 +273,12 @@ class DiffusersEngine:
             None  #: device bool of the latest sync-free optimizer step
         )
 
+    def aux_loss_scale(self, grad_accum: int) -> float:
+        """The factor ``AuxLossAutoScaler`` sends into a router's auxiliary loss, so that the aux gradient is weighted exactly like the
+        gradient of a micro-batch's main loss (``1 / grad_accum``). A pipeline engine overrides it (its schedule divides again).
+        """
+        return 1.0 / max(1, int(grad_accum))
+
     # ------------------------------------------------------------------ build
     def _require_mesh_when_distributed(self) -> None:
         """Several ranks and no parallel mesh would leave every rank training its own replica: no data-parallel
@@ -313,7 +319,7 @@ class DiffusersEngine:
             model.requires_grad_(True)
         model = self.extension_points.build_model(model, cfg, min_order=LORA_ORDER + 1)
         self.module = model.to(cfg.device)
-        params = [p for p in self.module.parameters() if p.requires_grad]
+        params = self._trainable_parameters()
         if not params:
             raise ValueError("no trainable parameters")
         if self._is_ddp() and self.sampler is not None:
@@ -449,6 +455,11 @@ class DiffusersEngine:
                 f"{KEY_OPTIMIZER}: {mode} does not match the flat buckets (built with fused_step={flat.fused_step})"
             )
         return mode
+
+    def _trainable_parameters(self) -> list:
+        """The parameters the optimizer updates (and the clip and the checkpoint cover): the model's trainable ones. An engine whose
+        trainable parameters are not the model's own objects at this point overrides it."""
+        return [p for p in self.module.parameters() if p.requires_grad]
 
     def _decide_fold(self, params) -> bool:
         """Whether the clip folds into the optimizer step; a failed safety condition pins it off with a note."""
@@ -976,9 +987,13 @@ class DiffusersEngine:
 
             dtype = ExportConfig.from_options().torch_dtype()
 
-        def cast(t: torch.Tensor) -> torch.Tensor:
+        from primus.backends.diffusion.diffusers.export.exporter import keeps_fp32
+
+        def cast(t: torch.Tensor, name: str = "") -> torch.Tensor:
             t = t.detach()
-            return t.to(dtype) if (dtype is not None and t.is_floating_point()) else t
+            return (
+                t.to(dtype) if (dtype is not None and t.is_floating_point() and not keeps_fp32(name)) else t
+            )
 
         full = self._gather_full_state()  # a collective under FSDP: every rank calls it
         # With several ranks only rank 0 writes (DDP replicas hold the same weights; the others have nothing to add),
@@ -1003,13 +1018,13 @@ class DiffusersEngine:
             else:  # sharded: PEFT would save DTensors, so write the gathered adapter itself
                 self.module.peft_config["default"].save_pretrained(path)
                 save_file(
-                    {k: cast(v).contiguous().cpu() for k, v in adapter.items()},
+                    {k: cast(v, k).contiguous().cpu() for k, v in adapter.items()},
                     os.path.join(path, "adapter_model.safetensors"),
                 )
             # also the diffusers LoRA layout, which stock `load_lora_adapter` / `load_lora_weights` read
             state = diffusers_lora_names(adapter)
             save_file(
-                {k: cast(v).contiguous().cpu() for k, v in state.items()},
+                {k: cast(v, k).contiguous().cpu() for k, v in state.items()},
                 os.path.join(path, "pytorch_lora_weights.safetensors"),
             )
         elif full is not None or dtype is not None or self._fused_export():
@@ -1017,10 +1032,10 @@ class DiffusersEngine:
             # its own save_pretrained would write the fused names)
             if full is not None:  # cast in place, one tensor at a time: the host never holds both copies
                 for k in list(full):
-                    full[k] = cast(full.pop(k)).cpu()
+                    full[k] = cast(full.pop(k), k).cpu()
                 weights = full
             else:
-                weights = {k: cast(v).cpu() for k, v in self.module.state_dict().items()}
+                weights = {k: cast(v, k).cpu() for k, v in self.module.state_dict().items()}
             # diffusers' save_pretrained reads the module's own (sharded) state, so load the gathered tensors
             # into a meta-device copy (assign: no second copy of the weights) and save that
             base = self._base_model()

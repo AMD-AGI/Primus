@@ -47,8 +47,10 @@ PUBLIC_KEYS = {
     # tp_sequence_parallel: opt-in sequence parallelism over the TP group (default false; Wan only, needs tp_size > 1; not
     # the context-parallel degree, which is sp_size)
     # pp_size: the pipeline-parallel degree (1 = off; the outermost mesh dimension, see distributed/pp.py; the pipeline
-    # micro-batches are training.gradient_accumulation_steps)
-    "parallelism": {"dp_replicate", "sp_size", "ring_degree", "tp_size", "tp_sequence_parallel", "pp_size"},
+    # micro-batches are training.gradient_accumulation_steps);
+    # ep_size: the expert-parallel degree (1 = off; experimental; a subset of the data-parallel ranks, see
+    # distributed/ep.py)
+    "parallelism": {"dp_replicate", "sp_size", "ring_degree", "tp_size", "tp_sequence_parallel", "pp_size", "ep_size"},
     "optimizer": {"lr", "weight_decay", "betas", "eps", "max_grad_norm", "impl"},
     "lr_scheduler": {"type", "warmup_steps"},
     # resume: load the newest complete checkpoint of output_dir at start (default true);
@@ -74,9 +76,12 @@ _PARALLELISM_ALIASES = {
     "pipeline_model_parallel_size": "pp_size",
     "pp_degree": "pp_size",
     "num_microbatches": "nothing: the pipeline micro-batches are training.gradient_accumulation_steps",
+    "expert_parallel_size": "ep_size",
+    "expert_model_parallel_size": "ep_size",
+    "ep_degree": "ep_size",
 }
 _UNSUPPORTED_PARALLELISM = re.compile(
-    r"^(ep|etp)(_size|_degree)?$|^tp_degree$|tensor|expert|^virtual_pipeline",
+    r"^etp(_size|_degree)?$|^tp_degree$|tensor|^virtual_pipeline",
     re.I,
 )
 
@@ -114,11 +119,19 @@ def _key_errors(sections: Mapping[str, Mapping[str, Any]], structural_only: bool
         for key in sorted(values or {}):
             if key in known:
                 continue
-            if name == "parallelism" and _UNSUPPORTED_PARALLELISM.search(key):
+            if name == "parallelism" and "virtual_pipeline" in key:
                 errors.append(
-                    f"{name}.{key}: expert parallelism (EP), interleaved pipeline schedules and tensor-parallel keys "
-                    f"other than tp_size are not supported on model.impl: diffusers; the layout is pp_size (pipeline) "
-                    f"x dp_replicate x dp_shard (FSDP2) x sp_size (context parallel) x tp_size (tensor parallel)"
+                    f"{name}.{key}: interleaved pipeline schedules are not supported on model.impl: diffusers yet; "
+                    "the number of virtual stages per rank is primus_diffusion_pp.virtual_stages (only 1 is accepted "
+                    "for now), and the block counts per stage are primus_diffusion_pp.split / "
+                    "first_stage_blocks / last_stage_blocks"
+                )
+            elif name == "parallelism" and _UNSUPPORTED_PARALLELISM.search(key):
+                errors.append(
+                    f"{name}.{key}: expert-tensor parallelism (ETP), interleaved pipeline schedules and tensor-parallel "
+                    f"keys other than tp_size are not supported on model.impl: diffusers; the layout is pp_size (pipeline) "
+                    f"x dp_replicate x dp_shard (FSDP2) x sp_size (context parallel) x tp_size (tensor parallel); "
+                    f"ep_size (expert parallel, experimental) re-uses the data-parallel ranks"
                 )
             elif name == "parallelism" and key in _PARALLELISM_ALIASES:
                 errors.append(f"{name}.{key}: not a setting of this path; use {_PARALLELISM_ALIASES[key]}")

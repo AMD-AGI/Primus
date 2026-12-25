@@ -263,6 +263,12 @@ class MLPerfCallback(BaseStepCallback):
                 f"MLPerf mode does not support pipeline parallelism (parallelism.pp_size {pp}): the log discloses "
                 "pipeline_parallelism 1 and the gradient accounting is the data-parallel one; run with pp_size: 1"
             )
+        ep = int(pmesh.dims.ep) if pmesh is not None else 1
+        if ep > 1:
+            raise ValueError(
+                f"MLPerf mode does not support expert parallelism (parallelism.ep_size {ep}): the log discloses "
+                "expert_parallelism 1; run with ep_size: 1"
+            )
         if engine.config.autocast_dtype != torch.bfloat16:
             raise ValueError(
                 "MLPerf mode samples the latents and t in bfloat16 (native recipe); the engine autocast dtype is "
