@@ -94,6 +94,32 @@ def test_pp_cp_lifts_only_the_cp_refusal(kw, match):
         _validate(cp=2, pp_cp=True, **kw)
 
 
+def test_pp_cp_refuses_dynamic_stage_metadata_with_the_token_choice_router(monkeypatch):
+    """The token-choice metadata probe under PP x CP: a dynamic-metadata PP x CP run with the token-choice router has no CPU run, so it
+    stays refused; the static metadata (the default), a dynamic one without context parallelism and a dynamic one with the
+    expert-choice router (the default) are not refused by this check."""
+    from torch.distributed import pipelining
+
+    class WithApi:
+        def register_forward_context(self, factory):
+            """the registration the token-choice gates need"""
+
+    monkeypatch.setattr(pipelining, "PipelineStage", WithApi)  # so only the PP x CP check is in play
+    parallel = {"primus_diffusion_parallel": {"sharding": "zero3"}}
+    token_choice = {"primus_diffusion_moe": {"router": "token_choice"}}
+    dynamic = {"primus_diffusion_pp": {"stage_metadata": "dynamic"}}
+    options.load({**parallel, **dynamic, **token_choice})
+    with pytest.raises(ValueError, match=r"context parallelism .*sp_size 2.*stage_metadata: dynamic.*router: token_choice"):
+        _validate(cp=2, pp_cp=True)
+    _validate(cp=1, pp_cp=True)
+    options.reset_for_tests()
+    options.load({**parallel, "primus_diffusion_pp": {"stage_metadata": "static"}, **token_choice})
+    _validate(cp=2, pp_cp=True)
+    options.reset_for_tests()
+    options.load({**parallel, **dynamic})  # the expert-choice router (the default): not refused by this check
+    _validate(cp=2, pp_cp=True)
+
+
 def _load_slice(**virtual):
     options.load(
         {"primus_diffusion_pp": {"virtual": dict(VIRTUAL, **virtual)}, "primus_diffusion_parallel": {}}
