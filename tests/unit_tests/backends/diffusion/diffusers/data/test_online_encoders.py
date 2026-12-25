@@ -210,6 +210,42 @@ def test_wan_vae_encodes_the_posterior_mean_by_default_and_a_sample_on_request(p
     assert torch.equal(s1, dist.sample(generator=torch.Generator().manual_seed(1)).float())
 
 
+def test_wan_vae_sample_keeps_a_posterior_std_below_float16_resolution():
+    """The Wan posterior std (about 1e-4) is below the float16 spacing of latents of magnitude 2 to 4 (about 2e-3): a
+    draw computed in the VAE dtype rounds the noise away and returns the mean. The sample is drawn in float32.
+    """
+    import types
+
+    from diffusers.models.autoencoders.vae import DiagonalGaussianDistribution
+
+    g = torch.Generator().manual_seed(0)
+    mean = torch.empty(1, 16, 3, 8, 8).uniform_(2.0, 3.9, generator=g)
+    logvar = torch.full_like(mean, 2 * torch.log(torch.tensor(1e-4)).item())
+    params = torch.cat([mean, logvar], dim=1).half()
+    stub = types.SimpleNamespace(
+        dtype=torch.float16,
+        device=torch.device("cpu"),
+        encode=lambda x: types.SimpleNamespace(latent_dist=DiagonalGaussianDistribution(params)),
+    )
+    vae = WanVae.__new__(WanVae)
+    vae.sample, vae.vae = True, stub
+    dist = stub.encode(None).latent_dist
+    mean16, std = dist.mean.float(), torch.exp(0.5 * dist.logvar.float())
+    assert 5e-5 < std.min() and std.max() < 2e-4  # the posterior of the stub
+
+    # the premise: a draw in the VAE dtype is the mean, bit for bit
+    assert torch.equal(dist.sample(generator=torch.Generator().manual_seed(1)).float(), mean16)
+
+    px = torch.zeros(1, 3, 9, 16, 16)
+    out = vae.encode(px, generator=torch.Generator().manual_seed(1))
+    again = vae.encode(px, generator=torch.Generator().manual_seed(1))
+    other = vae.encode(px, generator=torch.Generator().manual_seed(2))
+    assert out.dtype == torch.float32 and torch.equal(out, again)
+    z = (out - mean16) / std  # a posterior draw: z ~ N(0, 1), mean |z| = 0.80
+    assert 0.7 < z.abs().mean() < 0.9 and z.abs().max() < 6.5
+    assert 0.9 < (out - other).abs().mean() / std.mean() < 1.4  # two independent draws: 1.13 std on average
+
+
 def test_wan_route_through_the_online_source(pipelines, clips, opts, log):
     from primus.backends.diffusion.diffusers.data.online import OnlineEncodingSource
 
