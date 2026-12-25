@@ -57,6 +57,7 @@ Primus uses or references the following third-party projects:
    - Repository: https://github.com/modelscope/DiffSynth-Studio
    - Note: adapted from diffsynth/schedulers/flow_match.py (v1.1.8); each file keeps the upstream notice:
      - primus/backends/diffusion/schedulers/flow_match.py (the flow-match scheduler)
+     - primus/backends/megatron/training/diffusion/schedulers/wan_flow_matching.py (the loss-weight table)
 
 The full text of the Apache License 2.0 is in LICENSES/Apache-2.0.txt in the source tree (primus/LICENSES/Apache-2.0.txt in the installed package).
 
