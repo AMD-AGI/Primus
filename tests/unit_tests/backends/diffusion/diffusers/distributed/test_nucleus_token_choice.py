@@ -289,6 +289,36 @@ def test_a_token_choice_export_round_trips_through_load_with_marker_bias_and_wei
             assert torch.equal(v, ref), (rank, k)
 
 
+def test_a_token_choice_export_under_the_meta_build_is_refused_when_strict_and_built_in_full_when_auto(
+    fresh_options, tmp_path
+):
+    """A token-choice export under the meta build: the meta build checks the files against the expert-choice module tree and knows no
+    bias buffers, so a token-choice export (``TC_MARKER``) under ``build: meta`` is refused, and under ``build: auto`` is built in
+    full: the same weights, biases and layer classes as the plain load, with an expert slice too, and no meta model left to
+    materialise."""
+    from primus.backends.diffusion.diffusers.models.meta_build import META_ATTR
+
+    _load(primus_diffusion_moe=TC)
+    model = _tc_model()
+    model.save_pretrained(tmp_path)
+    with pytest.raises(ValueError, match="build: meta does not support a token-choice export.*use build: auto or full"):
+        _loaded(tmp_path, meta="meta")
+    want = model.state_dict()
+    got = _loaded(tmp_path, meta=True)  # auto
+    assert getattr(got, META_ATTR, None) is None
+    assert all(isinstance(m, ntc.NucleusTokenChoiceMoE) for m in tc.token_choice_moes(got))
+    assert set(got.state_dict()) == set(want)
+    assert all(torch.equal(got.state_dict()[k], want[k]) for k in want)
+    for rank in (0, 1):
+        part = _loaded(tmp_path, meta=True, ep_slice=(rank, 2))
+        for k, v in part.state_dict().items():
+            ref = want[k]
+            if k.endswith(("gate_up_proj", "down_proj")):
+                n = ref.shape[0] // 2
+                ref = ref[rank * n : (rank + 1) * n]
+            assert torch.equal(v, ref), (rank, k)
+
+
 def test_stock_loading_of_a_token_choice_export_loses_the_bias_which_is_why_load_reads_the_marker(
     fresh_options, tmp_path
 ):
