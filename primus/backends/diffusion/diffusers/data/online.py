@@ -15,9 +15,11 @@ Contracts:
   ``{"pixels": [C, T, H, W] float in [-1, 1], "prompt": str}`` (optionally ``"video_path"``); optional
   ``reader.fingerprint`` (a string identifying the dataset; default: a hash of the shapes).
 * vae: ``vae.encode(pixels [B, C, T, H, W], generator=...) -> latents``. If ``encode`` takes ``generator`` it gets a
-  dedicated ``torch.Generator`` seeded from ``(seed, the batch's sample indices)``: a stochastic latent sample is then
-  reproducible after a resume and the global RNG is never touched. An encoder without the argument is called
-  without it (its values are then not bit-equal after a resume; the order still is).
+  dedicated ``torch.Generator`` seeded from ``(seed, the batch's sample indices)``: the noise draw of a stochastic
+  latent sample is then reproducible after a resume and the global RNG is never touched. The latents are bit-equal
+  when the encoder itself is bitwise repeatable (CPU); a GPU encoder's convolutions can round differently between
+  calls, by a few ulp of its dtype. An encoder without the argument is called without it (its values are then not
+  the same draw after a resume; the order still is).
 * text encoder: ``encode(list[str]) -> (embeds [B, L, D], mask [B, L])`` where ``mask`` is the tokenizer attention
   mask. A bare tensor is refused: "non-zero rows" is not a mask for an encoder that pads with non-zero values.
 
