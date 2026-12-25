@@ -459,8 +459,8 @@ def layout_report(
     ``reshard_after_forward`` is false (the pipeline perf-policy default), what a stage holds unsharded (``6 B x
     parameters``: bf16 gathered parameters and fp32 gradients that wait for the last micro-batch); with
     ``reshard_after_forward: true`` that term is left out (one unit is gathered at a time). Activations of the
-    micro-batches in flight come on top (1F1B: at most ``pp - stage``, GPipe: all micro-batches) and depend on the latent
-    shape, so they are listed as a count.
+    micro-batches in flight come on top (1F1B: at most ``pp - stage``, GPipe: all micro-batches, the V schedules ``zbv`` and
+    ``dualpipev``: ``n/a``, not computed) and depend on the latent shape, so they are listed as a count.
     """
     n = len(layout)
     costs = stats.costs
@@ -490,7 +490,8 @@ def layout_report(
         dense = params[k] - blind[k]
         state = STATE_BYTES * (dense / max(1, shard) + blind[k] / eshard)
         mem = (state + (0 if reshard_after_forward else GATHERED_BYTES * params[k])) / 1e9
-        inflight = "M" if schedule == "gpipe" else f"<={n - k}"
+        # 1F1B: at most ``n - k``; GPipe: all micro-batches; the V schedules hold another number per stage, which is not computed here
+        inflight = "M" if schedule == "gpipe" else "n/a" if schedule in ("zbv", "dualpipev") else f"<={n - k}"
         a2a = ""
         if costs.a2a_bytes:
             a2a = f", all-to-all {sum(costs.a2a_bytes[i] for i in ids) / 1e3:.1f} kB/token"
