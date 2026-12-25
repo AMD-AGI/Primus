@@ -1,0 +1,172 @@
+###############################################################################
+# Copyright (c) 2026, Advanced Micro Devices, Inc.
+#
+# See LICENSE for license information.
+###############################################################################
+
+"""The MLPerf log (``mllog``) and the v6.1 disclosure keys for the diffusers path.
+
+``mlperf_logging`` is imported lazily (:func:`open_logger`), so the package is only needed in MLPerf mode. The wrapper
+:class:`MLLog` takes any object with ``start`` / ``end`` / ``event`` and a constants namespace, which is how the tests
+drive it with a fake logger.
+
+Disclosure (the MLPerf 6.1 ruleset keys of the native Flux launcher): the lowest numerical precision used for the
+linears, the attention and the communication is **derived** from the run's options, not typed by hand:
+
+* linear: ``primus_diffusion_precision.linear`` (``bf16`` -> ``bfloat16``, ``fp8`` and ``mxfp8`` -> ``fp8``,
+  ``mxfp4`` -> ``mxfp4``);
+* attention: ``fp8`` for ``primus_diffusion_attention.backend: fp8``, else ``bfloat16``;
+* communication: the lower of the parameter all-gather dtype (bfloat16 with ``primus_diffusion_parallel.bf16_all_gather``,
+  else the module's own parameter dtype) and the gradient reduce dtype (float32). Options the derivation does not know
+  are refused (:func:`check_understood`).
+"""
+
+from __future__ import annotations
+
+from typing import Any, Dict, Mapping, Optional
+
+# mlperf_logging 6.1.0 ruleset (the enum of the three lowest_numerical_precision_* keys)
+ALLOWED_NUMERICAL_PRECISIONS = frozenset(
+    {
+        "fp64", "fp32", "tf32", "fp16", "fp8", "mxfp6", "nvfp4", "mxfp4", "bfloat16",
+        "Graphcore FLOAT 16.16", "int8", "uint8", "int4", "uint4",
+    }
+)  # fmt: skip
+
+_LINEAR = {"bf16": "bfloat16", "fp8": "fp8", "mxfp8": "fp8", "mxfp6": "mxfp6", "mxfp4": "mxfp4"}
+_DTYPE = {
+    "float32": "fp32",
+    "bfloat16": "bfloat16",
+}  # parameter dtypes whose all-gather the derivation understands
+#: the options of the sections the derivation reads that it accounts for; any other loaded key could change a
+#: precision, so the disclosure is refused instead of guessed
+UNDERSTOOD_KEYS = {
+    # the reshard keys only move memory (the perf policy resolves them by default), no value is rounded differently
+    "primus_diffusion_parallel": {
+        "activation_checkpointing", "reshard_after_forward", "bf16_all_gather",
+        "reshard_root_after_forward", "no_reshard_units",
+    },
+    "primus_diffusion_precision": {
+        "linear", "fp8_granularity", "fp8_format", "mxfp4_backward", "mxfp6_backward", "mxfp6_backend", "mxfp4_gradient_sr", "mxfp4_preshuffle",
+        "mxfp4_sensitive_layers", "mxfp4_sensitive_start", "mxfp4_sensitive_end", "mxfp4_sensitive_precision",
+    },
+    "primus_diffusion_attention": {"backend", "deterministic"},
+}  # fmt: skip
+_RANK = {"fp32": 1, "bfloat16": 0}  # lower = lower precision
+#: gradients are reduced in float32 (the ``reduce_dtype`` default); ``primus_diffusion_parallel.reduce_dtype`` is an
+#: option now but is not in ``UNDERSTOOD_KEYS``, so a run that sets it (e.g. bfloat16) is refused, not derived
+REDUCE_DTYPE = "fp32"
+
+
+def check_understood(sections: Mapping[str, Mapping[str, Any]]) -> None:
+    """Raise when a loaded option of a section the disclosure reads is one this derivation does not know."""
+    for section, known in UNDERSTOOD_KEYS.items():
+        unknown = sorted(set(sections.get(section) or {}) - known)
+        if unknown:
+            raise ValueError(
+                f"{section}.{', '.join(unknown)}: the MLPerf precision disclosure does not account for this option "
+                "(it could lower the precision of a linear, the attention or the communication); extend "
+                "mlperf/logging.py before running MLPerf mode with it"
+            )
+
+
+def derived_precisions(
+    precision_linear: str,
+    attention_backend: str,
+    bf16_all_gather: bool,
+    param_dtype: str = "float32",
+    mxfp6_backward: str = "mxfp6",
+) -> Dict[str, str]:
+    """``{"linear", "attn", "comm"}`` lowest numerical precisions (see the module docstring); checked against the enum.
+
+    ``comm`` is the lower of the parameter all-gather dtype (bfloat16 with ``bf16_all_gather`` true or ``blocks``, else the module's own
+    parameter dtype ``param_dtype``) and the gradient reduce dtype. An ``mxfp6`` linear with ``mxfp6_backward: mxfp4``
+    runs MXFP4 GEMMs in its backward, so its lowest linear precision is ``mxfp4``."""
+    if precision_linear not in _LINEAR:
+        raise ValueError(f"unknown primus_diffusion_precision.linear {precision_linear!r}")
+    if param_dtype not in _DTYPE:
+        raise ValueError(
+            f"the parameter dtype {param_dtype!r} has no known disclosure value ({sorted(_DTYPE)})"
+        )
+    gather = "bfloat16" if bf16_all_gather else _DTYPE[param_dtype]
+    out = {
+        "linear": (
+            "mxfp4"
+            if precision_linear == "mxfp6" and mxfp6_backward == "mxfp4"
+            else _LINEAR[precision_linear]
+        ),
+        "attn": "fp8" if attention_backend == "fp8" else "bfloat16",
+        "comm": min((gather, REDUCE_DTYPE), key=_RANK.__getitem__),
+    }
+    bad = {k: v for k, v in out.items() if v not in ALLOWED_NUMERICAL_PRECISIONS}
+    if bad:
+        raise ValueError(f"MLPerf 6.1 does not allow these lowest-precision values: {bad}")
+    return out
+
+
+def disclosure(
+    *,
+    precisions: Mapping[str, str],
+    tensor_parallelism: int,
+    pipeline_parallelism: int,
+    context_parallelism: int,
+    expert_parallelism: int,
+    micro_batch_size: int,
+    config_filename: str,
+) -> Dict[str, object]:
+    """The 6.1 disclosure events in compliance-log order (same keys and order as the native launcher helper)."""
+    out: Dict[str, object] = {
+        f"lowest_numerical_precision_in_{part}": precisions[part] for part in ("linear", "attn", "comm")
+    }
+    out["tensor_parallelism"] = int(tensor_parallelism)
+    out["pipeline_parallelism"] = int(pipeline_parallelism)
+    out["context_parallelism"] = int(context_parallelism)
+    out["expert_parallelism"] = int(expert_parallelism)
+    out["micro_batch_size"] = int(micro_batch_size)
+    out["config_filename"] = config_filename
+    return out
+
+
+class MLLog:
+    """Thin wrapper over an mllog logger and its ``constants`` module; ``None`` metadata is omitted."""
+
+    def __init__(self, logger: Any, constants: Any):
+        self._logger, self.c = logger, constants
+
+    def _kw(self, key, value, metadata):
+        kw = {"key": key}
+        if value is not None:
+            kw["value"] = value
+        if metadata is not None:
+            kw["metadata"] = metadata
+        return kw
+
+    def start(self, key: str, value: Any = None, metadata: Optional[dict] = None) -> None:
+        self._logger.start(**self._kw(key, value, metadata))
+
+    def end(self, key: str, value: Any = None, metadata: Optional[dict] = None) -> None:
+        self._logger.end(**self._kw(key, value, metadata))
+
+    def event(self, key: str, value: Any = None, metadata: Optional[dict] = None) -> None:
+        self._logger.event(**self._kw(key, value, metadata))
+
+
+def import_mllog():
+    """``(mllog, constants)`` from ``mlperf_logging``; a clear error when the package is missing."""
+    try:
+        from mlperf_logging import mllog
+        from mlperf_logging.mllog import constants
+    except ImportError as exc:
+        raise ImportError(
+            "primus_diffusion_mlperf.enable needs the `mlperf_logging` package "
+            "(pip install -r requirements.txt of Primus, or pip install mlperf-logging)"
+        ) from exc
+    return mllog, constants
+
+
+def open_logger(output_file: str, mllog: Any = None, constants: Any = None) -> MLLog:
+    """Configure mllog to write ``output_file`` and return the wrapper (``default_stack_offset=2``: the library default is 1 and the wrapper adds one frame, so file / line name the callback line)."""
+    if mllog is None:
+        mllog, constants = import_mllog()
+    mllog.config(filename=output_file, default_stack_offset=2)
+    return MLLog(mllog.get_mllogger(), constants)

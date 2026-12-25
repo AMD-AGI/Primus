@@ -3,18 +3,159 @@
 A diffusers-based training path next to the native diffusion backend. The native path
 (including the MLPerf Flux recipe and its Python environment) is untouched and stays the default.
 
-* Inside this package `import diffusers` is still the external library; only the full path
-  `primus.backends.diffusion.diffusers` names this package. Run Python from the repository root.
+* Inside this package `import diffusers` is still the external library: only the full path
+  `primus.backends.diffusion.diffusers` names this package (`tests/.../test_library_not_shadowed.py` guards it).
+  Hazard: do not run Python with the working directory `primus/backends/diffusion/`, where `import diffusers` finds this
+  package instead of the library (the guard test pins it). Run from the repository root.
 * Pinned environment: `requirements.txt` (installed by the diffusion prepare hook only for this impl).
 * Everything is imported through registries and protocols, so a package never edits another one.
 
-## Options
+## Configuration: what each section does
 
-Options live in declared `primus_diffusion_<area>` YAML sections, never in environment variables. A package declares its
-keys with `options.declare(section, *keys)`; an undeclared key is an error (`options.validate`). The public sections
-(`training`, `data`, `parallelism`, `optimizer`, `lr_scheduler`, `checkpoint`) and their keys are listed in
-`args.py` (`PUBLIC_KEYS`); `args.validate_public_keys` reports an unknown public key with a did-you-mean hint (the trainer
-is to call it; the argument builder does not).
+Every key of a YAML is either read by something, rejected with an error, or (once on rank 0, for the sampler section) warned
+about. Option combinations that would drop a setting are errors too (`weighting` with `dpo`, `rejected_path` without a pair
+source, `ring_degree > 1` with FP8 attention). There are no environment variables.
+
+**Public sections** (`args.py`, `PUBLIC_KEYS`). `finalize()` checks the structure (mappings, removed sections, TP/PP/EP keys);
+`DiffusersTrainer.setup()` checks the keys after `components.load_all()`, so a component's own keys are known (an unknown key
+raises with a did-you-mean hint and the accepted list):
+
+| Section | Keys |
+|---|---|
+| `training` | `steps`, `gradient_accumulation_steps`, `output_dir`, `save_steps`, `seed` |
+| `data` | `source`, `path`, `rejected_path` (`preference_pairs` only) |
+| `parallelism` | `dp_replicate` (HSDP groups), `sp_size` (context-parallel degree), `ring_degree` (ring part of `sp_size`, default 1) |
+| `optimizer` | `lr`, `weight_decay`, `betas`, `eps`, `max_grad_norm`, `impl` (`torch` default: `torch.optim.AdamW`; `local_shard`: fused AdamW run on each FSDP2 shard's local tensor, a port of native `LocalShardAdamW`, same `state_dict`; `fused`: `AdamW(fused=True)` on plain tensors; `auto`: `local_shard` when every parameter is a Shard/Replicate DTensor, else `fused`, else `torch` with the reason logged; the impl is re-applied after a checkpoint load, so a resume under the other impl runs the configured one) |
+| `lr_scheduler` | `type`, `warmup_steps` |
+| `checkpoint` | `resume` |
+
+* Context parallelism is configured in one place: `parallelism.sp_size` is the total degree, `parallelism.ring_degree` the ring part
+  (Ulysses degree = `sp_size / ring_degree`). `primus_diffusion_attention.cp_ulysses_degree` / `cp_ring_degree` do not exist (use the
+  two keys above); they fail validation as unknown keys.
+* TP, PP and EP are not supported on this path: `tp_size`, `pp_size`, `ep_size` (and the Megatron long names) raise.
+* `runtime` and `metrics` top-level sections were never read and are rejected; use `primus_diffusion_resilience.*` and
+  `primus_diffusion_metrics.*`.
+* A component that reads a new public key declares it at import with `args.declare_public_keys(section, key)` (a data source
+  reading `data.<key>`, say); no edit of `args.py` is needed.
+
+**`primus_diffusion_<area>` sections** (declared by their owner; `options.validate()` fails on an unknown key):
+
+| Section | Consumer in a trainer run |
+|---|---|
+| `attention`, `precision`, `parallel`, `lora`, `resilience`, `metrics`, `data` | build hooks, engine, callbacks, data sources: read at setup / train begin |
+| `objective` | the trainer: `name` (`flow_matching` default, `dpo`), timestep and weighting options |
+| `dpo` | the `dpo` objective; setting it with another objective is an error |
+| `perf` | the perf-safe defaults, one switch: `policy: performance | conservative` (see "Performance policy" below); `fold_grad_clip` (override), `sync_free` (the sync-free loop, see "Sync-free loop" below), `sync_census` (`off | count | warn | error`) |
+| `parallel` (FSDP policy) | `activation_checkpointing`, `reshard_after_forward` (true), `bf16_all_gather` (false | `blocks` | true: `blocks` gathers the wrap units in bf16 and keeps the root fp32, true gathers every unit in bf16); `reduce_dtype` (`float32` default or `bfloat16`), `reshard_root_after_forward` (unset: same as `reshard_after_forward`), `no_reshard_units` (indices, -1 = the last, into the model's `fsdp_wrap_units()` kept unsharded after forward). `keep_self_attention_outputs` / `keep_ffn_up_outputs` (false; need `activation_checkpointing`; selective checkpointing that saves each self-attention output / each FFN up-projection output and recomputes the rest, gradients bitwise equal to full AC; `keep_ffn_up_outputs` is refused with `primus_diffusion_compile`, Wan only; setting either without `activation_checkpointing` is refused at setup. Rank 0 logs the block count and, at the first backward, how many self-attention / FFN-up outputs the first forward kept (0 for an enabled kind: nothing matched). Caveats: `keep_self_attention_outputs` with `primus_diffusion_compile` is accepted but untested; only the attention ops in `selective_ac.ATTENTION_FORWARD_OPS` are kept, so under context parallelism (`sp_size > 1`, USP kernels) nothing may be kept, silently; a call Turbo cannot serve falls back to diffusers' FLASH function, which needs the `flash_attn` package; GPU gradients are not bitwise equal to full AC (the Turbo backward is non-deterministic), compare to a tolerance). `activation_checkpointing_skip_last_blocks` (int, default 0, 0 <= N <= number of blocks; with `activation_checkpointing`, the last N blocks get no checkpoint wrapper: no recompute for them, about one block's worth of activation memory more per block (the size depends on the model and the micro-batch); they stay FSDP-wrapped under FSDP and are compiled when compile is on (compile is pinned off under `ddp` / `zero1` and under a quantized linear / fp8 attention backend other than a pure `mxfp6` linear); ignored without `activation_checkpointing`; rank 0 logs `AC: N of M blocks run without checkpointing`). Defaults leave the FSDP calls unchanged; `reduce_dtype`, `reshard_root_after_forward` and `no_reshard_units` (the last three options of the FSDP-call list before `keep_*`) are ignored with a warning when FSDP is not applied (single process) |
+| `parallel.sharding` | `zero3` (default: FSDP2 as always) \| `zero2` (FSDP2 without reshard after forward on every unit and the root; an explicit `reshard_after_forward: true` / `reshard_root_after_forward: true` is refused) \| `zero1` (DDP plus `ZeroRedundancyOptimizer`: optimizer state partitioned, weights and gradients replicated; checkpoint = consolidated state written by rank 0 synchronously, so `resilience.async_checkpoint: true` is refused; the clip is not folded and sync-free is pinned off; a resume loads the whole consolidated state (weights plus full Adam state) into host RAM on every rank) \| `ddp` (`DistributedDataParallel` over the data-parallel group, plain tensors, replicated optimizer; `optimizer.impl: local_shard` is refused). `ddp` / `zero1` hold a full replica per rank (small models), are refused with `parallelism.dp_replicate > 1` and `sp_size > 1`, keep compile pinned off (an explicit `compile.enable: true` is refused), pin sync-free off (an explicit `perf.sync_free: true` is refused), are refused with the `dpo` objective and with an engine `sampler=` (RL: several forwards with gradient before one backward fail through DDP), warn on rank 0 when the parameters alone exceed 50 % of the device memory (CUDA only; a lower bound) and reduce gradients once per optimizer step under gradient accumulation (`no_sync` on the non-final micro-batches). The DDP hook (order 400) and the FSDP hook are mutually exclusive. CPU evidence: 2-process gloo fp32 equals the single-process run; no GPU run yet |
+| `compile` | per-block `torch.compile`, default off: `enable`, `strategy` (`per_block` only), `backend` (`inductor`), `mode` (unset = default; the MLPerf recipe uses `max-autotune-no-cudagraphs`), `fullgraph` (true), `dynamic` (false), `options` (unset; a mapping of Inductor config names to scalar values passed as `torch.compile(options=...)`, e.g. `{combo_kernels: true}`; every unit gets it; refused with a `mode` other than `default` (torch accepts a mode or options, not both) and with a backend other than `inductor`; an empty mapping leaves the call exactly as it was; Inductor itself refuses an unknown name or a value of the wrong type at the compile call). Two model-build hooks: `compile_prepare` (order 290, before activation checkpointing and FSDP wrap the blocks) runs the model's `prepare_for_compile()`, and `compile` (order 500, after FSDP) calls `nn.Module.compile` on every `fsdp_wrap_units()` block, as native does. **Recompile budget**: each block class is its own compile unit with its own cache of `torch._dynamo.config.recompile_limit` (default 8) entries (a Flux model has two: the double-block and the single-block class), so the budget is per block class, not shared. Every distinct input shape, stride layout and grad mode (train / eval) is one entry. At the limit, `fullgraph: true` (default) raises `FailOnRecompileLimitHit` and there is no eager fallback; only `fullgraph: false` falls back to eager silently. Flux's single blocks are switched to a variant with contiguous outputs when compile is on (stock diffusers returns slices of the joint tensor, which would be a second stride-keyed entry per mode); the tiny-Flux CPU count is 2 graphs per mode (6 for train, eval batch 2, eval tail 1), also under activation checkpointing and FSDP2; the swap raises if a block cannot be swapped. The hook logs a one-time warning; check `TORCH_LOGS=recompiles`. There is no option to raise the limit. `primus_diffusion_compile.enable` is refused with context parallelism (`parallelism.sp_size > 1`): not validated yet (the root cause of the compile problems is to be investigated, not worked around). Run on 8 GPUs under `fullgraph`: compile with the Turbo MXFP6 linears (`linear: mxfp6`). Untested: compile with the fp8 / mxfp8 / mxfp4 Turbo ops, with LoRA `disable_adapter` |
+| `export` | the end-of-training export (the section present, even empty, means export with the defaults): `<output_dir>/export/diffusion_pytorch_model.safetensors` (or `pytorch_lora_weights.safetensors`) with `dtype` and `lora_only` applied, written atomically (tmp file, fsync, rename; all ranks then barrier) by rank 0 (`export/writer.py`); needs `training.output_dir`; `lora_only: true` needs LoRA and `lora_only: false` with LoRA is refused (the adapter is not merged, the file would hold the untrained base). Rank 0 holds the whole exported state in host memory (fp32: Wan 14B ~56 GB, Qwen-Image 20B ~80 GB; half with `dtype: bfloat16`; a LoRA export is small); shard-wise writing is a follow-up. The diffusers-loadable `final/` directory is written regardless (it follows `dtype` too: unset keeps the stored dtype, which is fp32 for a run with fp32 master weights, so set `dtype: bfloat16` to release a bf16 checkpoint) |
+| `validation` | validation sampling during training: `every_n_steps` (0 = off), `num_samples`, `num_steps`, `seed` (sample `i` uses `seed + i`, the same noise at every validation), `conditioning_path` (a `torch.save` of conditioning dicts, or `{"conditioning": [...], "negative_conditioning": {...}}`; unset: the first samples of the latest training batch, each data-parallel rank its own slice), `guidance_scale` (embedded, Flux dev), `cfg_scale`, `output_dir` (default `<training.output_dir>/validation`), `decode` (`flux` or `wan`, with `pipeline_path`: a stock pipeline with the VAE, loaded on rank 0 only, writes PNGs / frames next to the `.pt` latents). Every rank samples (a sharded forward is a collective), rank 0 writes; the schedule is `primus_diffusion_sampler` (Flux: `sigma_schedule: linspace`). Refused with context parallelism. CPU-tested on 2 FSDP2 ranks with LoRA |
+| `generate` | read by the generation CLI only: `python -m primus.backends.diffusion.diffusers.generate --config gen.yaml [--set key=value]` (prompt -> image / video from a diffusers-format export or `final/` directory, optionally a LoRA-only checkpoint; `model` flux or wan, `model_path`, `pipeline_path`, `lora_path`, `prompt`, `negative_prompt`, `height`, `width`, `frames`, `num_steps`, `guidance_scale`, `cfg_scale`, `seed`, `dtype`, `device`, `output_dir`, `save_latents`). Deterministic ODE sampler: a seed reproduces the output. Wan uses Euler on the pipeline's `flow_shift` (not UniPC); Wan 2.2 A14B is refused; DCP step checkpoints are not read |
+| `sampler` | **no consumer in the trainer loop** (it builds samplers for `DiffusersEngine(sampler=...)` / RL callers): setting it logs one warning |
+
+**`primus_diffusion_objective.profile`** (flow matching only; `dpo` and `flux_mlperf` refuse a profile other than `generic`):
+the recipe that draws the timestep and builds the noise, target and loss weight. It defaults to `generic` for every
+model; the Wan 2.1 example presets set `wan_reference`, so a config that extends one of them (the 14B preset, a
+measurement recipe) inherits it.
+
+**`primus_diffusion_attention.backend`** (`sdpa` | `flash` | `fp8`, default `sdpa`): `sdpa` leaves the Turbo hook off and runs
+torch SDPA. The Flux and all Wan 2.1 diffusers example presets set `flash` (Primus-Turbo bf16 flash attention, rebinding
+diffusers' FLASH backend). `flash` requires Primus-Turbo: if it does not import, or another attention override owns the
+diffusers backends, model build fails with an error (there is no silent fallback to SDPA; individual calls Turbo cannot
+serve do fall back). To run a preset on SDPA, set `backend: sdpa` in the config.
+
+| Profile | What it does |
+|---|---|
+| `generic` (default) | `timestep_scheme` (`logit_normal` default, `uniform`, ...), `shift` (default 1), `logit_mean` / `logit_std` and `weighting` (`none` or `shift_linear`) are yours to set. One continuous timestep per sample, noise and target in the latents' dtype, the model's own timestep convention (sigma x 1000 for Wan). |
+| `wan_reference` (Wan 2.1 T2V only: 16 input channels, no image conditioning) | Reproduces the native Wan 2.1 T2V recipe: a uniform 1000-step grid with shift 5 (`shift` may be overridden), BSMNTW loss weights (mean 1), one timestep per batch (`timestep_draw: per_batch` default, `per_sample` available), latents / noise / target in fp32, sigma drawn before the noise, model input sigma x 1000. It fixes `timestep_scheme`, `logit_mean`, `logit_std` and `weighting`: setting one is an error. |
+
+An old name is refused with a hint (`native_t2v` -> `wan_reference`, `hf_default` -> `generic`; `native_amdb` was removed).
+Resuming from a checkpoint whose `primus_wan.json` records another profile logs a warning and uses the configured one.
+
+**`stage`**: `pretrain` and `sft` are flow matching. `posttrain` requires an explicit `primus_diffusion_objective.name`. A
+registered objective declares the stages it runs in (`register_objective(name, factory, stages=(...))`): `dpo` requires
+`stage: posttrain`; `flux_mlperf` runs with `stage: pretrain` (or `posttrain`).
+
+## Performance policy
+
+`primus_diffusion_perf.policy: performance | conservative` is one switch for the perf-safe defaults. **A run without the key
+is `conservative`** (today's behaviour, bit for bit). The `performance` policy is set explicitly in the three user presets: Wan 2.1 14B pretrain, Flux synthetic-pretrain and Wan 2.2 A14B pretrain
+(`wan2.1_t2v_14b_diffusers-pretrain.yaml`, `flux.1_schnell_t2i_diffusers-synthetic-pretrain.yaml`, `wan2.2_t2v_a14b_diffusers-pretrain.yaml`); no
+model or code default turns it on. The measurement recipes (the 12,480 / 37,440 token Wan 14B, the Flux bench and the Wan 2.2 A14B synthetic-480p29f
+examples) set `conservative`; the same file with `policy: performance` is the comparison run.
+The three user presets also set `sync_free: false` explicitly: sync-free + compile have never run together and sync-free
+never at real size (not validated). A checkpoint saved before the defaults flip resumes with the new
+defaults; `trainer_state.pt` stores the resolved record of the run that saved it.
+
+| Knob | `conservative` (the old code) | `performance` | Safety condition (a failure pins the knob to the conservative value, with a logged reason) |
+|---|---|---|---|
+| FSDP param gather (`parallel.bf16_all_gather`) | off (fp32 gather) | `blocks`: wrap units gather in bf16, the root (embedders, final norm / projection) stays fp32; masters stay fp32 | no quantized linear / fp8 attention backend (they read the parameters directly); no FSDP: inert |
+| Root and last unit resharding (`parallel.reshard_root_after_forward`, `no_reshard_units`) | resharded | `false` and `[-1]`: not resharded | no FSDP: inert; a model without wrap units pins the last-unit default off (recorded as pinned) |
+| `optimizer.impl` | `torch` (foreach) | `auto`: `local_shard` under FSDP2, `fused` for plain tensors (on one GPU `auto` -> `fused` is not bitwise equal to `torch`, the foreach AdamW) | at build: DTensor Shard/Replicate params, or fused supported; else `torch` with the reason |
+| Gradient clip (`perf.fold_grad_clip`) | explicit `clip_grad_norm_` (grads multiplied) | folded: the fused kernel divides the grads by `grad_scale = 1/c` (c = the clip coefficient) and writes the clipped gradient back into `p.grad`; the post-step state matches the explicit clip | `impl` is `local_shard` or `fused` on plain tensors; fp32 gradients checked at every step; else the explicit clip |
+| Compile (`compile.enable`) | off; at the recompile limit `fullgraph: true` raises, `fullgraph: false` falls back to eager | per-block compile for CP = 1 (`perf.policy.COMPILE_DEFAULT_ON` is true) | CP > 1, single-process (no FSDP) and `parallel.sharding: ddp` / `zero1` runs are pinned off (an explicit `compile.enable: true` with `ddp` / `zero1` is refused) (an explicit enable with CP > 1 is still refused); `keep_ffn_up_outputs` set pins compile off (an explicit `compile.enable: true` with it is refused); a quantized linear or fp8 attention backend pins the compile default off (logged; an explicit `true` is honoured) unless every linear mode in use is `mxfp6` (`linear: mxfp6`, or `groups` modes all `mxfp6` or `bf16`) and the attention backend is not `fp8` (`perf.policy.COMPILE_EVIDENCE_MODES`: the MXFP6 forward / MXFP4 backward Flux run compiled 57 units with no recompile and no graph break on 8 GPUs; the policy keys on the mode name `mxfp6` alone, so every mxfp6 variant takes the compile default without a compile run of its own: `mxfp6_backward: mxfp6` (the same `gemm_fp6` function with another config), each `mxfp6_backend`, and any variant a later change adds to the mxfp6 linear, such as an MXFP4 forward weight); fp8, mxfp8, mxfp4 and fp8 attention have no compile run on this backend yet. The recompile at the `fprop_switch_step` (the forward changes precision, so the graph changes) is expected but not validated |
+| Sync-free loop (`perf.sync_free`) | off | on (`perf.policy.SYNC_FREE_DEFAULT_ON` is true) | `optimizer.impl` is not `torch` (the fused kernel's `found_inf` gates the update); `parallel.sharding` is not `ddp` / `zero1` (pinned off; an explicit `true` is refused); no loss-spike guard with `spike_action: skip`; per-block compile is not on (the default does not combine the two, because the loop has not been run together with compile; an explicit `true` is honoured next to compile); else pinned off. An explicit `true` that fails one of the first three conditions is refused at setup |
+
+Known compile caveat: `compile/config.py` uses `fullgraph: true`, `dynamic: false`, so a run whose batch shapes vary
+(multi-shape or bucketed data) recompiles per shape and raises at the recompile limit; set `compile.enable: false` or
+`fullgraph: false` for such data. The compile evidence is fixed-shape synthetic data only.
+
+An **explicit option always wins** over the policy (`parallel.*`, `compile.*`, `optimizer.impl`, `perf.fold_grad_clip`); an
+explicit setting the other knobs cannot honour is refused at setup (`fold_grad_clip: true` with `optimizer.impl: torch`).
+The resolved effective values (value, source `default | policy | explicit | pinned | placeholder`, note) are logged once
+from rank 0, written into `run_summary.json` as `perf_policy`, and into `trainer_state.pt` of every checkpoint; a decision taken at step time (the fold pinned off by a non-fp32 gradient) is written into the record too. Resuming under a different policy is not refused: the differing knobs are logged as a warning and stored in `run_summary.json` `perf_policy.resumed_diff` (`unknown` for a checkpoint without a record). `run_summary.options` also lists the injected defaults; `perf_policy.sources` tells them from the values you set. The folded
+clip is bitwise equal to the explicit one when the step does not clip (a division by exactly 1.0) and within 2 ulp per
+gradient element when it does (a division by `grad_scale = 1/c` against a multiplication by `c`) (50-step tiny loss history within 1e-6 relative). GPU gates that the CPU tests cannot decide
+(Adam-view check of the bf16 gather, peak memory of the non-resharded units, compile smoke) are still open.
+
+## Sync-free loop
+
+`primus_diffusion_perf.sync_free: true` (an explicit `true` works under either policy; it needs `optimizer.impl` `auto`,
+`local_shard` or `fused`). The step makes **no host read of a device value**: the loss (accumulated in fp64 on the device,
+the same arithmetic as the host sum of the sync loop), the global gradient norm and the finite flag stay on the device,
+and the optimizer update is gated by the fused kernel's `found_inf`. A non-finite step leaves the parameters, both Adam
+moments and the Adam `step` untouched; the LR schedule **advances** (the sync loop holds it; a step the host knows it dropped, a guard's `skip` before the update, holds it in both loops); `engine.global_step`
+(`engine_step` in a checkpoint) and `engine.skipped_steps` are device counters read at a save and at the train end.
+
+**Lagged metrics** (`sync_free/pipeline.py`). Each step's device values go into a ring; every
+`primus_diffusion_metrics.log_interval` steps (default 1, by step number so all ranks agree) the window is packed into one
+fp64 matrix, gathered with a single all-reduce (loss and objective metrics averaged over the data-parallel ranks, the norm,
+the finite flag, and the memory peaks as a max: **the memory metric no longer has a collective of its own**), copied to
+pinned host memory and read when its CUDA event reports `query() == True`. Nothing blocks mid-run; a window is read at
+least one step after it was enqueued. Blocking reads happen only at a checkpoint, an evaluation, the train end and (for a
+loss guard, below). `history`, the log line, MLflow and `run_summary.json` get the numbers in
+`on_metrics` (a new optional callback event; `on_step_end` still fires at the step with the host part of the metrics: `lr`,
+data wait, device-event step time). Throughput numbers are computed from the device-event step time (`step_time_s`,
+`samples_per_s` carry the `step_time_step` lag), not from host time. MLflow raises on a device tensor instead of dropping it.
+
+| situation | behaviour |
+|---|---|
+| MLPerf mode (`skip_nonfinite_grad` false) | the update is still gated on the device (the weights stay clean); the loop **raises `FloatingPointError` at the lagged read**, exactly one step after the bad one (the next step has already been enqueued; the read waits for the previous step's window by step number, not by event timing, so every rank raises at the same step). An evaluation boundary flushes first **and reads the finite flag of the step being evaluated** (one scalar, at a boundary that blocks anyway; the step's window is not sent yet), so the raise comes before the eval and no `EVAL_ACCURACY` or `RUN_STOP` is logged after a non-finite step |
+| a guard that decides without the loss (`needs_loss = False`, e.g. stop-at-target) | asked before the update with a NaN loss, exactly like the sync loop |
+| a loss guard (`needs_loss` true; the spike guard when `spike_factor > 0`) | handed the real loss one step late; with such a guard `log_interval` is forced to 1 (logged once at setup; a window sent every N steps would delay the decision by up to N) and the read is held to exactly one step behind by step number (`poll(keep=1)`: it waits for all but the newest window and never asks the event whether it is done; blocking, but the next step is already queued: no GPU bubble), so every rank decides at the same step whatever its GPU timing |
+| lagged `stop` at step k | the loop ends after the step being completed (k+1): the weights saved are those of step k+1, not k |
+| lagged `rollback` at step k | the last complete checkpoint is restored, the window up to k is skipped on the data, steps after k are replayed, the pending metrics are dropped. A periodic save is made after the boundary flush, so it never holds weights a guard rejected; a rollback decided in that flush replaces the save |
+| lagged `skip` | cannot be undone (applied); logged once and recorded as `skip_late`. `spike_action: skip` with sync-free is refused at setup (non-finite steps need no guard) |
+| rank-local exception | the pending metrics are dropped, no collective, nothing is read; `SystemExit` resolves the windows already sent **and already complete** (a non-blocking poll: a wait could hang on an all-reduce a peer never joins), not the rest and not the partial one |
+| checkpoint, resume | the metrics are flushed before a save, the counters are exact in `trainer_state.pt` (`engine_step`, `skipped_steps`) |
+
+`sync_census: count | warn | error` (under either policy) counts the host syncs per step (`sync_free/census.py`: `item`,
+`tolist`, `float`/`int`/`bool` of a tensor, `.cpu()`, `.to(cpu)`, `cuda.synchronize`, training thread only; on a GPU `warn`/`error`
+also set `torch.cuda.set_sync_debug_mode`, and in `warn` mode **every** PyTorch sync warning is counted as
+`cuda_sync_debug`: the census runs under `simplefilter("always")`, since Python prints each call site once) and logs the
+total and the steady-state count at the train end. Evaluation reads the host
+once (the per-batch data-parallel mean and the Flux timestep check are gone; the loss sum and count are one packed fp64
+all-reduce). Parity note: the eval loss is now
+accumulated in fp64 (the per-batch value is still fp32), so eval histories differ from the earlier fp32 ones at about 1e-7
+relative and are not bitwise equal; compare with a tolerance. Still blocking by design: the straggler report (every `straggler_interval` steps), `StepTimingCallback`'s train-end
+wait, `torch.cuda.synchronize` after the MLPerf warm-up, and the Flux data path's H2D `ev.synchronize()` (in the
+prefetch thread, not the training thread).
+
+The objectives' CPU-generator draws (Flux noise twice and the training timesteps; the generic noise and sigma; DPO noise) are copied
+to the device from pinned memory with `non_blocking=True` (`objectives/h2d.py`): a pageable copy would synchronize the compute
+stream three times per micro-batch. The values are bitwise the same. `engine._to_device` (used when the data source does not prefetch to the device) moves a CPU batch the same way (pinned,
+`non_blocking`, `record_stream`), also bitwise.
 
 ## Layout
 
@@ -23,21 +164,23 @@ is to call it; the argument builder does not).
 | `interface.py`, `registry.py`, `protocols.py` | the model contract, the registry, protocols for objective / sampler / engine / exporter / extension points |
 | `options.py`, `args.py` | declared `primus_diffusion_<area>` options and the argument builder |
 | `components.py` | discovery of the components that register themselves through a `register` module |
-| `attention/` | attention processor base (SDPA default) |
+| `attention/` | attention processor base (SDPA default), the Primus-Turbo attention backends and context parallelism |
 | `compile/` | per-block `torch.compile` as a model-build hook that runs after FSDP, and its options (default off) |
 | `data/` | data sources `latents`, `online`, `synthetic_latents` and `preference_pairs`: shape bucketing, data-parallel slices, exact resume |
 | `distributed/` | device-mesh state, the DDP / ZeRO-1 wrapper, FSDP2 / HSDP wrapping and activation checkpointing (full, or keeping chosen outputs) |
 | `engine/` | the training engine: optimizer and LR schedule, checkpoint save and resume, `save_pretrained` |
 | `export/` | weight export with diffusers names and the end-of-training safetensors writer |
-| `metrics/` | FLOPs and MFU |
-| `objectives/` | the flow-matching objective and the timestep sampler |
+| `generate/` | prompt-to-sample generation with the backend's own sampler (`python -m ...diffusers.generate`) and the validation sampler |
+| `metrics/` | FLOPs, MFU, throughput, memory and profiler metrics, the run summary and MLflow logging |
+| `mlperf/` | MLPerf Training mode: validation loss at fixed timesteps, the MLPerf log, warm-up and stop at the target |
+| `objectives/` | the flow-matching objective, the timestep sampler and the DPO objective |
 | `perf/` | `primus_diffusion_perf.policy` (`conservative` by default, or `performance`): resolves the performance defaults |
-| `resilience/` | checkpoint retention and its options |
+| `quantization/` | FP8 / MXFP8 / MXFP4 linear swaps on Primus-Turbo and the precision schedule |
+| `resilience/` | checkpoint retention, the hang watchdog, the loss-spike guard and their options |
+| `samplers/` | ODE / SDE flow-matching samplers with per-step log-probabilities |
 | `sync_free/` | device-resident step metrics for the sync-free loop |
 | `trainer/` | the trainer, the training loop and the data-source registry |
-| `models/<name>/` | model classes: Wan 2.1, Wan 2.2 A14B and Qwen-Image |
-
-The quantization and samplers packages are added by the changes that implement them.
+| `models/<name>/` | model classes: Wan 2.1, Wan 2.2 A14B, Qwen-Image and FLUX.1 |
 
 ## Add a model
 
@@ -48,7 +191,7 @@ files under `models/<name>/`, a preset, an example config and tests.
 
    ```python
    from diffusers import FooTransformer2DModel
-   from primus.backends.diffusion.diffusers.interface import Capabilities, PrimusDiffusionModel
+   from primus.backends.diffusion.diffusers.interface import Capabilities, PrimusDiffusionModel, QuantFilters
    from primus.backends.diffusion.diffusers.registry import register_model
 
    @register_model(FooTransformer2DModel, name="foo")
@@ -63,26 +206,524 @@ files under `models/<name>/`, a preset, an example config and tests.
        def fsdp_wrap_units(self):             # required: usually the transformer blocks
            return list(self.transformer_blocks)
        def conditioning_adapter(self): ...   # raw batch -> (clean latents, conditioning); needed for training
+       # optional: normalize/denormalize_latents, pack/unpack_latents, load(), activation_checkpoint_units,
+       #           cp_plan, tp_plan, quant_filters, export_map
    ```
 
-2. Import it from `models/<name>/__init__.py` (`from . import model  # noqa: F401`). `models.load_all()` discovers every
-   subpackage, so no shared file is edited.
+2. Import it from `models/<name>/__init__.py` (`from . import model  # noqa: F401`). `models.load_all()` discovers every subpackage, so no shared file is edited.
 3. Attention needs nothing from the model: the stock diffusers attention modules go through diffusers' dispatch, and
    `primus_diffusion_attention.backend` makes the build hook rebind it to Primus-Turbo and call
    `set_attention_backend`. A model with its own attention module calls `attention.base.get_processor(name)` by name
    (`sdpa`, `flash` or `fp8`) rather than a kernel; the option does not change that call.
-4. Tests go under `tests/unit_tests/backends/diffusion/diffusers/models/<name>/`; start from `test_fixtures.py`
-   and the tiny self-contained models in `fixtures/tiny_models.py`.
-5. Verify what you declared: `registry.validate_requests(model, {"cp": 2, "fp8": True, ...})`.
+4. Config: a preset with `model: {name: foo, impl: diffusers, config: {...}}` and an example under
+   `examples/diffusion/configs/MI355X/` named `*_diffusers*`. Options go in declared
+   `primus_diffusion_<area>` sections, never in environment variables.
+5. Tests under `tests/unit_tests/backends/diffusion/diffusers/models/<name>/`: copy the checks of
+   `tests/unit_tests/backends/diffusion/diffusers/test_fixtures.py` (forward and backward on a tiny random-init
+   config, hooks, registry lookup, checkpoint loads in stock diffusers). Add a tiny config for your model
+   next to the existing fixtures (the Wan and Qwen-Image fixtures are empty subclasses of the real classes, so every
+   hook is the production one; do the same) in `tests/unit_tests/backends/diffusion/diffusers/fixtures/`.
+6. Verify what you declared: `registry.validate_requests(model, {"cp": 2, "fp8": True, ...})`.
+
+Known stock-diffusers behaviour to account for in equivalence tests: Qwen-Image's last block computes
+a text stream whose output is dropped, so those parameters get no gradient (`PrimusQwenImageTransformer.grad_free_prefixes()`). Their AdamW state is created at
+checkpoint time (`DiffusersEngine._init_unstepped_optimizer_state`), or a checkpoint would not load into a fresh engine.
+
+### Rules for a model that runs sharded (FSDP2, HSDP, context parallelism)
+
+* Return direct block instances from `fsdp_wrap_units()`; do not list a block and one of its sub-blocks.
+* Every wrap unit must run on every rank in every step. A model that picks an expert or branch from the
+  timestep must make that choice identically on all data-parallel ranks, or keep both experts in
+  the graph; otherwise ranks run different FSDP units and the collectives hang. Wan 2.2 A14B avoids the choice: one
+  expert per run, fixed by the configuration (see "Wan 2.2 A14B").
+* `predict` must go through `self(...)` so the root's FSDP hooks gather the parameters. Do not read root
+  parameters or cache parameter references in `__init__` (they become DTensors).
+* `from_config(config)` must build under the meta device (no I/O, no `.item()` in `__init__`), and the
+  `state_dict` keys must equal the plain class's: the sharded export loads the gathered weights into such a copy.
+* Name CP-plan modules as they are after LoRA, and gather the output before the loss (else use `cp_mean`).
+* Do not shard, seed, create process groups or read the mesh in model code.
+* Data sources read `dp_rank` / `dp_size` from their config (`data_source.dp_slice`); one that ignores them
+  feeds every data-parallel rank the same samples.
+
+## Wan 2.2 A14B (two timestep experts)
+
+`models/wan/a14b.py`, model name `wan2_2_a14b` (T2V; subclass of the Wan 2.1 model, same VAE, UMT5 conditioning, FSDP
+units, quantization filters and FLOPs). Wan 2.2 A14B is two 14B transformers split by noise level: `transformer`
+(high noise) and `transformer_2` (low noise). Stock diffusers' `WanPipeline` runs `transformer` when
+`t >= boundary_ratio * 1000` and `transformer_2` otherwise (`boundary_ratio` 0.875 as released), i.e. in sigma
+(`t = sigma * 1000`): `sigma >= boundary_ratio` is the high-noise expert, the boundary itself included.
+
+**Training decision: one expert per run** (the AutoModel recipe's two-stage finetune, which Primus's AutoModel backend
+(PAM, `examples/automodel`) follows; the diffusers pipeline fixes the routing rule above).
+
+* `model.config.stage: high_noise | low_noise` selects the expert (`transformer` / `transformer_2`). The other expert
+  is never loaded, so memory, FSDP2 sharding, the optimizer and the checkpoints are those of a Wan 2.1 14B run.
+* The timestep sampler is restricted to the expert's window, `[boundary_ratio, 1]` or `[0, boundary_ratio]`, by the
+  trainer (`PrimusDiffusionModel.sigma_window()`). `model.config.sigma_window_mode` picks how: `truncate` (default)
+  draws from the scheme's distribution conditioned on the window; `clamp` is the AutoModel / PAM behaviour and puts every
+  out-of-window draw on the boundary sigma (with shift 3.0 and boundary 0.875: 70 % of the high-noise and 30 % of the
+  low-noise draws). **The loss curves only match PAM / AutoModel with `clamp`**; the default differs from them on
+  purpose. An explicit `primus_diffusion_objective` `sigma_min` / `sigma_max` is intersected with the window (logged;
+  setup refuses an empty intersection).
+* Rank-identical by construction: the expert and window come from the configuration every rank reads; no step picks an
+  expert from data, so every rank runs the same FSDP units and no collective can mismatch. Training both experts in
+  one run would need a per-step choice from a generator shared by all ranks and 2x the parameter, gradient and
+  optimizer memory; it is not offered (the two runs share nothing and can run side by side).
+* `profile: wan_reference` is the Wan 2.1 recipe and is refused; the presets use `generic` with
+  `timestep_scheme: shifted`, `shift: 3.0` (PAM's `wan2_2_t2v_a14b_480p29f-BF16-pretrain.yaml` has no loss weighting; upstream AutoModel's
+  `wan2_2_t2v_flow.yaml` sets `use_loss_weighting: true`, i.e. 1 + 3 * sigma, so its loss values differ).
+* `model.config.boundary_ratio` (required for a hub id; else read from the sidecar of a bare expert directory or the
+  pipeline's `model_index.json`).
+
+Checkpoints and export. A run writes its expert in stock diffusers layout (`final/`, `step_N` for resume; a bare
+`WanTransformer3DModel` directory) plus the `primus_wan.json` sidecar with `stage` and `boundary_ratio`. A resume (and a
+load from `final/`) refuses a checkpoint of the other expert or boundary. To get one diffusers pipeline from the two runs:
+
+```python
+from primus.backends.diffusion.diffusers.models.wan.a14b import assemble_pipeline
+assemble_pipeline("wan22_trained", high_noise="run_high/final", low_noise="run_low/final",
+                  base_pipeline="/models/Wan2.2-T2V-A14B-Diffusers")  # vae, text_encoder, ... are linked
+```
+
+`wan22_trained/transformer` and `transformer_2` are the two experts, `model_index.json` carries `boundary_ratio`, and
+the layout is what stock `WanPipeline.from_pretrained("wan22_trained")` reads (symlinks unless `copy=True`). A CPU test
+loads an experts-only assembled tiny directory with `WanPipeline.from_pretrained(..., vae=None, text_encoder=None,
+tokenizer=None, scheduler=None)`; loading with the real VAE, text encoder and scheduler (`base_pipeline=`) is NOT yet tested.
+**LoRA runs cannot be assembled** into a two-expert pipeline: their `final/` holds only the adapter and
+`assemble_pipeline` refuses it (no `config.json` in that directory).
+
+Presets (`examples/diffusion/configs/MI355X/`): `wan2.2_t2v_a14b_diffusers-pretrain.yaml` (encoded latents, `performance`
+policy and flash attention as the Wan 2.1 14B preset; low-noise expert via `overrides.model.config.stage`) and
+`wan2.2_t2v_a14b_diffusers-synthetic-480p29f-pretrain.yaml` (the counterpart of PAM's `wan2_2_t2v_a14b_480p29f-BF16-pretrain.yaml`:
+synthetic 16 x 8 x 60 x 104 latents, 2 samples per GPU; `conservative` base variant like the other measurement recipes). Both presets set
+`primus_diffusion_parallel.activation_checkpointing: true`. AC is expected to be needed for Wan 2.2 A14B on one 288 GB
+GPU (no run with AC off has been made); it costs some step time.
+
+## Flux (MLPerf recipe on the diffusers layout)
+
+`models/flux/`: `PrimusFluxTransformer` (stock unfused `FluxTransformer2DModel` layout), `convert.py` (native <-> diffusers
+weights, both directions), `init.py` (TorchTitan init, bit-exact with the native one), preset
+`primus/configs/models/diffusion/flux.1_schnell_diffusers.yaml`.
+
+* **MLPerf mode** (`primus_diffusion_mlperf.enable: true`, package `diffusers/mlperf/`): the `flux_mlperf` objective, validation,
+  the MLPerf log and stop at the target. Not validated on a GPU yet (CPU tests only).
+  * *Objective* (`primus_diffusion_objective.name: flux_mlperf`, `models/flux/objective.py`): samples the posterior itself
+    (`mean + exp(0.5 * logvar) * eps` in bf16, then `(x - 0.1159) * 0.3611`, then 2x2 packing; the batch's `latents` is
+    ignored), `t` drawn in float32 on the CPU and cast to bf16, `x_t = (1 - t) x0 + t noise`, loss `mse(sum) / numel`;
+    evaluation uses `t = timestep_id / 8`. Draws come from the loop's per-rank generator (checkpointed, rank-distinct): on CPU
+    they equal native's bitwise for equal seeds; on CUDA they are CPU draws moved to the device, so statistically the
+    same as native's device RNG, not bitwise. The objective options of flow matching (`profile`, `timestep_scheme`,
+    `shift`, ...) are refused next to it. An MLPerf YAML uses `stage: pretrain` (the objective declares it; `posttrain`
+    still works, it is only a label).
+  * *Data*: `data.source: flux_precomputed` with `sharding: contiguous`; MLPerf mode forces the sample counts
+    (`primus_diffusion_mlperf.train_samples` / `eval_total_samples`, default 1,099,776 / 29,696) and refuses
+    `mlperf_counts: false`. Validation reads `primus_diffusion_data.eval_path` through a private source that is rewound
+    before every evaluation and is never part of a checkpoint.
+  * *Run*: header and disclosure events and `INIT_START`; warm-up (`warmup_train_steps` / `warmup_val_steps`, run on
+    validation batches and undone: gradients are dropped without an optimizer step, RNGs restored, so weights, optimizer,
+    schedule and data position are untouched); `INIT_STOP`, `RUN_START`, `BLOCK_START`; every
+    `ceil(eval_interval_samples / global batch)` steps `BLOCK_STOP`, `EVAL_START`, the validation loss over all
+    `eval_total_samples` (sum and count all-reduced, a count mismatch raises), `EVAL_ACCURACY`, `EVAL_STOP`; at loss <=
+    `target_eval_loss` the time-to-train events and `RUN_STOP` success, and the loop ends at the next step (the `stop`
+    action of `check_step`: that step's gradients are dropped). Evaluation noise comes from its own generator seeded by
+    `(training.seed, dp_rank, evaluation index)` and never advances the training generator (native draws it from the global
+    RNG). The lowest-precision disclosure is derived from `primus_diffusion_precision` / `_attention` / `_parallel`;
+    `clear_caches` and `config_filename` have no default (the log must state what the launcher did). `mlperf_logging` is
+    imported only in this mode. The `primus_diffusion_mlperf` section, the objective name and the ignored objective options
+    are also validated at `DiffusersTrainer.setup()` (the callback's `on_setup`), before the model is built. Leave `training.output_dir` unset for a timed run (the loop would save and export after the
+    stop) and give `primus_diffusion_mlperf.output_file`.
+  * *Refused in this mode*: resuming (`training.resume` / a step > 0 at `on_train_begin`; the timer, the evaluation index and
+    the data position would not be those of a fresh run), the loss-spike guard, `spike_factor > 0` with any `spike_action` (a rollback reloads a checkpoint and rewinds the
+    timed run, a skip leaves `samples_count` ahead of the updates; refused at setup), a non-bf16 compute dtype or objective dtype (sigma / t and the noise are bf16 as native; there is no `sigma_dtype` option), and, for `submission_division: closed`, an
+    optimizer / clip / evaluation cadence that differs from the reference. `evaluation_frequency` is logged as
+    `ceil(262144 / global batch) * global batch`. A non-finite gradient norm raises (`FloatingPointError`) instead of the
+    engine's usual skip of the step (`EngineConfig.skip_nonfinite_grad` is turned off at the end of `on_train_begin` and restored at the end of the run). Warm-up uses synthetic batches (`warmup_text_len`,
+    `warmup_latent_size`) and reads no dataset sample. The comm-precision disclosure is `fp32` unless
+    `bf16_all_gather` is on or the module is bf16; an unlisted `parallel` / `precision` / `attention` option is refused
+    rather than guessed. After a stop, the final checkpoint's data cursor is one step ahead of the last update.
+* **Status: the model, data source, objective, sync-free loop, precision recipe and MLPerf mode exist; the MLPerf-mode
+  recipe YAML (an example config that sets `primus_diffusion_mlperf`) is still missing.**
+* **Init** (`init: torchtitan`) uses `model.config.seed`, which defaults to `training.seed` when unset (Flux only; skipped with `load_from_pretrained_path`; without either seed it is an error, and a missing `training.seed` is not defaulted to 0 here although the trainer itself uses 0) and
+  is drawn on `init_device` (default: the run's device, the CPU in a gloo run, else the current CUDA device) with that device's generator, as native does; the CUDA and CPU
+  streams differ. A full-size model is 48 GB in fp32 on that device. `init_device: cpu` keeps the GPU free but costs 48 GB of
+  host memory **per process** (8 ranks: 384 GB), so use it only for a single process.
+* **QK-norm epsilon**: `qk_norm_eps: null` is the native `nn.RMSNorm(eps=None)` (aten uses its fp32 compute eps 1.19e-7, also
+  for bf16); absent keeps the stock diffusers 1e-6. It is not part of the diffusers config: `save_pretrained` writes it to
+  `primus_flux.json` next to the weights and `load` reads it back (stock diffusers ignores the file).
+
+## Data
+
+Sources are registered by `data/register.py` (`data.source` picks one, `data.path` the dataset) and read the options of
+`primus_diffusion_data`. No environment variables.
+
+| Source | Reads | Notes |
+|---|---|---|
+| `latents` | the encoded-Wan cache: `<path>[/<split>]/metadata.json` + `metadata_shard_*.json` + `<W>x<H>/<name>.meta` (`torch.save` dict with `video_latents` `[1,C,T,H',W']`, `text_embeddings` `[1,L,D]`, `prompt`, `video_path`) | compact index: an int32 shape id and the `.meta` basename (fixed-width bytes, ~45 B) per sample, built by every rank from the shard JSON one shard at a time (nothing is written next to the dataset); prompts are not kept, they are read with the sample; whole files are read, in shuffled order (random per file, sequential inside), by `read_threads` threads into pageable CPU tensors |
+| `synthetic_latents` | no dataset: random bf16 latents and text of the shape in `primus_diffusion_data.synthetic` (`latent_c`, `latent_t`, `latent_h`, `latent_w`, `text_len`, `text_dim`; `pooled_dim` selects the Flux layout and `latent_t` is then omitted; `per_step`, `device_resident`), for step-time and memory runs | no IO and no loader thread. The batch is a pure function of `(seed, dp_rank, step)`; with `per_step: false` (default) each rank builds one batch and reuses it (zero data cost), with `true` it draws a new batch every step on the host. `device_resident: true` (needs `per_step: false`) copies that one batch to the GPU once, same values, no per-step unpinned host copy. The video layout goes through the model's adapter like a `latents` batch; the Flux layout needs the Flux adapter. Shapes have no defaults. Wan 2.1 14B cells: `16 x 8 x 60 x 104` is 12,480 and `16 x 24 x 60 x 104` is 37,440 tokens per sample (text 512 x 4096); Flux schnell 256 x 256: `16 x 32 x 32`, text 256 x 4096, `pooled_dim: 768`. Position = batches handed out; resume checks seed, rank, batch size and shape |
+| `preference_pairs` | two `latents` datasets of the same prompts: `data.path` (chosen) and `data.rejected_path` (rejected) | for `dpo`; the batch gets `rejected_latents` (and `rejected_conditioning` when its embeddings differ). Both are read with the same `primus_diffusion_data` settings, so they must contain the same `.meta` file names in the same order: checked at construction (count, shape and name per sample), and again on every batch (bucket shape, prompts, latent shape). State and skip move both sources together |
+| `flux_precomputed`, `flux_precomputed_eval` | the MLPerf Flux arrow dataset (`load_from_disk`: `t5_encodings` `[256,4096]`, `clip_encodings` `[768]`, `mean` / `logvar` `[16,32,32]`, bf16; the validation set adds an integer `timestep` in 0..7, required) | registered by `models/flux/data.py` (imported with the `flux` model). Batch `{"latents", "conditioning", "mean", "logvar", "requires_posterior_sampling": True[, "timestep"]}` (the stock `flow_matching` objective refuses that marker: `latents` is the posterior mean, not a sample, so train with an objective that samples `mean` / `logvar`): the Flux adapter returns the packed, normalized posterior mean as `latents` and keeps `mean` / `logvar` in the batch for an objective that samples the posterior itself. Extra options: `sharding` (`default` | `contiguous`: rank `r` reads `[r*N/D, (r+1)*N/D)` in dataset order, no shuffle, `N % D == 0` checked, same order as native's contiguous sampler, resume by position, a different `dp_size` is refused), `prompt_dropout` + `empty_encodings_path` (`t5_empty.npy`, `clip_empty.npy`; dropout draws come from a generator seeded by `(training.seed, dp_rank, epoch, step)`, and the seed and rate are part of the resume fingerprint: deterministic and resumable, an intended difference from native's Python RNG), `pin_memory` (stacked tensors allocated pinned), `prefetch_to_device` (H2D copy and adapter in the prefetch thread on a side stream), `mlperf_counts` (assert 1,099,776 train / 29,696 validation samples), `eval_path` (the eval source: one pass, contiguous, every sample once; batch size `primus_diffusion_mlperf.eval_batch_size` when set). Defaults differ from native: `sharding` is `default` (set `contiguous` for MLPerf) and `drop_last` is true (native's DataLoader keeps the short last batch; no difference for the MLPerf counts with power-of-two data-parallel size x batch size). These keys are ignored by the other sources |
+| `online` | raw samples from a reader, encoded on the fly by a VAE and a text encoder | the mechanism only, tested with fake encoders; **no real-model route ships yet** (see below) |
+
+Options (`primus_diffusion_data`): `batch_size` (1, per data-parallel rank), `seed` (0), `shuffle` (true), `bucketing`
+(`shape`|`none`), `sync_shapes` (true), `drop_last` (true), `carry_leftovers` (false), `epochs` (0 = endless), `prefetch`
+(2 batches, 0 = off), `read_threads` (4), `read_retries` (6), `retry_backoff_s` (1.0, doubles per attempt),
+`retry_backoff_max_s` (30), `adapter` (`auto`|`model`|`none`), `normalize_latents` (false), `split` (`train`),
+`text_len` (0 = the length of the first sample, 512 in the Wan cache; every batch is padded to it so shapes do not
+churn), `text_encoder_device` (`auto`|`cpu`, online), `reader` / `vae` / `text_encoder` (online).
+
+**Batches.** Without a model adapter: `{"latents": [B,C,T,H',W'], "conditioning": {"text_embeds": [B,L,D], "text_mask":
+[B,L] bool}, "prompts": [str], "video_paths": [str], "bucket": (height, width, frames)}`. For `latents`, `text_mask` marks
+rows with any non-zero value (the cache zero-pads the text). The online source uses the text encoder's attention mask.
+
+**How a model's conditioning adapter consumes the batch.** With `adapter: auto` (use it when the model has one) or `model`
+(require it), `model.conditioning_adapter().adapt(raw)` gets the flat dict `{"latents", "text_embeds", "text_mask",
+"prompt_embeds", "prompt_embeds_mask", "prompts", "video_paths", "bucket"}` (`prompt_embeds*` are aliases of
+`text_embeds`/`text_mask`, the Qwen-Image names) and its `(latents, conditioning)` replace the first two keys (the extras
+stay in the batch). The adapter is where a model normalizes latents and renames text fields. With
+`normalize_latents: true` the source calls `conditioning_adapter(normalize_latents=True)` (the model's factory must take
+that argument). An error raised inside `conditioning_adapter()` propagates; only a missing method or `NotImplementedError`
+falls back to the raw batch. For `latents` the adapter runs on CPU tensors in the prefetch thread; for `online` it gets
+**GPU tensors** (on the encoders' device). Either way it must be deterministic and free of collectives.
+
+**Bucketing.** Samples are grouped by `(height, width, frames)`, so a batch has one shape. The order is a pure function of
+`(seed, epoch)` built from numpy `default_rng(SeedSequence([...]))` permutations (a golden test pins it); which samples
+share a batch does not depend on the number of ranks. Rank `r` of `dp_size` takes every `dp_size`-th batch of the epoch
+plan (`data_source.dp_slice`), so slices are disjoint, cover the plan and have equal length; context-parallel ranks share
+`dp_rank` and read the same samples. With `sync_shapes` all ranks see the same shape at a step.
+
+**What `sync_shapes` drops.** A bucket is used in rounds of `dp_size` batches, so it needs `batch_size * dp_size` samples
+per epoch; the remainder (fewer than that) is *dropped for the epoch* and a bucket below the minimum is *excluded*
+entirely. Rank 0 logs a warning per epoch with the per-bucket `samples / used / carried`; `source.stats()` returns the
+same and `state_dict()` carries `dropped_samples` and `excluded_shapes`. `carry_leftovers: true` (needs `drop_last`) turns
+each bucket into an endless shuffled stream, epoch `e` taking window `[floor(e*n/u)*u, floor((e+1)*n/u)*u)` with `u` the
+samples per round: leftovers lead the next epoch, nothing is lost over time, and a small bucket is used every few epochs
+(a sample can then sit in two passes of the stream inside one epoch, even twice in one batch). It is closed-form, so a
+resume needs no replay. Step-time and MFU estimates assume equal shapes across ranks, true with `sync_shapes`.
+
+**Exact resume.** `state_dict()` is `{epoch, position, seed, batch_size, dp_rank, dp_size, num_samples, fingerprint, ...}`;
+`position` counts batches the loop **received**, never the ones the prefetch thread loaded ahead. `iter(source)` always
+starts from the current state: after `load_state_dict` it continues mid-epoch exactly, and calling `iter` again after
+consuming N batches continues at N (the earlier iterator ends, its prefetched batches are dropped). `skip(n)` moves the
+position without reading; the loop's rollback uses it (load, skip, iter) and falls back to reading `n` batches for a
+source without it. `fingerprint` hashes the shard names and sizes and the index arrays: a resume against a different
+dataset, seed, batch size or plan option raises. A different `dp_size` also raises (checkpoints hold the data state per
+data-parallel rank), except without `sync_shapes` and `carry_leftovers`, where the global batch order does not depend on
+`dp_size` and the position is remapped from the consumed global offset `position * dp_size_old` (exact when it is a
+multiple of the new `dp_size`, else it raises).
+
+**End of data.** With `epochs > 0` the source ends; the loop treats that as a clean end of run (an incomplete gradient
+accumulation is dropped, then the final save and export run). A rollback whose skipped window reaches the end ends the
+run cleanly at the checkpoint step.
+
+**Shared filesystems.** Only transient errors are retried (`OSError`/`EOFError`, truncated or half-written zips) up to
+`read_retries` with doubling backoff capped at `retry_backoff_max_s`, then `DataReadError`; deterministic failures
+(a `weights_only` refusal, a file whose latent shape disagrees with its index row) raise at once. Every later `next()`
+raises the same error again (no hang, with or without prefetch); a new `iter()` retries from the same position. Samples
+are never skipped (that would change the order). Read threads are daemon threads, closed with the iterator. The read path
+was validated on a local NVMe dataset, not a shared filesystem.
+
+**Online encoding (mechanism only).** `reader`, `vae`, `text_encoder` are `"pkg.module:callable"` called as
+`callable(config=..., device=...)`; contracts and the threading model (device bound in the prefetch thread, a dedicated
+CUDA stream with event synchronisation and `record_stream` on the consumer side; both streams share the GPU's compute, so a compute-saturating encoder gains nothing from overlap, a dedicated `torch.Generator` seeded from
+the batch's sample indices so sampled latents resume exactly and the global RNG is untouched) are in `data/online.py`.
+The encoders are resident frozen modules (a T5/UMT5-XXL in bf16 is about 10 GB per rank; `text_encoder_device: cpu` keeps
+it on the host). The Megatron-side `AutoencoderKL` (2D Flux image VAE) and `T5XXLEncoder` (no attention mask) do not fit
+Wan video or this contract and are **not** wrapped. Follow-up: the Wan route with `AutoencoderKLWan` and UMT5 (with the
+tokenizer attention mask) behind this contract.
+
+## Samplers, DPO and weight export
+
+Each area has a `register.py` (found by `components.load_all`) and declares one options section; no environment variables.
+`load_all` is strict: a component package whose `register` fails to import raises (all packages are core; one may be non-strict only by being listed in `components.OPTIONAL_PACKAGES`). After the imports it also checks that each core package registered what it provides (`components.REQUIRES`) and that none of them is missing. A run with more than one rank asserts after the build that the model is FSDP-wrapped (`trainer.assert_sharded`, unconditional: nothing else synchronises the ranks); any future engine entry point other than `DiffusersTrainer` must call it too.
+
+**Samplers** (`samplers/`, section `primus_diffusion_sampler`). `FlowMatchSampler` implements `protocols.Sampler`:
+`sample(predict, noise, conditioning, num_steps=..., negative_conditioning=, guidance_scale=, generator=, record_trajectory=)`
+and `replay_log_probs(predict, trajectory, conditioning)`. `kind: ode` is Euler on the diffusers
+`FlowMatchEulerDiscreteScheduler` schedule (pass the pipeline's `scheduler.config` and `mu` to match Qwen-Image's dynamic
+shifting; configs of other scheduler classes are rejected, and Wan 2.1's released UniPC pipeline is substituted by Euler
+with the same shift, a different solver and spacing, not a match to it; `sigma_schedule: linspace` for pipelines that pass `linspace(1, 1/N, N)`). `kind: sde` is the Flow-GRPO step
+(`sde_type: sde`, or `cps`) with the log-probability of every step, reduced by `logprob_reduction` (mean, as Flow-GRPO and
+VeRL-Omni; or sum). Classifier-free guidance evaluates the conditional and negative branch in one batch
+(`samplers/batching.py` stacks the conditionings: tensors on dim 0; a shorter text is zero-padded and its `<key>_mask`
+is rebuilt for both sides (None counts as all valid), padding without a mask key raises; lists such as Qwen `img_shapes`
+are concatenated; a conditioning that cannot be batched raises); `cfg_renorm` rescales the
+guided velocity to the conditional one's norm over the last axis (packed `[B, N, C]` latents only; Qwen-Image true-CFG). With `record_trajectory` the sample returns a `Trajectory`
+(float32 states, sigma per step, log-probs, the schedule); `replay_log_probs` / `replay_step` recompute the log-probabilities
+under another `predict` (the policy being trained), with gradients when the caller has them on. `DiffusersEngine.compute_log_probs`
+calls it, and `engine.sample` runs the sampler under the engine's autocast. The recorded settings (guidance, reduction,
+normalizer, noise level) travel with the trajectory and replay uses them. `sample` runs without gradients. Use `replay_step`
+per step or per minibatch of steps for RL at scale: `replay_log_probs` keeps the graph of every step alive until backward.
+The sampler keeps the state in float32 and does not round to bf16 between steps, unlike a bf16 pipeline.
+The SDE step is adapted from VeRL-Omni `flow_match_sde.py` (Apache 2.0, (c) Bytedance Ltd.).
+Options: `kind` (ode), `shift` (1.0), `sigma_schedule` (scheduler|linspace), `noise_level` (0.7), `sde_type`, `logprob_normalizer`
+(true), `logprob_reduction` (mean), `guidance_scale` (off), `cfg_renorm` (false).
+
+**DPO** (`objectives/dpo.py`, section `primus_diffusion_dpo`). Diffusion-DPO on the flow-matching error with the logits of
+the Hugging Face diffusers `train_diffusion_dpo.py` (`z = beta * (ref_diff - model_diff)`, `loss = -logsigmoid(z)`, mean-MSE
+per sample; that script defaults to `beta` 2500 for SD 1.5; the SDXL script scales by `0.5 * beta`). The default `beta` here,
+2000, is not calibrated for flow matching: sweep it.
+Batch: `latents` (chosen), `rejected_latents`, `conditioning`, optional `rejected_conditioning`, `loss_mask`. One noise draw and
+sigma are shared by the pair; the policy and the reference each run one forward on the stacked batch. The reference is the
+policy with the adapter off (`reference: lora_off`, the engine's `disable_adapter`; also works under FSDP2) or a frozen engine
+role (`reference: frozen`, `reference_role`, added with `engine.add_frozen_role(name, module)`; `add_frozen_role(name)` with no
+module copies the policy and is refused for sharded models, so a sharded run passes its own module or uses the LoRA-off
+reference). `DPOObjective.from_engine(engine)` wires it. Options: `beta` (2000), `reference` (lora_off), `reference_role`
+(reference), `label_smoothing` (0).
+In the trainer: `stage: posttrain`, `primus_diffusion_objective.name: dpo`, `data.source: preference_pairs`, LoRA on
+(`primus_diffusion_lora.rank > 0`), the default `reference: lora_off` and no `weighting`; anything else fails at setup with the
+reason. `reference: frozen` stays an engine-API option: a frozen copy doubles the model memory and `add_frozen_role(name)`
+refuses sharded models; `lora_off` needs no copy and is resume-safe (the base weights never change). The `preference_pairs`
+datasets are checked at construction: same sample count, same shape and same `.meta` file name per sample. Throughput/MFU of a
+DPO batch counts 3x the hook's per-sample FLOPs (policy forward+backward on both sides, reference forward on both; an estimate).
+Example: `examples/diffusion/configs/MI355X/wan2.1_t2v_1.3b_diffusers-dpo-posttrain.yaml`.
+Gap: pairs come from two aligned latent datasets (no pair-record format, no pair-aware shuffling or mixing), and `beta` is
+uncalibrated.
+
+**Export** (`export/`, section `primus_diffusion_export`). `engine.get_per_tensor_param(lora_only, dtype, to_cpu, rank0_only,
+base_sync_done, layered_summon)` (or `export.exporter.export_tensors(model)`) yields `(diffusers name, full tensor)` one at a
+time; unset arguments come from the options. Sharded weights are read as DTensors from `state_dict()` and gathered with
+`full_tensor()` per tensor, so the extra memory is the largest tensor. The gather is a collective: every rank iterates in step;
+all ranks get the full tensors unless `rank0_only` (the others gather and drop, yielding nothing); the consumer drops each
+tensor before asking for the next. `dtype` casts before the gather. Full weights keep the module's names (`export_map()`
+renames, also in LoRA names), so they load into a stock diffusers model. A LoRA run yields the adapter in diffusers LoRA naming
+(`transformer.<module>.lora_A.weight`, loads with `load_lora_adapter(..., prefix="transformer")`) plus the PEFT config; with
+`lora_only: false` or veRL's `base_sync_done=False` it yields the unmerged base weights (no config). `layered_summon` is accepted
+and has no effect. Not supported: PEFT `modules_to_save` (adapter export raises) and tied weights (exported under each name).
+Options: `dtype`, `to_cpu`, `rank0_only`, `lora_only` (unset: the adapter for LoRA runs). The trainer's end-of-training write
+(`export/writer.py`) applies `dtype` and `lora_only` and always gathers to host memory on rank 0 (`to_cpu` / `rank0_only` describe a
+streaming consumer and are overridden for a file).
+
+## Resilience and metrics
+
+Off by default, switched on from the YAML; no environment variables. Components register through
+`resilience/register.py` and `metrics/register.py` (step callbacks and one step guard), so the trainer is unchanged
+apart from the process-group timeout. Step callbacks run in ascending `priority` (resilience 50, metrics 100): the
+straggler keys are in the metrics before throughput and MLflow see them.
+
+`primus_diffusion_resilience`:
+
+| option | default | effect |
+|---|---|---|
+| `async_checkpoint` | false | DCP `async_save`: the state is staged to CPU (blocking), writers run in the background, one save in flight; `COMPLETE` is written only after the writers finished on every rank (`engine.wait_for_checkpoint`); a re-save first removes the old `COMPLETE`. The loop waits for a pending save before resume, rollback and train end. `engine.checkpoint_stats`: `blocking_s` (what the loop was blocked, including the wait for the previous save, `wait_prev_s`), `total_s`. Host memory per save is about model + AdamW state (pinned/cached staging is a follow-up). The checkpoint gloo group uses `collective_timeout_s`, so a writer blocked on a dead peer fails instead of keeping the process alive. |
+| `keep_last_n` | 0 (keep all) | checkpoint retention: keep the newest N **complete** `step_N` directories and delete older ones; applied after each save and after the final one (rank 0 deletes, then all ranks barrier). Never deleted: a directory without `COMPLETE` (an in-flight async save, a crashed save, `step_N.partial`), the newest complete checkpoint, and the rollback target. A directory is renamed to `step_N.deleting` before it is removed, so an interrupted deletion cannot leave a half-deleted checkpoint (leftovers are swept on the next prune). With async saves up to N+1 directories exist while one is in flight. A failed deletion is logged and does not stop the run. |
+| `keep_every_n_steps` | 0 (off) | with `keep_last_n`: also keep every checkpoint whose step is a multiple of this (e.g. milestones). Needs `keep_last_n >= 1`. |
+| `hang_timeout_s` | 0 (off) | watchdog: no progress within this many seconds -> faulthandler stack dump (`<output_dir>/heartbeat/stacks_rank<r>.txt`, stderr) and abort with exit status 86. Progress is a step begin/end, every micro-batch, and the end of a long operation; the watchdog is **paused** while the loop saves, waits for a save, reloads (resume, rollback) or does the final save and export, so those never trip it (a hang inside them is left to `collective_timeout_s`). Stall sources to size the timeout for: the first step (kernel warm-up, compile), one step of a large gradient accumulation if micro-batches are slow, a slow data loader, a stuck collective, a dead peer. The thread stops at train end and on an exception. A heartbeat file `heartbeat_rank<r>.json` (wall time, step, seconds since progress) is rewritten every `heartbeat_interval_s` (10). |
+| `collective_timeout_s` | torch default | timeout of the process group, applied when the trainer creates it (and of the checkpoint group). |
+| `straggler_interval` | 0 (off) | every N steps all-gather each rank's mean step time (one scalar, only with more than one rank), log the slowest rank and the spread, add `straggler_max_s`/`straggler_spread` to the metrics. Under FSDP every layer synchronizes the ranks, so step times converge to the slowest rank's: the spread mostly shows host and data-loading jitter before the first collective, **not** slow GPUs (a per-rank compute time with CUDA events is a follow-up). |
+| `spike_factor` | 0 (off) | must be > 1 (0 = off). A loss above `spike_factor` x the running median (`spike_window`=50 accepted losses, at least 1, `spike_min_steps`=10 before any decision, 0 = no warm-up) or a non-finite loss is a spike (a non-finite loss is one even during the warm-up). With 0 nothing here acts and a NaN loss is left to the engine's non-finite-gradient skip. `spike_action` is `skip` (the default) or `rollback`: `skip` drops the step (gradients zeroed, no optimizer or LR step, `skipped=1`); `rollback` restores model, optimizer and LR schedule from the last complete checkpoint, **skips the data of the steps since it, up to and including the spiking step**, and reseeds the noise (offset from the rollback count), so the replay does not meet the same batch and noise; after `max_rollbacks`=3 consecutive rollbacks without getting past the spike the run stops with an error (`max_rollbacks: 0` stops at the first spike). Rollback needs a repositionable data source (see below) and a checkpoint, else the step is skipped. The checkpoint is the loop's `last_checkpoint`, known on every rank; at startup rank 0's choice of the latest checkpoint is broadcast. |
+| `max_consecutive_skips` | 20 | with `spike_action: skip`: the run stops with an error after this many skipped steps in a row (an accepted loss resets the count), so a permanent shift of the loss level, or a loss that stays NaN, cannot skip every later step. 0 = no cap. |
+
+Retention notes: use **one run per `output_dir`** on a filesystem that every rank sees (rank 0 alone deletes, and the
+barrier assumes the others see the result). Only checkpoints at or below the current step are candidates, so a reused
+directory keeps another run's newer checkpoints (the trainer warns when it finds step directories beyond the current
+step). Pruning runs inside the save, after the previous save is complete and before the next one starts, so the
+`on_checkpoint` callbacks of step N fire before the pruning that step N+1's save triggers (the final prune follows the
+final wait). `step_N.partial` directories (set aside by the restart wrapper) are never swept. A SIGTERM during a prune
+leaves the other ranks in the barrier until `collective_timeout_s`. `engine.save_checkpoint(max_ckpt_to_keep=...)` is
+refused with an error; use `keep_last_n`.
+
+The seam for skip and rollback is `ExtensionPoints.step_guards` (`protocols.StepGuard.check(trainer, step, loss)`),
+called by the loop after the forward/backward and before the optimizer update. A guard may also answer `"stop"`: the step's
+gradients are dropped, the loop ends cleanly (`loop.stopped`) and the final save, export and `on_train_end` run (stop-at-target
+runs); `stop` outranks `rollback`, which outranks `skip`. `on_train_abort` (optional) is
+fired when the loop leaves on an exception.
+
+**What a data source must provide for rollback.** `state_dict()` / `load_state_dict()` (the loop registers
+them as the `data` provider), and `iter(source)` must restart from the restored position, so a source that is a
+one-shot iterator or restarts at the epoch start cannot roll back; without a `data` provider the loop falls back to
+skipping the step. Rollback advances the iterator by reading the skipped batches.
+
+`primus_diffusion_metrics`: `throughput` (true), `peak_tflops` (override), `peak_dtype` (`bf16`|`fp8`|`fp4`),
+`mlflow` (false), `mlflow_experiment`, `mlflow_run_name`, `mlflow_tracking_uri`, `mlflow_log_interval` (1). Each
+step's metrics gain `step_time_s`, `samples_per_s` and, when the model reports FLOPs, `tflops_per_gpu` and `mfu`
+(achieved / peak). **Peak:** unless `peak_tflops` or `peak_dtype` is set, the row follows
+`primus_diffusion_precision.linear` (fp8/mxfp8 -> fp8, mxfp4 -> fp4, else bf16). The table (`metrics/flops.py`):
+MI300X bf16 1307.4, fp8 2614.9; MI355X bf16 2516.6, fp8 5033.2 and fp4 10066.4 (the fp8/fp4 values are approximate
+nominal multiples). `gfx950` is assumed to be an MI355X (an MI350X is lower: set `peak_tflops`); the assumed device
+and peak are logged at start; an unknown device and no override: no `mfu`. Only the quantized linears run at the
+fp8/fp4 rate, so the MFU of a mixed model against that peak is conservative. MLflow is rank 0 only, imported lazily,
+a no-op when the package is missing, logs asynchronously when mlflow supports it (and every
+`mlflow_log_interval` steps), and records the `primus_diffusion_*` options and loop settings as parameters and the
+final checkpoint path. A failing `flops_per_sample` or a missing `_base_model` logs once and reports no MFU.
+
+**Memory, timing, summary and profiler options** (`primus_diffusion_metrics`). `memory: true` adds
+`mem_peak_allocated_gb` and `mem_peak_reserved_gb` to the step metrics every `memory_interval` steps (default 1; off by
+default). The allocator peaks are read on the host every step (no collective, no device sync) into a running maximum
+since the last report, so a `memory_interval` above 1 loses no peak, and a checkpoint save's peak is folded in when the
+save ends. The maximum over ranks (one small all-reduce) is taken only at report steps and once at train end
+(`mem_peak_*_final_gb`, in the log and in `run_summary.json`; the whole run including the final save). Set
+`memory_interval` to the interval you want collectives at (10 in the Flux examples). With `throughput` on (default) every
+step also reports `step_time_ms` and `tokens_per_s` from device events recorded at step begin and end and read only once
+complete (`query`, never a sync; the end event is usually still pending when the step ends, so the line typically carries
+the step before and `step_time_step` names it; `step_time_s` / `samples_per_s` keep the host clock), `step_period_ms`
+(device time from one step's start event to the next one's: contiguous, sums to wall time, includes the host work
+between steps; the summary's per-step array is keyed by the step it measures), and `data_wait_ms`, the host time the
+loop was blocked in the data iterator. When `training.output_dir` is set, rank 0 writes `<output_dir>/run_summary.json`
+at train end (schema in `metrics/summary.py`: per-step loss and times, peak memory, tokens and FLOPs per sample (image tokens, text tokens when known, and whether the count was inferred from the shape),
+wall-clock first/last step stamps, git sha (or `git_unavailable_reason`), config hash and `config_hash_no_paths`, world size, the loaded `primus_diffusion_*` options, and `perf_policy`: the resolved perf-policy record, see "Performance policy"). `profile: {start_step, num_steps, ranks,
+warmup_steps}` runs a torch.profiler window over steps `start_step .. start_step + num_steps - 1` (counted from 1 as in
+the log; `num_steps` default 5, `ranks` default `[0]`, `warmup_steps` default 0: that many steps before the window run
+under the profiler's warm-up phase and are not in the trace) and writes
+`<training.output_dir>/profile/rank<R>/trace_steps_<a>-<b>.json`; it needs `training.output_dir`, a window inside
+`training.steps` and ranks below the world size (all checked at setup). A failing trace export while the run is already
+aborting is logged, not raised over the original error. `checkpoint.final_save: false` (default true) skips the
+end-of-run checkpoint, `final/` weights and export (the periodic `save_steps` checkpoints stay; refused together with
+`primus_diffusion_export`); benchmark recipes set it with `checkpoint.resume: false` and a unique `output_dir` per run.
+
+**How a model provides FLOPs.** Override `PrimusDiffusionModel.flops_per_sample(latents, conditioning)` (default
+`None`): model FLOPs of one training sample, **without** the recompute of activation checkpointing.
+`metrics/flops.py` has the helpers: `matmul_flops(self, rules, default_tokens, training=True)` sums over the
+`nn.Linear`/conv layers, the token count of each given by the first matching glob rule (text-stream layers get the
+text tokens, modulation layers 1), counting the backward as 2x the forward for a layer with trainable weight and 1x
+for a frozen one (the base layers under LoRA have no weight-gradient matmul; a layer without `requires_grad`
+information counts as trainable), `attention_flops(q, kv, heads, head_dim)` adds the parameter-free attention
+matmuls (3x with `training_flops`: full attention, no causal halving, softmax/RoPE ignored; the same convention for
+Flux, Wan and Qwen-Image). See `PrimusWanTransformer.flops_per_sample` and `PrimusQwenImageTransformer.flops_per_sample`
+(their docstrings state what is counted; they are tested against a hand count and `FlopCounterMode`). FLOPs per GPU divide the whole job's work by the
+world size, so context-parallel ranks count correctly. Each step uses all of this rank's micro-batches
+(`trainer.step_batches`, each with its own shapes) and assumes the other data-parallel ranks match them: with
+bucketed data it is an estimate.
+
+**Restart wrapper** for chained jobs, generic over the launch command. Run **one wrapper around the whole job
+launcher** (the command that starts all nodes), not one per node:
+
+```
+python -m primus.backends.diffusion.diffusers.resilience.restart --output-dir <training.output_dir> \
+    --max-restarts 5 -- torchrun --nproc_per_node=8 ... <your usual command>
+```
+
+Before each launch it renames any `step_N` without a complete checkpoint (`COMPLETE`, `.metadata`,
+`trainer_state.pt`) to `step_N.partial` and relaunches; the trainer resumes from the newest complete step by itself
+(`checkpoint.resume`, default true). `{latest}` and `{step}` in the command are replaced for launchers that take a
+resume path. It stops on exit 0, or after `--max-restarts` *consecutive* relaunches that did not reach a newer
+checkpoint (a relaunch that does resets the count); `--target-step` ends the chain once a checkpoint at that step
+exists. SIGTERM/SIGINT to the wrapper are forwarded to the child and end the chain with 128 + signal, without a
+relaunch; a child killed by signal N is reported as 128 + N.
+
+## Precision (FP8 / MXFP8 / MXFP4)
+
+`quantization/` swaps `nn.Linear` for Primus-Turbo low-precision linears in place (the class changes; the
+`Parameter` objects, names and `state_dict` keys do not), so fp32 master weights, the optimizer, FSDP,
+checkpoints and the diffusers export keep working. It is a model-build hook at order 200 (after attention,
+before LoRA, which wraps the swapped linears). All options live in `primus_diffusion_precision`; a misspelled
+key fails `options.validate()`.
+
+```yaml
+primus_diffusion_precision:
+  linear: mxfp4            # bf16 (default, no swap) | fp8 | mxfp8 | mxfp4
+  fp8_granularity: tensorwise # fp8 only: tensorwise (the only one; rowwise and blockwise are not supported)
+  fp8_format: e4m3         # fp8 and mxfp8: e4m3 (default) | e5m2 | hybrid
+  mxfp4_backward: fp8      # mxfp4: mxfp4 (default) | fp8 | bf16 (precision of both backward GEMMs)
+  mxfp6_backward: mxfp4    # mxfp6: mxfp6 (default) | mxfp4 (MXFP6 forward, MXFP4 backward)
+  mxfp6_backend: default   # mxfp6: default | flydsl | aiter | flydsl_hybrid (Float6QuantConfig.default_backend)
+  mxfp4_sensitive_layers: true   # optional band of first/last blocks kept above MXFP4
+  mxfp4_sensitive_start: 2       # (mxfp4_sensitive_end: 8, mxfp4_sensitive_precision: tw_fp8 | bf16)
+  groups: {text: mxfp4, single: bf16}  # optional: per-group mode, first listed wins; `linear` for the rest
+  fprop_switch_step: 0           # >0: from this step MXFP4 forwards run in fprop_after_switch (fp8 | bf16)
+  fprop_after_switch: fp8        # must equal mxfp4_backward (refused: a forward-only switch needs a tensorwise-fp8 or bf16 forward with an MXFP4 backward, which no Turbo op gives)
+  eval_precision: same           # same | bf16: forward of the quantized linears in eval() mode
+```
+
+`groups` names come from the model's `precision_groups()` (FQN globs). Flux (`models/flux/quant.py`, unfused layout):
+`qkv` (double-block q/k/v, native's `qkv` kind), `image` and `text` (the two streams of the double blocks) and `single`
+(joint blocks): 114 / 114 / 114 / 190 of the 418 eligible linears (`qkv` overlaps `image` and `text`; list it first).
+`linear` stays the default mode of unlisted linears and must not be `bf16` when `groups` is set. The schedule is a
+step callback (`quantization/schedule.py`): a pure function of the step, so it survives resume; steps `0 .. N-1` run
+MXFP4. The MXFP6-forward / MXFP4-backward recipe is `linear: mxfp6` with `mxfp6_backward: mxfp4` below (needs a Turbo whose `Float6QuantConfig` has `dgrad_format` / `wgrad_format`). A forward-only switch of an MXFP4 linear (`fprop_switch_step`) is still refused: `gemm_fp6` gives an MXFP6 forward with an MXFP4 backward, but no Turbo op gives a tensorwise-fp8 or bf16 forward with one.
+
+`linear: mxfp6` runs Turbo's `gemm_fp6` (MXFP6, E2M3, 32-point Hadamard) through a `Float6QuantConfig`; `mxfp6_backward: mxfp4`
+sets `dgrad_format` / `wgrad_format` = `E2M1_X2` (the MXFP4 operands come from Turbo's MXFP6 packers, round to nearest, so
+`mxfp4_gradient_sr` / `mxfp4_preshuffle` do not apply and `mxfp4_gradient_sr` alone is refused), and `mxfp6_backend` sets
+`default_backend` (a default, not a pin). Features (in and out) must be 256-aligned or the linear stays bf16; tokens are
+zero-padded to 256. The build hook checks the public Turbo symbols it needs (`ops.gemm_fp6`, `Float6QuantConfig`, its fields,
+`Format.E2M1_X2`, `BackendType`) and raises, naming the key and the installed version, when one is missing. When no linear runs
+mxfp4, `mxfp4_sensitive_*` and `mxfp4_preshuffle` are refused when set (any value, `0` and `false` included) and so is
+`mxfp4_gradient_sr: true`, whatever `mxfp6_backward` is; an fp16 model or fp16 autocast is refused at setup (`gemm_fp6`
+returns bf16 only). A change of `mxfp6_backend` on resume does not warn (it changes no bits).
+The MLPerf disclosure lists `mxfp6` as the lowest linear precision, or `mxfp4` when `mxfp6_backward: mxfp4`.
+
+Opting a model in: set `capabilities.fp8` (fp8) and/or `capabilities.mx` (mxfp8, mxfp6, mxfp4) **and override
+`quant_filters()`** (the hook refuses a model that inherits the default, which would swap every linear). Exclude
+the timestep, text and condition embedders, modulation/AdaLN linears (`*norm*`, `*_mod*`), `proj_out`/`norm_out`
+and anything whose input is one vector per sample. Linears whose in/out features are not aligned (16 for fp8, 32
+for mxfp8, 256 / 128 for mxfp4 with / without preshuffle) stay `nn.Linear`; see the `[precision] ... kept` log.
+Only plain `nn.Linear` is swapped, not subclasses with their own `forward`.
+
+Rowwise and blockwise FP8 are not on the option surface: Primus-Turbo's rowwise FP8 GEMM can fault (illegal memory
+access) for small K or a single token, and blockwise FP8 was never validated on this path. `fp8_granularity:
+rowwise|blockwise` fails in `setup()` (`Precision.from_options`) with a "not supported" message that suggests
+`tensorwise`, `mxfp8` or `mxfp4`; `fp8_block_size` and `fp8_rowwise_experimental` are not options and fail
+`options.validate()` as unknown keys.
+
+**Composition.** The model-build hooks run in this order (the engine applies LoRA between the two halves):
+attention 100, quantization 200, LoRA 250, context parallelism 260, activation checkpointing 300, FSDP 400.
+What the options ask for is checked at `setup()` against the model's declared capabilities: every registered
+build hook may implement `capability_requests(config)` (quantization: `fp8` needs `capabilities.fp8`, `mxfp8` and `mxfp4`
+need `capabilities.mx`, an MXFP4 band in `tw_fp8` also `fp8`; attention: backend `fp8` needs `capabilities.fp8`) and the trainer
+merges them, so a model that declares nothing refuses every low-precision mode before any weight is loaded.
+No hook may use order 250: it is the engine's LoRA slot. The swapped linears keep their
+`state_dict` keys, so a checkpoint holds only the trainable tensors (the adapter and the optimizer state under LoRA)
+and a resume rebuilds the swap through the hook. The precision mode is recorded in the checkpoint's provider state
+(`precision`); a resume under a different mode loads and logs a warning. Under autocast the Turbo attention backends cast fp32 q/k/v (the
+QK norms of an fp32-master model return fp32) to the autocast dtype, as SDPA does. The chain is tested together in
+`tests/unit_tests/backends/diffusion/diffusers/test_composed_hooks.py` (CPU, a fake linear stands in for Turbo).
+Kernels live in Primus-Turbo; Primus-Turbo is imported by `quantization/turbo.py`, `attention/diffusers_backend.py` and `distributed/selective_ac.py` only.
 
 ## Tests
 
+Install the pinned dependencies once (`diffusers`, `transformers`, `torchao>=0.16`, `peft`):
+
 ```bash
 pip install -r primus/backends/diffusion/diffusers/requirements.txt
+```
+
+CPU suite (no GPU needed; the tiny-model tests build small random Wan and Qwen-Image transformers):
+
+```bash
 pytest tests/unit_tests/backends/diffusion/diffusers -q
 ```
 
-CPU only. Without diffusers installed, the modules marked `# requires-diffusers` are not collected (pytest warns). The same applies when an installed distribution does not satisfy `requirements.txt`: only the marked modules are skipped, with one warning
-(`conftest.py`). Add `--require-diffusers` to make that a collection error instead, for a run that must execute them
+Without diffusers installed, the modules marked `# requires-diffusers` are not collected (pytest warns) and everything
+else still runs. Add `--require-diffusers` to make that a collection error instead, for a run that must execute them
 (for example `pytest tests/unit_tests/backends/diffusion/diffusers --require-diffusers`; the option is registered in
-`tests/unit_tests/conftest.py`, so it works for any run under `tests/unit_tests`).
+`tests/unit_tests/conftest.py`, so it works for any run under `tests/unit_tests`). A package of `requirements.txt` installed below its pin (for example `torchao` older
+than 0.16) counts as unmet: the marked modules are skipped with the same warning. A diffusers that satisfies the pins but
+does not import is not hidden: those modules error. The import-compatibility check is
+`tests/unit_tests/backends/diffusion/diffusers/test_import_compat.py`: it compares the installed diffusers and
+transformers with `requirements.txt` and imports every module under `diffusers/`.
+
+CI: the unit directory is collected by the core unit steps of both torch jobs with no diffusers-specific `ci.yaml` step.
+The CI image carries the pins: `.github/workflows/docker/Dockerfile` installs diffusers, torchao and peft at the versions of
+`requirements.txt` on top of `BASE_IMAGE` (a temporary block until the base image ships them; see
+`docs/04-technical-guides/diffusion-models/diffusers/dependencies.md`), so those steps collect every module. On an image
+without the pins, such as the stock `rocm/primus:v26.8` image, the conftest skips every module marked `# requires-diffusers`
+(the trainer, engine, loop, model, objective, sampler, export, MLPerf and most resilience and sync-free tests). This change
+has no GPU integration tests.
+To install the pins locally without touching the image's torch: `pip install --no-deps --target <dir> -r
+primus/backends/diffusion/diffusers/requirements.txt` and `PYTHONPATH=<dir> pytest ...`.
+
+## Models and data
+
+The example configs and the docs name Hugging Face Hub model ids and datasets. The models and data are not part of
+this repository and are not covered by its licence: follow the licence and the terms of use of each model and dataset
+you download or train on.
+
+## Third-party code
+
+Files adapted from Apache License 2.0 projects each keep the AMD header and carry an "Adapted from ... (Apache License 2.0)"
+notice with the upstream copyright and the licence text, following the per-file Apache notices used elsewhere in the
+repository (for example `primus/backends/diffusion/models/wan/configuration_wanvideo.py`). `models/flux/init.py` is
+adapted from the BSD 3-Clause TorchTitan and carries the BSD notice and licence text instead. This change does not edit the root `LICENSE`;
+the per-file notices are the attribution for these files, and entries for the projects listed below are handled with the
+repository's third-party attribution, not here.
+
+| file | adapted from | upstream |
+|---|---|---|
+| `objectives/timesteps.py` | NeMo AutoModel `components/flow_matching` (timestep sampling, time shift), NVIDIA | https://github.com/NVIDIA-NeMo/Automodel |
+| `samplers/flow_match.py` | VeRL-Omni `verl_omni/pipelines/schedulers/flow_match_sde.py` (SDE step and log-probability), Bytedance | https://github.com/verl-project/verl-omni |
+| `objectives/timesteps.py` (formulas) | diffusers `training_utils.compute_density_for_timestep_sampling` | https://github.com/huggingface/diffusers |
+| `models/flux/convert.py` | diffusers `scripts/convert_flux_to_diffusers.py` (key mapping), The HuggingFace Team | https://github.com/huggingface/diffusers |
+| `models/flux/init.py` | TorchTitan `experiments/flux` (`init_weights` rules), Meta Platforms, Inc. and affiliates, BSD 3-Clause License; TorchTitan's own comment on these rules reads "Adapted from DiT weight initialization" | https://github.com/pytorch/torchtitan |
+| `objectives/profiles.py` (the Wan time-shifted timestep weighting lines) | DiffSynth-Studio v1.1.8 `diffsynth/schedulers/flow_match.py`, Zhongjie Duan, Apache License 2.0 | https://github.com/modelscope/DiffSynth-Studio |
+| `objectives/dpo.py` | diffusers `train_diffusion_dpo.py` (loss form), The HuggingFace Team | https://github.com/huggingface/diffusers |
+| `tests/unit_tests/backends/diffusion/diffusers/samplers/verl_flow_match_sde_oracle.py` | vendored VeRL-Omni file with its original Apache header (test oracle only) | https://github.com/verl-project/verl-omni |

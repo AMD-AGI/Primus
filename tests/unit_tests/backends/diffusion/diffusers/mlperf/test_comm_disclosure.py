@@ -1,0 +1,69 @@
+###############################################################################
+# Copyright (c) 2026, Advanced Micro Devices, Inc.
+#
+# See LICENSE for license information.
+###############################################################################
+
+"""The MLPerf comm-precision disclosure under the ``performance`` policy: ``bf16_all_gather: blocks`` is injected into the
+options, but the bf16 gather only happens when FSDP was built. At one rank (``_is_fsdp() is False``) nothing is gathered
+in bf16, so the callback must disclose fp32 params as the comm dtype, not ``bfloat16``."""
+
+import types
+
+import pytest
+
+torch = pytest.importorskip("torch")
+# requires-diffusers: collected only when diffusers imports (see conftest.py)
+
+from primus.backends.diffusion.diffusers import components, options  # noqa: E402
+from primus.backends.diffusion.diffusers.mlperf import callback as cbmod  # noqa: E402
+from primus.backends.diffusion.diffusers.perf import policy as pp  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _declared(fresh_options):
+    components.load_all()
+    yield
+
+
+def _trainer(fsdp: bool):
+    engine = types.SimpleNamespace(
+        module=torch.nn.Linear(2, 2),  # fp32 parameters
+        _is_fsdp=lambda: fsdp,
+    )
+    return types.SimpleNamespace(engine=engine)
+
+
+def _comm(fsdp: bool) -> str:
+    options.load({"primus_diffusion_perf": {"policy": "performance"}})
+    options.validate()
+    pp.validate()
+    pp.apply(pp.resolve(pp.Facts(fsdp=fsdp), {}))  # injects bf16_all_gather: blocks either way
+    cb = cbmod.MLPerfCallback.__new__(cbmod.MLPerfCallback)  # _precisions reads no instance state
+    return cb._precisions(_trainer(fsdp))["comm"]
+
+
+def test_performance_without_fsdp_discloses_fp32_comm():
+    assert _comm(False) == "fp32"
+
+
+def test_performance_with_fsdp_discloses_bfloat16_comm():
+    assert _comm(True) == "bfloat16"
+
+
+def test_the_attention_disclosure_follows_the_installed_backend_with_the_key_unset(monkeypatch):
+    """With ``primus_diffusion_attention.backend`` unset the disclosure reads the accessor: a shipped default of fp8
+    is disclosed when Turbo can serve it, and bfloat16 when it cannot (the run then uses SDPA)."""
+    from primus.backends.diffusion.diffusers.attention import diffusers_backend as db
+    from primus.backends.diffusion.diffusers.attention import turbo
+
+    def refuse(fp8=False):
+        raise ImportError("no Primus-Turbo")
+
+    turbo.reset_installed()
+    monkeypatch.setattr(turbo, "DEFAULT_BACKEND", "fp8")
+    cb = cbmod.MLPerfCallback.__new__(cbmod.MLPerfCallback)
+    monkeypatch.setattr(db, "check_turbo_attention", refuse)
+    assert cb._precisions(_trainer(False))["attn"] == "bfloat16"
+    monkeypatch.setattr(db, "check_turbo_attention", lambda fp8=False: None)  # a fake Turbo imports
+    assert cb._precisions(_trainer(False))["attn"] == "fp8"
