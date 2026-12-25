@@ -86,5 +86,5 @@ Preset: `primus/configs/models/diffusion/mochi_diffusers.yaml` (`model.name: moc
 
 ## Not validated
 
-Released weights; any GPU run (smoke, context parallelism, FP8, diffusers 0.43.0); ring CP and CP4; real shapes and
+Released weights; any GPU run (smoke, context parallelism, FP8, diffusers 0.43.0); ring CP; real shapes and
 memory (Klein 4B, Mochi-1 10B); the sync-free limit and any performance.
