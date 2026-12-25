@@ -5,8 +5,8 @@
 ###############################################################################
 
 """The Wan 2.2 A14B AutoModel-parity example preset: every key is declared (a misspelled key would be ignored
-otherwise), the option set is exactly the AutoModel keep list, reshard policy and head/tail settings, and a keep list
-without activation checkpointing is refused."""
+otherwise), the option set is exactly the AutoModel-style keep list and reshard policy plus the head/tail keys, and a
+keep list without activation checkpointing is refused."""
 
 from pathlib import Path
 
