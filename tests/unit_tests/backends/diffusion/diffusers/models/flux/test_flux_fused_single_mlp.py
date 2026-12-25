@@ -611,13 +611,13 @@ def test_check_block_refusals():
         fused_single_mlp.check_block("block", block)
 
 
-@pytest.mark.parametrize("switch", [{"heal_config": object()}, {"fprop_override": "fp8"}])
-def test_a_forward_precision_switch_is_refused(switch):
-    """A heal / override config would not be followed by the fused forward: it reads the config only."""
+@pytest.mark.parametrize("linear", ["proj_mlp", "proj_out"])
+def test_a_forward_override_set_at_build_is_refused(linear):
+    """An ``fprop_override`` already set when the block is built is not followed by the fused forward (the A6W4 -> FP8 switch that
+    flips later is, per call): refused, on either linear."""
     block = _linear_block()
-    for name, value in switch.items():
-        setattr(block.proj_mlp, name, value)
-    with pytest.raises(ValueError, match="forward-precision switch"):
+    getattr(block, linear).fprop_override = "fp8"
+    with pytest.raises(ValueError, match=rf"{linear} already holds a forward override"):
         fused_single_mlp.check_block("block", block)
 
 
@@ -784,11 +784,18 @@ def test_the_resume_guard_refuses_a_checkpoint_of_the_other_setting(fresh_option
     model.check_resume_state(model.runtime_state())
     plain.check_resume_state(plain.runtime_state())
     plain.check_resume_state(None)  # a checkpoint that predates the record is an unsplit one
-    with pytest.raises(ValueError, match=r"fused_single_mlp=true, this run has false"):
+    with pytest.raises(
+        ValueError,
+        match=r"checkpoint holds each single block's proj_out split into proj_out_attn and proj_out_mlp, this run has it whole",
+    ):
         plain.check_resume_state(model.runtime_state())
-    with pytest.raises(ValueError, match=r"fused_single_mlp=false, this run has true"):
+    with pytest.raises(
+        ValueError, match=r"checkpoint holds each single block's proj_out whole, this run has it split"
+    ):
         model.check_resume_state({})
-    with pytest.raises(ValueError, match=r"fused_single_mlp=false, this run has true"):
+    with pytest.raises(
+        ValueError, match=r"checkpoint holds each single block's proj_out whole, this run has it split"
+    ):
         model.check_resume_state(None)
 
 
@@ -904,11 +911,16 @@ def test_engine_save_pretrained_and_resume_guard(fresh_options, turbo_fake, tmp_
     loop(make(True), 2, out=out, save_steps=2, resume=False)
     tail = loop(make(True), 4, out=out, resume=True)
     assert [m["loss"] for m in tail] == [m["loss"] for m in full[2:]]
-    with pytest.raises(ValueError, match="fused_single_mlp=true, this run has false"):
+    with pytest.raises(
+        ValueError,
+        match="checkpoint holds each single block's proj_out split into proj_out_attn and proj_out_mlp, this run has it whole",
+    ):
         loop(make(False), 4, out=out, resume=True)
     out2 = str(tmp_path / "ckpt_unsplit")
     loop(make(False), 2, out=out2, save_steps=2, resume=False)
-    with pytest.raises(ValueError, match="fused_single_mlp=false, this run has true"):
+    with pytest.raises(
+        ValueError, match="checkpoint holds each single block's proj_out whole, this run has it split"
+    ):
         loop(make(True), 4, out=out2, resume=True)
 
 

@@ -15,6 +15,20 @@ to HBM. The op, the packers and the GEMMs are Primus-Turbo's (``primus_turbo.pyt
 wires them, with no kernel and no autograd of its own. The MXFP6 / MXFP4 backward, the GEMM backend and the operand
 layout are the ``Float6QuantConfig`` of the linears, which the op takes as it takes it from ``gemm_fp6``.
 
+With the A6W4 forward (``primus_diffusion_precision.mxfp6_fprop_weight: mxfp4``, ``Float6QuantConfig.fprop_weight_format =
+E2M1_X2``) the same call runs the A6W4 branch of ``mlp_fp6``: the config alone chooses the recipe, so the operands are
+passed exactly as above (tokens padded to 256, which that branch needs and does not do itself). That branch returns the
+weight gradients and does not write ``main_grad``;
+``fused_bias_colsum``'s ``triton_colsum`` is accepted and changes nothing there (its backward pack already finishes fc1's bias
+gradient). Its numerics are Turbo's, documented on ``mlp_fp6``: the GELU starts from the float32 GEMM sum rather than the
+bf16-rounded biased pre-activation (one rounding, so the activation can differ from the unfused A6W4 chain in the last bf16
+place), and fc1's bias gradient is summed with float32 atomics, so a fused A6W4 run is not bitwise reproducible from run to run.
+
+With ``primus_diffusion_precision.mxfp6_prequant_gather: true`` the linears' weights are Turbo's pre-quantized A6W4 weights (the packs of
+the FSDP2 gather, no bf16 copy). ``weight_in`` hands such a weight to ``mlp_fp6`` as the object it is,
+with no cast, so the op packs no weight and reads the gathered packs; both ``w1`` and ``w2`` must be pre-quantized (Turbo refuses a mix
+with a weight that kept the bf16 gather, naming the op). Without the key the weights are cast to the compute dtype as before.
+
 The forward is bound to the ``FeedForward`` *instances* (``module.forward = MethodType(...)``), as ``fused_ops`` does, so
 a run without the key and every other model in the process keep diffusers' code.
 
@@ -26,16 +40,17 @@ Not bit-identical to the unfused chain, as Turbo's ``mlp_fp6`` documents: the pa
 ``2 / (1 + exp(-2u))`` (a few packed codes per million differ by one step), fc1's bias gradient is a different fp32
 summation, and the activation is never rounded to a BF16 tensor. Run the precision gate before relying on the key.
 
-A request that cannot be honoured **raises** at model build: Primus-Turbo without ``mlp_fp6``, a diffusers
+A request that cannot be honoured **raises** at model build: Primus-Turbo without ``mlp_fp6`` (with the A6W4 forward: without its
+A6W4 branch, or without the form that reads the pre-quantized weights when the gather is on; :func:`require_a6w4_fused_op`), a diffusers
 ``FeedForward`` / ``GELU`` forward other than the pinned one, a feed-forward that is not Linear -> tanh GELU -> Dropout(0)
--> Linear, a linear that is not a ``Float6Linear`` (precision other than ``mxfp6``), a ``Float6Linear`` with a
-forward-precision switch (``heal_config`` / ``fprop_override``, which the fused forward would not
-follow), streams whose ``Float6Linear`` configs differ (a group of ``primus_diffusion_precision.groups`` in another
+-> Linear, a linear that is not a ``Float6Linear`` (precision other than ``mxfp6``), a ``Float6Linear`` whose forward
+override (``fprop_override``) is already set at build (the A6W4 -> FP8 switch sets it later, at ``fprop_switch_step``, and the fused
+forward follows it on every call), streams whose ``Float6Linear`` configs differ (a group of ``primus_diffusion_precision.groups`` in another
 mode: all 38 streams share one config, or the key is refused), a frozen, hooked or DTensor linear, LoRA, an instance
 ``forward`` already on the feed-forward (``fused_gelu``, which needs stock BF16 linears and is refused with any
 quantized precision anyway). What is decided per call stays a fallback to diffusers' forward (the stock
-``Float6Linear`` path): extra arguments, a non-CUDA or non-BF16 activation, fewer tokens than ``min_tokens``, and
-``eval()`` mode with ``eval_precision: bf16``.
+``Float6Linear`` path): extra arguments, a non-CUDA or non-BF16 activation, fewer tokens than ``min_tokens``, ``eval()`` mode
+with ``eval_precision: bf16``, and the forward of the A6W4 -> FP8 switch (``forward_switched``, read on every call).
 
 Tokens are zero-padded to 256 and sliced back, as ``Float6Linear`` does. The padded rows of fc2's operand hold
 ``gelu(b1)`` rather than zero (the activation is computed after the padding); their output gradient is zero, so no
@@ -72,6 +87,9 @@ from primus.backends.diffusion.diffusers.quantization.turbo import (
     Float6Linear,
     _compute,
     _pad_tokens,
+    forward_switched,
+    is_a6w4,
+    require_a6w4_fused_op,
 )
 from primus.backends.diffusion.diffusers.quantization.wgrad_args import (
     mlp_wgrad_kwargs,
@@ -194,10 +212,10 @@ def check_stream(where: str, ff: nn.Module) -> None:
                 "MLP and needs primus_diffusion_precision.linear: mxfp6 on every double-block feed-forward linear "
                 "(a group of primus_diffusion_precision.groups in another mode is refused too; turn the key off)"
             )
-        if getattr(mod, "heal_config", None) is not None or getattr(mod, "fprop_override", None) is not None:
+        if getattr(mod, "fprop_override", None) is not None:
             raise ValueError(
-                f"{KEY}: {name} has a forward-precision switch (heal_config / fprop_override) that the "
-                "fused MLP would not follow; keep this stream in mxfp6 or turn the key off"
+                f"{KEY}: {name} already holds a forward override (fprop_override) at build; the fused MLP follows the "
+                "A6W4 -> FP8 switch per call, but not an override set before it is built; turn the key off"
             )
         if _is_dtensor(mod.weight):
             raise ValueError(
@@ -230,11 +248,12 @@ def _count_fallback() -> None:
 
 def _fused_out(self, ops, hidden_states: torch.Tensor, colsum: bool):
     """``ops.mlp_fp6`` of ``hidden_states`` through the feed-forward's linears, as ``(out [M, H], dtype)`` without fc2's bias
-    (the caller adds it), or ``None`` when the op does not take the call: ``eval()`` mode with ``eval_precision: bf16``, a
-    non-CUDA or non-BF16 activation, fewer tokens than ``min_tokens``. ``colsum`` is ``fused_bias_colsum``."""
+    (the caller adds it), or ``None`` when the op does not take the call: evaluation mode with ``eval_precision: bf16``, the
+    forward of the A6W4 -> FP8 switch (``forward_switched``: the stock path runs the linears in FP8), a non-CUDA or non-BF16
+    activation, fewer tokens than ``min_tokens``. ``colsum`` is ``fused_bias_colsum``."""
     global _CALLS
     fc1, fc2 = self.net[0].proj, self.net[2]
-    if fc1.eval_bf16 and not self.training:
+    if (fc1.eval_bf16 and not self.training) or forward_switched(fc1):
         _count_fallback()
         return None
     x2d, w1, dtype = _compute(hidden_states, fc1)
@@ -341,6 +360,9 @@ def enable(model: nn.Module) -> Dict[str, int]:
         )
     check_glue_keys()
     ops = turbo_ops(KEY, "mlp_fp6")
+    ref_linear = ref_ff.net[0].proj
+    if is_a6w4(ref_linear.config):  # a Turbo with the config field may still lack the A6W4 branch of the op
+        require_a6w4_fused_op(KEY, "mlp_fp6", prequantized=bool(ref_linear.prequantized_weights))
     colsum = options.flag(BIAS_COLSUM_KEY, False)
     if colsum:
         require_colsum(ops.mlp_fp6, "mlp_fp6")
@@ -356,7 +378,9 @@ def enable(model: nn.Module) -> Dict[str, int]:
     reset_calls()
     report_after_first_forward(model, report_calls)
     log(
-        f"fused Flux MLP: {len(streams)} double-block feed-forwards run Turbo's mlp_fp6 (the MXFP6 linears' config)"
+        f"fused Flux MLP: {len(streams)} double-block feed-forwards run Turbo's mlp_fp6 (the MXFP6 linears' config"
+        + ("; A6W4 forward" if is_a6w4(ref_ff.net[0].proj.config) else "")
+        + ")"
         + ("; fc1's bias gradient is one Triton column sum (fused_bias_colsum)" if colsum else "")
         + (
             "; fc2's bias and the gated residual are Turbo's gated_bias_residual (fused_gated_residual)"

@@ -126,7 +126,7 @@ Primus-Turbo Flux ops. Opt-in keys; no other preset changes.
 | Root and last unit resharding (`parallel.reshard_root_after_forward`, `no_reshard_units`) | resharded | `false` and `[-1]`: not resharded | no FSDP: inert; a model without wrap units pins the last-unit default off (recorded as pinned) |
 | `optimizer.impl` | `torch` (foreach) | `auto`: `local_shard` under FSDP2, `fused` for plain tensors (on one GPU `auto` -> `fused` is not bitwise equal to `torch`, the foreach AdamW) | at build: DTensor Shard/Replicate params, or fused supported; else `torch` with the reason |
 | Gradient clip (`perf.fold_grad_clip`) | explicit `clip_grad_norm_` (grads multiplied) | folded: the fused kernel divides the grads by `grad_scale = 1/c` (c = the clip coefficient) and writes the clipped gradient back into `p.grad`; the post-step state matches the explicit clip | `impl` is `local_shard` or `fused` on plain tensors; fp32 gradients checked at every step; else the explicit clip |
-| Compile (`compile.enable`) | off; at the recompile limit `fullgraph: true` raises, `fullgraph: false` falls back to eager | per-block compile for CP = 1 (`perf.policy.COMPILE_DEFAULT_ON` is true) | CP > 1, single-process (no FSDP) and `parallel.sharding: ddp` / `zero1` runs are pinned off (an explicit `compile.enable: true` with `ddp` / `zero1` is refused) (`zero1_flat` is not pinned: it compiles each unit's `forward`, with the flat-bucket hooks outside the compiled region)(an explicit enable with CP > 1 is still refused); `keep_ffn_up_outputs` set pins compile off (an explicit `compile.enable: true` with it is refused); a quantized linear or fp8 attention backend pins the compile default off (logged; an explicit `true` is honoured) unless every linear mode in use is `mxfp6` (`linear: mxfp6`, or `groups` modes all `mxfp6` or `bf16`) and the attention backend is not `fp8` (`perf.policy.COMPILE_EVIDENCE_MODES`: the MXFP6 forward / MXFP4 backward Flux run compiled 57 units with no recompile and no graph break on 8 GPUs; the policy keys on the mode name `mxfp6` alone, so every mxfp6 variant takes the compile default without a compile run of its own: `mxfp6_backward: mxfp6` (the same `gemm_fp6` function with another config), each `mxfp6_backend`, and any variant a later change adds to the mxfp6 linear, such as an MXFP4 forward weight); fp8, mxfp8, mxfp4 and fp8 attention have no compile run on this backend yet. The recompile at the `fprop_switch_step` (the forward changes precision, so the graph changes) is expected but not validated |
+| Compile (`compile.enable`) | off; at the recompile limit `fullgraph: true` raises, `fullgraph: false` falls back to eager | per-block compile for CP = 1 (`perf.policy.COMPILE_DEFAULT_ON` is true) | CP > 1, single-process (no FSDP) and `parallel.sharding: ddp` / `zero1` runs are pinned off (an explicit `compile.enable: true` with `ddp` / `zero1` is refused) (`zero1_flat` is not pinned: it compiles each unit's `forward`, with the flat-bucket hooks outside the compiled region)(an explicit enable with CP > 1 is still refused); `keep_ffn_up_outputs` set pins compile off (an explicit `compile.enable: true` with it is refused); a quantized linear or fp8 attention backend pins the compile default off (logged; an explicit `true` is honoured) unless every linear mode in use is `mxfp6` (`linear: mxfp6`, or `groups` modes all `mxfp6` or `bf16`) and the attention backend is not `fp8` (`perf.policy.COMPILE_EVIDENCE_MODES`: the MXFP6 forward / MXFP4 backward Flux run compiled 57 units with no recompile and no graph break on 8 GPUs; the policy keys on the mode name `mxfp6` alone, so every mxfp6 variant takes the compile default without a compile run of its own: `mxfp6_backward: mxfp6` (the same `gemm_fp6` function with another config), each `mxfp6_backend`, `mxfp6_fprop_weight: mxfp4` (the A6W4 forward, another config of the same function), and any later variant of the mxfp6 linear); fp8, mxfp8, mxfp4 and fp8 attention have no compile run on this backend yet. The recompile at the `fprop_switch_step` (the forward changes precision, so the graph changes) is expected; the MLPerf warm-up builds it before step 0 (`precompile_scope`); not validated on a GPU yet |
 | Sync-free loop (`perf.sync_free`) | off | on (`perf.policy.SYNC_FREE_DEFAULT_ON` is true) | `optimizer.impl` is not `torch` (the fused kernel's `found_inf` gates the update); `parallel.sharding` is not `ddp` / `zero1` (pinned off; an explicit `true` is refused); no loss-spike guard with `spike_action: skip`; per-block compile is not on (the default does not combine the two, because the loop has not been run together with compile; an explicit `true` is honoured next to compile); else pinned off. An explicit `true` that fails one of the first three conditions is refused at setup |
 
 Known compile caveat: `compile/config.py` uses `fullgraph: true`, `dynamic: false`, so a run whose batch shapes vary
@@ -368,16 +368,21 @@ stream (`ff`, `ff_context`) as Turbo's `mlp_fp6`: fc1, tanh GELU and fc2 on MXFP
 and its gradient never reach HBM. It needs `primus_diffusion_precision.linear: mxfp6` on every double-block feed-forward
 linear (the MXFP6 or MXFP4 backward, the GEMM backend and the operand layout are those linears' `Float6QuantConfig`) and
 refuses, at build, any other precision, a `groups` entry in another mode (all double-block streams share one config, and
-a stream with a forward-precision switch (`heal_config` / `fprop_override`), which the fused forward would not follow, is refused), Primus-Turbo without
+a stream whose `fprop_override` is already set at build is refused; the A6W4 -> FP8 switch sets it later and the fused forward follows it per call), Primus-Turbo without
 `mlp_fp6`, LoRA, a frozen, hooked or DTensor linear, an existing instance `forward`, and context, tensor or pipeline
 parallelism. Per call, extra
-arguments, a non-CUDA or non-BF16 activation, tokens below `min_tokens` and `eval()` mode with `eval_precision: bf16` keep
-the stock `Float6Linear` path. The single-stream blocks are `fused_single_mlp`'s (below). The result is not bit-identical to the
+arguments, a non-CUDA or non-BF16 activation, tokens below `min_tokens`, `eval()` mode with `eval_precision: bf16` and the
+forward of the A6W4 -> FP8 switch (read on every call, from `fprop_switch_step` on) keep the stock `Float6Linear` path. The single-stream blocks are `fused_single_mlp`'s (below). The result is not bit-identical to the
 unfused chain: Turbo's packer evaluates the GELU as `2 / (1 + exp(-2u))` (a few packed codes per million differ by one step),
 fc1's bias gradient is summed in another fp32 order, and the activation is never rounded to a BF16 tensor; run the precision gate
 before relying on it. Confirm in a trace that the op ran: the GELU kernels of the double blocks are gone and
 the fused packers (`quantize_mxfp6_kernel` with the BIAS_GELU and BIAS_GELU_BACKWARD prologues) appear once per
 feed-forward and pass.
+
+With the A6W4 forward (`mxfp6_fprop_weight: mxfp4`) the same call runs the A6W4 branch of `mlp_fp6`: the linears' config chooses
+the recipe and the operands are the same (tokens padded to 256). The trace of an A6W4 run does not show those A6W6 kernels. It shows,
+per feed-forward and step, one `gemm_a6w4` for fc1 with the GELU-dual epilogue (the activation packer after a plain GEMM where
+the kernel declines the store for a shape) and the dGELU pack with the column sum (`dual_bias_dgelu`) in the backward.
 
 `fused_single_mlp` (`models/flux/fused_single_mlp.py`, build hook `flux_fused_single_mlp`, order 215) runs the MLP and the
 out-projection of every single-stream block as Turbo's `mlp_proj_fp6`: `proj_out` contracts over `[attention output | tanh
@@ -385,8 +390,8 @@ GELU(proj_mlp(x))]`, so its weight splits by columns and the projection is the s
 activation-half GEMM on MXFP6 operands (the composition Megatron's local MXFP6 single block uses). `proj_mlp`'s bias and the
 GELU (forward), and the GELU's gradient with `proj_mlp`'s bias gradient (backward), are applied inside the MXFP6 packers, so
 the activation, its gradient and the `[tokens, 15360]` concatenation never reach HBM. It is not bit-identical to the
-unfused block (the K split sums two bf16-rounded GEMM outputs; the packer's GELU rounding differs by a few packed codes per
-million), so check the numerics before relying on it. At build it splits each `proj_out` into two parameters (the reverse
+unfused block (the MXFP6 forward: the K split sums two bf16-rounded GEMM outputs; the packer's GELU rounding differs by a few
+packed codes per million), so check the numerics before relying on it. At build it splits each `proj_out` into two parameters (the reverse
 of `fused_qkv`; `models/flux/split_proj_out.py`): `proj_out_attn` (`weight [H, Ko]`, the bias) and `proj_out_mlp` (`weight
 [H, F]`), both `Float6Linear`s of `proj_out`'s config and bitwise copies of its columns, so the op reads the halves in place
 (no copy of a weight half per forward, no concatenation of the weight gradient per backward) and the live `Float6Linear`
@@ -394,13 +399,27 @@ count is one per single block higher than the swap's census line. Exports and `s
 back (the halves concatenated); a DCP resume checkpoint keeps the split names and must be resumed with the same setting
 (`check_resume_state` refuses a mismatch). It needs `primus_diffusion_precision.linear: mxfp6` on every
 single-block `proj_mlp` / `proj_out` (the MXFP6 or MXFP4 backward, the GEMM backend and the operand layout are those linears'
-`Float6QuantConfig`) and refuses, at build, any other precision or a `groups` entry in another mode, a forward-precision
-switch (`heal_config` / `fprop_override`), Primus-Turbo without `mlp_proj_fp6`, LoRA, a frozen, hooked or DTensor linear, an existing instance
-`forward`, and context, tensor or pipeline parallelism. Per call, a non-CUDA or non-BF16 activation, tokens below `min_tokens`
-and `eval()` mode with `eval_precision: bf16` keep the stock expression. The double blocks are `fused_mlp`'s. Confirm in a
+`Float6QuantConfig`) and refuses, at build, any other precision or a `groups` entry in another mode, a linear whose
+`fprop_override` is already set (the A6W4 -> FP8 switch sets it later and the fused forward follows it per call), Primus-Turbo without `mlp_proj_fp6`, LoRA, a frozen, hooked or DTensor linear, an existing instance
+`forward`, and context, tensor or pipeline parallelism. Per call, a non-CUDA or non-BF16 activation, tokens below `min_tokens`,
+`eval()` mode with `eval_precision: bf16` and the forward of the A6W4 -> FP8 switch (from `fprop_switch_step` on) keep the stock expression. The double blocks are `fused_mlp`'s. Confirm in a
 trace that the op ran: the single block's `add_cat_gelu_quantize` and `gelu_backward_slice` kernels and its full-width
 (`K = 15360`) pack are gone, and the fused packers (`quantize_mxfp6_kernel` with the BIAS_GELU and BIAS_GELU_BACKWARD
 prologues) appear once per single block and pass.
+
+With the A6W4 forward (`mxfp6_fprop_weight: mxfp4`) the key runs the A6W4 branch of `mlp_proj_fp6`, which contracts `proj_out` in
+one GEMM over `[attention | MLP]` (the unfused block's layout) instead of the sum of two, so **`proj_out` is not split**: the block
+keeps its `proj_out` (`weight [H, Ko + F]`), the op takes that weight whole and returns the gradient of the whole weight, the
+model's split flag is not set, exports, `save_pretrained` and the resume record are the stock ones (a checkpoint of an A6W4 run
+with the key resumes with the key off, and the other way round; one written with a split `proj_out` by an A6W6 run does not
+resume under A6W4, and `check_resume_state` says so), and a call the op does not take runs diffusers' expression, `proj_out` over
+the concatenation. The live `Float6Linear` count equals the swap's census line. Turbo's operand rules for the A6W4 op are checked
+at build: the contraction of each part of `proj_out`, the attention width and the MLP width, must be a multiple of 1024 (the A6W6
+split needs 256). The op does not write `main_grad`. It returns the
+gradient of the attention output as a column view of the projection's input gradient (row stride `Ko + F`), not a copy. A trace of
+an A6W4 run shows, per single block and step, one legs pack of `[attention output | activation]` and one `gemm_a6w4` with
+`K = Ko + F` for `proj_out` (and no split linears), and `dual_bias_dgelu` in the backward; the A6W6 kernels named in the
+paragraph above are not there.
 
 `fused_single_act_pack` (opt-in, default off; needs `fused_single_mlp`) also packs the attention output with the activation:
 Turbo's `mlp_proj_fp6(..., merged_act_pack=True)` replaces the single block's two forward packs, the plain dual pack of the
@@ -412,7 +431,12 @@ Primus-Turbo whose `mlp_proj_fp6` has no `merged_act_pack` and a linear config t
 token count whose 256-row tiles are even in number and at least four (for Flux, B x (text + image tokens) padded to 256); any
 other count keeps the two separate packs, which write the same bytes (one launch and one read more), so the key does not raise
 on a shape. Confirm in a trace, at a token count the kernel takes, that it ran: the single block's `quantize_mxfp6_kernel` launch on the attention output is gone, and the activation's BIAS_GELU pack is
-replaced by one pair-pack kernel per single block.
+replaced by one pair-pack kernel per single block. With the A6W4 forward the argument selects the A6W4 recipe's one-launch pack of
+`[attention output | activation]` (off: one launch per leg, the same bytes): that recipe has no `flydsl_hybrid` backend and an MXFP4
+backward by construction, and Turbo never refuses the argument for the token count, so the build checks only that `mlp_proj_fp6`
+takes it. The key means the same in both recipes and the A6W4 forward does not imply it: the A6W4 launch config sets
+`fused_single_act_pack: true` to get the one-launch pack, and an explicit `false` keeps one launch per leg. In an A6W4 trace the
+key shows as one merged legs-pack launch per single block instead of two.
 
 `fused_gated_residual` (`models/flux/fused_mlp.py`, `fused_single_mlp.py`; helpers in `fused_ops.py`, default off) ends each double-block
 feed-forward and each single block with Turbo's `gated_bias_residual` (`resid + gate * (y + bias)`): the projection's output is saved
@@ -456,10 +480,12 @@ activation, fewer rows than `min_tokens`, `eval_bf16`) is one call of `linear1` 
 exports and `save_pretrained` write the stock names back (`PrimusFluxTransformer.export_splits` maps the rows of `linear1` to `to_q`, `to_k`, `to_v` and `proj_mlp`), and a DCP
 resume across the key is refused (`check_resume_state` names it). The weights are built from the ones the model already holds, which the init draws on the fused
 shapes in native's order, so a `linear1` holds the values native's would. The key is recipe-neutral like `fused_mlp` and `fused_single_mlp`: the precision config
-alone picks the recipe, and no sharding is refused, since `linear1` is one parameter; the key needs `mxfp6_backend: flydsl_hybrid`, as `fused_single_act_pack` does. It composes with `mxfp6_prequant_gather` (the weight is the one pre-quantized weight a `Float6Linear`
-holds). The call-site arguments of every fused op that write a weight gradient into `main_grad` are in `quantization/wgrad_args.py`; `flat_fused_wgrad` (`sharding: zero1_flat`) sets the flag they read on `linear1` and `proj_out`, so the call passes them under that key and none without it, as a recipe without a weight gradient into `main_grad` (A6W4, a later change) passes none either. It refuses, as the other fused keys do, LoRA and tensor / pipeline /
-context parallelism, a missing `fused_single_mlp`, `fused_qkv`, `fused_qk_norm_rope`, `linear: mxfp6` or `mxfp6_backend: flydsl_hybrid`, a to_qkv that is not an MXFP6 `Float6Linear` of
-`proj_mlp`'s config, and a Primus-Turbo without `linear_act_fp6`. It composes with `fused_single_act_pack`, `fused_gated_residual`, `fused_bias_colsum` (passed to
+alone picks the recipe, and no sharding is refused, since `linear1` is one parameter; the A6W6 recipe needs `mxfp6_backend: flydsl_hybrid`, as `fused_single_act_pack` does (the A6W4 recipe has no `flydsl_hybrid` backend and runs on `default` or `flydsl`). It composes with `mxfp6_prequant_gather` (the weight is the one pre-quantized weight a `Float6Linear`
+holds: with the A6W4 forward, an A6W4 shard weight under FSDP2, one more `Float6Linear` of the wrap unit). The call-site arguments of every fused op that write a weight gradient into `main_grad` are in `quantization/wgrad_args.py`; `flat_fused_wgrad` (`sharding: zero1_flat`) sets the flag they read on `linear1` and `proj_out`, so the call passes them under that key and none without it; the A6W4 recipe has no weight gradient into `main_grad` and passes none either. The A6W4 forward runs Turbo's A6W4 branch of `linear_act_fp6`
+(the bias in the GEMM epilogue, padded from the MLP's `[F]` to `[N]` by Turbo); it is refused with `fprop_switch_step`, which switches to an FP8 forward the fused ops do not follow
+(see "A6W4 forward switch to FP8"). It refuses, as the other fused keys do, LoRA and tensor / pipeline /
+context parallelism, a missing `fused_single_mlp`, `fused_qkv`, `fused_qk_norm_rope` or `linear: mxfp6`, `mxfp6_backend` other than `flydsl_hybrid` with the A6W6 recipe, a to_qkv that is not an MXFP6 `Float6Linear` of
+`proj_mlp`'s config, and a Primus-Turbo without `linear_act_fp6` (with the A6W4 forward: without its A6W4 branch, or the A6W4 branch of `mlp_proj_fp6` over a pending activation, or, under the pre-quantized gather, their forms that read the gathered planes: the build checks that the dispatcher has the ops, as for `fused_mlp`). It composes with `fused_single_act_pack`, `fused_gated_residual`, `fused_bias_colsum` (passed to
 the producer), `joint_single_stream` and `fused_ln_modulate_bwd` (the block's modulated stream has one consumer then,
 so it is handed over as one alias, not as `ln_modulate_split`'s two; the residual halves belong to the split, so the residual stays one joined tensor
 and the joined-residual cost given for `fused_ln_modulate_bwd` above applies to the combination). Not bit-identical to the unfused block in
@@ -910,15 +936,18 @@ primus_diffusion_precision:
   fp8_format: e4m3         # fp8 and mxfp8: e4m3 (default) | e5m2 | hybrid
   mxfp4_backward: fp8      # mxfp4: mxfp4 (default) | fp8 | bf16 (precision of both backward GEMMs)
   mxfp6_backward: mxfp4    # mxfp6: mxfp6 (default) | mxfp4 (MXFP6 forward, MXFP4 backward)
+  mxfp6_fprop_weight: mxfp6 # experimental. mxfp6: mxfp6 (default, A6W6 forward) | mxfp4 (A6W4 forward: MXFP6 activation by MXFP4 weight; needs mxfp6_backward: mxfp4)
   mxfp6_backend: default   # mxfp6: default | flydsl | aiter | flydsl_hybrid (Float6QuantConfig.default_backend)
   mxfp4_sensitive_layers: true   # optional band of first/last blocks kept above MXFP4
   mxfp4_sensitive_start: 2       # (mxfp4_sensitive_end: 8, mxfp4_sensitive_precision: tw_fp8 | bf16)
   groups: {text: mxfp4, single: bf16}  # optional: per-group mode, first listed wins; `linear` for the rest
-  fprop_switch_step: 0           # >0: from this step MXFP4 forwards run in fprop_after_switch (fp8 | bf16)
-  fprop_after_switch: fp8        # must equal mxfp4_backward (refused: a forward-only switch needs a tensorwise-fp8 or bf16 forward with an MXFP4 backward, which no Turbo op gives)
+  fprop_switch_step: 0           # >0: from this step the forwards of the A6W4 linears (mxfp6_fprop_weight: mxfp4) run in tensorwise FP8, with the MXFP4 backward; an MXFP4 linear in fprop_after_switch
+  fprop_after_switch: fp8        # A6W4: fp8 (only); an mxfp4 linear: must equal mxfp4_backward (refused: a forward-only switch needs a tensorwise-fp8 or bf16 forward with an MXFP4 backward, which no Turbo op gives)
+  fprop_switch_scaling: delayed  # A6W4 switch only: delayed (native recipe, one DelayedScalingStateOnUse per linear) | dynamic (amax before each cast)
   eval_precision: same           # same | bf16: forward of the quantized linears in eval() mode
   autocast_dtype: bf16           # bf16 (default) | fp32: compute dtype over the fp32 masters; fp32 = autocast off (refused with a low-precision linear, a non-sdpa attention backend, bf16_all_gather and the options that need bf16 autocast, such as the `flux_mlperf` objective, so MLPerf mode runs only with bf16)
   mxfp6_prequant_gather: false   # mxfp6: gather the shards' MXFP6 / MXFP4 packs instead of the bf16 weight (see below)
+  mxfp6_prequant_gather_one_pass_copy_out: true  # A6W4 forward only: uint8 payloads and Turbo's one-pass all-gather copy-out, shards of 32 rows (see below)
 ```
 
 `groups` names come from the model's `precision_groups()` (FQN globs). Flux (`models/flux/quant.py`, unfused layout):
@@ -937,7 +966,52 @@ zero-padded to 256. The build hook checks the public Turbo symbols it needs (`op
 mxfp4, `mxfp4_sensitive_*` and `mxfp4_preshuffle` are refused when set (any value, `0` and `false` included) and so is
 `mxfp4_gradient_sr: true`, whatever `mxfp6_backward` is; an fp16 model or fp16 autocast is refused at setup (`gemm_fp6`
 returns bf16 only). A change of `mxfp6_backend` on resume does not warn (it changes no bits).
-The MLPerf disclosure lists `mxfp6` as the lowest linear precision, or `mxfp4` when `mxfp6_backward: mxfp4`.
+The MLPerf disclosure lists `mxfp6` as the lowest linear precision, or `mxfp4` when `mxfp6_backward: mxfp4` or
+`mxfp6_fprop_weight: mxfp4` (each of the two options decides it alone).
+
+`mxfp6_fprop_weight: mxfp4` (default `mxfp6`, the A6W6 forward and the config above, byte for byte) is the A6W4 forward of every
+`mxfp6` linear: an MXFP6 activation by an MXFP4 weight, both on Turbo's 16-point Hadamard along K. It sets
+`Float6QuantConfig.fprop_weight_format = E2M1_X2` and nothing else (the Hadamard is part of Turbo's recipe, there is no knob; the
+numerics are Turbo's `gemm_fp6`). The recipe's backward is MXFP4 on the same Hadamard, so the key needs `mxfp6_backward: mxfp4`. The key is experimental, like
+Primus-Turbo's `fprop_weight_format` field it sets: both may change.
+Refused at setup, naming the key, rather than run in another recipe: `mxfp6_backward` other than `mxfp4`; `mxfp6_backend` other than
+`default` / `flydsl` (the A6W4 GEMMs are FlyDSL kernels); `primus_diffusion_parallel.sharding: zero1_flat`
+(the zero1_flat buckets have no A6W4 weight kind, and Turbo's A6W4 ops write no weight gradient into `main_grad`); no `mxfp6` linear; a Primus-Turbo whose `Float6QuantConfig` has no `fprop_weight_format` field (a feature
+check on the dataclass, never on the version number). Turbo's A6W4 operand rules need `in_features` (the forward's K) a multiple of 1024 and
+`out_features` a multiple of 256: a linear the MXFP6 recipe takes (256-aligned) but A6W4 cannot is refused with its name, not left in A6W6. All
+Flux block linears fit (K is 3072, 12288 or 15360). Every `mxfp6` linear gets the A6W4 forward, text stream included; a group in another
+mode keeps its own. The setup check runs the A6W4 GEMM once (K = 1024). A checkpoint of an A6W4 run records the key and a resume under
+another value warns; the state of a default run is unchanged. The MLPerf disclosure lists `mxfp4` for it, from the key itself and
+not only from the MXFP4 backward the key requires.
+
+`fprop_switch_step: N` with the A6W4 forward is the forward switch of the native recipe: steps `0 .. N-1` run the A6W4 forward and every step from `N` on runs
+Turbo's tensorwise FP8 forward with the same MXFP4 backward. The fused MLP keys below stay on for the steps before the switch and are off from it on: the MLP then
+runs unfused, in FP8. Its keys, refusals, limits, evaluation behaviour and the match against the native recipe's settings are
+in "A6W4 forward switch to FP8" at the end of this section.
+
+The Flux fused MLP keys work with the A6W4 forward, on a Primus-Turbo whose `mlp_fp6` and `mlp_proj_fp6` have the A6W4 branches: `fused_mlp`
+(the double blocks' feed-forwards as `mlp_fp6`), `fused_single_mlp` (the single blocks as `mlp_proj_fp6`, with `proj_out` kept whole; see
+its section), `fused_single_act_pack`, and the keys that ride on them (`joint_single_stream`, `fused_gated_residual`, `fused_bias_colsum`).
+A Turbo without the A6W4 branch of the op is refused at build, naming the op: Turbo has no capability attribute for it, so the build checks that the
+dispatcher has the op's A6W4 custom op (`primus_turbo::mlp_fp6_a6w4_fwd_impl`, `primus_turbo::mlp_proj_fp6_a6w4_fwd_impl`), which a Turbo that only has
+`Float6QuantConfig.fprop_weight_format` lacks (its `mlp_fp6` would raise through its plan at the first call, and `mlp_proj_fp6` with an `AttributeError` on
+`w_2=None`). `fused_bias_colsum` changes nothing with the A6W4 forward (Turbo's backward pack finishes fc1's bias gradient
+itself). The fused A6W4 blocks are not bit-identical to the unfused A6W4 chain (Turbo documents the differences on the ops): in a double block the GELU
+starts from the float32 GEMM sum and not from the bf16-rounded biased pre-activation (one rounding, so the activation can differ in
+the last bf16 place); in a single block the packer's GELU can differ from torch's in the last bf16 place on near-tie values (there
+is no K split: one GEMM over Ko + F, as in the unfused A6W4 block); and in both, fc1's bias gradient is summed with float32 atomics, so a
+fused A6W4 run is not bitwise reproducible from run to run. The fused ops do not follow the FP8 forward switch, so `fused_mlp` and
+`fused_single_mlp` are refused with `fprop_switch_step`.
+Memory: the A6W4 autograd function saves the bf16 weight for the backward (the A6W6 function saves its MXFP4 dgrad pack). With a
+bf16 parameter gather that is the live unsharded parameter and costs nothing; with float32 parameters and no bf16 gather, the bf16
+copy made for the GEMM stays alive until that layer's backward. With `mxfp6_prequant_gather: true` the saved weight is the
+pre-quantized weight over the gathered planes: there is no bf16 copy, the backward reads the planes.
+The fused keys take `mxfp6_prequant_gather: true` with the A6W4 forward under FSDP2, on a Primus-Turbo whose `mlp_fp6`
+and `mlp_proj_fp6` take pre-quantized A6W4 weights (the build refuses a Turbo that does not register their `..._a6w4_planes_fwd_impl` ops): the precision swap marks each `mxfp6` linear
+with the weight class, and `fused_mlp` / `fused_single_mlp` (and the unfused linears) hand the gathered weight to the Turbo op as the
+object it is, with no cast and no bf16 copy, so the ops pack no weight and use the gathered packs for the forward and the backward. The
+weights of one op are both pre-quantized or both not: a weight that kept the bf16 gather (the build line of the gather names how many) next to
+a pre-quantized one is refused by Turbo at the first call.
 
 `mxfp6_prequant_gather: true` (default false) changes what FSDP2 gathers for the `mxfp6` linears of the wrap units: each rank packs
 its own weight shard on the all-gather copy-in stream (Turbo's `ops.mxfp6_prequant`: the MXFP6 forward pack and the MXFP4 dgrad
@@ -949,8 +1023,43 @@ numerics are those of the default path. The collective itself is not touched: it
 independent of `all_gather_backend` (`rccl_sdma` or the RCCL kernels); `reshard_after_forward` is supported (the unsharded
 parameter is refilled in place).
 `distributed/mx6_prequant_gather.py` (the build hook, order 350) wraps the weights; `mx6_prequant_shard.py` is the FSDP2 extension
-tensor. Refused at setup: no `mxfp6` linear, `mxfp6_backward` other than `mxfp4`, `mxfp6_backend` other than `flydsl_hybrid` (the
-tilescale layout, the only layout both packs share), `eval_precision: bf16` (there is no bf16 weight), FSDP not applied (single process, `sharding: ddp` / `zero1`; `zero1_flat` has its own gather, below), and `parallel.bf16_all_gather: false`; also when no weight is eligible. A weight stays on the bf16 gather when it is frozen, wrapped
+tensor. With the A6W4 forward (`mxfp6_fprop_weight: mxfp4`) the linears take the A6W4 packs instead (`MXFP6A6W4ShardWeight`, Turbo's
+`A6W4ShardPacker`): each rank packs its `[N / world, K]` shard to the MXFP4 forward planes (the shards' planes concatenated are the full
+forward pack, which FSDP2's own gather produces) and to the MXFP4 dgrad slabs `[K, ns/4]` / `[K, ns/64]` (bf16 views of the bytes), which the
+hook returns as `torch.distributed.fsdp.experimental.AllGatherInput(dim=1)` records: FSDP2's copy-out concatenates them along dim 1 into the
+K-major dgrad pack, and the unsharded parameter is Turbo's `MXFP6A6W4PrequantizedWeight.gather` over the gathered bytes (`a6w4h16` planes,
+read in place). A torch without `AllGatherInput` gathers the slabs rank-major and Turbo regroups them into planes the weight owns (two
+copies, refilled after a reshard). The K-major gather needs `torch.distributed.fsdp.experimental.AllGatherInput`, and the one-pass
+copy-out below needs FSDP2's all-gather output function (`_default_all_gather_output_fn` of `torch.distributed.fsdp._fully_shard._fsdp_collectives`).
+Both are in torch 2.16.0a0 (the ROCm 10.3 build the GPU evidence of this path was taken on) and neither is in a stock torch 2.11.0. On a torch
+without them the CPU tests of the K-major layout and of the one-pass copy-out skip (`pytest -rs` lists them), so only the rank-major fallback
+is covered there. The A6W4 weights pack one by one (no unit CUDA graph). A weight whose
+shard is not a multiple of 32 rows (whole MX blocks; 64 rows without the one-pass copy-out below: the bf16 payloads need an even number of scale-row
+bytes, which N = 3072 over 32 ranks does not give) or whose K is not a multiple of 1024 keeps the bf16 gather, and a Turbo without `A6W4ShardPacker` /
+`MXFP6A6W4PrequantizedWeight` / `mxfp6_a6w4_shard_unsupported` is refused at setup naming them; the backend needs no `flydsl_hybrid` (`default` or `flydsl`).
+`mxfp6_prequant_gather_one_pass_copy_out` (default true, A6W4 forward only: an explicit value without `mxfp6_prequant_gather: true` and
+`mxfp6_fprop_weight: mxfp4` is refused) hands FSDP2 uint8 payloads of those bytes, which Primus-Turbo's one-pass all-gather
+output function copies out in one pass over the data (torch's default copy-out makes two over the K-major slabs and copies uint8 payloads slower than the bf16
+ones), as native's A6W4 gather does. The `mxfp6_a6w4_copy_out` build hook (order 450, after the FSDP wrapping, FSDP2 and HSDP alike) installs it with Turbo's
+`install_a6w4_copy_out` on the param groups that hold A6W4 weights, from the YAML and with no environment variable; the shard rule is then 32 rows of the shard
+group (the last mesh dimension under HSDP). A Primus-Turbo without the function, or a torch whose FSDP2 takes no all-gather output function
+(`a6w4_copy_out_route()` is `none`), keeps the bf16 payloads, the 64-row rule and torch's copy-out when the key is left at its default, and a warning says so (the
+same config takes 32-row shards where the function installs); so does a function that cannot be installed on every A6W4 group, when every weight also takes the bf16
+payloads (else the build is refused, naming the key: set it false). A key set to `true` explicitly is refused in both cases instead of falling back. `false` keeps the bf16
+payloads everywhere. The bytes copied out are those of the bf16 payloads, so the numerics do not change; Turbo's function compares its bytes with torch's on the first
+gather of every layout and falls back, with a warning, on a mismatch.
+With `fprop_switch_step` (the A6W4 forward switch to FP8, next section) the same key follows the forward: the A6W4 weights are gathered as A6W4 payloads before the switch
+step and as FP8 payloads from it on (`MXFP6A6W4ShardWeight` in both formats; Turbo's `FP8H16ShardPacker` and `FP8H16PrequantizedWeight`, `ops.fp8_prequant`): the E4M3 rows of the shard
+scaled by the weight's *current global abs-max* (`scale = 448 / amax`, the native FP8 weight all-gather), the same MXFP4 dgrad slabs as `AllGatherInput(dim=1)` records, and the
+scale in the gather metadata. Only the uint8 payloads of the one-pass copy-out exist in this format, so the switch refuses `mxfp6_prequant_gather_one_pass_copy_out: false`, a Turbo or
+torch with no route for the function, a group it cannot be installed on, and a torch whose FSDP2 has no `AllGatherInput` records (no fallback to the bf16 payloads; refused at the model build, see the refusal table of the next section). A weight is converted when it is
+eligible for both formats, i.e. also N and K multiples of 256 (`fp8_h16_shard_unsupported`); one that is only A6W4-eligible is not converted and keeps the bf16 gather throughout, where
+the native recipe gathers A6W4 payloads for it before the switch and the bf16 weight after. This has no effect on the numerics, only on the communication volume before the switch: the A6W4 payloads
+are bit for bit the packs of the bf16 weight, so the GEMMs read the same bytes either way (the log line counts the weights that keep the bf16 gather and says why; by the dimensions of
+the Flux transformer, N a multiple of 1024 and K of 1024, none of the A6W4 projections is left out at 8 and 32 ranks: arithmetic, not a run).
+Refused at setup: no `mxfp6` linear, `mxfp6_backward` other than `mxfp4`, `mxfp6_backend` other than `flydsl_hybrid` (the
+tilescale layout, the only layout both packs share; not for the A6W4 forward), `eval_precision: bf16` (there is no bf16 weight), FSDP not applied
+(single process, `sharding: ddp` / `zero1`; `zero1_flat` has its own gather, below), and `parallel.bf16_all_gather: false`; also when no weight is eligible. A weight stays on the bf16 gather when it is frozen, wrapped
 by tensor parallelism, or its out-features do not split into whole 32-row groups over the shard group (the log line says how many
 and why). A GEMM whose plan would need another pack (e.g. an MXFP4 dgrad that Turbo tiles other than 256 x 256 and runs in MXFP6)
 raises naming the pack. The sharded parameter keeps the bf16/fp32 master values (`state_dict` and the optimizer see a plain
@@ -1015,6 +1124,171 @@ QK norms of an fp32-master model return fp32) to the autocast dtype, as SDPA doe
 `tests/unit_tests/backends/diffusion/diffusers/test_composed_hooks.py` (CPU, a fake linear stands in for Turbo) and
 `tests/integration_tests/backends/diffusion/diffusers/distributed/test_composed_gpu.py` (GPU, real Turbo linears).
 Kernels live in Primus-Turbo; Primus-Turbo is imported by `quantization/turbo.py`, `attention/diffusers_backend.py` and `distributed/selective_ac.py` only.
+
+### A6W4 forward switch to FP8 (`fprop_switch_step`)
+
+With the A6W4 forward (`linear: mxfp6`, `mxfp6_fprop_weight: mxfp4`, `mxfp6_backward: mxfp4`), `fprop_switch_step: N` is the forward switch of
+the native Flux MLPerf recipe (`examples/mlperf/flux1`): the first `N` steps (indices `0 .. N-1`) run the A6W4 forward, and every step from `N`
+on runs a tensorwise FP8 forward. The backward does not change.
+
+| | steps `0 .. N-1` | steps `N ..` |
+|---|---|---|
+| forward of each A6W4 linear | A6W4: MXFP6 activation by MXFP4 weight, 16-point Hadamard along K | one tensorwise FP8 GEMM (E4M3 operands, no rotation), delayed scales by default |
+| dgrad and wgrad of each A6W4 linear | MXFP4 on the 16-point Hadamard, every operand | the same |
+| linears the swap left in bf16, embedders, modulation, attention | unchanged | unchanged |
+| the Flux fused MLP keys (`fused_mlp`, `fused_single_mlp`, `fused_single_act_pack`, `fused_linear1`, and with them `fused_gated_residual` and `fused_bias_colsum`) | on: the MLP runs as Turbo's fused A6W4 ops | off: the MLP runs unfused, as the stock expression over linears that run the FP8 forward |
+
+The FP8 forward is Primus-Turbo's `gemm_fp8` with `Float8QuantConfig(TENSORWISE, DELAYED or DYNAMIC, dgrad_format = wgrad_format = E2M1_X2)`: the
+numerics are Turbo's, Primus builds the config and holds the scale state. The schedule is a pure function of the step (a step callback, no
+stored cursor): a resume at a step `>= N` starts in FP8, a rollback to a step `< N` returns to A6W4.
+
+```yaml
+primus_diffusion_precision:
+  linear: mxfp6
+  mxfp6_backward: mxfp4          # the A6W4 recipe
+  mxfp6_fprop_weight: mxfp4
+  fprop_switch_step: 1000        # the first FP8 step; 0 (default) = no switch
+  fprop_switch_scaling: delayed  # default
+  mxfp6_prequant_gather: true    # optional: gather A6W4 payloads, then FP8 ones (the native FP8 weight all-gather); false = bf16 gather
+primus_diffusion_parallel:
+  sharding: zero3                # zero3 or zero2 (FSDP2); parallelism.dp_replicate > 1 is HSDP
+  activation_checkpointing: false
+```
+
+The real model size ran on one node; no run used more than one node (see "Limits").
+
+**FP8 weight all-gather** (`mxfp6_prequant_gather: true`, native's FP8 weight all-gather; no new key). Without it FSDP2 gathers the bf16 weight and the FP8 forward casts it with its
+delayed scale (native with the FP8 all-gather off). With it the weights of the A6W4 linears are gathered pre-quantized (see "mxfp6_prequant_gather" above): A6W4 payloads for steps `0 .. N-1`, FP8
+payloads from step `N` on, and the weight's FP8 scale is the *current* global amax of the weight, not a delayed one (the activation's scale stays delayed, one state per linear; the
+state's weight slot is neither read nor written, so a linear's state does not become `ready` from its weight). What the schedule does:
+
+* the amax of every converted weight is measured from the fp32 master shards once per optimizer step, after the step and before the next forward: Turbo's `fp8_weight_amax`, one fused
+  norm over the shards and one `all_reduce(MAX)` on the FSDP *shard* group (HSDP replicas hold the same shards, so every replica gets the value a reduction over all ranks would give;
+  the collective is on every rank at the same point, never inside the gather hook). It is measured again at the start of every step from `N` on and at the start of an evaluation
+  pass (`eval_scope`), so a gather always scales by the weights it gathers;
+* a change of format (the flip at step `N`, a resume at a step `>= N`, a rollback to a step `< N`) sets the format on the weights and calls Turbo's `reset_fsdp2_gather_layout`
+  (FSDP2 sizes a parameter's all-gather outputs on its first gather, so the 4-payload and the 3-payload formats need the layout rebuilt); the gathered FP8 weight is built once after
+  the reset and refilled in place on the later gathers (FSDP2 calls the post-all-gather hook with `out=`: the refill writes the new `scale_inv`). At train begin, when nothing
+  changes, the same reset is called once as a capability check, so a torch it refuses fails before step 1, not at step `N`; the end of the run puts the A6W4 format back;
+* no parameter or local tensor is swapped: the shard is the same wrapper in both formats, and the format is a property of its module (`distributed/mx6_prequant_switch.py`).
+
+This is not the native code path in five ways: the format lives in module state plus Turbo's reset, not in a swapped `_local_tensor`; the amax is reduced on the shard group, not on all
+ranks (equal values, see above); it is per projection (q/k/v and the single-block fc1 are separate here and fused in native); the gather is eager (one packer launch per weight, no
+gather CUDA graph, no compile); and after a resume at or after the switch step this trainer continues in FP8 at once, while native runs one A6W4 step and switches after it (read from native's
+code, not run). On both sides a resume after the switch is not bit-identical to an uninterrupted run, because the delayed FP8 input scales are not checkpointed and are measured again at the first resumed forward. Needs Turbo's `ops.fp8_prequant` and `dist.reset_fsdp2_gather_layout` (feature-checked at model build, naming what is missing) and a torch whose FSDP2 has
+`AllGatherInput`.
+
+**Keys.** All are in `primus_diffusion_precision`; each is declared, so a misspelled one fails `options.validate()`.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `fprop_switch_step` | `0` (no switch) | `N > 0`: steps `0 .. N-1` run the A6W4 forward, step `N` and later the FP8 forward. Needs the A6W4 forward (for an `mxfp4` linear the key means something else, see above) |
+| `fprop_after_switch` | `fp8` | `fp8` is the only value for an A6W4 linear: Turbo has no bf16 forward with an MXFP4 backward |
+| `fprop_switch_scaling` | `delayed` | `delayed`: the native recipe's scale. Each A6W4 linear owns one Turbo `DelayedScalingStateOnUse` (an activation scale and a weight scale), made when training begins on the device of its weight. Every FP8 call casts both operands with the scale the previous call measured and writes the next one, with no amax before the cast; the first FP8 call measures first. `dynamic`: measure each operand before its cast, no state (not the native recipe: a control). The scales advance at every forward (every micro-batch under gradient accumulation) and are per rank, with no amax reduction |
+| `eval_precision` | `same` | `same`: an evaluation pass runs the FP8 forward and puts the scales back afterwards (see "Evaluation"); `bf16`: the quantized linears evaluate in bf16 and touch no scale |
+
+Features (in and out) and tokens follow the A6W4 rules above (the FP8 op pads tokens to 256 itself). The state is not saved in a checkpoint and is
+reset after every weight load (a resume, a loss-spike rollback), so the first FP8 step after one measures its scales like the first FP8 step of a run.
+
+The switched forward always runs E4M3 with tensorwise scales. `fp8_granularity` can only be `tensorwise`, and an explicit `fp8_format: e5m2` or `hybrid` is refused at
+setup when no `groups` entry runs `fp8` (the key would be ignored; with such a group it is that group's format).
+
+**Refused, naming the key**, rather than run in another recipe or ignored:
+
+| Combination | Checked | Why |
+|---|---|---|
+| `fprop_after_switch` or `fprop_switch_scaling` with `fprop_switch_step: 0` | option validation | the key would be ignored |
+| `fprop_switch_scaling` without an A6W4 forward | option validation | the key would be ignored |
+| `fprop_switch_step` with neither an `mxfp4` linear nor the A6W4 forward | option validation | nothing to switch |
+| `fprop_after_switch: bf16` with the A6W4 forward | option validation | no bf16 forward with an MXFP4 backward exists; use `fp8` |
+| `mxfp6_prequant_gather: true` with `mxfp6_prequant_gather_one_pass_copy_out: false` | option validation | the FP8 payloads exist only as the uint8 ones of Turbo's one-pass copy-out |
+| `mxfp6_prequant_gather: true` and a Turbo or torch with no route for the one-pass copy-out, or a group it cannot be installed on | model build | there is no bf16-payload format for the FP8 gather to fall back to (without the switch the same config keeps the bf16 payloads, with a warning) |
+| `mxfp6_prequant_gather: true` and a Primus-Turbo without `ops.fp8_prequant` (`FP8H16ShardPacker`, `FP8H16PrequantizedWeight`, `fp8_h16_shard_unsupported`, `fp8_weight_amax`) or `dist.reset_fsdp2_gather_layout`, or a torch whose FSDP2 has no `AllGatherInput` | model build | feature checks on the symbols, naming what is missing |
+| `mxfp6_prequant_gather: true` with a reset that does not reach every converted weight, or weights that are not sharded over one process group | train begin | the format of a weight cannot change: the check fails before the first step |
+| an A6W4 rule broken (`mxfp6_backward` other than `mxfp4`, `mxfp6_backend` other than `default` / `flydsl`, a linear Turbo cannot tile) | option validation, model build | the switch starts from the A6W4 recipe, see above |
+| `parallel.sharding` other than `zero3` / `zero2` | setup | the scale states are per rank; the replicated layouts have not run them |
+| `parallelism.sp_size` > 1 | setup | context parallelism: each rank's delayed activation scale would come from its own sequence shard, and nothing has checked that |
+| `fp8_format` other than `e4m3`, when no `groups` entry runs `fp8` | setup | the switched forward is always E4M3; the key would be ignored |
+| `parallel.activation_checkpointing: true` with `delayed` | setup | the backward recompute would call the FP8 forward again, advancing every state a second time per step; use `dynamic` or no checkpointing |
+| `primus_diffusion_objective.name: dpo` with `delayed` | setup | the reference forward (adapter off) runs the FP8 forward a second time per step through the same states; use `dynamic` |
+| `fprop_switch_step > 0` with an engine built with `sampler=` (an RL driver) | engine initialize | the switch is a step callback of the trainer loop, which an RL driver does not run, so the key would be ignored |
+| a model without `capabilities.fp8` | setup | the switched forward runs FP8 kernels |
+| a Primus-Turbo without the symbols the switch needs: `Float8QuantConfig` with `strategy`, `dgrad_format` and `wgrad_format`, `ScalingStrategy`, `ops.gemm_fp8`; with `delayed` also `gemm_fp8(..., scaling_state=)`, `DelayedScalingStateOnUse` and `preserve_scaling_states` | model build | feature checks on the symbols, never on a version number; the setup check then runs the FP8 op twice, eagerly, so a delayed state is used from its first call and from its second |
+| no linear can switch at train begin | train begin | the key would do nothing (check `quant_filters()`, the alignment and `groups`) |
+
+**Limits.**
+
+* Evidence is one node only. On a reduced Flux (2 double and 4 single blocks, 8 steps, switch at step 3, eager, unfused layout) FSDP2 on 2 GPUs (`delayed` and `dynamic`
+  scales) and HSDP 2 x 2 on 4 GPUs (`delayed` scales only) ran: each run equals the run without the key before the switch, every A6W4 linear runs one FP8 GEMM and no A6W4 GEMM
+  after it, and every A6W4 weight receives a finite, non-zero gradient. The replay against the native linear covers one rank of the FSDP2 run with `delayed` scales
+  only: the operands of its first FP8 steps, replayed through the native linear, give bit-equal packs, scales, outputs and gradients (see the table below for what was
+  compared). Not run: more than one node, `torch.compile`, the MLPerf mode, a rollback on a GPU (CPU tests only), any convergence or speed
+  measurement. The real model size and a resume on a GPU are covered by the next item.
+* The FP8 weight all-gather (`mxfp6_prequant_gather: true`) was run on a GPU on the reduced Flux above (FSDP2 on 2 GPUs, HSDP 2 x 2 on 4 GPUs; validated locally in an AMD GPU
+  container) with the real packers, copy-out, amax collective and gather reset: each run equals the run without the key before the switch, every A6W4 linear runs one FP8 GEMM
+  after it on the gathered FP8 weight, and for one linear of each of the four weight shapes, at the first three FP8 steps of the FSDP2 run, the gathered FP8 weight, its scale, the
+  GEMM output and the gradients match native's FP8 weight all-gather bit for bit. It also ran at the real model size (random initialisation) on one node with 8 GPUs, FSDP2,
+  eager, validated locally in an AMD GPU container: every A6W4 linear gathers FP8 payloads after the switch, the amax the gather scales by equals the amax of the full fp32
+  weight (checked at the first FP8 step and one later step), every A6W4 weight has a finite, non-zero gradient after the switch, and a resume after the switch restores the fp32 masters bit for bit (it is not bit-identical to an uninterrupted
+  run: the delayed FP8 input scales are not checkpointed and are measured again at the first resumed forward). It also ran on a CPU through real FSDP2 (gloo, 2 ranks and HSDP 2 x 2,
+  both reshard modes; a resume at and after the switch step, a rollback, an evaluation pass) with a fake Primus-Turbo whose bytes check the layouts. Not run: more than one node
+  (world 32 or 64), HSDP at the real size, `all_gather_backend: rccl_sdma` with the FP8 payloads (accepted, not run on a GPU), gradient accumulation above 1,
+  `reshard_after_forward: false`, a validation pass after the switch at the real size, a rollback on a GPU, a whole-model comparison against native (the unfused layout has more
+  GEMM sites than native's fused one), any speed or convergence measurement. A weight that is
+  only A6W4-eligible is not converted (bf16 gather throughout); native gathers its A6W4 payloads before the switch, which changes the communication volume before the switch and nothing in the numerics.
+  The gather is eager: no gather CUDA graph and no compile with it.
+* `torch.compile` with the switch: the flip is a guard change, so one more compiled entry per block class and per mode and shape (expected 7 of the 8 entries of the recompile budget in the `compile` row with `fprop_switch_scaling: delayed`: its 3 per block class before the switch, then 4 after it, two FP8 training graphs (Turbo's `ready` flags are guards: the first forward after a reset and every later one), evaluation and the evaluation tail; not run on a GPU).
+  The MLPerf warm-up builds them in a second pass in the switched forward, with at least two training steps (`TrainerLoop.precompile_scope`, with the FP8 gather payloads and the delayed scales put back
+  afterwards); any other run builds it at the switch step. The `performance` policy keeps the compile default off for a switch run; an explicit `compile.enable: true` is honoured.
+  No CUDA graphs.
+* The in-tree Flux has separate q/k/v and fc1 projections where the native one fuses them, so each tensorwise weight scale is per projection: one linear equals native's
+  bit for bit, a whole-model comparison does not, even with a perfect port.
+* FSDP2 and HSDP only (`zero3`, `zero2`); no tensor, pipeline or expert parallelism on this path. Context parallelism (`parallelism.sp_size > 1`) is refused with the
+  switch: each rank's delayed activation scale would come from its own sequence shard, and nothing has checked that.
+
+**Evaluation.** Validation sampling (`primus_diffusion_validation.every_n_steps > 0`) after the switch runs the same FP8 forward with the delayed scales updating, as the
+native recipe does, and puts every scale back when the pass ends: the trainer wraps a whole evaluation pass, not one batch, in `TrainerLoop.eval_scope()`, and the
+switch schedule snapshots every linear's state on entry and restores it on exit (Turbo's `preserve_scaling_states`, in place, also when the pass raises). The forwards of
+a pass see each other's updates (batch k casts with what batch k-1 left), and because the pass restores the states when it ends, the first training step after it casts
+with the scale it would have used without the evaluation. `eval_precision: bf16` evaluates the quantized linears in bf16 and touches no scale; `dynamic` holds no state. A pass that runs before the first FP8
+step runs the A6W4 forward and leaves the states untouched. The flip happens at the start of step `N`, so an evaluation that follows step `N-1` still runs the A6W4 forward
+(the native recipe switches before that evaluation). A callback with state an evaluation must not change joins the pass by defining an optional `eval_scope(trainer)`
+context manager (`ExtensionPoints.eval_scope`). Outside the trainer loop the switch does not run, so a standalone generation or any other forward through the
+engine is not wrapped; an engine built with `sampler=` (RL) refuses the switch key, see the refusal table.
+
+**Matching the native recipe.** The native MLPerf Flux recipe is set by environment variables (`examples/mlperf/flux1/config_common.sh` and the node configs); the
+diffusers path has none (see the top of this README). *Measured* below means bit-equal bytes against the native linear (`MXFP4Linear` of the native backend, FP8
+all-gather off), on a GPU, in one of three ways, which a row names by letter: **(a)** the in-tree operands of a switch run, replayed through the native linear (the four
+distinct (out, in) shapes the swap converts, three steps after the switch, one rank of an FSDP2 run with `delayed` scales); **(b)** Turbo's operation and the native linear
+on the same seeded synthetic operands, on a single linear (the six distinct block-linear shapes of the Flux transformer, five steps, evaluation included); **(c)** the GEMM
+kernels alone, where a row says so. *Mapped* means the same setting by reading both sides, not compared.
+
+| Native setting (shipped value) | Here | Status |
+|---|---|---|
+| `FLUX_FP4_PASSES=dgrad,wgrad`, `FLUX_FP4_FPROP_CAST=a6w4` | `linear: mxfp6`, `mxfp6_backward: mxfp4`, `mxfp6_fprop_weight: mxfp4` | mapped. After the switch the MXFP4 backward is measured (a, b): the activation and weight column packs and their scales, the input gradient and the weight gradient are bit-equal. The A6W4 forward before the switch is not part of that comparison |
+| `FLUX_A6W4_FWD_FP4_MLP=0` | none: every `mxfp6` linear takes the A6W4 forward, MLP included | mapped. A value of 1 (MLP linears on an MXFP4 forward) is not supported |
+| `FLUX_FP4_HADAMARD=16`, `FLUX_FP4_RHT=0`, `FLUX_FP4_WEIGHT_2D=0`, `FLUX_FP4_SCALE_ROUNDING=0` | none | not needed: Turbo's A6W4 and MXFP4 operations hardwire the deterministic 16-point Hadamard, 1D weight blocks and scale rounding 0. For the MXFP4 backward this is measured (a, b) through the packs and gradients above; for the A6W4 forward it is mapped, not compared. Other values are not supported |
+| `FLUX_FP4_SR_PASSES`, `FLUX_FP4_SR_OPERANDS` (empty) | `mxfp4_gradient_sr` (false) | not needed (off). Stochastic rounding is refused with `mxfp6_backward: mxfp4`, so it is not supported |
+| `FLUX_FP4_SAVE_QUANTIZED=1` | none | not needed: the operation reuses the activation's MXFP4 column pack in the weight gradient. Measured (a, b) through the column pack and the weight gradient |
+| `FLUX_FP4_QKV_WGRAD_BF16`, `FLUX_FP4_BF16_FIRST_BLOCKS`, `_LAST_BLOCKS`, `_MLP_ONLY` (all 0), `FLUX_FP4_DEOSC=0` | none | not needed (all off). A bf16 band is `mxfp4_sensitive_*`, which applies to `mxfp4` linears only; weight de-oscillation is not supported |
+| `FLUX_FP4_BF16_EVAL=0` | `eval_precision: same` (default) | mapped; `bf16` is the native `1` |
+| `FLUX_FPROP_SWITCH_STEP` (node configs; unset on one node) | `fprop_switch_step` | mapped: both run `N` steps in the A6W4 forward, then FP8. The in-tree count was checked on a GPU at a small `N` (every linear changes from the A6W4 to the FP8 GEMM at the same step); the native trainer was not run |
+| `FLUX_FPROP_SWITCH_PRECOMPILE=1` | none (always on) | mapped: the MLPerf warm-up runs a second pass in the switched forward (`FpropSwitchSchedule.precompile_scope`), so a compiled run builds the FP8 graphs before step 0; an eager run has nothing to compile |
+| FP8 forward: E4M3, tensorwise, FlyDSL GEMM (`FLUX_FP4_FP8_GEMM_BACKEND=flydsl`, `FLUX_FP8_GEMM_BACKEND`) | `Float8QuantConfig(TENSORWISE)`, built by Primus | not needed: Turbo's `gemm_fp8` runs the FlyDSL GEMM. Measured (a, b): the FP8 operands and the GEMM output are bit-equal |
+| `FLUX_FP8_FUSE_BIAS_EPILOGUE=1`, `FLUX_FP8_CSTORE_PER_SHAPE=1` | none | not needed: the bias is added by a separate operation, which equals the fused epilogue bit for bit (measured (c), on the GEMM kernels for every Flux linear shape with a bias, not on the native linear); the C-store variant is a kernel choice with the same bytes (measured (c)) |
+| `FLUX_FP8_DUAL_PACK=1`, `FLUX_FP8_DUAL_DELAYED=1` | `fprop_switch_scaling: delayed` (default) | measured (a, b): the E4M3 activation and weight, the scale each call used and the scale it wrote, the output and both gradients are bit-equal |
+| `FLUX_FP8_ALL_GATHER=1`, `FLUX_FP4_ALL_GATHER=1`, `FLUX_AG_COLPACK_KMAJOR=1`, `FLUX_FP8_AG_FUSED_QUANT=1` | `mxfp6_prequant_gather: true` with the switch keys (and the one-pass copy-out at its default) | mapped. Run on a GPU on the reduced Flux (FSDP2 on 2 GPUs, HSDP 2 x 2; validated locally in an AMD GPU container), where, for one linear of each of the four weight shapes at the first three FP8 steps of the FSDP2 run, the gathered FP8 weight, scale, output and gradients equal native's FP8 weight all-gather bit for bit; also run at the real model size on one node with 8 GPUs (FSDP2, one container), and on CPU through real FSDP2 with a fake Turbo; not run on more than one node, with HSDP at the real size, or compared against native on the whole model. The four settings select the FP4 gather before the switch, the FP8 weight all-gather with the current global amax after it, the K-major dgrad planes and the fused FP8 pack: read on both sides, not compared: the key's two formats are those four settings, with no environment variable |
+| `FLUX_FP8_AG_PREQUANT`, `FLUX_A6W4_FP4_ALL_GATHER` and the other gather selectors | none | not mapped: a performance variant of the pack (not a numerics setting); the A6W4 gather before the switch is the key's own |
+| `DP_REPLICATE=2` (8 nodes) | `parallelism.dp_replicate: 2` | mapped. HSDP 2 x 2 on 4 GPUs was run with `delayed` scales (scale states per rank, restore after evaluation); the 2 x 32 mesh was not, and the replay against the native linear did not cover HSDP. With the FP8 gather the amax is reduced on the shard group of the mesh (the replicas hold the same shards); the CPU tests run HSDP 2 x 2 with it |
+| `FSDP2_REDUCE_DTYPE=bf16` | `primus_diffusion_parallel.reduce_dtype: bfloat16` | mapped |
+| bf16 compute parameters and gather (fp32 masters) | `primus_diffusion_parallel.bf16_all_gather: true` | mapped. The `performance` policy pins the blocks' bf16 gather off for a run with a quantized linear, so set the key explicitly for a switch run |
+| `FSDP2_RESHARD_AFTER_FORWARD=false` | `primus_diffusion_parallel.reshard_after_forward` | mapped, no numerics effect; it has not been run with the switch |
+| `LR`, `WARMUP_STEPS`, `LOCAL_BATCH_SIZE`, `GRADIENT_ACCUMULATION_STEPS` | `optimizer.lr`, `lr_scheduler.type: linear_warmup` with `warmup_steps`, `primus_diffusion_data.batch_size`, `training.gradient_accumulation_steps` | mapped. The in-tree warm-up factor `min(1, (step + 1) / warmup_steps)` is the factor of the native `constant_with_warmup` (read in both, not run) |
+| `WEIGHT_DECAY=0.1`, `ADAM_BETA2=0.95`, `SEED=10007`, the gradient clip (the native default, 1.0) | `optimizer.weight_decay`, `optimizer.betas`, `training.seed`, `optimizer.max_grad_norm` (default 1.0) | mapped, not switch settings: a run that follows the native recipe sets the first three to the native values, and the clip is the default on both sides (read, not run) |
+| `PROMPT_DROPOUT_PROB=0.1` with `EMPTY_ENCODINGS_PATH` | `primus_diffusion_data.prompt_dropout` (default 0) with `primus_diffusion_data.empty_encodings_path` | mapped, not set by default: a run trains without prompt dropout, so a run that is to follow the native recipe sets both keys. Not a switch setting |
+| `guard_eval_scales` (the native evaluation wrapper, no environment variable) | `TrainerLoop.eval_scope()` (see "Evaluation") | measured (b) on a single linear: the evaluation forwards and the training steps after them are bit-equal to native's. The restore after a trainer evaluation pass was checked bitwise on 2 and 4 GPUs, not against the native trainer |
+| `MLPERF_ENABLE` and the other MLPerf harness settings | `primus_diffusion_mlperf.*` | mapped: the MLPerf precision disclosure accounts for the switch keys; the lowest linear and communication precisions it states are mxfp4 before and after the switch (the A6W4 backward and the gathered gradient planes stay MXFP4). Not run on a GPU with the switch |
+| attention, fusion, SDMA, reduce-scatter and compile selectors (`FLUX_ATTN_*`, `FLUX_FUSED_*`, `FLUX_A6W4_GELU_*`, `FLUX_FSDP_RS_*`, `FSDP_ALL_GATHER_BACKEND`, `TORCH_COMPILE_MODE`, ...) | the `perf`, `attention`, `compile` and `parallel` sections; the fused A6W4 MLP keys are on before the switch and off after it | not needed for the switch's numerics; no equality claimed here |
 
 ## Tests
 

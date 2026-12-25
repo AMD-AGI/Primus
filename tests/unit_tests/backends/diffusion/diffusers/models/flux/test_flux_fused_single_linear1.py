@@ -331,7 +331,7 @@ def test_a_call_the_op_does_not_take_is_one_linear1_call_split_and_equals_the_un
     assert_stock_close(model, grads_m, ref, grads_r)
 
 
-@pytest.mark.parametrize("why", ["not_bf16_cuda", "few_tokens", "eval_bf16"])
+@pytest.mark.parametrize("why", ["not_bf16_cuda", "few_tokens", "eval_bf16", "fp8_switch"])
 def test_a_call_the_op_does_not_take_says_which_condition_and_carries_the_activation(
     fresh_options, l1_fake, monkeypatch, why
 ):
@@ -342,6 +342,17 @@ def test_a_call_the_op_does_not_take_says_which_condition_and_carries_the_activa
         monkeypatch.setattr(fused_single_mlp, "taken", lambda hidden_states, dtype: False)
     elif why == "few_tokens":
         block.linear1.min_tokens = 10**6
+    elif (
+        why == "fp8_switch"
+    ):  # the schedule's flip at fprop_switch_step: linear1 runs its own FP8 forward, still one call
+        calls = []
+
+        def fp8_linear(x, linear, add_bias=True):
+            calls.append(linear)
+            return torch.nn.functional.linear(x, linear.weight, linear.bias if add_bias else None)
+
+        monkeypatch.setattr(turbo, "_fp8_switch_linear", fp8_linear)
+        block.linear1.fprop_override = "fp8"
     else:
         block.linear1.eval_bf16, block.training = True, False
     first = fused_single_mlp._linear1_first(block, ops, x, False)
@@ -352,6 +363,8 @@ def test_a_call_the_op_does_not_take_says_which_condition_and_carries_the_activa
         torch.testing.assert_close(first.qkv, y[..., :QKV], rtol=0, atol=0)
         torch.testing.assert_close(first.act, torch.nn.functional.gelu(y[..., QKV:], approximate="tanh"))
     assert fused_single_mlp._linear1_proj_out(block, ops, first, torch.randn(2, 22, DIM)) is None
+    if why == "fp8_switch":
+        assert calls == [block.linear1] * 2  # the fallback's call and the control call: each one linear1 call
 
 
 def test_the_act_pack_key_reaches_the_consumer_and_the_colsum_key_the_producer(fresh_options, l1_fake):
@@ -696,7 +709,7 @@ def test_the_gated_residual_takes_the_whole_proj_outs_output_and_its_bias(fresh_
     residual = resid
     text_len = None if mode == "joint" else text
     out, fresh = fused_single_mlp.single_gated_outputs(
-        block, ops, gbr, x, attn, gate, residual, text_len, False, False, first, True
+        block, ops, gbr, x, attn, gate, residual, text_len, first=first, linear1=True
     )
     with torch.no_grad():
         act = torch.nn.functional.gelu(block.linear1(x)[..., QKV:], approximate="tanh")
@@ -789,7 +802,7 @@ def test_fp32_masters_under_bf16_autocast_give_the_ops_bf16_operands_and_the_gra
         autocast.setattr(torch, "get_autocast_dtype", lambda device=None: torch.bfloat16)
         first = fused_single_mlp._linear1_first(block, ops, x, False)
         assert first.pending is not None  # the op took the call
-        out = fused_single_mlp.single_mlp_out(block, ops, x, attn, gate, False, False, first, True)
+        out = fused_single_mlp.single_mlp_out(block, ops, x, attn, gate, first=first, linear1=True)
     assert fake.LINEAR_ACT_CALLS[-1]["dtype"] == torch.bfloat16 and len(fake.PROJ_PENDING_CALLS) == 1
     assert out.dtype == torch.bfloat16 and out.shape == x.shape
     out.float().pow(2).sum().backward()
@@ -829,3 +842,153 @@ def test_the_linear1_blocks_trace_under_fullgraph_per_block_compile(fresh_option
     assert_stock_close(model, grads_m, ref, grads_r, rtol=1e-4, atol=1e-6)
     run(model)
     assert len(graphs) == 2  # nothing compiles again
+
+
+# ---- the A6W4 forward ----------------------------------------------------------------------------------------------------------
+
+
+#: A6W4's operand rules need in-features a multiple of 1024: width 8 x 128 = 1024, MLP 4096, 2 single blocks
+A6W4_CFG = dict(
+    in_channels=64,
+    num_layers=1,
+    num_single_layers=2,
+    attention_head_dim=128,
+    num_attention_heads=8,
+    joint_attention_dim=256,
+    pooled_projection_dim=256,
+    axes_dims_rope=(16, 56, 56),
+    guidance_embeds=False,
+)
+A6W4 = {PREC: {"linear": "mxfp6", "mxfp6_backward": "mxfp4", "mxfp6_fprop_weight": "mxfp4"}}
+A6W4_SWITCH = {PREC: {**A6W4[PREC], "fprop_switch_step": 3}}
+
+
+def a6w4_flux(seed):
+    from primus.backends.diffusion.diffusers.models.flux.model import (
+        PrimusFluxTransformer,
+    )
+
+    torch.manual_seed(seed)
+    return PrimusFluxTransformer(**A6W4_CFG)
+
+
+@pytest.fixture
+def a6w4_l1_fake(monkeypatch):
+    """``l1_fake`` with a ``Float6QuantConfig`` that has ``fprop_weight_format`` (the A6W4 forward)."""
+    module = fw.install(monkeypatch, with_fprop_weight=True)
+    ops = sys.modules["primus_turbo.pytorch.ops"]
+    ops.dit_qk_norm_rope = RefOp()
+    fused_single_mlp.reset_calls()
+    return module
+
+
+def test_the_a6w4_forward_runs_linear1_on_the_whole_weight_without_main_grad_arguments(
+    fresh_options, a6w4_l1_fake
+):
+    """``fused_linear1`` with ``mxfp6_fprop_weight: mxfp4``: the op gets the one ``[3 * 1024 + 4096, 1024]`` weight, the A6W4 config
+    and no ``main_grad`` argument (the A6W4 ops write no weight gradient into ``main_grad``); the model equals the unfused A6W4 block
+    (``fused_single_mlp`` with ``proj_out`` whole) in output and every gradient."""
+    fake = a6w4_l1_fake
+    ref = build(a6w4_flux(seed=3), **A6W4, **BASE)
+    out_r, grads_r = run(ref)
+    fake.reset()
+    options.reset_for_tests()
+    model = build(a6w4_flux(seed=3), **A6W4, **ON)
+    out_m, grads_m = run(model)
+    assert len(fake.LINEAR_ACT_CALLS) == A6W4_CFG["num_single_layers"]
+    for call in fake.LINEAR_ACT_CALLS:
+        assert call["weight"] == (3 * 1024 + 4096, 1024) and call["bias"] == (4096,)
+        assert turbo.is_a6w4(call["config"])
+        assert (
+            call["fuse"] is None and call["wgrad_overwrite"] is None and call["bgrad_into_main_grad"] is True
+        )
+    assert len(fake.PROJ_PENDING_CALLS) == A6W4_CFG["num_single_layers"]
+    for call in fake.PROJ_PENDING_CALLS:  # proj_out whole, one GEMM over [attention | activation]
+        assert call["w_o"] == (1024, 1024 + 4096) and call["fuse"] is None and call["wgrad_overwrite"] is None
+        assert turbo.is_a6w4(call["config"])
+    torch.testing.assert_close(out_m, out_r, rtol=1e-4, atol=1e-5)
+    assert_stock_close(model, grads_m, ref, grads_r)
+
+
+@pytest.mark.parametrize("backend", [None, "default", "flydsl"])
+def test_the_a6w4_forward_needs_no_hybrid_backend_and_the_a6w6_forward_does(fresh_options, backend):
+    """The hybrid backend is the A6W6 recipe's layout: ``fused_linear1`` refuses any other backend there, and takes the A6W4 forward
+    (``mxfp6_fprop_weight: mxfp4``, which has no hybrid backend and refuses it) on ``default`` or ``flydsl``, at setup and in the
+    trainer's checks."""
+    from primus.backends.diffusion.diffusers.trainer.trainer import DiffusersTrainer
+
+    precision = {k: v for k, v in A6W4[PREC].items() if k != "mxfp6_backend"}
+    if backend is not None:
+        precision["mxfp6_backend"] = backend
+    options.load({PREC: precision, **ON})
+    fused_linear1.check_options()  # the A6W4 forward: accepted whatever the (valid) backend
+    DiffusersTrainer._validate_run_options(_trainer_args())
+    options.reset_for_tests()
+    a6w6 = {**precision, "mxfp6_fprop_weight": "mxfp6", "mxfp6_backend": backend or "default"}
+    options.load({PREC: a6w6, **ON})
+    with pytest.raises(
+        ValueError, match=rf"{KEY} needs {PREC}\.mxfp6_backend: flydsl_hybrid \(got {backend or 'default'}\)"
+    ):
+        fused_linear1.check_options()
+    with pytest.raises(ValueError, match=f"{KEY} needs {PREC}.mxfp6_backend: flydsl_hybrid"):
+        DiffusersTrainer._validate_run_options(_trainer_args())
+
+
+@pytest.mark.parametrize("prequantized", [False, True])
+def test_a_turbo_without_the_a6w4_ops_of_linear1_is_refused_at_build(
+    fresh_options, a6w4_l1_fake, prequantized
+):
+    """The A6W4 ``fused_linear1`` calls ``linear_act_fp6`` and ``mlp_proj_fp6`` over a pending activation: a Turbo without their A6W4
+    branches (and, with the pre-quantized gather, the forms that read the gathered planes) is refused at build, naming the op.
+    """
+    registered = a6w4_l1_fake.A6W4_OPS_REGISTERED
+    for label in ("linear_act_fp6", "mlp_proj_fp6 over a pending activation"):
+        branch, planes = turbo.A6W4_FUSED_OPS[label]
+        names = [branch, planes] if prequantized else [branch]
+        for name in names:
+            registered.discard(name)
+            with pytest.raises(
+                ValueError, match=rf"{KEY} with the A6W4 forward.*{label}.*primus_turbo::{name}"
+            ):
+                _build_a6w4_linear1(prequantized, a6w4_l1_fake)
+            registered.add(name)
+    _build_a6w4_linear1(prequantized, a6w4_l1_fake)  # every op registered: accepted
+
+
+def _build_a6w4_linear1(prequantized, fake):
+    options.reset_for_tests()
+    precision = {PREC: {**A6W4[PREC], **({"mxfp6_prequant_gather": True} if prequantized else {})}}
+    if prequantized:  # the gather's weight class, as the swap marks each mxfp6 linear with it
+        module = types.ModuleType("primus_turbo.pytorch.ops.mxfp6_prequant")
+        module.MXFP6A6W4PrequantizedWeight = type("MXFP6A6W4PrequantizedWeight", (torch.Tensor,), {})
+        sys.modules["primus_turbo.pytorch.ops"].mxfp6_prequant = module
+    return build(a6w4_flux(seed=5), **precision, **ON)
+
+
+def test_linear1_of_the_a6w4_forward_can_switch_to_fp8(fresh_options, a6w4_l1_fake, monkeypatch):
+    """The A6W4 -> FP8 switch flips ``linear1`` of every single block: it carries the swap mark and an ``fp8_config`` (``split_proj_out.linear_like``
+    copies them from ``proj_mlp``), so ``FpropSwitchSchedule`` finds it, and it has the ``fprop_override`` the fused op reads; a ``linear1`` that did not
+    switch would keep running ``linear_act_fp6`` (A6W4) after the switch."""
+    from primus.backends.diffusion.diffusers.quantization.schedule import (
+        FpropSwitchSchedule,
+    )
+    from tests.unit_tests.backends.diffusion.diffusers.quantization import (
+        test_a6w4_fp8_switch as sw,
+    )
+
+    # the FP8 pieces of the switch (``Float8QuantConfig``, delayed scaling, ``gemm_fp8``) on the fake Turbo of this file
+    lp = sys.modules["primus_turbo.pytorch.core.low_precision"]
+    core, ops = sys.modules["primus_turbo.pytorch.core"], sys.modules["primus_turbo.pytorch.ops"]
+    monkeypatch.setattr(lp, "Float8QuantConfig", sw.Float8QuantConfig, raising=False)
+    monkeypatch.setattr(lp, "ScalingGranularity", sw.ScalingGranularity, raising=False)
+    monkeypatch.setattr(lp, "ScalingStrategy", sw.ScalingStrategy, raising=False)
+    monkeypatch.setattr(core, "DelayedScalingStateOnUse", sw.DelayedScalingStateOnUse, raising=False)
+    monkeypatch.setattr(core, "preserve_scaling_states", sw.preserve_scaling_states, raising=False)
+    monkeypatch.setattr(ops, "gemm_fp8", sw.gemm_fp8, raising=False)
+    model = build(a6w4_flux(seed=3), **A6W4_SWITCH, **ON)
+    switchable = dict(FpropSwitchSchedule._switchable(model))
+    for i in range(A6W4_CFG["num_single_layers"]):
+        linear1 = model.single_transformer_blocks[i].linear1
+        assert switchable.get(f"single_transformer_blocks.{i}.linear1") is linear1
+        assert linear1.fp8_config is not None and hasattr(linear1, "fprop_override")
+        assert not turbo.forward_switched(linear1)

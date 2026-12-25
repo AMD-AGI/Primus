@@ -76,8 +76,8 @@ COMPILE_DEFAULT_ON = True
 #: forward + MXFP4 backward through Turbo's ``gemm_fp6``: every block compiled with fullgraph, no recompile, no graph break,
 #: plus the single-block fullgraph test). The policy keys on the mode name only, so every mxfp6 variant takes the
 #: compile default without a compile run of its own: ``mxfp6_backward: mxfp6`` (the same ``gemm_fp6`` function with
-#: another ``Float6QuantConfig``), each ``mxfp6_backend``, and any variant a later change adds to the mxfp6 linear
-#: (an MXFP4 forward weight, for one). ``fp8`` / ``mxfp8`` / ``mxfp4`` linears, the fp8 attention
+#: another ``Float6QuantConfig``), each ``mxfp6_backend``, ``mxfp6_fprop_weight: mxfp4`` (the A6W4 forward, another
+#: ``Float6QuantConfig``), and any later variant of the mxfp6 linear. ``fp8`` / ``mxfp8`` / ``mxfp4`` linears, the fp8 attention
 #: backend and a run that mixes ``mxfp6`` with one of them (``groups``) have no compile run on this backend, so the
 #: ``performance`` compile default stays pinned off for them (an explicit ``enable: true`` is honoured).
 COMPILE_EVIDENCE_MODES = frozenset({"mxfp6"})
@@ -217,12 +217,22 @@ def census_mode() -> str:
 
 def quant_modes_from_options() -> Tuple[str, ...]:
     """The linear modes some linear may run in: ``primus_diffusion_precision.linear`` and the modes of ``groups``
-    (``bf16`` omitted). Read raw; the values are validated by the precision section, and an unknown one is never in
-    :data:`COMPILE_EVIDENCE_MODES`."""
+    (``bf16`` omitted), plus ``fp8`` when ``fprop_switch_step`` switches a forward to FP8 (the capability request of the
+    precision section says the same). Read raw; the values are validated by the precision section, and an unknown one is
+    never in :data:`COMPILE_EVIDENCE_MODES`."""
     modes = [options.string("primus_diffusion_precision.linear", "bf16").lower()]
     groups = options.get("primus_diffusion_precision.groups")
     if isinstance(groups, dict):
         modes += [str(m).strip().lower() for m in groups.values()]
+    try:
+        switch_step = options.integer("primus_diffusion_precision.fprop_switch_step", 0) or 0
+    except ValueError:  # malformed: the precision section reports it at setup
+        switch_step = 0
+    if (
+        switch_step > 0
+        and options.string("primus_diffusion_precision.fprop_after_switch", "fp8").lower() == "fp8"
+    ):
+        modes.append("fp8")  # a forward that switches to FP8 has no compile run
     return tuple(dict.fromkeys(m for m in modes if m != "bf16"))
 
 

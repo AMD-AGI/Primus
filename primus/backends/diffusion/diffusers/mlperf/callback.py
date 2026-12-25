@@ -217,6 +217,7 @@ class MLPerfCallback(BaseStepCallback):
             fsdp_options.bf16_gather_mode_from_options() != "off" and fsdp,
             param_dtype,
             precision.mxfp6_backward,
+            precision.mxfp6_fprop_weight,
             # the pre-quantized gather and the reduce dtype take effect under FSDP2 and under zero1_flat; inert without either
             # (one rank). zero1_flat always reduce-scatters its bf16 buckets (it refuses any other explicit reduce_dtype), so
             # it discloses bfloat16 with the key unset too. The reduce dtype is refused with ``ddp`` / ``zero1``
@@ -380,6 +381,7 @@ class MLPerfCallback(BaseStepCallback):
             eval_tail=self.eval_source.tail_batch_size(),
             text_len=cfg.warmup_text_len,
             latent_size=cfg.warmup_latent_size,
+            precompile=trainer.precompile_scope,  # the FP8 forward of fprop_switch_step compiles here, not at the switch
         )
         _barrier()
         self._t0 = self._clock()
@@ -405,7 +407,7 @@ class MLPerfCallback(BaseStepCallback):
         if _rank() == 0:
             self._block_stop(step)
             self.log.event(c.EVAL_START, metadata={c.SAMPLES_COUNT: self._samples(step)})
-        with trainer.busy():  # a long validation is not a stalled step
+        with trainer.busy(), trainer.eval_scope():  # a long validation is not a stalled step; it leaves no scale state behind
             loss = evaluation.evaluate(
                 trainer.engine,
                 trainer.objective,

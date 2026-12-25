@@ -189,6 +189,18 @@ class TrainerLoop:
             self.busy_depth -= 1
             self.touch()
 
+    def eval_scope(self):
+        """Context manager around ONE evaluation pass (the whole validation sampling, the whole MLPerf evaluation): the step callbacks
+        that keep state an evaluation must not change (``ExtensionPoints.eval_scope``) take it before the pass and restore it after.
+        """
+        return self.ext.eval_scope(self)
+
+    def precompile_scope(self):
+        """Context manager around one extra warm-up pass in the forward of the steps after the A6W4 -> FP8 switch
+        (``ExtensionPoints.precompile_scope``): yields ``True`` when a callback put the model in it, ``False`` when there is nothing to precompile.
+        """
+        return self.ext.precompile_scope(self)
+
     # ------------------------------------------------------------------ checkpoints
     def save(self) -> Optional[str]:
         """Save ``step_N``. With an async engine this returns once the state is staged; ``on_checkpoint`` then

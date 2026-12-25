@@ -184,3 +184,10 @@ def test_the_zero1_flat_planes_gather_discloses_the_packs_on_the_wire():
     assert _comm_of(False, gather, flat, flat=True) == "mxfp4"
     # one rank builds no buckets: nothing is gathered, the module's own fp32 parameters are the comm dtype
     assert _comm_of(False, gather, flat, flat=False) == "fp32"
+
+
+def test_the_fp8_forward_switch_leaves_the_disclosed_precisions_of_the_a6w4_gather_unchanged():
+    """After the switch the gather carries FP8 rows and the same MXFP4 gradient planes: the disclosure is the one without the keys."""
+    a6w4 = {"mxfp6_fprop_weight": "mxfp4", "mxfp6_backend": "default", "mxfp6_prequant_gather": True}
+    switch = {"fprop_switch_step": 100, "fprop_after_switch": "fp8", "fprop_switch_scaling": "delayed"}
+    assert _comm_of(True, {**a6w4, **switch}) == _comm_of(True, a6w4) == "mxfp4"

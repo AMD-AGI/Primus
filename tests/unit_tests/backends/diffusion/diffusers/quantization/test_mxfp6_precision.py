@@ -55,12 +55,14 @@ class BackendType(enum.Enum):
     FLYDSL_HYBRID = 3
 
 
-def _float6_cls(with_backward_fields: bool, with_default_backend: bool):
+def _float6_cls(with_backward_fields: bool, with_default_backend: bool, with_fprop_weight: bool = False):
     fields = [("format", Format, Format.E2M3)]
     if with_backward_fields:
         fields += [("dgrad_format", Format, Format.E2M3), ("wgrad_format", Format, Format.E2M3)]
     if with_default_backend:
         fields += [("default_backend", Optional[BackendType], None)]
+    if with_fprop_weight:  # the field of the A6W4 forward (Float6QuantConfig.fprop_weight_format)
+        fields += [("fprop_weight_format", Format, Format.E2M3)]
     return dataclasses.make_dataclass(
         "Float6QuantConfig", [(n, t, dataclasses.field(default=d)) for n, t, d in fields]
     )
@@ -78,11 +80,12 @@ def install_fake_turbo(
     with_e2m1=True,
     supported=True,
     version="0.0.fake",
+    with_fprop_weight=False,
 ):
     fmt = Format if with_e2m1 else enum.Enum("Format", {"E2M3": "e2m3"})
     lp = types.ModuleType("primus_turbo.pytorch.core.low_precision")
     if with_config:
-        lp.Float6QuantConfig = _float6_cls(with_backward_fields, with_default_backend)
+        lp.Float6QuantConfig = _float6_cls(with_backward_fields, with_default_backend, with_fprop_weight)
     lp.Format = fmt
     lp.check_mxfp4_support = lambda: (supported, "" if supported else "no fp4 on this GPU")
     backend = types.ModuleType("primus_turbo.pytorch.core.backend")

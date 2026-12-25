@@ -289,6 +289,15 @@ class DiffusersEngine:
     def initialize(self) -> None:
         self._require_mesh_when_distributed()
         cfg = self.config
+        if (
+            self.sampler is not None
+            and (options.integer("primus_diffusion_precision.fprop_switch_step", 0) or 0) > 0
+        ):
+            raise ValueError(
+                "primus_diffusion_precision.fprop_switch_step is refused with an RL sampler: the switch is a step callback of the "
+                "trainer loop (it flips the forward at a step and owns the delayed scale states), and an RL driver that builds the engine "
+                "with sampler= does not run it, so the key would be ignored; set fprop_switch_step: 0"
+            )
         model = self.module
         if cfg.dtype is not None:
             model = model.to(cfg.dtype)

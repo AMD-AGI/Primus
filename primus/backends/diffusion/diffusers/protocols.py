@@ -17,6 +17,7 @@ translating it, and every pretraining improvement reaches RL.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
@@ -443,6 +444,35 @@ class ExtensionPoints:
             handler = getattr(cb, event, None)
             if handler is not None:
                 handler(*args, **kwargs)
+
+    @contextlib.contextmanager
+    def eval_scope(self, trainer: Any):
+        """One evaluation pass (validation loss, validation sampling): enter, for the whole pass, the ``eval_scope(trainer)`` context
+        manager of every callback that has one (an optional member, like ``on_setup``), in priority order, and leave them in the reverse
+        order, also when the pass raises. A callback that keeps state evaluation must not change (delayed quantization scales) takes it
+        before the pass and puts it back after. The scope is a pass and not a forward: an evaluation calls the model many times.
+        """
+        with contextlib.ExitStack() as stack:
+            for cb in self.step_callbacks:
+                scope = getattr(cb, "eval_scope", None)
+                if scope is not None:
+                    stack.enter_context(scope(trainer))
+            yield
+
+    @contextlib.contextmanager
+    def precompile_scope(self, trainer: Any):
+        """One warm-up pass in the forward of later steps (the A6W4 -> FP8 forward switch): enter the ``precompile_scope(trainer)`` context
+        manager of every callback that has one (an optional member, like ``eval_scope``), in priority order, and leave them in the reverse order,
+        also when the pass raises. Each yields whether it put the model in that forward; the scope yields ``True`` when any did, and the warm-up
+        then runs its passes once more inside it, so the compiled graphs and kernels of those steps are built before the first step.
+        """
+        with contextlib.ExitStack() as stack:
+            active = False
+            for cb in self.step_callbacks:
+                scope = getattr(cb, "precompile_scope", None)
+                if scope is not None:
+                    active = bool(stack.enter_context(scope(trainer))) or active
+            yield active
 
     def validate_setup(self, trainer: Any) -> None:
         """Run ``on_setup(trainer)`` of every callback that has one; the trainer is to call it
