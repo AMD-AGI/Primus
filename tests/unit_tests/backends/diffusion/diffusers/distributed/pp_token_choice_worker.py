@@ -43,6 +43,11 @@ TOP_K, AUX, BIAS = 2, 0.5, 0.02
 CASES = {
     "pp2_hsdp": dict(world=4, pp=2, dp_replicate=2, M=2),
     "pp2_hsdp_ac": dict(world=4, pp=2, dp_replicate=2, M=2, ac=True),
+    # torch infers the stage metadata with a forward per stage (autograd on) at the first step: the gates must not count it
+    "pp2_dynamic": dict(world=2, pp=2, M=2, metadata="dynamic"),
+    "mutant_pp2_dynamic_counted": dict(
+        world=2, pp=2, M=2, metadata="dynamic", mutant="count_metadata_probe", expect={"loads"}
+    ),
     "pp2_dp2_ep2": dict(world=4, pp=2, ep=2, M=2),
     "pp4": dict(
         world=4, pp=4, M=4
@@ -139,7 +144,10 @@ def _load_options(spec, pp, ep):
     if spec.get("export"):
         sections["primus_diffusion_export"] = {"dtype": "bfloat16"}
     if pp > 1:
-        sections["primus_diffusion_pp"] = {"schedule": "1f1b", "stage_metadata": "static"}
+        sections["primus_diffusion_pp"] = {
+            "schedule": "1f1b",
+            "stage_metadata": spec.get("metadata", "static"),
+        }
     options.load(sections)
     if pp > 1 or ep > 1:
         res = policy.resolve(
@@ -246,6 +254,14 @@ def _mutate(spec):
         PipelineEngine.aux_loss_scale = lambda self, grad_accum: 1.0 / max(
             1, int(grad_accum)
         )  # the pre-fix value
+    elif kind == "count_metadata_probe":
+        from primus.backends.diffusion.diffusers.distributed import (
+            ep_token_choice as tc,
+        )
+
+        tc.in_metadata_inference = (
+            lambda: False
+        )  # the gate counts torch's metadata probe again (the behaviour before the fix)
     elif kind in ("no_dp_reduce", "cp_only", "dp_only", "world"):
         from primus.backends.diffusion.diffusers.distributed.mesh import ParallelMesh
 

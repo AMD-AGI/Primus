@@ -94,6 +94,7 @@ expert-choice. The aux loss gradient reaches the router through the same path, s
 
 from __future__ import annotations
 
+import contextlib
 import inspect
 import logging
 import threading
@@ -162,6 +163,26 @@ def in_backward() -> bool:
     reentrant) re-runs the block's forward inside the backward pass, so this is how a forward knows it is a replay and must not repeat
     its side effects (load counts, the logged aux value)."""
     return require_backward_detection()() != -1
+
+
+_METADATA = threading.local()
+
+
+@contextlib.contextmanager
+def metadata_inference():
+    """Mark the forwards inside as torch's pipeline metadata probe (``stage_metadata: dynamic``): torch runs one forward per stage on
+    made-up inputs with autograd on, to read shapes. It is not a micro-batch of the step, so a gate must not count it.
+    """
+    before = getattr(_METADATA, "active", False)
+    _METADATA.active = True
+    try:
+        yield
+    finally:
+        _METADATA.active = before
+
+
+def in_metadata_inference() -> bool:
+    return bool(getattr(_METADATA, "active", False))
 
 
 def require_backward_detection() -> Callable[[], int]:
@@ -261,8 +282,10 @@ class TokenChoiceGate(nn.Module):
         if counting or cfg.aux_loss_coeff > 0:
             load = _token_counts(indices.flatten(), minlength=cfg.num_experts)
         # a forward without autograd is not a training forward of the step: the pipeline engine's no-grad dry run (stage metadata) must
-        # not add a micro-batch to the counts or the aux values
-        step_forward = self.training and not recompute and torch.is_grad_enabled()
+        # not add a micro-batch to the counts or the aux values; nor must torch's dynamic metadata probe, which runs with autograd on
+        step_forward = (
+            self.training and not recompute and torch.is_grad_enabled() and not in_metadata_inference()
+        )
         if counting and step_forward:
             # out of place: an in-place add on module state trips activation-checkpoint recompute
             self._cumulative_load = load if self._cumulative_load is None else self._cumulative_load + load

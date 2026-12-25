@@ -452,25 +452,27 @@ def test_pp_options_are_validated(fresh_options):
         options.validate()
 
 
-def test_dynamic_stage_metadata_is_refused_with_token_choice(fresh_options):
+def test_dynamic_stage_metadata_with_token_choice_needs_the_forward_context_api(fresh_options, monkeypatch):
+    from torch.distributed import pipelining
+
     from primus.backends.diffusion.diffusers import options
 
-    options.load(
-        {
-            "primus_diffusion_pp": {"stage_metadata": "dynamic"},
-            "primus_diffusion_moe": {"router": "token_choice"},
-        }
-    )
-    with pytest.raises(
-        ValueError, match="stage_metadata: dynamic and primus_diffusion_moe.router: token_choice"
-    ):
+    class WithApi:
+        def register_forward_context(self, factory):
+            """the registration the gates need"""
+
+    class WithoutApi:
+        pass
+
+    tc = {"router": "token_choice"}
+    options.load({"primus_diffusion_pp": {"stage_metadata": "dynamic"}, "primus_diffusion_moe": tc})
+    monkeypatch.setattr(pipelining, "PipelineStage", WithoutApi)
+    with pytest.raises(ValueError, match="needs torch's PipelineStage.register_forward_context"):
         _validate()
-    options.load(
-        {
-            "primus_diffusion_pp": {"stage_metadata": "static"},
-            "primus_diffusion_moe": {"router": "token_choice"},
-        }
-    )
+    monkeypatch.setattr(pipelining, "PipelineStage", WithApi)
+    _validate()  # the gates can then skip torch's probe
+    monkeypatch.setattr(pipelining, "PipelineStage", WithoutApi)
+    options.load({"primus_diffusion_pp": {"stage_metadata": "static"}, "primus_diffusion_moe": tc})
     _validate()  # static metadata: the dry run is under no_grad
     options.load({"primus_diffusion_pp": {"stage_metadata": "dynamic"}})
     _validate()  # expert-choice routing counts nothing
