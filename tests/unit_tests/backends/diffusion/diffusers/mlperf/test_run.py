@@ -556,11 +556,16 @@ def test_on_setup_validates_early(train_ds, val_ds, fresh_options):
     options.load({SECTION: MLPERF, "primus_diffusion_objective": {"shift": 3.0}})
     with pytest.raises(ValueError, match="primus_diffusion_objective.shift"):
         cb.on_setup(ok)
-    options.load({SECTION: MLPERF, "primus_diffusion_parallel": {"reduce_dtype": "bfloat16"}})
+    # a bf16 reduce is disclosed under FSDP2 but the replicated shardings have no reduce-scatter: refused before the model is built
+    options.load(
+        {SECTION: MLPERF, "primus_diffusion_parallel": {"sharding": "zero1", "reduce_dtype": "bfloat16"}}
+    )
     with pytest.raises(
-        ValueError, match="primus_diffusion_parallel.reduce_dtype"
-    ):  # before the model is built
+        ValueError, match="primus_diffusion_parallel.reduce_dtype=bfloat16 with sharding: zero1"
+    ):
         cb.on_setup(ok)
+    options.load({SECTION: MLPERF, "primus_diffusion_parallel": {"reduce_dtype": "bfloat16"}})
+    cb.on_setup(ok)  # FSDP2's reduce-scatter in bfloat16 is accounted for in the disclosure
     options.load({SECTION: {"enable": False}})
     cb.on_setup(types.SimpleNamespace(objective_name="flow_matching"))  # off: inert
 
