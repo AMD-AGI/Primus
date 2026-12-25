@@ -19,6 +19,9 @@ from primus.backends.diffusion.diffusers.args import (
     validate_public_keys,
 )
 from primus.backends.diffusion.diffusers.attention import varlen
+from primus.backends.diffusion.diffusers.compile.config import (
+    check_moe_fullgraph as compile_check_moe_fullgraph,
+)
 from primus.backends.diffusion.diffusers.data import (  # noqa: F401  (declares its options)
     config as _data_config,
 )
@@ -33,7 +36,7 @@ from primus.backends.diffusion.diffusers.distributed.ep import (
 from primus.backends.diffusion.diffusers.distributed.ep import (
     validate_router as ep_validate_router,
 )
-from primus.backends.diffusion.diffusers.distributed.pp import pp_degree
+from primus.backends.diffusion.diffusers.distributed.pp import PpConfig, pp_degree
 from primus.backends.diffusion.diffusers.distributed.pp import (
     validate_pp as pp_validate,
 )
@@ -568,6 +571,14 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
 
         parallelism = args.sections["parallelism"]
         precision = options.string("primus_diffusion_precision.linear", "bf16").lower()
+        output_dir = args.sections["training"].get("output_dir")
+        resume_from = None
+        if output_dir and bool((args.sections.get("checkpoint") or {}).get("resume", True)):
+            from primus.backends.diffusion.diffusers.trainer.loop import (
+                latest_checkpoint,
+            )
+
+            resume_from = latest_checkpoint(str(output_dir))
         pp_validate(
             pp_degree(parallelism),
             ddp.sharding_from_options(),
@@ -584,7 +595,12 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
             or (
                 bool(args.sections["training"].get("output_dir"))
                 and self._final_save(args.sections.get("checkpoint"))
+            )
+            or (  # two chunks per rank (not the slice run) also refuse an export section
+                "primus_diffusion_export" in options.loaded_sections()
+                and PpConfig.from_options().virtual_stages > 1
             ),
+            resume_from=resume_from,
         )
 
     def _validate_ep(self, args) -> None:
@@ -600,9 +616,8 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
         model = getattr(args, "model", None)
         ep_validate_expert_backend()
         if model:  # the fp32 router applies to every model with an ep_plan(), at any ep_size
-            ep_validate_router(
-                bool(registry.capabilities_of(registry.get_by_name(model["name"]).primus_cls).ep)
-            )
+            has_moe = bool(registry.capabilities_of(registry.get_by_name(model["name"]).primus_cls).ep)
+            ep_validate_router(has_moe)
         tp, pp = tp_degree(parallelism), pp_degree(parallelism)
         world = self._world_size()
         ep_validate(
@@ -934,6 +949,9 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
     def init(self):
         import torch
 
+        from primus.backends.diffusion.diffusers.compile.hook import (
+            moe_layers as compile_moe_layers,
+        )
         from primus.backends.diffusion.diffusers.engine import (
             DiffusersEngine,
             EngineConfig,
@@ -966,6 +984,9 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
             torch_dtype=getattr(torch, param_dtype),  # fp32 masters unless param_dtype: bfloat16
             **load_kwargs,
         )
+        # an explicit compile.fullgraph: true is refused for a model that has MoE layers: decided on the built model's ep_plan(), as the
+        # compile hook does (the class capability would also refuse a Nucleus built without MoE layers); before FSDP and the hooks run
+        compile_check_moe_fullgraph(bool(compile_moe_layers(model)))
         self._apply_profile_to_model(model)
         self._apply_sigma_window(model)
         cfg = EngineConfig.from_sections(sections, device=device)
@@ -992,11 +1013,11 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
 
             self.engine = SliceEngine(model, cfg)
         elif self.pmesh.dims.pp > 1:
-            from primus.backends.diffusion.diffusers.distributed.pp import (
-                PipelineEngine,
+            from primus.backends.diffusion.diffusers.distributed.pp_virtual import (
+                engine_class,
             )
 
-            self.engine = PipelineEngine(model, cfg)
+            self.engine = engine_class(PpConfig.from_options())(model, cfg)
         else:
             self.engine = DiffusersEngine(model, cfg)
         self.engine.initialize()

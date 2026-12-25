@@ -31,13 +31,24 @@ Pieces (one file; ``pp_size == 1`` imports none of it):
 * ``get_per_tensor_param`` yields every stage's tensors on global rank 0 (point to point), so the unchanged
   ``write_export`` writes one file; ``save_pretrained`` gathers the same way.
 
+Compile (``primus_diffusion_compile``) works with ``schedule: 1f1b`` and ``gpipe`` and with the interleaved 1F1B (``virtual_stages: 2``).
+The stage forward calls the same block modules as the stock forward, so the per-block compile (hook order 500, after FSDP2) is in place
+on each stage's blocks, and these schedules run one full backward per micro-batch. The metadata dry run runs the blocks eagerly
+(:func:`_eager_dry_run`). The performance policy turns the compile default on under PP for ``schedule: 1f1b`` and for ``dualpipev`` with
+``defer_wgrad`` (``perf.policy.COMPILE_PP_DEFAULT_ON``, ``COMPILE_PP_DEFAULT_SCHEDULES``); the other schedules compile with an explicit
+``primus_diffusion_compile.enable: true``. Compile is refused with a CUDA-graph mode (``reduce-overhead``, ``max-autotune``) or
+``backend: cudagraphs``, with ``stage_metadata: dynamic`` (torch would compile the blocks inside the metadata exchange), with
+``schedule: zbv`` without ``defer_wgrad`` and in the slice run.
+
 Refusals (``validate_pp``, at setup, one test per pair): a model without ``Capabilities.pp``, context parallelism, tensor
-parallelism, explicit compile, quantization, LoRA, ``ddp`` / ``zero1`` sharding, the ``dpo`` objective, in-loop
+parallelism, the compile refusals above, quantization, LoRA, ``ddp`` / ``zero1`` sharding, the ``dpo`` objective, in-loop
 validation sampling, explicit sync-free / folded clip, ``keep_*`` selective AC, ``gradient_accumulation_steps <
 pp_size`` with ``1f1b``, ``data.source: online`` (every stage would run the encoders), ``primus_diffusion_data.drop_last:
 false`` (a short last batch changes the stage metadata), conflicting or bad layout keys (``check_layout_keys``: ``split``
 with ``first_stage_blocks`` / ``last_stage_blocks`` / ``balance`` / ``prologue_cost`` / ``epilogue_cost``, ``prologue_cost`` /
-``epilogue_cost`` without ``balance: cost``, ``virtual_stages`` other than 1) and any layout key without ``pp_size > 1``. At
+``epilogue_cost`` without ``balance: cost``, ``virtual_stages`` other than 1 or 2; two chunks per rank have refusals of their own,
+see ``pp_virtual.py``, which also runs ``schedule: zbv`` and ``schedule: dualpipev``: both need ``virtual_stages: 2``) and any layout
+key without ``pp_size > 1``. At
 build / run time: fewer blocks than stages, a layout that needs the block count (a ``split`` that does not sum to it, a stage
 left without a block), ``balance: cost`` on blocks whose FLOPs the default count cannot see (expert weights) without a
 model ``pp_block_costs``, an RL sampler, a data source whose index lists more than one latent shape
@@ -91,10 +102,12 @@ PP_LAYOUT_KEY = (
 SECTION = "primus_diffusion_pp"
 options.declare(
     SECTION,
-    "schedule",  # "1f1b" (default) | "gpipe"
+    "schedule",  # "1f1b" (default) | "gpipe" | "zbv" | "dualpipev" (the last two need virtual_stages: 2, see pp_virtual.py)
     "split",  # blocks per stage, e.g. [15, 15]; unset: as even as possible, the remainder on the middle stages
     "stage_metadata",  # "static" (default: shapes from a no-grad dry run) | "dynamic" (torch infers them at the first step)
-    "virtual_stages",  # model chunks per rank (only 1 for now; interleaved schedules are not supported yet)
+    "virtual_stages",  # model chunks per rank: 1 (default) or 2 (torch's interleaved 1F1B, zbv or dualpipev, see pp_virtual.py)
+    "overlap",  # schedule: dualpipev only. "sequential" (default: torch's own OVERLAP_F_B, forward then backward) | "threaded" (a forward and a backward thread, see pp_overlap.py)
+    "defer_wgrad",  # false (default) | true: zbv / dualpipev with expert_backend: grouped_mm: the experts' weight gradient is computed in the W step (see wgrad_store.py)
     "first_stage_blocks",  # blocks on stage 0 (the rest is balanced over the other stages)
     "last_stage_blocks",  # blocks on the last stage
     "balance",  # "even" (default) | "cost" (balance the forward FLOPs of the stages)
@@ -110,6 +123,8 @@ options.declare(
 LAYOUT_KEYS = (
     "split",
     "virtual_stages",
+    "overlap",
+    "defer_wgrad",
     "first_stage_blocks",
     "last_stage_blocks",
     "balance",
@@ -119,8 +134,11 @@ LAYOUT_KEYS = (
 BUILDS = ("auto", "meta", "full")
 RECORD_KEYS = ("record_actions", "record_warmup_steps", "record_pipeline")
 
-SCHEDULES = ("1f1b", "gpipe")
+SCHEDULES = ("1f1b", "gpipe", "zbv", "dualpipev")
+#: the schedules over the V placement (two chunks per rank: stages ``r`` and ``2 * pp - 1 - r``), run by ``pp_virtual.VirtualPipelineEngine``
+V_SCHEDULES = ("zbv", "dualpipev")
 STAGE_METADATA = ("static", "dynamic")
+OVERLAPS = ("sequential", "threaded")
 
 
 def pp_degree(parallelism) -> int:
@@ -147,6 +165,12 @@ class PpConfig:
     balance: str = "even"
     prologue_cost: Optional[float] = None  #: None = auto (the cost model's own prologue weight)
     epilogue_cost: Optional[float] = None
+    overlap: str = (
+        "sequential"  #: ``dualpipev``'s OVERLAP_F_B: torch's sequential run or the threaded callback (``pp_overlap.py``)
+    )
+    defer_wgrad: bool = (
+        False  #: the grouped GEMM experts' weight gradients are computed in the W step (``wgrad_store.py``)
+    )
 
     @classmethod
     def from_options(cls) -> "PpConfig":
@@ -183,6 +207,10 @@ class PpConfig:
             ints[key] = options.integer(f"{SECTION}.{key}", None)
             if ints[key] is not None and ints[key] < low:
                 raise ValueError(f"{SECTION}.{key} must be >= {low}, got {ints[key]}")
+        overlap = options.string(f"{SECTION}.overlap", "sequential").lower()
+        if overlap not in OVERLAPS:
+            raise ValueError(f"{SECTION}.overlap must be one of {OVERLAPS}, got {overlap!r}")
+        defer_wgrad = options.flag(f"{SECTION}.defer_wgrad", False)
         return cls(
             schedule,
             split,
@@ -193,6 +221,8 @@ class PpConfig:
             balance,
             costs[0],
             costs[1],
+            overlap,
+            defer_wgrad,
         )
 
 
@@ -244,9 +274,16 @@ def _refuse_meta_at_pp1(sharding: str, cp: int, tp: int, lora: bool, quantized: 
 
 
 def _refuse_unsupported_runs(
-    where: str, sharding: str, quantized: bool, lora: bool, objective: str, data_source: str
+    where: str,
+    sharding: str,
+    quantized: bool,
+    lora: bool,
+    objective: str,
+    data_source: str,
+    allow_compile: bool = False,
 ) -> None:
-    """The refusals a pipeline stage and a slice share (``where`` names the key that asks for the stage)."""
+    """The refusals a pipeline stage and a slice share (``where`` names the key that asks for the stage). ``allow_compile``: a
+    pipeline stage compiles (a CUDA-graph mode still refuses); the slice run does not."""
     if sharding in ("ddp", "zero1"):
         raise ValueError(
             f"{where} is refused with primus_diffusion_parallel.sharding: {sharding}: every pipeline stage is an "
@@ -261,13 +298,30 @@ def _refuse_unsupported_runs(
         raise ValueError(f"{where} is refused with LoRA (primus_diffusion_lora.rank > 0): not validated")
     if objective == "dpo":
         raise ValueError(f"{where} is refused with the dpo objective (several forwards before one backward)")
+    from primus.backends.diffusion.diffusers.compile.config import (
+        CUDAGRAPH_BACKEND,
+        CUDAGRAPH_MODES,
+    )
     from primus.backends.diffusion.diffusers.compile.config import SECTION as COMPILE
     from primus.backends.diffusion.diffusers.compile.config import CompileConfig
 
-    if CompileConfig.from_options().enable:
+    compile_cfg = CompileConfig.from_options()
+    if compile_cfg.enable and not allow_compile:
         raise ValueError(
             f"{where} is refused with {COMPILE}.enable: true: per-block compile was gated on the stock forward "
-            "only (leave compile off; the performance default is pinned off with PP)"
+            "only (leave compile off; the performance default is pinned off in the slice run)"
+        )
+    if compile_cfg.enable and compile_cfg.mode in CUDAGRAPH_MODES:
+        raise ValueError(
+            f"{COMPILE}.mode: {compile_cfg.mode} is refused with parallelism.pp_size > 1: CUDA-graph replays reuse an output "
+            "pool, and the pipeline still holds the outputs of earlier micro-batches when the next one replays "
+            "(use mode: default or max-autotune-no-cudagraphs)"
+        )
+    if compile_cfg.enable and compile_cfg.backend == CUDAGRAPH_BACKEND:
+        raise ValueError(
+            f"{COMPILE}.backend: {compile_cfg.backend} is refused with parallelism.pp_size > 1: CUDA-graph replays reuse an output "
+            "pool, and the pipeline still holds the outputs of earlier micro-batches when the next one replays "
+            "(use backend: inductor with mode: default or max-autotune-no-cudagraphs)"
         )
     if (options.integer("primus_diffusion_validation.every_n_steps", 0) or 0) > 0:
         raise ValueError(
@@ -311,9 +365,11 @@ def validate_pp(
     dp_replicate: int = 1,
     ep: int = 1,
     checkpoints: bool = False,
+    resume_from: Optional[str] = None,
 ) -> None:
     """The refusals of the module docstring, at setup. Does nothing for ``pp == 1`` without a slice. (The capability check is the
     registry's: ``Capabilities.pp``.) ``primus_diffusion_pp.virtual`` (the slice run) has its own, :func:`slice_engine.validate_slice`.
+    ``resume_from``: the complete checkpoint the run would resume from, if any (two chunks per rank cannot resume).
     """
     if options.explicit(f"{SECTION}.virtual"):
         from primus.backends.diffusion.diffusers.distributed.slice_engine import (
@@ -379,6 +435,16 @@ def validate_pp(
             "torch's own metadata inference can run a stage forward with autograd on, and the token-choice gates would "
             f"count that forward as a training step (use {SECTION}.stage_metadata: static)"
         )
+    if options.explicit(f"{SECTION}.overlap") and cfg.schedule != "dualpipev":
+        raise ValueError(
+            f"{SECTION}.overlap is the OVERLAP_F_B of {SECTION}.schedule: dualpipev (the other schedules have no overlapped "
+            f"forward and backward), got schedule {cfg.schedule}"
+        )
+    if cfg.defer_wgrad and cfg.schedule not in V_SCHEDULES:
+        raise ValueError(
+            f"{SECTION}.defer_wgrad: true needs {SECTION}.schedule: zbv or dualpipev (the schedules with a stage backward that "
+            f"computes the weight gradient apart from the input gradient), got schedule {cfg.schedule}"
+        )
     if cp > 1:
         raise ValueError(
             f"{where} is refused with context parallelism (parallelism.sp_size {cp}): diffusers' CP plan hooks the "
@@ -389,10 +455,28 @@ def validate_pp(
             f"{where} is refused with tensor parallelism (parallelism.tp_size {tp}): not validated (PP x TP is a "
             "follow-up once a 4-process test passes)"
         )
-    _refuse_unsupported_runs(where, sharding, quantized, lora, objective, data_source)
+    _refuse_unsupported_runs(where, sharding, quantized, lora, objective, data_source, allow_compile=True)
+    if cfg.stage_metadata == "dynamic":
+        from primus.backends.diffusion.diffusers.compile.config import (
+            SECTION as COMPILE,
+        )
+        from primus.backends.diffusion.diffusers.compile.config import CompileConfig
+
+        if CompileConfig.from_options().enable:
+            raise ValueError(
+                f"{SECTION}.stage_metadata: dynamic is refused with {COMPILE}.enable: true: torch infers dynamic metadata "
+                "by running the compiled stage forward and backward at the first step, which is not validated (use "
+                "stage_metadata: static, the default, whose dry run runs the blocks eagerly)"
+            )
     if grad_accum < 1:
         raise ValueError(f"{where}: training.gradient_accumulation_steps must be >= 1")
-    if cfg.schedule == "1f1b" and grad_accum < pp:
+    if cfg.virtual_stages > 1 or cfg.schedule in V_SCHEDULES:
+        from primus.backends.diffusion.diffusers.distributed.pp_virtual import (
+            validate_virtual,
+        )
+
+        validate_virtual(pp, cfg, grad_accum, dp_replicate, checkpoints, resume_from)
+    elif cfg.schedule == "1f1b" and grad_accum < pp:
         raise ValueError(
             f"{where} with schedule 1f1b needs training.gradient_accumulation_steps >= pp_size (the micro-batches of "
             f"the accumulation are the pipeline micro-batches): got {grad_accum}; raise "
@@ -585,6 +669,24 @@ def trim_to_stages(
     return model
 
 
+def pipeline_identity_line(pp: int, cfg: PpConfig, world: Optional[int] = None) -> str:
+    """The setup log line that names the pipeline setup: one line, the same format for one and for two chunks per rank."""
+    schedule = {
+        "zbv": "zero-bubble V",
+        "dualpipev": f"DualPipeV, overlap {cfg.overlap}",
+    }.get(
+        cfg.schedule,
+        "interleaved 1f1b" if cfg.virtual_stages > 1 and cfg.schedule == "1f1b" else cfg.schedule,
+    )
+    if cfg.defer_wgrad:
+        schedule += ", expert weight gradients in the W step"
+    world_part = "" if world is None else f" world {world}"
+    return (
+        f"pipeline identity: pp_size {pp} virtual_stages {cfg.virtual_stages} stages {pp * cfg.virtual_stages} "
+        f"schedule {cfg.schedule} ({schedule}){world_part}"
+    )
+
+
 class PpBuildHook:
     name = "pipeline_parallel"
     order = PP_HOOK_ORDER
@@ -605,16 +707,26 @@ class PpBuildHook:
         )
         # expert weights are sharded over the expert-parallel size x ep_shard (= the expert fold), not over dp_shard alone
         ep = pm.dims.ep_fold_size if pm.dims.ep > 1 else None
-        model = trim_to_stage(
-            model,
-            pm.pp_rank,
-            pm.dims.pp,
-            cfg=cfg,
-            shard=pm.dims.dp_shard,
-            reshard_after_forward=reshard,
-            expert_shard=ep,
-        )
+        if (
+            cfg.virtual_stages > 1
+        ):  # two chunks per rank: the chunks are made here and sharded by the slice's shard hook
+            from primus.backends.diffusion.diffusers.distributed.pp_virtual import (
+                build_virtual_rank,
+            )
+
+            model = build_virtual_rank(model, pm, cfg)
+        else:
+            model = trim_to_stage(
+                model,
+                pm.pp_rank,
+                pm.dims.pp,
+                cfg=cfg,
+                shard=pm.dims.dp_shard,
+                reshard_after_forward=reshard,
+                expert_shard=ep,
+            )
         if pm.rank == 0:
+            _log_rank_0(pipeline_identity_line(pm.dims.pp, cfg, torch.distributed.get_world_size()))
             for line in model.pp_layout_report:
                 _log_rank_0(line)
         return model
@@ -669,6 +781,9 @@ class PipelineEngine(DiffusersEngine):
 
     #: each stage's optimizer has its own parameter list: DCP keys the param-group entries by parameter name, not by group index
     _flatten_optim_state = True
+    #: schedule steps run so far, and dynamo's graph count after the first one (the compile log line of step 2)
+    _schedule_steps = 0
+    _graphs_after_step_1: Optional[int] = None
 
     def __init__(self, model, config=None, extension_points=None, sampler=None):
         if sampler is not None:
@@ -758,6 +873,15 @@ class PipelineEngine(DiffusersEngine):
     def is_mp_src_rank_with_outputs(self) -> bool:
         pm = self._pmesh()
         return pm is None or pm.dims.is_loss_holder(pm.rank)
+
+    def _loss_pp_rank(self, pm) -> int:
+        """The pipeline rank that holds the last stage, hence the loss: the last rank (rank ``pp - 1`` of the looped placement; the
+        V placement puts the last stage on rank 0, see ``pp_virtual``)."""
+        return pm.dims.pp - 1
+
+    def _schedule_scope(self):
+        """What the schedule step runs inside (besides the autocast): nothing here; the threaded DualPipeV overlap installs its hooks."""
+        return contextlib.nullcontext()
 
     @contextlib.contextmanager
     def _flat_optim_state(self) -> Iterator[None]:
@@ -933,7 +1057,7 @@ class PipelineEngine(DiffusersEngine):
     def _run_schedule(self, micros: List[_Micro]) -> Dict[str, Any]:
         pm, ranks = self._pp()
         M = len(micros)
-        first, last = pm.is_first_stage, pm.is_last_stage
+        first, last = pm.is_first_stage, pm.pp_rank == self._loss_pp_rank(pm)
         self._micros, self._mb_metrics, self.loss_calls, self._unscaled = micros, {}, 0, {}
         self._factor = micros[-1].loss_scale * M
         if abs(self._factor - 1.0) < 1e-12:
@@ -948,7 +1072,7 @@ class PipelineEngine(DiffusersEngine):
             kwarg_mbs = [{"shape": shape, **self._stage_extra(m)} for m in micros]
             target_mbs = [torch.tensor(i) for i in range(M)]
             losses: List[torch.Tensor] = []
-            with self._autocast():
+            with self._autocast(), self._schedule_scope():
                 self._schedule.step(
                     arg_mbs=arg_mbs, kwarg_mbs=kwarg_mbs, target_mbs=target_mbs, losses=losses
                 )
@@ -963,11 +1087,45 @@ class PipelineEngine(DiffusersEngine):
                     "metrics": {k: float(v) for k, v in self._mb_metrics.get(M - 1, {}).items()},
                 }
             box = [payload]
-            torch.distributed.broadcast_object_list(box, src=ranks[-1], group=pm.pp_group)
+            torch.distributed.broadcast_object_list(box, src=ranks[self._loss_pp_rank(pm)], group=pm.pp_group)
             payload = box[0]
         finally:
             self._micros = []
+        self._note_compile_graphs(pm)
         return {"loss": self._dp_sum(payload["losses"]), "metrics": payload["metrics"]}
+
+    def _note_compile_graphs(self, pm) -> None:
+        """With compile on, rank 0 logs once, after schedule step 2, the dynamo graph count of its process after step 1 and step 2 and its
+        graph-break count. Expected: no change from step 1 to step 2 (a rise is a recompile). A dense block class is one graph with no
+        break; a model with MoE layers has more graphs, all created in step 1: a MoE block is two graphs around one break (its eager MoE
+        layer), and each block kind (dense or MoE) is an entry of its own in the cache of the block class (a MoE layer returns the dtype a
+        dense FFN does, so the input dtype of a Nucleus block does not change under autocast; see the pipeline-parallel guide).
+        """
+        self._schedule_steps += 1
+        if self._schedule_steps > 2:
+            return
+        from primus.backends.diffusion.diffusers.compile.config import CompileConfig
+
+        if not CompileConfig.from_options().enable:
+            return
+        from torch._dynamo.utils import counters
+
+        graphs = counters["stats"]["unique_graphs"]
+        if self._schedule_steps == 1:
+            self._graphs_after_step_1 = graphs
+        elif pm.rank == 0:
+            from primus.backends.diffusion.diffusers.compile.hook import (
+                warn_unexpected_graph_breaks,
+            )
+
+            breaks = sum(counters["graph_break"].values())
+            warn_unexpected_graph_breaks()  # once: this branch runs only after schedule step 2
+            _log_rank_0(
+                f"compile under pipeline parallelism (rank 0): {self._graphs_after_step_1} dynamo graph(s) after step 1, "
+                f"{graphs} after step 2, {breaks} graph break(s); expected: no change from step 1 (a rise is a recompile); "
+                "a dense block class is one graph with no break, a MoE block two graphs around one break (its eager MoE layer), "
+                "and each block kind of one class is an entry of its own (see the pipeline-parallel guide)"
+            )
 
     def _dp_sum(self, losses: List[float]) -> float:
         """The sum over micro-batches of each micro-batch's data-parallel mean loss (the loop divides by ``M``)."""
@@ -1002,12 +1160,13 @@ class PipelineEngine(DiffusersEngine):
         """``input_args`` / ``output_args`` / ``input_grads`` / ``output_grads`` of this stage, from one no-grad dry run of
         the real stages under the engine's autocast: stage 0 runs on the first micro-batch and sends its output tuple
         (shapes and dtypes first, then the tensors) to stage 1, and so on. Torch 2.14 takes the gradient metadata of a
-        static stage from the user, and a non-first stage's carried inputs must be declared grad-requiring.
+        static stage from the user, and a non-first stage's carried inputs must be declared grad-requiring. With compile on the
+        blocks run eagerly in the dry run (:func:`_eager_dry_run`).
         """
         dist = torch.distributed
         k, n = pm.pp_rank, pm.dims.pp
         shape = tuple(micro.xt.shape)
-        with torch.no_grad(), self._autocast():
+        with torch.no_grad(), self._autocast(), _eager_dry_run():
             if k == 0:
                 carry = self._first_args(micro)
             else:
@@ -1208,6 +1367,22 @@ def require_fsdp_root(module: torch.nn.Module) -> None:
             "stage to be the FSDP2 root (primus_diffusion_parallel.sharding zero2/zero3); a wrapper around it would "
             "make FSDP reduce every micro-batch"
         )
+
+
+def _eager_dry_run() -> contextlib.AbstractContextManager:
+    """The scope of a stage-metadata dry run (``_static_metadata``, ``pp_virtual._static_chunk_metadata``). The dry run needs the shapes
+    and dtypes of the carried tensors only, so with per-block compile on it runs the blocks eagerly (``torch.compiler.set_stance``
+    ``"force_eager"``): no no-grad cache entry per block class, and the stages do not compile one after the other (stage ``k`` waits
+    for stage ``k - 1``'s output) inside the collective timeout. A run without compile gets no scope: its path is unchanged.
+
+    Call it only as a ``with`` item: torch's ``set_stance`` takes effect when it is constructed (not when it is entered), and the stance is
+    process-global, so a scope built and not entered would leave the process eager.
+    """
+    from primus.backends.diffusion.diffusers.compile.config import CompileConfig
+
+    if not CompileConfig.from_options().enable:
+        return contextlib.nullcontext()
+    return torch.compiler.set_stance("force_eager")
 
 
 def _reshard(module: torch.nn.Module) -> None:

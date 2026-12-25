@@ -17,7 +17,7 @@ modules:
       training:
         gradient_accumulation_steps: 8   # the pipeline micro-batches M
       primus_diffusion_pp:
-        schedule: 1f1b          # 1f1b (default) | gpipe
+        schedule: 1f1b          # 1f1b (default) | gpipe | zbv | dualpipev (zbv and dualpipev need virtual_stages: 2)
         split: [10, 10, 10, 10] # blocks per stage; default: as even as possible
         stage_metadata: static  # static (default) | dynamic
 ```
@@ -39,7 +39,10 @@ the default rule, unchanged.
 | `prologue_cost` | `auto` or a number >= 0 | `auto` | With `balance: cost`: weight of the stage-0 embedders in block-equivalents (the mean block is 1). `auto` takes the model's own count. |
 | `epilogue_cost` | `auto` or a number >= 0 | `auto` | The same for the output layers on the last stage. |
 | `build` | `auto`, `meta`, `full` | `auto` | How a rank builds its model. `meta` (and `auto`, when the model and checkpoint allow it): the model is built on the `meta` device, the build hooks and the pipeline trim run on it, and only the stage's own parameters are allocated and filled afterwards, so a rank never holds the whole model (host or device). Random init is seeded per module name (and per global expert), so the weights are the same for every pipeline degree, split and expert-parallel degree; a pretrained load reads only the owned tensors of a local safetensors directory (and, for expert weights, the rank's rows and columns). A hub id that is in the local Hugging Face cache counts as a local directory. `auto` builds in full (with a warning) for any other hub id or a `.bin` checkpoint, `meta` refuses them. `full` is the whole-model build followed by the trim. Without pipeline parallelism the default build is unchanged (Nucleus keeps its legacy random init); an explicit `build: meta` at `pp_size: 1` opts into the same seeded per-module init, so a `pp_size: 1` run and a `pp_size: N` run can start from identical weights. Wan takes `model.config.arch` + `seed` for a random-init model; the Wan 2.2 A14B class builds in full. |
-| `virtual_stages` | `1` | `1` | Model chunks per rank (interleaved / virtual pipeline). Only 1 is accepted; any other value is refused (not supported yet). `parallelism.virtual_pipeline_*` keys point here in their error message. |
+| `virtual_stages` | `1`, `2` | `1` | Model chunks per rank. `1` is one stage per rank (the engine above). `2` cuts the blocks into `2 x pp_size` stages: with `schedule: 1f1b` they are placed looped (stage `s` on rank `s % pp_size`, so every rank holds two chunks) and run under torch's interleaved 1F1B (see "Two chunks per rank"); with `schedule: zbv` or `dualpipev` they are placed as a V (see "Zero-bubble V and DualPipeV"). Any other value is refused (not supported yet). `parallelism.virtual_pipeline_*` keys point here in their error message. |
+| `schedule` | `1f1b`, `gpipe`, `zbv`, `dualpipev` | `1f1b` | The pipeline schedule. `zbv` (torch's `ScheduleZBVZeroBubble`) and `dualpipev` (torch's `ScheduleDualPipeV`) need `virtual_stages: 2`; with `virtual_stages: 2`, `1f1b` is the interleaved 1F1B and `gpipe` is refused. |
+| `overlap` | `sequential`, `threaded` | `sequential` | Only with `schedule: dualpipev`: how its overlapped forward-and-backward actions run. `sequential` is torch's own execution (the forward, then the backward). `threaded` runs the forward on the schedule thread and the backward on a second thread, with hooks around the expert-parallel all-to-alls that keep at most one thread inside a collective (see "Zero-bubble V and DualPipeV"). On a GPU it needs the HIP runtime to honour stream priorities (see "Stream priority and hardware queues"). Setting it with another schedule is refused. |
+| `defer_wgrad` | `false`, `true` | `false` | Only with `schedule: zbv` or `dualpipev` and `primus_diffusion_moe.expert_backend: grouped_mm`: the experts' weight gradient is computed in the `W` step instead of inside the grouped GEMM's backward (see "Deferred expert weight gradients"). With it off the V schedules refuse `grouped_mm`. Refused without `grouped_mm`, with another schedule, without pipeline parallelism, and with a Primus-Turbo whose `grouped_gemm` has no `wgrad_sink` parameter. |
 
 ```yaml
       parallelism:
@@ -104,6 +107,45 @@ stage as its root. The global gradient norm is the all-reduce over the PP group 
 `primus_diffusion_parallel.reshard_after_forward` defaults to `false` under PP so a stage is not all-gathered again for every
 micro-batch; this costs memory (the stage's unsharded parameters and fp32 gradients stay resident through the step).
 Activation checkpointing is expected to be needed for Wan 14B.
+
+**Compile.** `primus_diffusion_compile.enable: true` is accepted with `schedule: 1f1b`, `gpipe`, the interleaved 1F1B
+(`virtual_stages: 2`), `dualpipev` and `zbv` with `defer_wgrad: true` (CPU-tested on the tiny Wan with `1f1b`, `gpipe`, the interleaved
+1F1B and `dualpipev`, and on the tiny Nucleus with `dualpipev` and `zbv` against the one-chunk 1F1B reference; Nucleus compile with
+`gpipe` or the interleaved 1F1B has no CPU case, the interleaved one is only in the GPU smoke; see "Zero-bubble V and DualPipeV" for the
+V schedules): each transformer block of a stage (of a chunk, with two chunks per rank) is compiled in place after
+FSDP2 wraps it, as without PP, and `fullgraph: true` stays the default for a dense model, so a graph break raises. A model with MoE layers
+(Nucleus with token-choice or expert-choice routing, with or without expert parallelism) compiles with each MoE layer run eagerly: its
+dispatch reads the expert token counts on the host, so each MoE block is two graphs around one deliberate graph break, and
+`fullgraph: true` is refused for such a model (see the expert-parallel guide). The dry run that fixes the stage metadata of the first step
+(`stage_metadata: static`) runs eagerly (`torch.compiler.set_stance("force_eager")`), so it builds no graph of its own. Rank 0 logs the
+dynamo graph count after step 1 and after step 2 with the number of graph breaks. A dense model has one graph per compiled block class and
+no graph break; a model with MoE layers has more, all created in step 1: its dense and MoE blocks are separate entries of one block
+class, and each MoE block is two graphs around its break (under bf16 autocast the input dtype of a Nucleus block does not change: the MoE
+layer returns the autocast compute dtype, as the dense FFN does, so the residual stream stays bf16 through the MoE blocks and a stage sends
+bf16 activations). A rise between the two logged counts is a recompile. The first step compiles the stages one after the other (a stage waits in
+point-to-point for the previous stage's compile, and the first backwards wait in reverse order), so it is slow, and with
+`max-autotune-no-cudagraphs` at a real size it can reach the collective timeout: raise it for that step if it does. **Default.** The
+performance policy turns the compile default on under PP for `schedule: 1f1b` (one chunk or the interleaved 1F1B) and for `dualpipev` with
+`defer_wgrad: true` (`perf.policy.COMPILE_PP_DEFAULT_ON`, `COMPILE_PP_DEFAULT_SCHEDULES`; this is a changed default: the policy used to keep it
+off under PP), and, for a model with MoE layers, only with `router: token_choice` and without activation checkpointing. Of the dense models only Wan runs under PP, and `dualpipev`
+with `defer_wgrad` needs the token-choice experts' `grouped_mm` backend, so for a dense model the default covers Wan under `1f1b` (one chunk or
+interleaved). `gpipe`, `zbv` with `defer_wgrad` and `dualpipev` without `defer_wgrad` stay opt-in (no step-time check), and so does expert
+choice under PP (not validated on a GPU): an explicit `primus_diffusion_compile.enable: true` compiles them. An explicit `enable: false` and
+`perf.policy: conservative` keep compile off, and the refusals below still pin the default off, as does a run that records its pipeline
+(`record_pipeline` or `record_actions`: the slice replay is bitwise only against an eager rank) and a token-choice model with an explicit
+`fullgraph: true` (refused once compile is on). The default rests on a compile on / off step-time check on a reduced token-choice Nucleus
+(`dualpipev` with the threaded overlap and `defer_wgrad`, and the interleaved 1F1B) and on the tiny-model GPU smokes. It also covers,
+without a step-time check: the one-chunk 1F1B, the sequential overlap of `dualpipev` (the default overlap), an `ep_size` other than 4, the `loop` expert backend
+(the token-choice default), and any dense model (no dense real-size check yet; the tiny dense smokes ran activation checkpointing). A model with
+MoE layers and `primus_diffusion_parallel.activation_checkpointing` keeps the default off (no run has compile with it and an eagerly run MoE layer;
+an explicit `enable: true` compiles it; the V schedules refuse activation checkpointing anyway). What stays refused
+with compile on: a CUDA-graph mode or backend (`primus_diffusion_compile.mode: reduce-overhead` or
+`max-autotune`, or `backend: cudagraphs`; use `default` or `max-autotune-no-cudagraphs` with the `inductor` backend, because a replay
+reuses an output pool while the pipeline still holds the outputs of earlier micro-batches), `stage_metadata: dynamic` (torch would
+compile every block inside the first step's metadata exchange, which is not validated; the default `static` runs it eagerly), `zbv`
+without `primus_diffusion_pp.defer_wgrad: true` (torch's input / weight backward split cannot divide the one autograd node of a compiled
+block's backward, so every weight gradient would be computed in the input step and the W steps would be empty), the slice run, quantized
+linears and the fp8 attention backend, and the refusals the compile option already has without PP (context parallelism among them).
 
 ## The slice runner (one virtual rank on one node)
 
@@ -277,19 +319,255 @@ each step replays the real step with the same number. It reads each step's file 
 action, and on a GPU it page-locks the tensors there: a replayed receive is an asynchronous copy on the current stream (no host wait, no
 CPU copy), as the real stage's receive is a stream wait, and a pageable source is refused. With `timing: free` the actions run back to back,
 without the real pipeline's idle gaps. A recording holds the activations and gradients of `microbatches` micro-batches per step and rank. It is copied inside the step's `F`
-and `B` calls, so `record_pipeline` and `record_actions` are refused together: record the replay in one real run and the times in another.
+and `B` calls, so `record_pipeline` and `record_actions` are refused together: record the replay in one real run and the times in another. A run that sets `record_pipeline` or
+`record_actions` keeps the performance policy's compile default off (the slice replays a recording bitwise only against an eager rank); an
+explicit `primus_diffusion_compile.enable: true` records a compiled pipeline.
 
 The per-action record is JSON lines: a header (`source` is `engine` or `slice`, the layout, `microbatches`, `warmup_steps`), then per
 step `{"step", "actions": [[type, stage, micro-batch, seconds], ...], "peak_allocated", "peak_reserved"}` (peaks since the step began, `null`
 on the CPU). The real engine times the stage's own forward, backward and gradient-reduction calls, the slice the same actions of its
 list; the pipeline's sends and receives are outside both, and the last stage's loss is inside its `F`.
 
+## Two chunks per rank (`virtual_stages: 2`)
+
+With `primus_diffusion_pp.virtual_stages: 2` the blocks are cut into `2 x pp_size` stages and rank `r` holds stages `r` and
+`r + pp_size` (looped placement); the schedule is torch's `ScheduleInterleaved1F1B` with its defaults, and it is the only schedule
+this setting takes. Each chunk is a `StageChunk` (the slice runner's chunk class) over the model's own blocks (the embedders go to the first chunk, the
+output layers and the loss to the last) and its own FSDP2 root, because torch's runtime shards, unshards, reshards and reduces
+each stage separately. The model's bare parameters (Wan's `scale_shift_table`) are owned by their chunk and re-bound on the
+model after every sharding, forward and step. Parameter names stay the full-model names. At setup rank 0 logs
+`pipeline identity: pp_size N virtual_stages V stages S schedule ... world W` for both values of the option.
+
+Micro-batches are `training.gradient_accumulation_steps` as before. Torch's interleaved schedule takes `M` only when `M` is a
+multiple of its number of rounds `max(1, M // pp_size)`: with `pp_size: 2` it refuses 5, 7, 9 and 11, with `pp_size: 4` 9 and 11
+(it also takes `M` below `pp_size`, which the one-chunk `1f1b` refuses). A refused `M` fails at setup and the message names the
+nearest values that work.
+
+Two chunks refuse, at setup and with a message that says so: `schedule: gpipe`, `stage_metadata: dynamic`, the layout keys
+(`split`, `first_stage_blocks`, `last_stage_blocks`, `balance: cost`, `prologue_cost`, `epilogue_cost`: the layout is the even
+split of the blocks over the `2 x pp_size` stages), hybrid sharding (`dp_replicate > 1`), anything that writes a checkpoint or an
+export (`save_steps`, a final save, `primus_diffusion_export`), resuming from a checkpoint (`checkpoint.resume` on while
+`training.output_dir` holds a complete `step_N`: set `checkpoint.resume: false` or use an empty directory), the recording keys (`record_pipeline`, `record_actions`,
+`record_warmup_steps`: the interleaved schedule does not attach the recorder yet) and an explicit
+`primus_diffusion_parallel.no_reshard_units` (its indices would apply to each chunk's own units, not to the model's; the perf
+policy's default is kept). The zero-bubble V and DualPipeV are `schedule` values of their own (next section).
+Every refusal of the one-chunk pipeline (context and tensor parallelism, `ddp` / `zero1`, quantized linears, LoRA, `dpo`,
+validation sampling, `keep_*`, online data, `drop_last: false`) holds unchanged; compile is allowed as with one chunk (see
+"What a stage is").
+
+CPU evidence (gloo, fp32, `tests/unit_tests/backends/diffusion/diffusers/distributed/test_pp_virtual_cpu.py`): against the
+one-chunk engine on the same seeded model and data, tiny Wan and tiny Nucleus with the token-choice router (EP 2) and the
+expert-choice router, FSDP2 zero3 shard 2, `pp_size` 2 and 4, activation checkpointing on and off, `M` 8 and the smallest `M`
+each takes: the step-0 loss and every gradient shard are bitwise equal; the clip norm and the parameters after three AdamW steps
+agree to within the regrouping of the squared-norm sum; with no clip every loss and parameter is bitwise equal; the executed
+action list of every rank equals the list torch lowered. `vpp_worker.py --device cuda` runs the same cases on NCCL / RCCL (`pp_size` 2 and
+4 with a shard group of 2 need 4 and 8 GPUs; `--cases gpu-smoke` runs the Wan cases that fit the visible GPUs): the point-to-point order of two
+chunks that exchange with the same neighbour rank is what gloo cannot show. No GPU run of this setting is recorded here.
+
+## Zero-bubble V and DualPipeV (`schedule: zbv`, `schedule: dualpipev`)
+
+Both schedules take `virtual_stages: 2` and place the `2 x pp_size` stages as a V: rank `r` holds stages `r` and
+`2 x pp_size - 1 - r` (torch's `style="v"` mapping), so rank 0 holds the first **and** the last stage and the two middle stages
+sit next to each other on the last rank (their activations are handed over inside the rank, without a send). The loss is computed
+on rank 0 and the step's outputs are broadcast from rank 0 (with the looped placement it is the last pipeline rank). The chunks,
+the FSDP2 roots, the static stage metadata and the setup line are those of "Two chunks per rank"; the identity line names the
+schedule (`zero-bubble V`, `DualPipeV, overlap sequential|threaded`).
+
+- `zbv` is torch's `ScheduleZBVZeroBubble`: each backward is split into an input-gradient half and a weight-gradient half, and the
+  weight halves fill the bubbles. It takes every `M >= 1` (tested at `M = 2` on `pp_size` 2, below `2 x pp_size`, and at `2 x pp_size`
+  and 8).
+- `dualpipev` is torch's `ScheduleDualPipeV`: the same V placement with a forward and a backward of two different stages overlapped
+  in one `OVERLAP_F_B` action. It needs `M >= 2 x pp_size`. With `overlap: sequential` torch runs the two halves of such an action one
+  after the other. With `overlap: threaded` the forward runs on the schedule thread (the engine's autocast and grad mode are
+  thread-local) and the backward on a second thread that is given the same autocast state, device and stream; the expert-parallel
+  modules bracket their dispatch and combine all-to-alls with four hook points (`A` before the counts exchange, `B` after the dispatch,
+  `C` before the combine, `D` after it; the expert-choice router has the same four around its two all-to-alls), and a barrier at each
+  hook pairs the forward's all-to-all with the backward's compute and the other way round, so at most one thread is inside a collective
+  and every expert-parallel rank issues its collectives in the same order whatever the relative speed of the threads. The coordination covers the smaller of the
+  two stages' MoE layer counts; a stage without an expert-parallel layer is not coordinated. The hooks are identities that exist in the
+  autograd graph only while the threaded step runs. The hook design follows TorchTitan's `dual_pipe_v.py` (BSD-3-Clause, attribution
+  in `pp_overlap.py`). The port differs from it in several places, all listed in the header of `pp_overlap.py`: the hooks are placed by
+  the expert-parallel modules and are in the graph only while the step runs; the backward thread keeps its own flag for "first hook"
+  (TorchTitan reads the forward thread's layer count, which a slow forward thread has not advanced yet); a failure on either thread is
+  re-raised on the schedule thread and releases the other; the FSDP unshard waits of both stages happen on the schedule thread; the
+  backward thread is given the schedule thread's autocast state and grad mode, and its device and stream.
+
+With `overlap: threaded` the expert-parallel all-to-alls are also **asynchronous**. Under torch's sequential execution (and in
+every non-threaded path) the dispatch and the combine are synchronous calls on the compute stream, and the token-choice count read
+(`.tolist()`) waits for that whole stream. Inside a threaded step the dispatch and the combine, forward and backward, are issued with
+`async_op=True` and the issuing thread waits for each one right after the **next** hook point it passes, once the other thread's
+compute of that window has been enqueued: forward `A [issue dispatch] B wait ... C [issue combine] D wait`, backward
+`D' [issue combine backward] C' wait ... B' [issue dispatch backward] A' wait`. On an accelerator each hook point first records an
+event on the compute stream, before its barrier, and the collective is issued on a stream of its own that waits for that event only
+(the contiguous copy of its input and its output buffer are made there too; a non-contiguous input is recorded on the issue stream,
+whose copy kernel reads it, the copy is recorded on the compute stream as well, because it is released after the compute stream's wait
+(c10d lets go of the inputs it stashes at the wait, and the wait orders the compute stream only), and the buffer is recorded on the
+compute stream, which reads it after the wait; so the issue stream's next allocation cannot reuse their blocks before the compute stream
+is past that wait): c10d makes the process group's stream wait for the
+issuing thread's current stream, and on the shared compute stream that would include every kernel the other thread has queued by then.
+The count exchange of the token-choice router is issued the same way, and its host read waits for that exchange alone (the wait, the
+small reduction and the copy run on a side stream of its own, so the host does not wait for the other thread's kernels on the shared
+compute stream). Under the coordinator the expert counts are a scatter-add into a fixed-size tensor, not `torch.bincount`, which would
+read the maximum on the host (integers: the same values). A call that no hook follows
+stays synchronous, and so does everything outside the threaded step, including the static-metadata dry run: the options are
+unchanged and the default path (`overlap: sequential`, no pipeline) issues exactly the calls it issued before. Every thread's waits
+are placed by its own hook points, so a step that ends with a collective in flight fails.
+
+The setup report's `micro-batches in flight` column is the 1F1B bound (the number of stages minus the stage index, `<=n-k`) and `M` for GPipe; for
+`zbv` and `dualpipev` it prints `n/a`, because the V schedules hold a different number per stage and the report does not compute it.
+
+Each stage's weight gradients land in micro-batch order, as in the 1F1B (the test asserts it from torch's action lists, so a torch
+change fails loudly), which is what lets the gradients be bitwise equal to the one-chunk run's.
+
+Both schedules refuse, at setup: everything "Two chunks per rank" refuses, `virtual_stages` other than 2, activation checkpointing
+(TorchTitan refuses it with expert parallelism and DualPipeV; the zero-bubble V is held to the same rule in this version),
+`primus_diffusion_moe.expert_backend: grouped_mm` unless `primus_diffusion_pp.defer_wgrad: true` is set (the grouped GEMM's backward
+computes the input and the weight gradient in one call, so torch's input / weight split would run it twice; use `loop`, or see
+"Deferred expert weight gradients" below), `defer_wgrad: true` without `grouped_mm`, with another schedule or with a Primus-Turbo whose `grouped_gemm` has no `wgrad_sink` parameter, `dualpipev` with `M < 2 x pp_size`, `overlap` with any other
+schedule, and `primus_diffusion_parallel.reshard_after_forward: true` or `primus_diffusion_parallel.reshard_root_after_forward: true`
+in every `overlap` mode (torch's input / weight backward split reads a stage's parameters before FSDP2 re-gathers them, so the weight
+half of a resharded unit, or of a chunk root, which each chunk is, runs on sharded parameters and their gradients are lost or wrong:
+`zbv` leaves a stage without gradients, `dualpipev` gives every parameter a wrong one; the interleaved 1F1B, whose backward is whole,
+takes both; setup sees an explicit true, a value the policy resolves to true is refused when the schedule is built, an unset root value
+follows `reshard_after_forward` and `zero2` never reshards). Context and tensor parallelism, quantized linears, LoRA, checkpoints and exports and the recording keys are refused as for two chunks.
+Compile (`primus_diffusion_compile.enable: true`) is accepted for `dualpipev`, and for `zbv` only with `defer_wgrad: true`. Torch's input /
+weight split would run a compiled block's backward node twice, so with compile both schedules build each stage with the deferred-weight-gradient
+stage (the store is empty without `defer_wgrad`): every backward is one full backward, a compiled backward graph runs once per micro-batch, and the
+W action runs only the deferred expert tasks. `zbv` without `defer_wgrad` is refused (every W step would be empty: the zero-bubble V would keep
+its bubbles); use `dualpipev` (the overlap is its gain), or the interleaved 1F1B, or leave compile off. With `overlap: threaded` the first
+schedule step runs its `OVERLAP_F_B` actions sequentially, so every compile (dynamo on the first forward, AOTAutograd on the first
+backward) runs while nothing else runs; the threaded overlap applies from step 2. A recompile after step 1 (rank 0 logs a rise in the
+graph count) compiles while the other thread runs, which is not validated: keep the shapes and the presence of the text mask fixed.
+Memory: a stage built with the deferred-weight-gradient stage makes torch keep every non-last stage output alive until its backward
+instead of releasing it after the send, so a compiled `dualpipev` without `defer_wgrad` can hold more activation memory than the
+uncompiled one (not measured yet).
+
+CPU evidence (gloo, fp32, `test_pp_dualpipev_unit.py`, `test_pp_dualpipev_cpu.py`): against the one-chunk 1F1B engine on the same
+seeded model and data, tiny Wan (`pp_size` 2 and 4) and tiny Nucleus with the token-choice and expert-choice routers (EP 2, a MoE
+block on every stage, and a layout with a dense-only stage), FSDP2 zero3 shard 2, `M` of `2 x pp_size` and 8 (and `M = 2` for `zbv` on
+`pp_size` 2): the executed action list of every rank equals the list torch lowered for the schedule; at step 0 the loss, the
+micro-batch losses, every gradient shard and the aux values are bitwise equal, and the token-choice loads and the bias are bitwise
+equal at every step; the clip norm and the parameters after three AdamW steps agree to within 1e-6 (the V placement groups the
+clip norm's squared-norm partial sums differently, so where the clip is active later steps agree to within rel 4.7e-8 for the
+loss and 1.3e-7 for the aux values, not bitwise); without a clip, or while it is inactive, every value but the reported clip norm itself is bitwise equal at every step
+(tested with the clip off for Wan and for token-choice Nucleus with a MoE block on every stage); the threaded run equals the
+sequential one bit for bit on every step; and under bf16 autocast with seeded delays at
+random hook points of either thread (20 patterns) the expert-parallel collective logs of the peers are equal, nothing hangs and the
+values are the sequential run's. With the engine's refusal of resharded chunks switched off in a test-only path (`wan_pp2_reshard_units`,
+`wan_pp2_reshard_root`), `dualpipev` still gives every parameter a gradient, so the presence check passes, but a wrong one (relative error up to
+0.87 against the one-chunk run with `reshard_after_forward: true`, 0.41 in the chunk root's own parameters with only
+`reshard_root_after_forward: true`) and the gradient comparison fails; `zbv` loses gradients. The cases of the paragraph above also hold with the asynchronous all-to-alls: the threaded run is bitwise equal to the
+sequential run, the sequential and zero-bubble runs issue no asynchronous collective, every collective of the threaded step is
+asynchronous, and per thread each in-flight collective is followed by exactly one hook point and then by its wait; a second threaded
+variant completes every asynchronous collective only at its `wait()` (its result is poison until then), so a tensor read before its
+wait would differ from the sequential run.
+
+### Deferred expert weight gradients (`primus_diffusion_pp.defer_wgrad: true`)
+
+`defer_wgrad` (default `false`; `zbv` and `dualpipev` only, and only with `primus_diffusion_moe.expert_backend: grouped_mm`) lifts the
+refusal above. It needs a Primus-Turbo with the `wgrad_sink` keyword on `grouped_gemm` (the Primus-Turbo pull request "feat(grouped_gemm): defer the weight
+gradient of the grouped ops to a sink with wgrad_sink", branch `feat/grouped_gemm/deferred-wgrad-sink`): setup checks the signature of `grouped_gemm` and refuses a
+Turbo without it, naming that pull request, instead of failing at the first expert forward of the step. The two grouped GEMMs of each expert layer are called with Primus-Turbo's `wgrad_sink`: their backward computes the input
+gradient only and hands a task to a per-stage store (`wgrad_store.py`), and the weight gradient is computed in the stage's `W` action (in
+`dualpipev`'s whole backward, right after the backward). Turbo takes a leaf weight; the weight the backend passes is the cast of the local
+shard of an expert-parallel `DTensor` parameter, not a leaf, so the call is made on a throwaway leaf (`w.detach().requires_grad_(True)`) and
+the store keeps the gradient edge of the real `w` (`get_gradient_edge(w)`, not `w` itself: the edge is all the `W` step needs; Turbo's task
+still keeps its alias, which shares the storage of `w`, until the task is dropped after the `W` step, so with fp32 gathers the bf16 cast of the
+local experts is held from the input backward to the `W` step, and freeing it earlier would need a task that does not keep its `params`; under
+`bf16_all_gather` the cast is a no-op and there is no copy): the `W` step runs the tasks one after the other, feeds each result to its edge with one
+`torch.autograd.backward` per task (a weight has one task per micro-batch) and releases the task before the next one computes, so it holds one task's
+operands and one gradient at a time, as the immediate path does, and the cast back to the parameter's dtype, `from_local` and the parameter's own
+accumulator and hooks run once per parameter and micro-batch with the same values. Primus-Turbo is not changed and keeps its guard. With the key on, torch's stage backward is a whole backward for
+everything but the expert weights (the dense layers' weight gradients are no longer split from their input gradients); the pipeline stage
+(`PipelineStage` with the store as its `dw_builder`) checks that the store is empty before every backward. At `REDUCE_GRAD` (the stage) and at
+the end of the schedule (the engine) every pushed task must have run: the store is empty, no list of tasks taken for a `W` action is still
+waiting, and `pushed == ran + discarded`; the check raises otherwise (a weight gradient that arrives after the stage's gradient reduction
+would be lost silently). A failed step releases the pending tasks, the taken ones included, and counts them as discarded; a `W` step that fails part-way counts the tasks it had fed as run and the rest as discarded. The sink is a
+module attribute (autograd's device thread and DualPipeV's backward thread see it; thread-local state would not). `defer_wgrad` does not
+reach the slice runner, which builds plain stages; it is ignored there, not refused.
+
+With `bf16_all_gather: blocks` or `all` the expert unsharded parameters are bf16, and two `W` steps of one stage with no backward between
+them sum their weight gradients in bf16 in the unsharded parameter's `.grad` before FSDP2 upcasts it for the reduction, while 1F1B upcasts
+after every micro-batch. The result is then not bitwise against 1F1B (the same holds for torch's own `W` split with the loop backend), and
+the bitwise statements in this section hold for fp32 gathers only (the CPU runs).
+
+CPU evidence (gloo, `test_pp_dualpipev_wgrad_unit.py`, `test_pp_dualpipev_cpu.py`): a stand-in of Turbo's grouped GEMM carries its exact leaf
+check, so passing the non-leaf weight with a sink raises and the alias is what the contract needs; with an expert-parallel `DTensor` parameter
+(a one-rank mesh) under bf16 autocast, after the input backward the parameter has no gradient and the store holds one task per GEMM, and after
+the executor `param.grad` is a `DTensor` with the parameter's placements, bitwise equal to the immediate path's, the post-accumulate hook fired
+once and the alias has none (also with the backward on another thread); `nuc_tc_pp2_defer` (pp 2 x EP 2, FSDP2 zero3, M 4, bf16 autocast, the
+stand-in as the grouped GEMM) compares `zbv`, sequential and threaded `dualpipev` with deferral on against the one-chunk 1F1B without it: every
+expert gradient shard of step 0 is bitwise equal and non-zero, the threaded run equals the sequential one on every step, and every store pushed
+and ran its tasks (`pushed == ran + discarded`, none discarded) and its check passed at every `REDUCE_GRAD` and at the end of every schedule. Not
+run on a CPU, and what the 2-GPU deferred-versus-immediate gate has to show: the real Turbo grouped GEMM (its task and its stream wait), the
+accumulation of bf16 weight gradients into the expert-parallel `DTensor` parameters of FSDP2 outside the backward (the CPU runs are fp32
+masters with a bf16 compute dtype; the bf16 gathers above are not bitwise against 1F1B), and the memory the deferred tasks hold from the
+input backward to the `W` step.
+
+The timed GPU comparison of `dualpipev` with the threaded overlap against `zbv` and the interleaved 1F1B is the step-time row of the Evidence table below, and the placement of the queues is in "Stream priority and hardware queues". What a CPU run cannot show, and the GPU runs have to: that the all-to-all runs on the process group's
+stream and not on the compute stream (the earlier profile showed the synchronous call on the compute stream, so confirm it with a trace
+of the asynchronous one); that the waits are stream waits and not host waits; that the collective really overlaps the other thread's
+kernels (the collective starts after the event recorded before the hook's barrier, not after the other thread's kernels; confirm it
+from the trace: the collective's start must not wait for the same window's expert compute); that the issue stream, the side stream and
+the process groups' streams are different streams (the issue and side streams come from the high-priority pool and c10d takes the
+process groups' streams from the default-priority pool, but the high-priority pool is shared too: FSDP2 takes three streams per root from
+it, and c10d does under `TORCH_NCCL_HIGH_PRIORITY=1`; each pool has 32 streams per priority, handed out round-robin, so a collision takes
+more than 32 high-priority streams on the device, about 8 here, and the trace shows it, by the hardware queue of each GPU event and not by the
+stream id alone (see "Stream priority and hardware queues"); torch has no private stream that is not a pool member); that the count read's side stream and its wait on the exchange's own
+end event order correctly against the count produced on the compute stream; allocator behaviour with tensors allocated on the issue
+stream and used on the compute stream (`record_stream`) and with the inputs the process group stashes; that the sync-free count
+leaves no host synchronisation before the hook `A`; and the backward thread's device and stream adoption.
+
+### Stream priority and hardware queues (`overlap: threaded` on a GPU)
+
+The threaded overlap overlaps only if the compute stream and the streams of the expert-parallel all-to-alls (and of the pipeline's send and
+receive) run on different hardware queues. That is decided by the HIP runtime, not by this backend. The Primus runner exports
+`TORCH_NCCL_HIGH_PRIORITY=1` and `GPU_MAX_HW_QUEUES=2`. The HIP runtime variable `DEBUG_HIP_IGNORE_STREAM_PRIORITY` decides whether stream
+priorities count: its default changed in HIP 7.17 from honouring them to ignoring them, so every stream then draws from one pool of
+`GPU_MAX_HW_QUEUES` queues, and the compute stream can end up on the queue that a high-priority stream (the all-to-all's) holds. With the
+variable set to `0` the runtime keeps a queue pool per priority.
+
+So with `overlap: threaded`, set it in the run YAML's top-level `env:` block (the Primus runtime exports that block before any backend or
+device work). It is an existing HIP variable, not a Primus option, and Primus adds no option for it:
+
+```yaml
+env:
+  DEBUG_HIP_IGNORE_STREAM_PRIORITY: "0"
+```
+
+- Keep the runner's default of 2 hardware queues: do not set `GPU_MAX_HW_QUEUES` for this. In the diagnostic launches below the priority
+  setting alone took the all-to-all kernels off the compute queue; a larger count is not needed for that, and 8 is not recommended (the
+  launches with 8 queues showed longer compute kernels).
+- It is a `DEBUG_` variable of the HIP runtime, not a supported interface, and its default has already changed once. After an image or ROCm
+  change, check the placement again (below) before relying on it.
+- It is process-wide: it applies to every stream of the process, FSDP's and those of the other schedules included. On the same proxy it was
+  also run with `zbv` and the interleaved 1F1B, with loss and gradient norm in band; this guide recommends it only for the threaded `dualpipev`.
+- With `overlap: threaded` on a ROCm device and the variable unset or not `0`, the engine logs one warning on rank 0, at the first
+  step. It is a warning, not a refusal: the run is correct either way, and `overlap: sequential` and the other schedules never log it.
+
+Reading the placement. A profiled step shows it, but the stream id is only a label (with the setting, the kernels of one stream id ran on
+two different queues). Read the `hsa_queue` argument of each GPU event of the trace (kernels and memory copies): no all-to-all kernel and no token-choice count-read copy (the small
+device-to-host copy of the exchanged counts) on the compute kernels' queue, no count-read copy on a queue the pipeline's send and receive
+kernels use, and part of the all-to-all time running under compute kernels, on every pipeline rank.
+
+What the diagnostic launches showed (one profiled step each, a PP 2 x EP 4 x FSDP 4 Nucleus-Image MoE proxy on 8 GPUs): with the variable
+unset the all-to-all kernels of pipeline rank 0 ran on the compute queue and none of their time ran under compute kernels, at 2 queues and at
+8; with the variable set to `0` they ran on queues other than the compute queue (shared with the pipeline's send and receive) and part of
+their time ran under compute kernels on both pipeline ranks. One placement item still failed with the setting at 2 queues: on pipeline rank 0 the count-read copies were on a queue
+that some of the pipeline's send and receive kernels also use.
+
+Recommendation. On an 8-GPU Nucleus-Image MoE proxy (PP 2 x EP 4, `M >= 2 x pp_size`, `defer_wgrad: true`), `schedule: dualpipev` with
+`overlap: threaded` and `DEBUG_HIP_IGNORE_STREAM_PRIORITY: "0"` had the shortest step of the three schedules (`dualpipev`, `zbv` and the
+interleaved 1F1B), and it holds more peak memory than both. Without the setting the threaded DualPipeV was slower than both. So the setting
+is part of the recommendation: use it with the threaded `dualpipev`, and only for that schedule until the other schedules have been
+measured for it. What the comparison covers is in the Evidence table (one node, a proxy of the model, short runs, no convergence run).
+
 ## Refusals (at setup)
 
 A model without the `pp` capability, context parallelism, tensor parallelism, `sharding: ddp` or `zero1`, quantized linears or the
-fp8 attention backend, LoRA, the `dpo` objective, explicit `primus_diffusion_compile.enable: true`, in-loop validation sampling,
+fp8 attention backend, LoRA, the `dpo` objective, explicit `primus_diffusion_compile.enable: true` with `schedule: zbv` and no `defer_wgrad: true`, the slice run or a CUDA-graph `primus_diffusion_compile.mode` or `backend: cudagraphs`, or `stage_metadata: dynamic` (the other compile runs are allowed: see "What a stage is"), in-loop validation sampling,
 explicit sync-free or folded clipping, `keep_*` selective activation checkpointing,
-`data.source: online`, `primus_diffusion_data.drop_last: false`, `1f1b` with fewer micro-batches than stages, and an impossible layout (see above). The loop needs
+`data.source: online`, `primus_diffusion_data.drop_last: false`, `1f1b` with fewer micro-batches than stages, an impossible layout (see above), and what `virtual_stages: 2` and the `zbv` / `dualpipev` schedules do not take (see "Two chunks per rank" and "Zero-bubble V and DualPipeV"). The loop needs
 one latent shape per run (the stage metadata is fixed at the first step). Sampling, RL and frozen roles are not available under
 PP. A PP checkpoint resumes only under the same `pp_size`, block split and data-parallel size.
 
@@ -302,6 +580,22 @@ PP. A PP checkpoint resumes only under the same `pp_size`, block split and data-
 | Checkpoint save and resume, export, bf16 autocast, a non-finite gradient on one stage, buffering and drop-last edge cases, an uneven stage split | tested on CPU (gloo) |
 | Mesh layout and group membership of the `pp` axis, each refusal above, the MLPerf refusal | tested on CPU |
 | NCCL / RCCL runs of the worker cases (`pp_worker.py --device cuda` on 2 and 4 GPUs) and short trainer smokes on tiny Wan 2.1 / 2.2 A14B models (PP 2 and 4, with data parallel and HSDP) | meant for GPU; not run at this revision |
+| NCCL / RCCL runs of the two-chunk worker cases (`vpp_worker.py --device cuda`, the Wan cases at `pp_size` 2 and 4) | meant for GPU; not run at this revision |
 | Slice runner with replayed neighbours against a real PP4 x V2 pipeline (interleaved and ZBV; tiny Wan and token-choice Nucleus MoE): action order, parameter gradients, losses and gate statistics bitwise equal on every virtual rank | tested on CPU (gloo) |
 | The trainer's slice run (`primus_diffusion_pp.virtual`, pp 2 x shard 2 real pipeline, tiny Wan and token-choice Nucleus MoE at EP 1 and 2, with and without activation checkpointing): gradient shards, losses, token-choice statistics, bias and every parameter after the optimizer step bitwise equal to the real rank's at every step of a 3-step run (each step replays the real step with its number); per-action records of both | tested on CPU (gloo) |
+| Zero-bubble V and DualPipeV (sequential and threaded overlap) against the one-chunk engine (tiny Wan pp 2 and 4; token-choice and expert-choice Nucleus, EP 2): action lists; step 0: losses, gradients and aux values bitwise; loads and bias bitwise at every step; later steps and the parameters within 1e-6 where the clip is active (the clip norm's partial sums regroup), bitwise at every step without a clip (the reported clip norm itself within 1e-6); threaded bitwise equal to sequential; forced interleave of the two threads (20 seeded delay patterns, bf16 autocast) | tested on CPU (gloo) |
+| Asynchronous all-to-alls of the threaded overlap: values bitwise equal to the sequential run (also with the deferred completion), no asynchronous call on the default path, each wait right after the next hook point, the count read waiting for its own exchange, the issue stream's call order (ready event before the barrier, copy, buffer and issue inside the stream that waits for it), the sync-free expert counts, the stale-state drop (call order with a stand-in accelerator) | tested on CPU (gloo); streams, events and real overlap: GPU validation pending |
+| The stream-priority warning of the threaded overlap: logged once per process, on rank 0, on a ROCm device with `DEBUG_HIP_IGNORE_STREAM_PRIORITY` unset or not `0`; never with `0`, off ROCm, with `overlap: sequential` or with another schedule | tested on CPU (the device check is a seam) |
+| Queue placement of the all-to-alls, the count reads and the compute kernels of a profiled threaded DualPipeV step, with the variable unset and set to `0` (Nucleus-Image MoE proxy, PP 2 x EP 4 x FSDP 4, 8 GPUs) | run on GPU (diagnostic launches, one profiled step each) |
+| Step time and peak memory of `dualpipev` with the threaded overlap against `zbv` and the interleaved 1F1B, with and without the setting (the same proxy, 8 GPUs, three launches per schedule, ten-step runs; loss and gradient norm of the first launch of each schedule in band against the interleaved 1F1B; the threaded DualPipeV without the setting is from an earlier revision of this branch) | run on GPU (timed A/B) |
+| Deferred expert weight gradients (`defer_wgrad`) with a stand-in of Turbo's grouped GEMM that carries its leaf check: bitwise equal to the immediate gradients (one-process `DTensor` test; pp 2 x EP 2 `zbv` and `dualpipev` against the one-chunk run), every task run (`pushed == ran + discarded`) at `REDUCE_GRAD`; the real Turbo grouped GEMM and bf16 accumulation into the expert-parallel parameters of FSDP2 are not covered | tested on CPU (gloo); GPU validation pending |
+| Resharded chunks under the V schedules (`reshard_after_forward: true`, `reshard_root_after_forward: true`; refused; tiny Wan pp 2, refusal switched off in the test): the gradient comparison against the one-chunk engine fails where the presence check passes | tested on CPU (gloo) |
+| Compiled pipeline against the compiled one-process gradient accumulation (tiny Wan; `aot_eager` and `inductor`, `fullgraph`, pp 2 and 4, GPipe, pp 2 x dp 2, a meta-device build, with and without a clip): step-0 loss and every gradient bitwise; clip norm, later losses and the parameters after three steps within 1e-6 (every loss and parameter bitwise without a clip; within 1e-5 of the tensor's scale with data parallel 2); one dynamo graph per block class in the pipeline and in the reference, flat over the steps, none from the stage-metadata dry run, no graph break | tested on CPU (gloo) |
+| Compiled interleaved 1F1B (`virtual_stages: 2`) against the compiled one-chunk engine (tiny Wan pp 2 and 4; `aot_eager` and `inductor`): action lists, step-0 loss and gradients bitwise, clip norm and parameters within 1e-6 (bitwise without a clip), one graph per block class in each run, flat, none from the dry run | tested on CPU (gloo) |
+| Compile with activation checkpointing when the backward runs on another thread (as the autograd engine's device thread does on a GPU), one-chunk and two-chunk engines: the graph count stays at one per block class | tested on CPU (gloo) |
+| Compiled `dualpipev` (sequential and threaded; first threaded step sequential) and `zbv` with `defer_wgrad` against the compiled one-chunk engine (tiny Wan pp 2 and 4, `aot_eager` and `inductor`; tiny Nucleus token-choice and expert-choice EP 2, MoE layer eager): step-0 loss and every gradient bitwise, threaded equals sequential on every step, graph count per rank flat (Wan one per block class; Nucleus two per MoE block class and one more for the dense block of pipeline rank 0; no dtype variants), the only graph break the eager MoE layer, none from the dry run; each compiled backward graph runs once per micro-batch (counting backend); deferred expert gradients pushed == ran; five seeded interleavings of the two threads with compile | tested on CPU (gloo) |
+| Each compile refusal above with its message (`zbv` without `defer_wgrad`, a CUDA-graph mode or backend, dynamic stage metadata, the slice run, quantized linears), compile passing setup for `1f1b`, `gpipe`, the interleaved 1F1B, `dualpipev` and `zbv` with `defer_wgrad`, the policy's resolution per schedule (on for `1f1b`, the interleaved 1F1B and `dualpipev` with `defer_wgrad`; opt-in for `gpipe`, `zbv` with `defer_wgrad` and `dualpipev` without it; the token-choice and expert-choice Nucleus cases; the recording keys `record_pipeline` and `record_actions`, and an explicit `fullgraph: true` with token choice, which keep it opt-in; an explicit false and the conservative policy), the pin with `COMPILE_PP_DEFAULT_ON` off, the sequential first step | tested on CPU |
+| Tiny-model GPU smokes of compile under PP, compile on against off within the smoke bands, a flat graph count after the first step: tiny dense Wan (1F1B, 1F1B with activation checkpointing, the interleaved 1F1B) and tiny token-choice Nucleus (PP 2 x EP 2: the threaded DualPipeV and the zero-bubble V with `defer_wgrad`, the interleaved 1F1B; the eager MoE layer is the only graph break, every deferred task runs) | validated locally on an AMD GPU container (tiny models) |
+| Step time of compile on against off under PP on a reduced token-choice Nucleus (PP 2 x EP 4, FSDP2 `zero3`, bf16 autocast, no activation checkpointing; `dualpipev` with the threaded overlap and `defer_wgrad`, and the interleaved 1F1B): compile faster than eager on both schedules, loss and gradient norm within the bands, one graph break per rank (the eager MoE layer); the basis of the performance-policy default under PP | measured locally on one AMD GPU node (reduced model) |
+| Compile under PP on GPU at real sizes: step time and memory of a dense model and of a full-size Nucleus, expert choice, the Turbo flash attention backend, activation checkpointing with MoE blocks, compiled `dualpipev` without `defer_wgrad`, `gpipe` and `zbv` (the policy default stays opt-in for the last three) | GPU validation pending (no speedup at real sizes is claimed) |
 | Real Wan sizes, memory, step time, convergence, the example configs in this guide | GPU validation pending |

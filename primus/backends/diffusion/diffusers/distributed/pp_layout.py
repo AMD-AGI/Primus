@@ -43,6 +43,10 @@ from typing import Any, List, Optional, Sequence, Tuple
 
 SECTION = "primus_diffusion_pp"
 BALANCE = ("even", "cost")
+VIRTUAL_STAGES = (
+    1,
+    2,
+)  #: the accepted ``virtual_stages``: 1 = one stage per rank, 2 = interleaved 1F1B with two
 _INF = float("inf")
 
 #: bytes per parameter of the sharded training state (fp32 master + fp32 grad + AdamW m, v)
@@ -202,10 +206,10 @@ def check_layout_keys(cfg: Any, explicit_balance: bool = False) -> None:
         "epilogue_cost", get("epilogue_cost")
     )
     vstages = get("virtual_stages", 1)
-    if _check_int("virtual_stages", 1 if vstages is None else vstages) != 1:
+    if _check_int("virtual_stages", 1 if vstages is None else vstages) not in VIRTUAL_STAGES:
         raise ValueError(
-            f"{SECTION}.virtual_stages: {vstages} is not supported yet: interleaved (virtual) pipeline stages are "
-            "not available; only 1 is accepted"
+            f"{SECTION}.virtual_stages: {vstages} is not supported yet: {VIRTUAL_STAGES[0]} (one stage per rank) and "
+            f"{VIRTUAL_STAGES[1]} (two stages per rank: interleaved 1F1B, zero-bubble V, DualPipeV) are accepted"
         )
     if balance not in BALANCE:
         raise ValueError(f"{SECTION}.balance must be one of {BALANCE}, got {balance!r}")
@@ -455,8 +459,8 @@ def layout_report(
     ``reshard_after_forward`` is false (the pipeline perf-policy default), what a stage holds unsharded (``6 B x
     parameters``: bf16 gathered parameters and fp32 gradients that wait for the last micro-batch); with
     ``reshard_after_forward: true`` that term is left out (one unit is gathered at a time). Activations of the
-    micro-batches in flight come on top (1F1B: at most ``pp - stage``, GPipe: all micro-batches) and depend on the latent
-    shape, so they are listed as a count.
+    micro-batches in flight come on top (1F1B: at most ``pp - stage``, GPipe: all micro-batches, the V schedules ``zbv`` and
+    ``dualpipev``: ``n/a``, not computed) and depend on the latent shape, so they are listed as a count.
     """
     n = len(layout)
     costs = stats.costs
@@ -486,7 +490,8 @@ def layout_report(
         dense = params[k] - blind[k]
         state = STATE_BYTES * (dense / max(1, shard) + blind[k] / eshard)
         mem = (state + (0 if reshard_after_forward else GATHERED_BYTES * params[k])) / 1e9
-        inflight = "M" if schedule == "gpipe" else f"<={n - k}"
+        # 1F1B: at most ``n - k``; GPipe: all micro-batches; the V schedules hold another number per stage, which is not computed here
+        inflight = "M" if schedule == "gpipe" else "n/a" if schedule in ("zbv", "dualpipev") else f"<={n - k}"
         a2a = ""
         if costs.a2a_bytes:
             a2a = f", all-to-all {sum(costs.a2a_bytes[i] for i in ids) / 1e3:.1f} kB/token"

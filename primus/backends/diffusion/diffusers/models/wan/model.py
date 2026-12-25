@@ -156,6 +156,12 @@ class PrimusWanTransformer(PrimusDiffusionModel, WanTransformer3DModel):
                 "this rank holds pipeline stage %d of %d: the model cannot predict on its own (use the pipeline engine)"
                 % self.pp_stage
             )
+        # the chunks of a virtual rank (two per rank, or a slice run)
+        if getattr(self, "pp_stages", None) is not None:
+            raise RuntimeError(
+                "this rank holds pipeline stages %s: the model cannot predict on its own (use the pipeline engine)"
+                % (tuple(self.pp_stages),)
+            )
         from primus.backends.diffusion.diffusers.attention.cp import require_even_split
 
         require_even_split(

@@ -800,7 +800,8 @@ def cost_table(times: Sequence[Tuple[Action, float]], n_stages: int) -> Dict[Tup
 
 
 class StageChunk(nn.Module):
-    """One pipeline stage of the virtual rank: the model's own stage forward (``pp_plan().forward``) over this stage's blocks.
+    """One pipeline stage of the virtual rank: the model's own stage forward (``pp_plan().forward``) over this stage's blocks. The
+    slice runner's chunk and the chunk of the pipeline engine with two chunks per rank (``pp_virtual``) are this class.
 
     It registers only this stage's blocks (and the prologue / epilogue modules if the stage is the first / last), so
     ``parameters()`` is exactly the stage's; the parameters are the model's own objects, so a gradient lands on the model.
@@ -878,10 +879,18 @@ class StageChunk(nn.Module):
 def stage_chunks(model: nn.Module, cfg: SliceConfig) -> List[StageChunk]:
     """The chunk modules of virtual rank ``cfg.rank``, in the order of ``cfg.stage_ids()``. ``model`` is the result of
     :func:`pp.build_virtual_stage` for the same ``(pp, V, rank, placement)`` (materialised or on meta)."""
-    stages = cfg.stage_ids()
+    return chunks_of_stages(model, cfg.stage_ids(), cfg.n_stages)
+
+
+def chunks_of_stages(
+    model: nn.Module, stages: Sequence[int], n_stages: int, needs: str = "the slice"
+) -> List[StageChunk]:
+    """The chunk modules of the ``stages`` (of ``n_stages``) that ``model`` keeps, in the order of ``stages``. ``model`` is the result
+    of :func:`pp.build_virtual_stage` for those stages. One function for the slice (:func:`stage_chunks`) and for the pipeline engine
+    with two chunks per rank (``pp_virtual.build_virtual_rank``, ``needs="this rank"``)."""
     if getattr(model, "pp_stages", None) != tuple(sorted(stages)):
         raise ValueError(
-            f"the model keeps the stages {getattr(model, 'pp_stages', None)}, the slice needs {sorted(stages)}: "
+            f"the model keeps the stages {getattr(model, 'pp_stages', None)}, {needs} needs {sorted(stages)}: "
             "build it with pp.build_virtual_stage for the same pp, V, rank and schedule"
         )
     plan = model.pp_plan()
@@ -892,17 +901,16 @@ def stage_chunks(model: nn.Module, cfg: SliceConfig) -> List[StageChunk]:
     owned = sorted(g for s in stages for g in layout[s])
     if len(flat) != len(owned):
         raise ValueError(
-            f"the model holds {len(flat)} blocks, the layout of stages {stages} owns {len(owned)}"
+            f"the model holds {len(flat)} blocks, the layout of stages {list(stages)} owns {len(owned)}"
         )
     by_global = dict(zip(owned, flat))
-    n = cfg.n_stages
     return [
         StageChunk(
             model,
             s,
             [by_global[g][1] for g in layout[s]],
             s == 0,
-            s == n - 1,
+            s == n_stages - 1,
             [by_global[g][0] for g in layout[s]],
         )
         for s in stages
