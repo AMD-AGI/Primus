@@ -604,6 +604,12 @@ def init_experts_by_global_index(
                     param[i].copy_(tmp)
 
 
+def _to_mesh_device(param: Any, ep_axis: Any) -> torch.Tensor:
+    """The parameter's data on the mesh's device; a ``meta`` parameter (a model built on the meta device) stays on meta."""
+    data = param.detach()
+    return data if data.device.type == "meta" else data.to(ep_axis.device_type)
+
+
 def distribute_expert_params(experts: Any, ep_axis: Any, ep: int) -> None:
     """Replace ``gate_up_proj`` / ``down_proj`` of ``experts`` by ``Shard(0)`` DTensors on the ``ep`` axis: from a full ``[E, ...]``
     parameter (``distribute_tensor``) or from the local ``[E/ep, ...]`` slice it was built with (``DTensor.from_local``).
@@ -614,7 +620,7 @@ def distribute_expert_params(experts: Any, ep_axis: Any, ep: int) -> None:
         param = getattr(experts, name)
         if param.shape[0] == experts.num_experts:
             # a full tensor, identical on every rank; the scatter takes rank 0 of the group's slices
-            shard = distribute_tensor(param.detach().to(ep_axis.device_type), ep_axis, [Shard(0)])
+            shard = distribute_tensor(_to_mesh_device(param, ep_axis), ep_axis, [Shard(0)])
         else:
             # built with the local slice only: wrap it, the global shape is the full expert tensor
             want = (ep_axis.get_local_rank(), ep)
@@ -625,7 +631,7 @@ def distribute_expert_params(experts: Any, ep_axis: Any, ep: int) -> None:
                 )
             gshape = (experts.num_experts,) + tuple(param.shape[1:])
             shard = DTensor.from_local(
-                param.detach().to(ep_axis.device_type),
+                _to_mesh_device(param, ep_axis),
                 ep_axis,
                 [Shard(0)],
                 run_check=False,
