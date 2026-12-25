@@ -36,7 +36,7 @@ config decides. Preset: `primus/configs/models/diffusion/flux2_klein_diffusers.y
   1-GPU AdamW run. Use the Klein shape for single-GPU runs.
 * Context parallelism uses the stock `_cp_plan` (splits image, text and both id tensors along dim 1: lengths must divide
   by the CP degree). Tested on CPU only: gloo Ulysses 2 and 4 against one process, forward output and parameter gradients
-  (`test_cp_flux2.py`). Not validated: ring CP, CP4, real shapes, any GPU run.
+  (`test_cp_flux2.py`). Not validated: ring CP, real shapes, any GPU run.
 * Context parallelism with fp32 block parameters under bf16 autocast needs `primus_diffusion_attention.backend: flash`.
   With the native `sdpa` backend, diffusers' `_native_attention_backward_op` (0.43.0) re-runs
   `scaled_dot_product_attention` on the saved q, k, v in the backward pass, outside the forward's autocast, and the fp32
