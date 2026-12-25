@@ -14,7 +14,8 @@ outputs to split and gather) and routes attention through the backend's CP path.
   "forward pre/post hooks" route: diffusers installs the split/gather hooks from that plan.
 
 Attention must run on a CP-capable backend (the Primus-Turbo override of ``diffusers_backend`` serves
-``flash_attn_usp_func``); the native SDPA backend also supports Ulysses. Ring backward is broken in older
+``flash_attn_usp_func``, including keys of another length than the queries when the installed Primus-Turbo takes them, see
+``diffusers_backend.usp_accepts_kv_length``); the native SDPA backend also supports Ulysses. Ring backward is broken in older
 diffusers; it is used only when ``parallelism.ring_degree`` > 1 is set. The trainer's ``setup()`` rejects ring_degree > 1 with
 FP8 attention (no FP8 ring kernel) and ring_degree < 1.
 
@@ -42,6 +43,77 @@ CP_HOOK_ORDER = 260
 
 class ContextParallelUnsupported(ValueError):
     pass
+
+
+_ULYSSES_BACKWARD_FIXED = "_primus_unequal_kv_backward"
+
+#: The diffusers series whose ``TemplatedUlyssesAttention.backward`` the replacement below was written against (it has 12 forward inputs).
+ULYSSES_BACKWARD_TESTED_SERIES = "0.43"
+
+
+def diffusers_version() -> str:
+    import diffusers
+
+    return diffusers.__version__
+
+
+def ulysses_backward_patch_applies() -> bool:
+    """True on the tested diffusers series (0.43.x), the only one the Ulysses backward replacement is applied to."""
+    v = diffusers_version().split("+")[0].split(".")
+    return ".".join(v[:2]) == ULYSSES_BACKWARD_TESTED_SERIES
+
+
+def fix_ulysses_backward_for_unequal_kv() -> bool:
+    """Applied on diffusers 0.43.x only (``ULYSSES_BACKWARD_TESTED_SERIES``): returns False on any other version and leaves diffusers' own
+    backward alone, because the replacement overwrites a diffusers internal wholesale (its ``None`` count is the 0.43 forward signature) and
+    would silently replace a fixed or changed upstream backward. ``enable_context_parallel`` calls it only for a model that sets
+    ``cp_unequal_kv`` (Nucleus-Image), and then refuses such a model on any other version. Remove this when the diffusers pin moves past
+    an upstream fix of the backward.
+
+    diffusers 0.43's ``TemplatedUlyssesAttention.forward`` takes queries and keys of different local lengths (Nucleus-Image: the
+    image queries meet the image + text keys), but its ``backward`` reshapes the key and value gradients with the **query's** local
+    length and fails (``shape '[B, world, S_q, H, D]' is invalid for input of size ...``). This replaces the backward by one that takes
+    each gradient's own length from its shape (the gathered axis is ``world x local``): identical when the lengths are equal, right
+    when they differ. Idempotent; returns True when it patched. Primus-Turbo's Ulysses attention does not go
+    through this class. When the installed Primus-Turbo takes keys of another length than the queries
+    (``diffusers_backend.usp_accepts_kv_length()``), Nucleus-Image under ``backend: flash`` is served by Turbo and never reaches this backward
+    (``fp8`` too when both global lengths are multiples of 64, else it falls back); with a Primus-Turbo that takes equal lengths only, or with
+    ``sdpa``, it runs through diffusers' kernel and this backward (the Turbo override then warns once per rank).
+    """
+    if not ulysses_backward_patch_applies():
+        return False
+    from diffusers.models import attention_dispatch as ad
+
+    cls = ad.TemplatedUlyssesAttention
+    if getattr(cls.backward, _ULYSSES_BACKWARD_FIXED, False):
+        return False
+
+    def backward(ctx, grad_out, *args):
+        ulysses_mesh = ctx._parallel_config.context_parallel_config._ulysses_mesh
+        world_size = ctx._parallel_config.context_parallel_config.ulysses_degree
+        group = ulysses_mesh.get_group()
+
+        B, S_LOCAL, H, D = grad_out.shape
+        H_LOCAL = H // world_size
+
+        grad_out = grad_out.reshape(B, S_LOCAL, world_size, H_LOCAL, D).permute(2, 1, 0, 3, 4).contiguous()
+        grad_out = ad._all_to_all_single(grad_out, group)
+        grad_out = grad_out.flatten(0, 1).permute(1, 0, 2, 3).contiguous()
+
+        grad_query_op, grad_key_op, grad_value_op, *_ = ctx.backward_op(ctx, grad_out)
+
+        # each gradient is [B, world x local length, H_LOCAL, D]: the key / value length is not the query's
+        grads = tuple(
+            x.reshape(B, world_size, x.shape[1] // world_size, H_LOCAL, D).permute(1, 3, 0, 2, 4).contiguous()
+            for x in (grad_query_op, grad_key_op, grad_value_op)
+        )
+        grads = tuple(ad._all_to_all_single(x, group) for x in grads)
+        grad_query, grad_key, grad_value = (x.flatten(0, 1).permute(1, 2, 0, 3).contiguous() for x in grads)
+        return grad_query, grad_key, grad_value, None, None, None, None, None, None, None, None, None
+
+    setattr(backward, _ULYSSES_BACKWARD_FIXED, True)
+    cls.backward = staticmethod(backward)
+    return True
 
 
 def resolve_plan(model: Any) -> Any:
@@ -113,8 +185,21 @@ def enable_context_parallel(
             f"the Ulysses degree ({ulysses_degree}) must divide the number of attention heads ({heads}); "
             f"choose parallelism.sp_size / ring_degree accordingly"
         )
+    if hasattr(
+        target, "check_cp_degrees"
+    ):  # a model that supports only some degree mixes refuses the others here
+        target.check_cp_degrees(ulysses_degree, ring_degree)
     from diffusers import ContextParallelConfig, ParallelConfig
 
+    if ulysses_degree > 1 and getattr(target, "cp_unequal_kv", False):
+        # only a model whose queries and keys differ in length needs the replacement; the others keep diffusers' own backward
+        if not ulysses_backward_patch_applies():
+            raise ContextParallelUnsupported(
+                f"{type(target).__name__} has attention keys of a different length from its queries, and diffusers "
+                f"{diffusers_version()} Ulysses backward only handles equal lengths (the Primus fix is written for diffusers "
+                f"{ULYSSES_BACKWARD_TESTED_SERIES}.x); use diffusers {ULYSSES_BACKWARD_TESTED_SERIES}.x or train without context parallelism"
+            )
+        fix_ulysses_backward_for_unequal_kv()
     if mesh is None:
         mesh = _parallel_root_mesh(ulysses_degree, ring_degree)
     cfg = ContextParallelConfig(ulysses_degree=ulysses_degree, ring_degree=ring_degree, mesh=mesh)

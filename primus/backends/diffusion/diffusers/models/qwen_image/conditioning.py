@@ -24,6 +24,9 @@ from primus.backends.diffusion.diffusers.interface import ConditioningAdapter
 
 
 class QwenImageConditioningAdapter(ConditioningAdapter):
+    #: a video-latent model (Nucleus) sets this: ``[B, C, F, H, W]`` with F > 1 is packed frame-major and ``img_shapes`` carries ``F``
+    allow_frames = False
+
     def __init__(
         self,
         pack_fn: Callable[[torch.Tensor], torch.Tensor],
@@ -41,7 +44,7 @@ class QwenImageConditioningAdapter(ConditioningAdapter):
         if self.normalize_fn is not None:
             latents = self.normalize_fn(latents)
         bsz, _, frames, height, width = latents.shape
-        if frames != 1:
+        if frames != 1 and not self.allow_frames:
             raise ValueError(f"Qwen-Image latents have one frame, got {frames}")
         text = batch["prompt_embeds"]
         if text.shape[-1] != self.text_dim:
@@ -52,6 +55,6 @@ class QwenImageConditioningAdapter(ConditioningAdapter):
         cond = {
             "encoder_hidden_states": text,
             "encoder_hidden_states_mask": mask,  # None when every token is valid
-            "img_shapes": [[(1, height // 2, width // 2)]] * bsz,
+            "img_shapes": [[(frames, height // 2, width // 2)]] * bsz,
         }
         return self.pack_fn(latents), cond

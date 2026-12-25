@@ -935,6 +935,12 @@ final checkpoint path. A failing `flops_per_sample` or a missing `_base_model` l
 The rank-0 step line (`[diffusers] step N key=value ...`) prints `loss` and `grad_norm` with 9 significant digits
 (`%.9g`, so two runs' lines compare at fp32 precision) and every other metric with 5.
 
+**Attention call counts** (`primus_diffusion_metrics.attention_calls: true`, default off). Adds `attn_calls_usp_fwd_min` / `_max`,
+`attn_calls_usp_bwd_min` / `_max` and `attn_calls_fallback_max` to the step metrics: the per-rank counts of the context-parallel attention
+calls served by Primus-Turbo's usp kernel (forward, the activation-checkpoint recompute included, and backward) and of the calls that took
+a fallback (torch SDPA or the original kernel), as min / max over ranks (one small all-reduce per step; none when off). Not available in the sync-free loop; see
+`docs/04-technical-guides/diffusion-models/diffusers/context_parallel.md`.
+
 **Memory, timing, summary and profiler options** (`primus_diffusion_metrics`). `memory: true` adds
 `mem_peak_allocated_gb` and `mem_peak_reserved_gb` to the step metrics every `memory_interval` steps (default 1; off by
 default). The allocator peaks are read on the host every step (no collective, no device sync) into a running maximum
