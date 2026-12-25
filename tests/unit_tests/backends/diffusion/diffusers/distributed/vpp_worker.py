@@ -24,6 +24,10 @@ one stage per rank (``PipelineEngine``, ``virtual_stages`` unset), then with two
 
 ``wan_pp2_m1`` has no one-chunk reference (torch's 1F1B needs ``M >= pp``): torch's interleaved schedule takes ``M = 1``, which is
 compared with the one-process gradient accumulation of ``pp_worker._reference`` instead (``REF_RTOL``).
+
+``python -m ...vpp_worker --device cuda [CASE ...]`` runs the cases on NCCL / RCCL, fp32 with TF32 off, one GPU per rank (a case needs as
+many GPUs as its ``world``; one that needs more is skipped and named). ``--cases gpu-smoke`` (the default) is the Wan cases, ``all`` every
+case. Meant for GPU; not run at this revision (the unit tests run it on gloo / CPU only).
 """
 
 import json
@@ -78,7 +82,9 @@ CASES = {
     # the smallest M the interleaved schedule takes: no one-chunk reference, compared with the one-process run
     "wan_pp2_m1": dict(model="wan", world=4, pp=2, M=1, single=True),
 }
-_DEVICE = "cpu"
+_DEVICE = "cpu"  #: set per worker process by ``run`` ("cpu": gloo, "cuda": nccl / RCCL)
+#: what ``--device cuda`` runs by default: the Wan cases (pp 2 on 4 GPUs, pp 4 on 8)
+GPU_SMOKE = ["wan_pp2", "wan_pp2_ac", "wan_pp2_m2", "wan_pp2_m1", "wan_pp4", "wan_pp4_ac", "wan_pp4_m4"]
 _COMPUTE_AND_FSDP = ("F", "B", "UNSHARD", "RESHARD", "REDUCE_GRAD", "WAIT_REDUCE_GRAD")
 
 
@@ -86,7 +92,25 @@ _COMPUTE_AND_FSDP = ("F", "B", "UNSHARD", "RESHARD", "REDUCE_GRAD", "WAIT_REDUCE
 
 
 def run(rank, world, init_file, case, result_dir, device="cpu"):
-    dist.init_process_group("gloo", rank=rank, world_size=world, init_method=f"file://{init_file}")
+    global _DEVICE
+    _DEVICE = pw._DEVICE = ew._DEVICE = (
+        device  # the references and meshes of the other workers follow the device too
+    )
+    if device == "cuda":
+        torch.cuda.set_device(rank)
+        # fp32 means fp32: no TF32 in matmuls or convolutions (the CPU tolerances are the gates)
+        torch.backends.cuda.matmul.allow_tf32 = False
+        torch.backends.cudnn.allow_tf32 = False
+        torch.set_float32_matmul_precision("highest")
+        dist.init_process_group(
+            "nccl",
+            rank=rank,
+            world_size=world,
+            device_id=torch.device("cuda", rank),
+            init_method=f"file://{init_file}",
+        )
+    else:
+        dist.init_process_group("gloo", rank=rank, world_size=world, init_method=f"file://{init_file}")
     try:
         from primus.backends.diffusion.diffusers import components
         from primus.backends.diffusion.diffusers.distributed.state import (
@@ -284,13 +308,15 @@ def _arm(spec, pm, virtual, trace=False):
                 cb.on_step_end(trainer, step + 1, {})
                 rec["loads"].append(
                     {
-                        (n, dist.get_rank() % pm.dims.stage_size): cb.last_loads[i].clone()
+                        (n, dist.get_rank() % pm.dims.stage_size): cb.last_loads[i].clone().cpu()
                         for i, n in enumerate(gates)
                     }
                 )
                 rec["bias"].append(
                     {
-                        (n, dist.get_rank() % pm.dims.stage_size): g.e_score_correction_bias.detach().clone()
+                        (n, dist.get_rank() % pm.dims.stage_size): g.e_score_correction_bias.detach()
+                        .clone()
+                        .cpu()
                         for n, g in gates.items()
                     }
                 )
@@ -516,15 +542,15 @@ def _single_case(rank, world, spec, case, pm, result_dir):
 # ------------------------------------------------------------------------------------------------ driver
 
 
-def spawn_case(case, root=None, timeout_s=SPAWN_TIMEOUT_S):
+def spawn_case(case, root=None, timeout_s=SPAWN_TIMEOUT_S, device="cpu"):
     """Run one case on its ranks with a deadline (a deadlocked pipeline fails with ``TimeoutError``, it does not hang)."""
     import torch.multiprocessing as mp
 
     if root is None:
         with tempfile.TemporaryDirectory() as d:
-            return spawn_case(case, d, timeout_s)
+            return spawn_case(case, d, timeout_s, device)
     world = CASES[case]["world"]
-    ctx = mp.spawn(run, args=(world, ew._rendezvous_file(), case, root, "cpu"), nprocs=world, join=False)
+    ctx = mp.spawn(run, args=(world, ew._rendezvous_file(), case, root, device), nprocs=world, join=False)
     deadline = time.monotonic() + timeout_s
     try:
         while not ctx.join(timeout=2.0):
@@ -542,9 +568,49 @@ def spawn_case(case, root=None, timeout_s=SPAWN_TIMEOUT_S):
     return None
 
 
-if __name__ == "__main__":
+def main(argv=None):
+    """``python -m tests.unit_tests...vpp_worker [--device cuda] [--cases gpu-smoke|all|a,b] [CASE ...]``: the cases on gloo / CPU (default for
+    ``--device auto`` without a GPU) or on NCCL / RCCL. The device is a worker argument, not an environment switch. Exit 0 when every
+    selected case passed."""
     import argparse
 
-    ap = argparse.ArgumentParser()
-    ap.add_argument("case", choices=sorted(CASES))
-    spawn_case(ap.parse_args().case)
+    ap = argparse.ArgumentParser(description=main.__doc__)
+    ap.add_argument("cases", nargs="*", metavar="CASE", help="case names (default: --cases)")
+    ap.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
+    ap.add_argument(
+        "--cases",
+        dest="selection",
+        default="gpu-smoke",
+        help="gpu-smoke (default), all, or a comma list of case names",
+    )
+    ap.add_argument("--timeout-s", type=int, default=SPAWN_TIMEOUT_S, help="per case")
+    args = ap.parse_args(argv)
+    device = args.device if args.device != "auto" else ("cuda" if torch.cuda.is_available() else "cpu")
+    if args.cases:
+        names = args.cases
+    elif args.selection == "gpu-smoke":
+        names = GPU_SMOKE
+    else:
+        names = sorted(CASES) if args.selection == "all" else args.selection.split(",")
+    unknown = [n for n in names if n not in CASES]
+    if unknown:
+        ap.error(f"unknown case(s) {unknown}; the cases are {sorted(CASES)}")
+    failed = []
+    for case in names:
+        world = CASES[case]["world"]
+        if device == "cuda" and torch.cuda.device_count() < world:
+            print(f"SKIP {case}: needs {world} GPUs, {torch.cuda.device_count()} visible", flush=True)
+            continue
+        t0 = time.monotonic()
+        try:
+            spawn_case(case, timeout_s=args.timeout_s, device=device)
+            print(f"PASS {case} ({device}, {world} procs, {time.monotonic() - t0:.0f} s)", flush=True)
+        except BaseException as exc:  # noqa: BLE001 - one failing case must not hide the others
+            failed.append(case)
+            print(f"FAIL {case} ({device}): {type(exc).__name__}: {exc}", flush=True)
+    print(f"VPP_SMOKE_RESULT device={device} failed={failed}", flush=True)
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
