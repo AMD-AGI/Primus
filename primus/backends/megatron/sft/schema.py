@@ -85,6 +85,9 @@ class SFTSample:
               context  -> input_text
               answers.text[0] -> response
           * Generic: prompt/response, question/answer
+
+        Dataset-specific fields (e.g. XSum's ``document`` / ``summary``) are
+        mapped by that dataset's formatter (``ConversationFormatter.normalize``).
         """
         raw_messages = sample.get("messages")
         if isinstance(raw_messages, Sequence) and not isinstance(raw_messages, (str, bytes)):

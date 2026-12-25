@@ -18,7 +18,7 @@ primus/backends/megatron/
 ├── sft/                              # SFT data + forward + packing
 │   ├── dataset.py                    # Multi-source datasets (HF / local JSONL / OpenAI messages)
 │   ├── forward_step.py               # SFT-specific forward (per-token loss masking)
-│   ├── formatters.py                 # squad / alpaca / openai prompt templates
+│   ├── formatters.py                 # squad / alpaca / openai / xsum prompt templates
 │   ├── gpt_sft_chat_dataset.py       # Multi-turn conversation dataset
 │   ├── image_qa_dataset.py           # Image question answering (sft_conversation_format: image_qa)
 │   ├── packing.py                    # Sequence packing (FFD + cu_seqlens)
@@ -52,6 +52,10 @@ Unset (`null`, the default), it is what `calculate_per_token_loss` gives: `micro
 `sample` normalizes each sample by its own token count in the loss function and returns the number of samples (with at least one supervised token) as the count, so Megatron's per-token path (`calculate_per_token_loss: true`: the summed loss divided by the count summed over micro-batches and data-parallel ranks) divides by the number of samples. Under context parallelism a sample's token count is summed over the context-parallel group first. The logged `lm loss` stays the token-weighted mean in every mode. Megatron scales a MoE auxiliary loss, a router z-loss and an MTP loss for a token count under `calculate_per_token_loss: true`, so `sample` refuses them; it also refuses sequence packing (a packed row holds several samples).
 
 Why `sample` exists: a benchmark whose quality metric is scored per sample (TextVQA accuracy is the mean over questions) wants every sample to weigh the same, and a reference implementation must let submitters raise `micro_batch_size` for throughput without changing the objective. Before it, the only per-sample objective was `micro_batch` at `micro_batch_size: 1`.
+
+### Summarization (`sft_conversation_format: xsum`)
+
+For `EdinburghNLP/xsum` (records with `document`, `summary`, `id`). The `xsum` formatter maps `document` to the input and `summary` to the target; this mapping applies only with this formatter, so other datasets that carry such fields are unaffected. The prompt is `Summarize the following article in one sentence.\n\nArticle: <document>\n\nSummary:` and only ` <summary>` is supervised. Articles are cut at 6000 characters on a word boundary (about 1.5K Llama tokens), so the summary still fits a 2048-token sequence after tail truncation; for longer contexts construct `XSumFormatter(max_document_chars=...)`. Example configs: `examples/megatron/configs/fused_lora_ab/xsum_llama3.1_8B_{native,fused}.yaml`.
 
 ### Image question answering (`sft_conversation_format: image_qa`)
 
