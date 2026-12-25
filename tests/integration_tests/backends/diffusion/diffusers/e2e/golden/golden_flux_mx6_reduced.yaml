@@ -1,0 +1,94 @@
+# Golden case g4_flux_mx6_reduced (tests/integration_tests/backends/diffusion/diffusers/e2e/test_golden_gpu.py): a reduced Flux (2 double + 4
+# single blocks at the real width), random init, MXFP6 forward / MXFP4 backward linears on the Primus-Turbo kernels, the
+# per-block Inductor compile with its deterministic mode, 1 GPU, 20 steps. Real width because the Turbo MX linears only
+# take widths they can tile (an in_features that is not a multiple of 1024 is refused by the MXFP4 backward).
+# Not a launch recipe: the golden worker runs these overrides through DiffusersTrainer (golden_worker.py), and the test
+# launches it with the `env` block in its process environment before torch loads, as the Primus runtime does for a launched config.
+# grad_norm is part of the golden, so the sync-free loop (which does not report it) stays off.
+env:
+  TORCHINDUCTOR_COORDINATE_DESCENT_TUNING: '0'
+  TORCHINDUCTOR_MAX_AUTOTUNE_POINTWISE: '0'
+work_group: ${PRIMUS_TEAM:local}
+user_name: ${PRIMUS_USER:local}
+exp_name: ${PRIMUS_EXP_NAME:golden_flux_mx6_reduced}
+workspace: ${PRIMUS_WORKSPACE:./output}
+
+platform:
+  config: platform_local.yaml
+
+modules:
+  pre_trainer:
+    framework: diffusion
+    config: pre_trainer.yaml
+
+    model: flux.1_schnell_diffusers.yaml
+    overrides:
+      model:
+        name: flux
+        impl: diffusers
+        config:
+          variant: schnell
+          init: torchtitan
+          qk_norm_eps: null
+          load_from_pretrained_path: null
+          arch:
+            num_layers: 2
+            num_single_layers: 4
+
+      training:
+        steps: ${MAX_STEPS:20}
+        gradient_accumulation_steps: 1
+        output_dir: ${OUTPUT_DIR:./output/golden/flux_mx6_reduced-run}
+        save_steps: 0
+        seed: 10007
+
+      checkpoint:
+        resume: false
+        final_save: false
+
+      data:
+        source: synthetic_latents
+
+      primus_diffusion_data:
+        batch_size: 32
+        seed: 0
+        synthetic:
+          latent_c: 16
+          latent_h: 32
+          latent_w: 32
+          text_len: 256
+          text_dim: 4096
+          pooled_dim: 768
+          per_step: false
+          device_resident: true
+
+      optimizer:
+        lr: 2.0e-4
+        weight_decay: 0.1
+        betas: [0.9, 0.95]
+
+      lr_scheduler:
+        type: constant
+
+      parallelism:
+        sp_size: 1
+
+      primus_diffusion_objective:
+        name: flux_mlperf
+
+      primus_diffusion_attention:
+        backend: flash
+
+      primus_diffusion_perf:
+        policy: performance
+        sync_free: false
+
+      primus_diffusion_precision:
+        linear: mxfp6
+        mxfp6_backward: mxfp4
+
+      primus_diffusion_compile:
+        enable: true
+        options:
+          combo_kernels: true
+          deterministic: true

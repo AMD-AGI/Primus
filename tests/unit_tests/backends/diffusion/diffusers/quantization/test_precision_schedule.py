@@ -203,10 +203,10 @@ def test_switch_off_touches_nothing():
 @pytest.mark.parametrize(
     "opts, match",
     [
-        (dict(linear="mxfp4", fprop_switch_step=5), "per-pass precision"),  # mxfp4 backward kept
+        (dict(linear="mxfp4", fprop_switch_step=5), "tensorwise fp8 or bf16"),  # mxfp4 backward kept
         (
             dict(linear="mxfp4", fprop_switch_step=5, fprop_after_switch="bf16", mxfp4_backward="fp8"),
-            "which does not exist yet",
+            "tensorwise fp8 or bf16",
         ),
         (dict(linear="fp8", fprop_switch_step=5), "no linear runs mxfp4"),
         (dict(linear="mxfp4", fprop_after_switch="fp8"), "fprop_switch_step is 0"),

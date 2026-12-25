@@ -33,7 +33,7 @@ ALLOWED_NUMERICAL_PRECISIONS = frozenset(
     }
 )  # fmt: skip
 
-_LINEAR = {"bf16": "bfloat16", "fp8": "fp8", "mxfp8": "fp8", "mxfp4": "mxfp4"}
+_LINEAR = {"bf16": "bfloat16", "fp8": "fp8", "mxfp8": "fp8", "mxfp6": "mxfp6", "mxfp4": "mxfp4"}
 _DTYPE = {
     "float32": "fp32",
     "bfloat16": "bfloat16",
@@ -50,7 +50,7 @@ UNDERSTOOD_KEYS = {
         # from ``reduce_dtype`` (the bf16 hook means bfloat16)
     },
     "primus_diffusion_precision": {
-        "linear", "fp8_granularity", "fp8_format", "mxfp4_backward", "mxfp4_gradient_sr", "mxfp4_preshuffle",
+        "linear", "fp8_granularity", "fp8_format", "mxfp4_backward", "mxfp6_backward", "mxfp6_backend", "mxfp4_gradient_sr", "mxfp4_preshuffle",
         "mxfp4_sensitive_layers", "mxfp4_sensitive_start", "mxfp4_sensitive_end", "mxfp4_sensitive_precision",
         "autocast_dtype",  # bf16 is the recipe; the run check refuses a non-bf16 engine, so fp32 never starts a run
     },
@@ -75,12 +75,17 @@ def check_understood(sections: Mapping[str, Mapping[str, Any]]) -> None:
 
 
 def derived_precisions(
-    precision_linear: str, attention_backend: str, bf16_all_gather: bool, param_dtype: str = "float32"
+    precision_linear: str,
+    attention_backend: str,
+    bf16_all_gather: bool,
+    param_dtype: str = "float32",
+    mxfp6_backward: str = "mxfp6",
 ) -> Dict[str, str]:
     """``{"linear", "attn", "comm"}`` lowest numerical precisions (see the module docstring); checked against the enum.
 
     ``comm`` is the lower of the parameter all-gather dtype (bfloat16 with ``bf16_all_gather`` true or ``blocks``, else the module's own
-    parameter dtype ``param_dtype``) and the gradient reduce dtype."""
+    parameter dtype ``param_dtype``) and the gradient reduce dtype. An ``mxfp6`` linear with ``mxfp6_backward: mxfp4``
+    runs MXFP4 GEMMs in its backward, so its lowest linear precision is ``mxfp4``."""
     if precision_linear not in _LINEAR:
         raise ValueError(f"unknown primus_diffusion_precision.linear {precision_linear!r}")
     if param_dtype not in _DTYPE:
@@ -89,7 +94,11 @@ def derived_precisions(
         )
     gather = "bfloat16" if bf16_all_gather else _DTYPE[param_dtype]
     out = {
-        "linear": _LINEAR[precision_linear],
+        "linear": (
+            "mxfp4"
+            if precision_linear == "mxfp6" and mxfp6_backward == "mxfp4"
+            else _LINEAR[precision_linear]
+        ),
         "attn": "fp8" if attention_backend == "fp8" else "bfloat16",
         "comm": min((gather, REDUCE_DTYPE), key=_RANK.__getitem__),
     }

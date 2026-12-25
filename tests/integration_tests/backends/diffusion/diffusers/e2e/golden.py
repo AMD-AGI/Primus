@@ -55,7 +55,7 @@ _E2E = "tests/integration_tests/backends/diffusion/diffusers/e2e"
 @dataclass(frozen=True)
 class Case:
     """One golden case. ``kind`` is a smoke kind (``flux`` / ``wan`` / ``qwen_image``: the tiny random-init models of
-    ``examples/diffusion/configs/smoke``)."""
+    ``examples/diffusion/configs/smoke``) or ``config`` (a YAML run as it is)."""
 
     id: str  #: file stem of the golden and the pytest id
     label: str  #: short name in reports (``G1`` ... ``G5``)
@@ -93,6 +93,14 @@ CASES: Dict[str, Case] = {
             "Qwen-Image path",
         ),
         Case(
+            "g4_flux_mx6_reduced",
+            "G4",
+            "config",
+            f"{_E2E}/golden/golden_flux_mx6_reduced.yaml",
+            1,
+            "Turbo MXFP6 forward / MXFP4 backward linears and the Inductor compile path (reduced Flux at real width)",
+        ),
+        Case(
             "g5_flux_tiny_fsdp2",
             "G5",
             "flux",
@@ -122,6 +130,11 @@ class NotGoldenable(GoldenError):
 def golden_path(case: str, directory: Optional[Path] = None) -> Path:
     return Path(directory if directory is not None else GOLDEN_DIR) / f"{case}_{ARCH}.json"
 
+
+#: Cases whose golden file is not committed yet. The GPU test marks them ``weekly``, so the slim CI tier skips them instead
+#: of failing on the missing file; the full tier still runs them and fails with the regeneration command. Recording the file
+#: (``--update-golden`` in the CI image, see ``regenerate_command``) takes the case out of this set.
+UNRECORDED = frozenset({"g4_flux_mx6_reduced"})
 
 #: What the CI step exports before it runs the tests: the regeneration needs the same environment.
 CI_ENV = "HSA_NO_SCRATCH_RECLAIM=1 TORCH_DISABLE_NATIVE_JIT=1"
