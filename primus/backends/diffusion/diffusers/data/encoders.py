@@ -42,8 +42,10 @@ Differences from AutoModel (not options, except the first; change the others by 
   posterior *mean* AutoModel caches by default (``encode_video(deterministic=True)``). Each latent then differs from the
   AutoModel one by the posterior noise ``exp(0.5 * logvar) * eps`` (before the channel normalization, ``eps`` fixed per
   seed and sample indices), so a run with it is not the same data as a run on an AutoModel cache of the same clips. The
-  default, ``sample: false``, is the mean, as AutoModel. The key is for the ``wan`` route only: the ``flux`` route hands
-  the posterior ``mean`` / ``logvar`` to the objective, which samples each step, and refuses ``sample: true``;
+  default, ``sample: false``, is the mean, as AutoModel. The Wan VAE posterior std is small (median about 1e-4 on the
+  test clip), below the float16 resolution of the latents, so the sample is drawn in float32. The key is for the
+  ``wan`` route only: the ``flux`` route hands the posterior ``mean`` / ``logvar`` to the objective, which samples
+  each step, and refuses ``sample: true``;
 * Wan VAE tiling and slicing: AutoModel's Wan processor calls ``vae.enable_slicing()`` and ``vae.enable_tiling()``;
   this route does not. ``AutoencoderKLWan`` tiles an input larger than 256 pixels in height or width (checked on
   diffusers 0.44.0.dev0), so AutoModel's 480x832 cache entries are tiled encodes with blended seams and this route's
@@ -314,10 +316,24 @@ def media_reader(cfg: OnlineEncoderConfig) -> MediaReader:
 
 
 # ------------------------------------------------------------------------------------------------------ Wan
+def _posterior_sample(dist: Any, generator: Optional[torch.Generator]) -> torch.Tensor:
+    """``mean + std * eps`` in float32, with ``eps`` drawn as ``DiagonalGaussianDistribution.sample`` draws it (same
+    generator and device handling) but in float32. The Wan VAE's posterior std is far below the float16 resolution of
+    its latents (about 1e-4 against a spacing of about 1e-3), so a draw computed in the VAE dtype rounds the noise away
+    and returns the mean; the sample must be formed after the cast. The std is ``exp(0.5 * logvar)`` in float32 too
+    (``dist.std`` is float16, subnormal below 6e-5, where its step is percent-level of the value); ``logvar`` is
+    already clamped by diffusers."""
+    from diffusers.utils.torch_utils import randn_tensor
+
+    mean = dist.mean.float()
+    eps = randn_tensor(mean.shape, generator=generator, device=mean.device, dtype=torch.float32)
+    return mean + torch.exp(0.5 * dist.logvar.float()) * eps
+
+
 class WanVae:
     """``encode(pixels [B,3,T,H,W], generator=None)`` -> raw posterior ``[B,16,T',H/8,W/8]`` float32: the posterior mean
     (``online.sample: false``, the default, as AutoModel's ``encode_video(deterministic=True)``; ``generator`` is then
-    unused) or a sample drawn with ``generator`` (``online.sample: true``). The data option
+    unused) or a sample drawn with ``generator`` in float32 (``online.sample: true``). The data option
     ``normalize_latents: true`` applies the Wan 2.1 mean / std, as AutoModel's ``encode_video``.
     """
 
@@ -339,7 +355,7 @@ class WanVae:
     @torch.no_grad()
     def encode(self, pixels: torch.Tensor, generator: Optional[torch.Generator] = None) -> torch.Tensor:
         dist = self.vae.encode(pixels.to(device=self.vae.device, dtype=self.vae.dtype)).latent_dist
-        out = (dist.sample(generator=generator) if self.sample else dist.mode()).float()
+        out = _posterior_sample(dist, generator) if self.sample else dist.mode().float()
         _logged_once(
             self,
             f"WanVae pixels={tuple(pixels.shape)} -> latents={tuple(out.shape)} {out.dtype}, "
