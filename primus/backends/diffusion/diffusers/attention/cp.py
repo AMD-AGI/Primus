@@ -18,8 +18,14 @@ Attention must run on a CP-capable backend (the Primus-Turbo override of ``diffu
 diffusers; it is used only when ``parallelism.ring_degree`` > 1 is set. The trainer's ``setup()`` rejects ring_degree > 1 with
 FP8 attention (no FP8 ring kernel) and ring_degree < 1.
 
-Loss scaling: with the sequence split, each CP rank sees ``1/cp`` of the tokens, so a mean loss over
-local tokens must be averaged over the CP group (``cp_mean``) to equal the 1-GPU loss.
+Mesh: the CP groups are the ``ring`` and ``ulysses`` axes of the trainer's main device mesh
+(``distributed/mesh.py``: ``(dp_replicate, dp_shard, ring, ulysses, tp)``), which is passed to diffusers' ``ContextParallelConfig``;
+there is no private CP mesh, so CP composes with TP (CP ranks strided by ``tp``).
+
+Loss scaling: the three stock plans (Wan, Qwen-Image, Flux) gather the output before the loss, so every CP rank
+computes the full-sequence loss and no ``cp_mean`` is needed; parameter gradients are partial sums over the sequence
+shards (summed over CP, averaged over data-parallel ranks by the FSDP divide factor). A plan that leaves the loss on a
+sequence shard would have to average it over the CP group (``cp_mean``).
 """
 
 from __future__ import annotations
@@ -48,6 +54,42 @@ def resolve_plan(model: Any) -> Any:
     return plan
 
 
+def active_cp_degree(model: Any) -> int:
+    """The context-parallel degree ``enable_context_parallel`` applied to ``model`` (1 when none)."""
+    target = model.get_base_model() if hasattr(model, "get_base_model") else model
+    cfg = getattr(getattr(target, "_parallel_config", None), "context_parallel_config", None)
+    if cfg is None:
+        return 1
+    return (getattr(cfg, "ulysses_degree", 1) or 1) * (getattr(cfg, "ring_degree", 1) or 1)
+
+
+def active_ring_degree(model: Any) -> int:
+    """The ring part of the context-parallel degree ``enable_context_parallel`` applied to ``model`` (1 when none)."""
+    target = model.get_base_model() if hasattr(model, "get_base_model") else model
+    cfg = getattr(getattr(target, "_parallel_config", None), "context_parallel_config", None)
+    return (getattr(cfg, "ring_degree", 1) or 1) if cfg is not None else 1
+
+
+def require_even_split(model: Any, **lengths: int) -> None:
+    """Under context parallelism, fail with a readable message when a sequence axis does not split evenly.
+
+    diffusers' split hook asserts divisibility (an unlabelled ``AssertionError`` deep in a hook); the Primus models
+    call this first with the axes their ``_cp_plan`` splits (for example ``image_tokens=..., text_tokens=...``).
+    This function only checks; it never pads. A model that can pad to an even split without changing the attention
+    result (Qwen-Image text under Ulysses, with a mask) does so before calling it.
+    """
+    degree = active_cp_degree(model)
+    if degree == 1:
+        return
+    bad = {name: n for name, n in lengths.items() if n % degree}
+    if bad:
+        detail = ", ".join(f"{name}={n}" for name, n in bad.items())
+        raise ContextParallelUnsupported(
+            f"context parallelism splits these sequence axes evenly over {degree} ranks, but {detail} "
+            f"is not divisible by {degree}; choose a resolution / text length that divides by {degree}"
+        )
+
+
 def enable_context_parallel(
     model: Any, ulysses_degree: int, ring_degree: int = 1, mesh: Optional[Any] = None
 ) -> Any:
@@ -63,42 +105,58 @@ def enable_context_parallel(
     # (LoRA-wrapped) submodules the hooks attach to.
     target = model.get_base_model() if hasattr(model, "get_base_model") else model
     plan = resolve_plan(target)
+    heads = getattr(getattr(target, "config", None), "num_attention_heads", None)
+    if ulysses_degree > 1 and isinstance(heads, int) and heads % ulysses_degree:
+        raise ContextParallelUnsupported(
+            f"the Ulysses degree ({ulysses_degree}) must divide the number of attention heads ({heads}); "
+            f"choose parallelism.sp_size / ring_degree accordingly"
+        )
     from diffusers import ContextParallelConfig, ParallelConfig
 
     if mesh is None:
-        mesh = build_cp_mesh(ulysses_degree, ring_degree)
+        mesh = _parallel_root_mesh(ulysses_degree, ring_degree)
     cfg = ContextParallelConfig(ulysses_degree=ulysses_degree, ring_degree=ring_degree, mesh=mesh)
     target.enable_parallelism(config=ParallelConfig(context_parallel_config=cfg), cp_plan=plan)
     return model
 
 
-def build_cp_mesh(ulysses_degree: int, ring_degree: int = 1) -> Optional[Any]:
-    """A ``(dp, ring, ulysses)`` device mesh when the world is larger than the CP group (DP x CP); ``None``
-    when they are equal, so diffusers builds its own ``(ring, ulysses)`` mesh. Consecutive ranks share a CP
-    group (ulysses is the innermost dimension)."""
-    import torch
+def _parallel_root_mesh(ulysses_degree: int, ring_degree: int) -> Optional[Any]:
+    """The trainer's main device mesh, whose ``ring`` and ``ulysses`` axes diffusers' ``ContextParallelConfig`` indexes
+    by name. CP ranks are then whatever the main mesh says (strided by ``tp``, inside the data-parallel axes): there is
+    no second, consecutive-rank CP mesh. ``None`` (diffusers builds its own ``(ring, ulysses)`` mesh) only when the
+    world *is* the CP group; a larger world without the main mesh is an error, because a private mesh would put the
+    wrong ranks in a CP group."""
     import torch.distributed as dist
 
-    if not (dist.is_available() and dist.is_initialized()):
-        return None
-    world, cp = dist.get_world_size(), ulysses_degree * ring_degree
-    if world == cp:
-        return None
-    if world % cp:
-        raise ValueError(f"world size {world} is not divisible by the context-parallel size {cp}")
-    from torch.distributed.device_mesh import init_device_mesh
+    from primus.backends.diffusion.diffusers.distributed.state import get_parallel_mesh
 
-    device_type = "cuda" if torch.cuda.is_available() else "cpu"
-    return init_device_mesh(
-        device_type, (world // cp, ring_degree, ulysses_degree), mesh_dim_names=("dp", "ring", "ulysses")
-    )
+    pmesh = get_parallel_mesh()
+    if pmesh is not None and pmesh.mesh is not None:
+        dims = pmesh.dims
+        if (dims.cp // dims.cp_ring, dims.cp_ring) != (ulysses_degree, ring_degree):
+            raise ValueError(
+                f"context-parallel degrees (ulysses {ulysses_degree}, ring {ring_degree}) differ from the parallel "
+                f"layout (ulysses {dims.cp // dims.cp_ring}, ring {dims.cp_ring})"
+            )
+        return pmesh.mesh
+    if (
+        dist.is_available()
+        and dist.is_initialized()
+        and dist.get_world_size() != ulysses_degree * ring_degree
+    ):
+        raise ValueError(
+            f"world size {dist.get_world_size()} differs from the context-parallel size "
+            f"{ulysses_degree * ring_degree}: build the parallel mesh (distributed.mesh.build_mesh + set_parallel_mesh) "
+            "first so the CP groups come from the main mesh"
+        )
+    return None
 
 
 def cp_mean(value: Any, group: Any = None) -> Any:
     """Average a per-rank mean over ``group`` (pass the CP group; the default is the whole world, which also
-    averages data-parallel ranks). For logging: the result is detached. Needed only when the loss is computed
-    on a sequence shard; the Wan/Qwen/Flux plans gather the output before the loss, so every rank already
-    holds the full-sequence loss."""
+    averages data-parallel ranks). For logging: the result is detached. Needed only for a plan that computes
+    the loss on a sequence shard; the Wan/Qwen/Flux plans gather the output before the loss, so every rank
+    already holds the full-sequence loss and nothing in the trainer calls this."""
     import torch
     import torch.distributed as dist
 

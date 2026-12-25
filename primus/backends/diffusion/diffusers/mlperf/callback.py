@@ -54,6 +54,14 @@ def _base_seed(trainer: Any) -> int:
     return int(trainer.data.dropout_seed)
 
 
+def parallelism_degrees():
+    """``(tensor, context)`` parallel degrees of the run's mesh for the MLPerf disclosure; ``(1, 1)`` without a mesh."""
+    from primus.backends.diffusion.diffusers.distributed.state import get_parallel_mesh
+
+    pmesh = get_parallel_mesh()
+    return (pmesh.dims.tp, pmesh.dims.cp) if pmesh is not None else (1, 1)
+
+
 class MLPerfCallback(BaseStepCallback):
     priority = 60  #: after resilience (50), before metrics (100): the metrics see ``eval_loss``
 
@@ -200,6 +208,23 @@ class MLPerfCallback(BaseStepCallback):
                 "claim a fresh run with a nonzero samples_count; set checkpoint.resume: false and start from an empty "
                 "output_dir"
             )
+        from primus.backends.diffusion.diffusers.distributed.state import (
+            get_parallel_mesh,
+        )
+
+        pmesh = get_parallel_mesh()
+        tp = int(pmesh.dims.tp) if pmesh is not None else 1
+        if tp > 1:
+            raise ValueError(
+                f"MLPerf mode does not support tensor parallelism (parallelism.tp_size {tp}): tensor parallelism is "
+                "experimental and the warm-up gradient clip is not mesh-aware; run with tp_size: 1"
+            )
+        pp = int(pmesh.dims.pp) if pmesh is not None else 1
+        if pp > 1:
+            raise ValueError(
+                f"MLPerf mode does not support pipeline parallelism (parallelism.pp_size {pp}): the log discloses "
+                "pipeline_parallelism 1 and the gradient accounting is the data-parallel one; run with pp_size: 1"
+            )
         if engine.config.autocast_dtype != torch.bfloat16:
             raise ValueError(
                 "MLPerf mode samples the latents and t in bfloat16 (native recipe); the engine autocast dtype is "
@@ -315,16 +340,12 @@ class MLPerfCallback(BaseStepCallback):
         self.mbs = int(trainer.data.cfg.batch_size)
         self.eval_freq_steps = max(1, math.ceil(cfg.eval_interval_samples / self._gbs()))
         self._check_run(trainer, cfg)
-        from primus.backends.diffusion.diffusers.distributed.state import (
-            get_parallel_mesh,
-        )
-
-        pmesh = get_parallel_mesh()
+        tp_degree, cp_degree = parallelism_degrees()
         self.disclosure = mllog_utils.disclosure(
             precisions=self._precisions(trainer),
-            tensor_parallelism=1,
+            tensor_parallelism=tp_degree,
             pipeline_parallelism=1,
-            context_parallelism=pmesh.dims.cp if pmesh is not None else 1,
+            context_parallelism=cp_degree,
             expert_parallelism=1,
             micro_batch_size=self.mbs,
             config_filename=cfg.config_filename,
