@@ -21,9 +21,15 @@ from primus.backends.diffusion.diffusers.args import (
 from primus.backends.diffusion.diffusers.data import (  # noqa: F401  (declares its options)
     config as _data_config,
 )
-from primus.backends.diffusion.diffusers.distributed.tp import tp_degree
+from primus.backends.diffusion.diffusers.distributed.tp import (
+    tp_degree,
+    tp_sequence_parallel,
+)
 from primus.backends.diffusion.diffusers.distributed.tp import (
     validate_tp as tp_validate,
+)
+from primus.backends.diffusion.diffusers.distributed.tp import (
+    validate_tp_sequence_parallel as tp_validate_sequence_parallel,
 )
 from primus.backends.diffusion.diffusers.interface import (
     FLAG_REQUESTS,
@@ -381,6 +387,14 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
             quantized=precision != "bf16" or attention_turbo.installed_backend() == "fp8",
             sampling=(options.integer("primus_diffusion_validation.every_n_steps", 0) or 0) > 0,
         )
+        if tp_sequence_parallel(
+            parallelism
+        ):  # opt-in; the refusals are listed in tp.validate_tp_sequence_parallel
+            tp_validate_sequence_parallel(
+                tp_degree(parallelism),
+                int(parallelism.get("sp_size", 1) or 1),
+                registry.get_by_name(args.model["name"]).primus_cls,
+            )
 
     @staticmethod
     def _validate_run_options(args) -> None:
@@ -470,7 +484,7 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
 
     def _build_parallel_mesh(self):
         """``(dp_replicate, dp_shard, ring, ulysses, tp)`` from ``parallelism.{dp_replicate, sp_size, ring_degree, tp_size}``
-        over the launched world."""
+        over the launched world (``tp_sequence_parallel`` rides along as a flag of the dims)."""
         import torch
         import torch.distributed as dist
 
@@ -490,6 +504,7 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
             cp=int(parallelism.get("sp_size", 1) or 1),
             cp_ring=int(parallelism.get("ring_degree", 1)),
             tp=tp_degree(parallelism),
+            tp_sequence_parallel=tp_sequence_parallel(parallelism),
         )
         self.device_type = self._select_device_type()
         if world > 1 and not dist.is_initialized():

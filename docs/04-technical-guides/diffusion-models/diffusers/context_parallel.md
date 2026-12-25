@@ -87,4 +87,4 @@ not covered by these tests.
 of the main mesh and the TP group is its innermost axis. CP peers and TP peers read the same sample and draw the same noise and
 timesteps. The CPU tests (gloo, fp32, tiny models) check the group membership with TP, tiny Qwen-Image and tiny-Wan equivalence at
 CP 2 x TP 2 against one process, dp 2 x CP 2 x TP 2 noise identity in the trainer, and the refusals of `enable_context_parallel`.
-See [tensor_parallel.md](tensor_parallel.md) for the TP side and its status.
+The opt-in sequence parallelism of TP (`parallelism.tp_sequence_parallel`) is refused with `sp_size > 1`. See [tensor_parallel.md](tensor_parallel.md) for the TP side and its status.
