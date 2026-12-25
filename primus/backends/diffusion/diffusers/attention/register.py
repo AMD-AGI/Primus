@@ -18,5 +18,5 @@ for _hook in (turbo.AttentionBuildHook(), varlen.VarlenBuildHook(), cp.ContextPa
     if not any(h.name == _hook.name for h in extension_points.model_build_hooks):
         register_model_build_hook(_hook)
 
-if not any(isinstance(c, turbo.TracedMessageCallback) for c in extension_points.step_callbacks):
-    register_step_callback(turbo.TracedMessageCallback())
+if not any(isinstance(c, turbo.CompiledAttentionNoticeCallback) for c in extension_points.step_callbacks):
+    register_step_callback(turbo.CompiledAttentionNoticeCallback())

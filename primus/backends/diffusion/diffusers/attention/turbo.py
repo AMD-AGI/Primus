@@ -175,14 +175,30 @@ def register_processors() -> None:
         base.register_processor(mode, _factory(mode))
 
 
-class TracedMessageCallback(BaseStepCallback):
-    """Logs the once-only attention messages that were due while dynamo traced a compiled block: when every attention
-    call runs compiled, no eager call follows to log them (see ``diffusers_backend.log_traced_messages``)."""
+class CompiledAttentionNoticeCallback(BaseStepCallback):
+    """After the first step, says so when Turbo attention is installed and no attention call announced itself.
+
+    A call that dynamo traces logs nothing (see ``diffusers_backend._tracing``), so a run whose attention calls all
+    run inside compiled blocks never logs ``first call served`` or the reason of a fallback. The callback runs on the
+    eager side and touches no state a compiled block reads, so it cannot cost a compiled entry."""
 
     priority = 90  # after resilience (50), before the metrics callback (100)
 
+    def __init__(self) -> None:
+        self._checked = False
+
     def on_step_end(self, trainer: Any, step: int, metrics: Any) -> None:
-        db.log_traced_messages()
+        if self._checked:
+            return
+        self._checked = True
+        if _installed in (None, "sdpa") or db.first_call_announced():
+            return
+        logger.info(
+            "[PrimusTurboAttn] backend '%s' is installed, and no attention call logged 'first call served' during "
+            "the first step: either the attention calls run inside compiled blocks, which cannot log (their fallback "
+            "messages are not logged either), or the model reaches attention by another route.",
+            _installed,
+        )
 
 
 class AttentionBuildHook:
