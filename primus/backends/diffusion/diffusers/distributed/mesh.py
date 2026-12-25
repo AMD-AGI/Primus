@@ -4,10 +4,12 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""The parallel layout of the diffusers path: ``(dp_replicate, dp_shard, cp)``.
+"""The parallel layout of the diffusers path: ``(dp_replicate, dp_shard, ring, ulysses)``, with ``cp`` = ring x ulysses.
 
 Rank layout (innermost last): ``rank = (replicate * dp_shard + shard) * cp + cp_rank``, so the ranks of one
-context-parallel group are consecutive and share a node first.
+context-parallel group are consecutive and share a node first. ``ring`` (outer) and ``ulysses`` (inner) are
+real axes of this one mesh; ``cp`` and ``dp_shard_cp`` are flattened from them, and the same mesh goes to
+diffusers' ``ContextParallelConfig`` (no second CP mesh exists).
 
 * FSDP2 shards over the flattened ``dp_shard x cp`` group (parameters are replicated across CP, so sharding
   them there saves memory) and replicates over ``dp_replicate`` (HSDP). The replicate dimension is kept as its
@@ -34,7 +36,7 @@ class ParallelDims:
     dp_shard: int = 1
     cp: int = 1
     cp_ring: int = (
-        1  #: ring-attention part of ``cp`` (the rest, ``cp // cp_ring``, is Ulysses); not a mesh axis
+        1  #: ring-attention part of ``cp`` (the rest, ``cp // cp_ring``, is Ulysses); the mesh axis ``ring``
     )
 
     def __post_init__(self) -> None:
@@ -93,7 +95,7 @@ def resolve_dims(
 @dataclass
 class ParallelMesh:
     dims: ParallelDims
-    mesh: Any  # DeviceMesh with dims (dp_replicate, dp_shard, cp); None for one rank
+    mesh: Any  # DeviceMesh with dims (dp_replicate, dp_shard, ring, ulysses) and the flattened cp, dp_shard_cp, dp; None for one rank
     rank: int = 0
 
     @property
@@ -139,9 +141,12 @@ def build_mesh(dims: ParallelDims, device_type: str = "cuda") -> ParallelMesh:
         raise RuntimeError("torch.distributed must be initialized before building the mesh")
     mesh = init_device_mesh(
         device_type,
-        (dims.dp_replicate, dims.dp_shard, dims.cp),
-        mesh_dim_names=("dp_replicate", "dp_shard", "cp"),
+        (dims.dp_replicate, dims.dp_shard, dims.cp_ring, dims.cp // dims.cp_ring),
+        mesh_dim_names=("dp_replicate", "dp_shard", "ring", "ulysses"),
     )
-    mesh["dp_shard", "cp"]._flatten("dp_shard_cp")
+    # ``ring`` and ``ulysses`` are real axes (diffusers' ContextParallelConfig indexes mesh["ring"] and
+    # mesh["ulysses"] on the mesh it is given); ``cp`` and ``dp_shard_cp`` are flattened views of them.
+    mesh["ring", "ulysses"]._flatten("cp")
+    mesh["dp_shard", "ring", "ulysses"]._flatten("dp_shard_cp")
     mesh["dp_replicate", "dp_shard"]._flatten("dp")
     return ParallelMesh(dims, mesh, rank)
