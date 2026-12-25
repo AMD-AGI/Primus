@@ -28,7 +28,8 @@ knob                                   ``performance``
                                        ``defer_wgrad``, ``stage_metadata: dynamic``, a CUDA-graph ``mode`` / ``backend``, the slice run),
                                        for a model that declares MoE layers (opt-in elsewhere: an explicit ``true`` compiles the blocks with each MoE
                                        layer run eagerly) ``true`` under PP only for the token-choice router (any ``ep_size``, any expert backend) with
-                                       one of the default-on schedules and ``fullgraph`` unset or false (expert choice under PP is pinned off), and without
+                                       one of the default-on schedules, ``fullgraph`` unset or false and no activation checkpointing (expert choice under
+                                       PP is pinned off), and without
                                        PP (``COMPILE_MOE_DEFAULT_ON``) only for what the step-time check timed (token choice with ``expert_backend: grouped_mm``
                                        at ``ep_size`` 4, expert choice with the stock experts at ``ep_size`` 1, no activation checkpointing) and with
                                        ``fullgraph`` unset or false; any other ``ep_size`` or expert backend, activation checkpointing and an explicit
@@ -107,7 +108,8 @@ COMPILE_MOE_TIMED_EP = {"token_choice": 4, "expert_choice": 1}
 #: The ``performance`` compile default under pipeline parallelism (``parallelism.pp_size > 1``): on for ``COMPILE_PP_DEFAULT_SCHEDULES`` and
 #: opt-in for the rest (an explicit ``compile.enable: true`` is honoured wherever it is not refused at setup). A compile on / off step-time
 #: check on a reduced token-choice Nucleus under PP (``dualpipev`` with ``defer_wgrad`` and the interleaved 1F1B, one AMD GPU node) found
-#: compile faster than eager on both, within the loss and gradient-norm bands. ``gpipe``, ``zbv`` and ``dualpipev`` without ``defer_wgrad``
+#: compile faster than eager on both, within the loss and gradient-norm bands (no activation checkpointing: a model with MoE layers keeps the
+#: default off with it, ``_moe_compile_pin``). ``gpipe``, ``zbv`` and ``dualpipev`` without ``defer_wgrad``
 #: have no such check and stay opt-in; ``zbv`` without ``defer_wgrad``, ``pp.stage_metadata: dynamic``, a CUDA-graph ``compile.mode`` or
 #: ``compile.backend`` and the slice run stay pinned off whatever these values are. ``False`` makes ``performance`` resolve ``compile.enable`` to
 #: false under PP.
@@ -440,10 +442,18 @@ def _moe_compile_pin(facts: Facts) -> Optional[str]:
     Nucleus built without MoE layers is pinned too. An explicit ``compile.enable: true`` is never pinned (the caller resolves it first).
 
     Under pipeline parallelism (``_pp_compile_pin`` returned ``None``: a default-on schedule) the token-choice router compiles at any ``ep_size``
-    and with any expert backend, unless ``compile.fullgraph: true`` is set; expert choice stays opt-in. Without pipeline parallelism
-    (``COMPILE_MOE_DEFAULT_ON`` set) the run must be inside what the step-time check timed (see that constant) as far as the options tell.
+    and with any expert backend, unless ``compile.fullgraph: true`` or activation checkpointing is set (the step-time check under pipeline
+    parallelism ran without it); expert choice stays opt-in. Without pipeline parallelism (``COMPILE_MOE_DEFAULT_ON`` set) the run must be
+    inside what the step-time check timed (see that constant) as far as the options tell.
     """
     opt_in = "; set primus_diffusion_compile.enable: true to compile"
+
+    def ac_pin(scope: str) -> str:
+        return (
+            "primus_diffusion_parallel.activation_checkpointing is on for a model with MoE layers: compile with activation checkpointing "
+            f"and an eagerly run MoE layer has no GPU run, and {scope}{opt_in}"
+        )
+
     fullgraph_pin = (
         "primus_diffusion_compile.fullgraph: true is set and is refused for a model with MoE layers when compile is on, so the "
         "compile default stays off here; leave fullgraph unset or set it to false to compile (set "
@@ -457,7 +467,14 @@ def _moe_compile_pin(facts: Facts) -> Optional[str]:
                 "only for router: token_choice under pipeline parallelism with schedule 1f1b or dualpipev with defer_wgrad: true; "
                 f"here it is opt-in (expert choice under pipeline parallelism is not checked){opt_in}"
             )
-        return fullgraph_pin if _explicit_fullgraph_true() else None
+        if _explicit_fullgraph_true():
+            return fullgraph_pin
+        if options.flag("primus_diffusion_parallel.activation_checkpointing", False):
+            return ac_pin(
+                "the compile default for a model with MoE layers under pipeline parallelism covers only what its step-time check timed "
+                "(without activation checkpointing)"
+            )
+        return None
     if not COMPILE_MOE_DEFAULT_ON:
         return (
             f"a model that declares MoE layers (parallelism.ep_size {facts.ep}; the pin follows the model class, also for a Nucleus "
@@ -469,10 +486,7 @@ def _moe_compile_pin(facts: Facts) -> Optional[str]:
     router = "token_choice" if facts.token_choice else "expert_choice"
     scope = "the compile default for a model with MoE layers without pipeline parallelism covers only what its step-time check timed"
     if options.flag("primus_diffusion_parallel.activation_checkpointing", False):
-        return (
-            "primus_diffusion_parallel.activation_checkpointing is on for a model with MoE layers: compile with activation checkpointing "
-            f"and an eagerly run MoE layer has no GPU run, and {scope}{opt_in}"
-        )
+        return ac_pin(scope)
     if facts.ep != COMPILE_MOE_TIMED_EP[router]:
         return (
             f"parallelism.ep_size {facts.ep} with primus_diffusion_moe.router: {router}: {scope} ({router} at ep_size "
