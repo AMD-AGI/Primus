@@ -207,7 +207,8 @@ files under `models/<name>/`, a preset, an example config and tests.
            return list(self.transformer_blocks)
        def conditioning_adapter(self): ...   # raw batch -> (clean latents, conditioning); needed for training
        # optional: normalize/denormalize_latents, pack/unpack_latents, load(), activation_checkpoint_units,
-       #           cp_plan, tp_plan, quant_filters, export_map
+       #           cp_plan, check_context_parallel (raise for a context-parallel run the model cannot do),
+       #           tp_plan, quant_filters, export_map; the class flag attention_dispatch (step 3)
    ```
 
 2. Import it from `models/<name>/__init__.py` (`from . import model  # noqa: F401`). `models.load_all()` discovers every subpackage, so no shared file is edited.
@@ -216,7 +217,10 @@ files under `models/<name>/`, a preset, an example config and tests.
 3. Attention needs nothing from the model: the stock diffusers attention modules go through diffusers' dispatch, and
    `primus_diffusion_attention.backend` makes the build hook rebind it to Primus-Turbo and call
    `set_attention_backend`. A model with its own attention module calls `attention.base.get_processor(name)` by name
-   (`sdpa`, `flash` or `fp8`) rather than a kernel; the option does not change that call.
+   (`sdpa`, `flash` or `fp8`) rather than a kernel; the option does not change that call. A model whose attention
+   processor calls torch SDPA directly and does not go through that dispatch sets `attention_dispatch = False`: with
+   the backend key unset the run records `sdpa` for it, and an explicit `flash` or `fp8` fails at setup. Without the
+   flag the model is treated as dispatching, so Turbo is installed and `set_attention_backend` is called on it.
 4. Config: a preset with `model: {name: foo, impl: diffusers, config: {...}}` and an example under
    `examples/diffusion/configs/MI355X/` named `*_diffusers*`. Options go in declared
    `primus_diffusion_<area>` sections, never in environment variables.
