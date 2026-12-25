@@ -283,8 +283,11 @@ def _resolve(obj):
     return obj
 
 
+@pytest.mark.parametrize("bf16_gather", [None, "blocks"])  # "blocks": the GPU memory screen the header names
 @pytest.mark.parametrize("name", sorted(VIDEO_PRESETS))
-def test_the_video_presets_pass_the_setup_checks_at_cp8_ep8_on_eight_ranks(fresh_options, monkeypatch, name):
+def test_the_video_presets_pass_the_setup_checks_at_cp8_ep8_on_eight_ranks(
+    fresh_options, monkeypatch, name, bf16_gather
+):
     from primus.backends.diffusion.diffusers import components, options
     from primus.backends.diffusion.diffusers.args import DiffusersArgBuilder
     from primus.backends.diffusion.diffusers.distributed import ep_token_choice
@@ -296,6 +299,9 @@ def test_the_video_presets_pass_the_setup_checks_at_cp8_ep8_on_eight_ranks(fresh
     ov = _resolve(node["overrides"])
     for k in ("steps", "gradient_accumulation_steps", "save_steps", "seed"):
         ov["training"][k] = int(ov["training"][k])
+    # the memory screen of the header, next to the file's router_dtype: float32 (it does not apply to the token-choice router)
+    if bf16_gather:
+        ov["primus_diffusion_parallel"]["bf16_all_gather"] = bf16_gather
     model = yaml.safe_load((MODELS / node["model"]).read_text())["model"]
     builder = DiffusersArgBuilder()
     builder.update({**ov, "model": model})
@@ -312,6 +318,8 @@ def test_the_video_presets_pass_the_setup_checks_at_cp8_ep8_on_eight_ranks(fresh
     DiffusersTrainer._validate_run_options(args)
     par = args.sections["parallelism"]
     assert (par["sp_size"], par["ep_size"]) == (8, 8)
+    assert options.get("primus_diffusion_moe.router_dtype") == "float32"
+    assert options.get("primus_diffusion_parallel.bf16_all_gather") == bf16_gather
     dims = resolve_dims(8, ep=8, cp=8)
     assert dims.cp == 8 and dims.dp_shard * dims.cp == 8 and (dims.dp_shard * dims.cp) % 8 == 0
     syn = options.get("primus_diffusion_data.synthetic")
@@ -322,7 +330,7 @@ def test_the_video_presets_pass_the_setup_checks_at_cp8_ep8_on_eight_ranks(fresh
     m = _under_cp(PrimusNucleusMoEImageTransformer.__new__(PrimusNucleusMoEImageTransformer), 8)
     cpmod.require_even_split(
         m, image_tokens=tokens, text_tokens=syn["text_len"]
-    )  # 32,760 / 75,600 and 512 split by 8
+    )  # the clip's image tokens and its text tokens split by 8
 
 
 # ------------------------------------------------------------------------------------------------ R7: PP x CP
