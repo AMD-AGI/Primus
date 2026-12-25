@@ -117,7 +117,14 @@ def _key_errors(sections: Mapping[str, Mapping[str, Any]], structural_only: bool
         for key in sorted(values or {}):
             if key in known:
                 continue
-            if name == "parallelism" and _UNSUPPORTED_PARALLELISM.search(key):
+            if name == "parallelism" and "virtual_pipeline" in key:
+                errors.append(
+                    f"{name}.{key}: interleaved pipeline schedules are not supported on model.impl: diffusers yet; "
+                    "the number of virtual stages per rank is primus_diffusion_pp.virtual_stages (only 1 is accepted "
+                    "for now), and the block counts per stage are primus_diffusion_pp.split / "
+                    "first_stage_blocks / last_stage_blocks"
+                )
+            elif name == "parallelism" and _UNSUPPORTED_PARALLELISM.search(key):
                 errors.append(
                     f"{name}.{key}: expert-tensor parallelism (ETP), interleaved pipeline schedules and tensor-parallel "
                     f"keys other than tp_size are not supported on model.impl: diffusers; the layout is pp_size (pipeline) "

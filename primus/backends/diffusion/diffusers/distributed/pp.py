@@ -16,7 +16,9 @@ blocks; no block code is copied, and a test compares the composed stages with th
 Pieces (one file; ``pp_size == 1`` imports none of it):
 
 * ``PpBuildHook`` (order 350: after activation checkpointing 300, before FSDP 400) trims the model to its stage; FSDP2
-  then wraps the stage as its root, which is what ``PipelineStage`` expects.
+  then wraps the stage as its root, which is what ``PipelineStage`` expects. Which blocks a stage gets is
+  ``pp_layout.resolve_layout`` (``split`` / ``first_stage_blocks`` / ``last_stage_blocks`` / ``balance``; the default is
+  the even rule), and rank 0 logs the layout with parameters, FLOP share and a memory projection per stage.
 * ``PipelineEngine`` (the trainer builds it instead of ``DiffusersEngine``) buffers the loop's gradient-accumulation
   micro-batches (``M = training.gradient_accumulation_steps``) and runs the schedule on the last one, so ``loop.py`` is
   untouched. Noise, sigma and the loss are replayed, not recomputed differently: every PP rank pre-draws each
@@ -33,8 +35,12 @@ Refusals (``validate_pp``, at setup, one test per pair): a model without ``Capab
 parallelism, explicit compile, quantization, LoRA, ``ddp`` / ``zero1`` sharding, the ``dpo`` objective, in-loop
 validation sampling, explicit sync-free / folded clip, ``keep_*`` selective AC, ``gradient_accumulation_steps <
 pp_size`` with ``1f1b``, ``data.source: online`` (every stage would run the encoders), ``primus_diffusion_data.drop_last:
-false`` (a short last batch changes the stage metadata). At build / run time: fewer blocks than stages, a ``split`` that
-does not sum to the block count, an RL sampler, a data source whose index lists more than one latent shape
+false`` (a short last batch changes the stage metadata), conflicting or bad layout keys (``check_layout_keys``: ``split``
+with ``first_stage_blocks`` / ``last_stage_blocks`` / ``balance`` / ``prologue_cost`` / ``epilogue_cost``, ``prologue_cost`` /
+``epilogue_cost`` without ``balance: cost``, ``virtual_stages`` other than 1) and any layout key without ``pp_size > 1``. At
+build / run time: fewer blocks than stages, a layout that needs the block count (a ``split`` that does not sum to it, a stage
+left without a block), ``balance: cost`` on blocks whose FLOPs the default count cannot see (expert weights) without a
+model ``pp_block_costs``, an RL sampler, a data source whose index lists more than one latent shape
 (``check_single_shape``, at setup on every rank), and, as a second check, a world-wide agreement before each schedule step that
 every rank saw the same latent shape (so no rank raises alone and leaves the others waiting in p2p). The stage metadata is
 fixed at the first step: the requirement is one latent shape per run.
@@ -60,6 +66,14 @@ from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
 import torch
 
 from primus.backends.diffusion.diffusers import options
+from primus.backends.diffusion.diffusers.distributed.pp_layout import (
+    BALANCE,
+    check_costs_visible,
+    check_layout_keys,
+    collect_stats,
+    layout_report,
+    resolve_layout,
+)
 from primus.backends.diffusion.diffusers.distributed.state import get_parallel_mesh
 from primus.backends.diffusion.diffusers.engine.engine import (
     DiffusersEngine,
@@ -80,6 +94,23 @@ options.declare(
     "schedule",  # "1f1b" (default) | "gpipe"
     "split",  # blocks per stage, e.g. [15, 15]; unset: as even as possible, the remainder on the middle stages
     "stage_metadata",  # "static" (default: shapes from a no-grad dry run) | "dynamic" (torch infers them at the first step)
+    "virtual_stages",  # model chunks per rank (only 1 for now; interleaved schedules are not supported yet)
+    "first_stage_blocks",  # blocks on stage 0 (the rest is balanced over the other stages)
+    "last_stage_blocks",  # blocks on the last stage
+    "balance",  # "even" (default) | "cost" (balance the forward FLOPs of the stages)
+    "prologue_cost",  # "auto" (default) | block-equivalents the first stage's embedders weigh in balance: cost
+    "epilogue_cost",  # "auto" (default) | block-equivalents the last stage's output layers weigh in balance: cost
+)
+#: the stage split and the layout keys: they only mean something with ``parallelism.pp_size > 1`` and are refused without
+#: it (``schedule`` and ``stage_metadata`` are ignored without PP)
+LAYOUT_KEYS = (
+    "split",
+    "virtual_stages",
+    "first_stage_blocks",
+    "last_stage_blocks",
+    "balance",
+    "prologue_cost",
+    "epilogue_cost",
 )
 
 SCHEDULES = ("1f1b", "gpipe")
@@ -104,6 +135,12 @@ class PpConfig:
     schedule: str = "1f1b"
     split: Optional[Tuple[int, ...]] = None
     stage_metadata: str = "static"
+    virtual_stages: int = 1
+    first_stage_blocks: Optional[int] = None
+    last_stage_blocks: Optional[int] = None
+    balance: str = "even"
+    prologue_cost: Optional[float] = None  #: None = auto (the cost model's own prologue weight)
+    epilogue_cost: Optional[float] = None
 
     @classmethod
     def from_options(cls) -> "PpConfig":
@@ -123,7 +160,45 @@ class PpConfig:
                 raise ValueError(f"{SECTION}.split must be a list of block counts, got {raw!r}") from exc
             if any(i < 1 for i in split):
                 raise ValueError(f"{SECTION}.split entries must be >= 1, got {list(split)}")
-        return cls(schedule, split, meta)
+        balance = options.string(f"{SECTION}.balance", "even").lower()
+        if balance not in BALANCE:
+            raise ValueError(f"{SECTION}.balance must be one of {BALANCE}, got {balance!r}")
+        costs = []
+        for key in ("prologue_cost", "epilogue_cost"):
+            raw_cost = options.get(f"{SECTION}.{key}")
+            if raw_cost is None or (isinstance(raw_cost, str) and raw_cost.strip().lower() in ("", "auto")):
+                costs.append(None)
+                continue
+            costs.append(options.number(f"{SECTION}.{key}", None))
+            if costs[-1] is None or costs[-1] < 0 or costs[-1] != costs[-1] or costs[-1] == float("inf"):
+                raise ValueError(f"{SECTION}.{key} must be 'auto' or a number >= 0, got {raw_cost!r}")
+        ints = {}
+        for key, low in (("virtual_stages", 1), ("first_stage_blocks", 1), ("last_stage_blocks", 1)):
+            ints[key] = options.integer(f"{SECTION}.{key}", None)
+            if ints[key] is not None and ints[key] < low:
+                raise ValueError(f"{SECTION}.{key} must be >= {low}, got {ints[key]}")
+        return cls(
+            schedule,
+            split,
+            meta,
+            1 if ints["virtual_stages"] is None else ints["virtual_stages"],
+            ints["first_stage_blocks"],
+            ints["last_stage_blocks"],
+            balance,
+            costs[0],
+            costs[1],
+        )
+
+
+def _log_rank_0(message: str) -> None:
+    """Setup log line (rank 0; never fails the run). Goes through the Primus rank-0 logger when it is available, else
+    through this module's logger; never both (a line would print twice)."""
+    try:
+        from primus.core.utils.module_utils import log_rank_0
+
+        log_rank_0(f"[Primus:Diffusion] {message}")
+    except Exception:  # logging must never fail the build
+        _LOG.info(message)
 
 
 # --------------------------------------------------------------------------------------------- refusals
@@ -143,9 +218,16 @@ def validate_pp(
     """The refusals of the module docstring, at setup. Does nothing for ``pp == 1``. (The capability check is the
     registry's: ``Capabilities.pp``.)"""
     if pp <= 1:
+        set_keys = [k for k in LAYOUT_KEYS if options.explicit(f"{SECTION}.{k}")]
+        if set_keys:
+            raise ValueError(
+                f"{SECTION}.{', '.join(set_keys)} set without pipeline parallelism: they need parallelism.pp_size > 1"
+            )
         return
     where = f"parallelism.pp_size: {pp}"
     cfg = PpConfig.from_options()
+    # the layout conflicts that need no block count fail here, before the model is built
+    check_layout_keys(cfg, explicit_balance=options.explicit(f"{SECTION}.balance"))
     if cp > 1:
         raise ValueError(
             f"{where} is refused with context parallelism (parallelism.sp_size {cp}): diffusers' CP plan hooks the "
@@ -233,37 +315,38 @@ def check_single_shape(source: Any) -> None:
 
 
 def split_blocks(n_blocks: int, pp: int, split: Optional[Sequence[int]] = None) -> List[List[int]]:
-    """Contiguous block indices of each stage. Default: as even as possible; the remainder goes to the middle stages
-    first (stage 0 also carries the embedders, the last stage the output projection), then to stage 0, then the last.
-    """
-    if n_blocks < pp:
-        raise ValueError(
-            f"the model has {n_blocks} blocks, fewer than pp_size {pp}: every stage needs a block"
-        )
-    if split is not None:
-        if len(split) != pp or sum(split) != n_blocks or any(s < 1 for s in split):
-            raise ValueError(
-                f"{SECTION}.split {list(split)} must give pp_size ({pp}) counts >= 1 summing to the block count "
-                f"({n_blocks})"
-            )
-        sizes = list(split)
-    else:
-        base, rem = divmod(n_blocks, pp)
-        sizes = [base] * pp
-        for stage in list(range(1, pp - 1)) + [0, pp - 1]:
-            if rem == 0:
-                break
-            sizes[stage] += 1
-            rem -= 1
-    out, start = [], 0
-    for size in sizes:
-        out.append(list(range(start, start + size)))
-        start += size
-    return out
+    """Contiguous block indices of each stage for the default rule (or an explicit ``split``): as even as possible, the
+    remainder to the middle stages first (stage 0 also carries the embedders, the last stage the output projection),
+    then to stage 0, then the last. ``resolve_layout`` is the general form."""
+    return resolve_layout(n_blocks, pp, PpConfig(split=None if split is None else tuple(split)))
 
 
-def trim_to_stage(model: Any, pp_rank: int, pp: int, split: Optional[Sequence[int]] = None) -> Any:
-    """Drop what stage ``pp_rank`` does not own and install the stage forward. Same module object, same names."""
+def _block_lists(plan: Any) -> Tuple[str, ...]:
+    """The names of the block lists of a plan: ``PpPlan.blocks`` is one name, or a tuple of names for a model with
+    several repeated-block lists that run one after the other (Flux: ``transformer_blocks``, then
+    ``single_transformer_blocks``). The stage's blocks reach ``forward`` as one flat list in that order."""
+    names = (plan.blocks,) if isinstance(plan.blocks, str) else tuple(plan.blocks)
+    if not names or len(set(names)) != len(names):
+        raise ValueError(f"pp_plan().blocks must name one or more distinct block lists, got {plan.blocks!r}")
+    return names
+
+
+def trim_to_stage(
+    model: Any,
+    pp_rank: int,
+    pp: int,
+    split: Optional[Sequence[int]] = None,
+    cfg: Optional[PpConfig] = None,
+    shard: int = 1,
+    reshard_after_forward: bool = False,
+) -> Any:
+    """Drop what stage ``pp_rank`` does not own and install the stage forward. Same module object, same names.
+
+    The layout is ``resolve_layout`` of ``cfg`` (default: ``PpConfig(split=split)``, i.e. the even rule or an explicit
+    ``split``); ``balance: cost`` takes the block costs from the full model, before it is trimmed. ``model.pp_layout`` is
+    the layout, ``model.pp_layout_report`` the setup report lines (``shard`` is the FSDP shard degree they project
+    memory with; ``reshard_after_forward`` is the resolved FSDP setting, which decides whether the report counts the gathered
+    copies)."""
     plan = model.pp_plan() if hasattr(model, "pp_plan") else None
     if plan is None:
         raise ValueError(
@@ -271,33 +354,60 @@ def trim_to_stage(model: Any, pp_rank: int, pp: int, split: Optional[Sequence[in
         )
     if getattr(model, "pp_stage", None) is not None:
         raise ValueError("the model is already a pipeline stage")
-    blocks = getattr(model, plan.blocks, None)
-    if not isinstance(blocks, torch.nn.ModuleList):
-        raise ValueError(f"pp_plan().blocks {plan.blocks!r} must name an nn.ModuleList of the model")
+    names = _block_lists(plan)
+    lists = [getattr(model, n, None) for n in names]
+    for name, blocks in zip(names, lists):
+        if not isinstance(blocks, torch.nn.ModuleList):
+            raise ValueError(f"pp_plan().blocks {name!r} must name an nn.ModuleList of the model")
     missing = [n for n in list(plan.prologue) + list(plan.epilogue) if not hasattr(model, n)]
     if missing:
         raise ValueError(f"pp_plan() names {missing}, which {type(model).__name__} does not have")
-    layout = split_blocks(len(blocks), pp, split)
+    # the stage layout is over the concatenation of the lists (Flux: the double blocks, then the single blocks); each list
+    # keeps the stage's share under the original index *within that list*, so every parameter name is unchanged
+    if cfg is None:
+        cfg = PpConfig(split=None if split is None else tuple(split))
+    n_blocks = sum(len(b) for b in lists)
+    stats = None
+    try:  # the costs of ``balance: cost`` and the setup report; a failure only costs the report
+        stats = collect_stats(model, plan, [b for blocks in lists for b in blocks])
+    except Exception:
+        if cfg.balance == "cost":
+            raise
+        _LOG.debug("pipeline layout report: block statistics unavailable", exc_info=True)
+    if cfg.balance == "cost" and stats is not None:
+        check_costs_visible(stats)
+    layout = resolve_layout(n_blocks, pp, cfg, None if stats is None else stats.costs)
+    report = (
+        layout_report(layout, stats, cfg, shard, cfg.schedule, reshard_after_forward)
+        if stats is not None
+        else []
+    )
     first, last = pp_rank == 0, pp_rank == pp - 1
     # the whole-model FLOPs for the throughput metrics: the trimmed stage counts only its own layers, so count on a meta copy of the full model
     full_flops = None
     if hasattr(type(model), "from_config") and hasattr(model, "config"):
         with torch.device("meta"):
             full_flops = type(model).from_config(model.config).flops_per_sample
-    kept = {str(i): blocks[i] for i in layout[pp_rank]}
-    setattr(model, plan.blocks, torch.nn.ModuleDict(kept))
+    offset = 0
+    for name, blocks in zip(names, lists):
+        kept = {
+            str(g - offset): blocks[g - offset] for g in layout[pp_rank] if offset <= g < offset + len(blocks)
+        }
+        setattr(model, name, torch.nn.ModuleDict(kept))
+        offset += len(blocks)
     for name in plan.prologue if not first else ():
         delattr(model, name)
     for name in plan.epilogue if not last else ():
         delattr(model, name)
 
-    def stage_forward(*carry, shape):
-        stage_blocks = list(getattr(model, plan.blocks).values())
-        return plan.forward(model, stage_blocks, carry, shape, first, last)
+    def stage_forward(*carry, shape, **extra):
+        stage_blocks = [b for n in names for b in getattr(model, n).values()]
+        return plan.forward(model, stage_blocks, carry, shape, first, last, **extra)
 
     model.forward = stage_forward
     model.pp_stage = (pp_rank, pp)
     model.pp_layout = layout
+    model.pp_layout_report = report
     if full_flops is not None:
         model.flops_per_sample = full_flops
     return model
@@ -314,7 +424,20 @@ class PpBuildHook:
     def apply(self, model: Any, config: Any) -> Any:
         pm = get_parallel_mesh()
         cfg = PpConfig.from_options()
-        return trim_to_stage(model, pm.pp_rank, pm.dims.pp, cfg.split)
+        from primus.backends.diffusion.diffusers.distributed.fsdp import (
+            sharding_from_options,
+        )
+
+        reshard = sharding_from_options() != "zero2" and options.flag(
+            "primus_diffusion_parallel.reshard_after_forward", True
+        )
+        model = trim_to_stage(
+            model, pm.pp_rank, pm.dims.pp, cfg=cfg, shard=pm.dims.dp_shard, reshard_after_forward=reshard
+        )
+        if pm.rank == 0:
+            for line in model.pp_layout_report:
+                _log_rank_0(line)
+        return model
 
 
 # --------------------------------------------------------------------------------------------- the engine
@@ -474,12 +597,17 @@ class PipelineEngine(DiffusersEngine):
     def pp_layout_record(self) -> Dict[str, Any]:
         """The pipeline layout a checkpoint written now belongs to (stored in ``trainer_state.pt``)."""
         pm = self._pmesh()
-        return {
+        record = {
             "pp": pm.dims.pp,
             "split": [list(ids) for ids in getattr(self._base_model(), "pp_layout", [])],
             "schedule": self.pp_config.schedule,
             "stage_size": pm.dims.stage_size,
         }
+        if (
+            self.pp_config.balance != "even"
+        ):  # informational: the resolved split above is what a resume is checked on
+            record["balance"] = self.pp_config.balance
+        return record
 
     def save_checkpoint(self, *args: Any, **kwargs: Any) -> None:
         kwargs["extra_state"] = {**(kwargs.get("extra_state") or {}), PP_LAYOUT_KEY: self.pp_layout_record()}
@@ -547,6 +675,14 @@ class PipelineEngine(DiffusersEngine):
         plan = self.module.pp_plan()
         return plan.first_args(self.module, micro.xt, micro.sigma, micro.batch["conditioning"])
 
+    def _stage_extra(self, micro: _Micro) -> Dict[str, Any]:
+        """The plan's per-micro-batch stage inputs (``PpPlan.stage_kwargs``), computed on every stage from its own copy of the
+        micro-batch; ``{}`` when the plan sets none."""
+        plan = self.module.pp_plan()
+        if plan.stage_kwargs is None:
+            return {}
+        return dict(plan.stage_kwargs(self.module, micro.xt, micro.sigma, micro.batch["conditioning"]))
+
     def _check_signature(self, micro: _Micro) -> None:
         args = self._first_args(micro)
         sig = tuple(_meta_of(a) for a in args)
@@ -604,7 +740,7 @@ class PipelineEngine(DiffusersEngine):
                 self._schedule = self._build_schedule(micros[0], pm, ranks)
             shape = tuple(micros[0].xt.shape)
             arg_mbs = [self._first_args(m) for m in micros] if first else [()] * M
-            kwarg_mbs = [{"shape": shape} for _ in micros]
+            kwarg_mbs = [{"shape": shape, **self._stage_extra(m)} for m in micros]
             target_mbs = [torch.tensor(i) for i in range(M)]
             losses: List[torch.Tensor] = []
             with self._autocast():
@@ -669,7 +805,7 @@ class PipelineEngine(DiffusersEngine):
                 carry = tuple(torch.empty(s, dtype=d, device=device) for s, d in metas)
                 for t in carry:
                     dist.recv(t, src=ranks[k - 1], group=pm.pp_group)
-            out = self.module(*carry, shape=shape)
+            out = self.module(*carry, shape=shape, **self._stage_extra(micro))
             if k < n - 1:
                 outs = tuple(out)
                 _send_objects([[_meta_of(t) for t in outs]], ranks[k + 1], pm.pp_group)

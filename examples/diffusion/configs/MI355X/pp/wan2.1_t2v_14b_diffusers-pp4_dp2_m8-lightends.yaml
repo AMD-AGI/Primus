@@ -1,0 +1,75 @@
+work_group: ${PRIMUS_TEAM:local}
+user_name: ${PRIMUS_USER:local}
+exp_name: ${PRIMUS_EXP_NAME:wan2.1_t2v_14b_diffusers-pp4_dp2_m8-lightends}
+workspace: ${PRIMUS_WORKSPACE:./output}
+
+platform:
+  config: platform_local.yaml
+
+# Wan 2.1 14B, PP4 x dp_shard 2, M8, 1F1B, AC, 480p 81f, 20 steps, lighter first and last stage (8/12/12/8 blocks)
+# Experimental: GPU validation pending, this config has not run on a GPU. Options flow from this YAML only (no environment switches).
+# Launch on 8 GPUs (whole node). No checkpoint; the final export is written once (primus_diffusion_export). Step time and peak memory are recorded, not gated; the setup log lists the blocks, parameters and projected memory of every stage.
+# Common to every config here: bf16, the default attention backend (Primus-Turbo flash), compile off, conservative perf
+# policy (a reference and its PP run differ only in the pipeline and the FSDP2 reshard default), fixed seed, ONE latent
+# shape (480x832x81f), drop_last true, zero3, activation checkpointing, collective timeout 600 s (a hang becomes an
+# error), peak memory in the step metrics.
+modules:
+  pre_trainer:
+    framework: diffusion
+    config: pre_trainer.yaml
+
+    model: wan2.1_t2v_14b_diffusers.yaml
+    overrides:
+      training:
+        steps: ${MAX_STEPS:20}
+        gradient_accumulation_steps: 8
+        output_dir: ${OUTPUT_DIR:./output/wan2.1_t2v_14b_diffusers-pp4_dp2_m8-lightends}
+        save_steps: 0
+        seed: 10007
+
+      data:
+        source: ${DATA_SOURCE:latents}
+        path: ${DATASET_PATH:/data/openvid_1m/encoded/wan2.1_t2v_480x832_81f}
+
+      primus_diffusion_data:
+        bucketing: shape
+        drop_last: true
+
+      optimizer:
+        lr: 1.0e-5
+        weight_decay: 0.01
+
+      lr_scheduler:
+        type: constant
+
+      parallelism:
+        sp_size: 1
+        pp_size: 4
+
+      primus_diffusion_pp:
+        schedule: 1f1b
+        first_stage_blocks: 8   # stage 0 also holds the embedders and the most in-flight micro-batches
+        last_stage_blocks: 8    # the last stage holds the output layers; the other 24 blocks are split evenly over stages 1 and 2
+        # no balance key: Wan's blocks are all alike, so with both ends fixed balance: cost would give the same 8/12/12/8
+
+      primus_diffusion_objective:
+        name: flow_matching
+        profile: wan_reference
+
+      primus_diffusion_parallel:
+        sharding: zero3
+        activation_checkpointing: true
+
+      primus_diffusion_compile:
+        enable: false
+
+      primus_diffusion_perf:
+        policy: conservative
+
+      primus_diffusion_resilience:
+        collective_timeout_s: 600
+
+      primus_diffusion_metrics:
+        memory: true
+
+      primus_diffusion_export: {}

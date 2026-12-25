@@ -186,6 +186,14 @@ def test_virtual_pipeline_is_rejected_as_unsupported(clean_options):
         _build(_params(parallelism={"virtual_pipeline_model_parallel_size": 2}))
 
 
+@pytest.mark.parametrize(
+    "key", ["virtual_pipeline_model_parallel_size", "num_layers_per_virtual_pipeline_stage"]
+)
+def test_virtual_pipeline_keys_point_at_virtual_stages(clean_options, key):
+    with pytest.raises(ValueError, match="primus_diffusion_pp.virtual_stages"):
+        _build(_params(parallelism={key: 2}))
+
+
 def test_tp_size_is_a_public_parallelism_key(clean_options):
     _validated(_params(parallelism={"tp_size": 2}))
 
@@ -472,7 +480,7 @@ def test_pp_configs_load_and_validate_without_output_dir(clean_options, tmp_path
     monkeypatch.delenv("OUTPUT_DIR", raising=False)
     root = Path(__file__).resolve().parents[5]
     files = sorted((root / "examples/diffusion/configs/MI355X/pp").glob("*.yaml"))
-    assert len(files) == 6  # a vanished glob must not pass
+    assert len(files) == 7  # a vanished glob must not pass
     for path in files:
         params = _as_dict(_preset_params(f"pp/{path.name}", "pre_trainer"))
         _validated(copy.deepcopy(params))
