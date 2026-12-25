@@ -38,6 +38,13 @@ Torch-free, so the choices are validated (and a typo fails) before Primus-Turbo 
                       ``mxfp4_backward``: a forward-only switch with an MXFP4 backward needs one op with per-pass
                       precision in tensorwise fp8 or bf16 (Turbo's per-pass ops, such as gemm_fp6, cover MX forwards only) and is refused
 ``eval_precision``    ``same`` (default) | ``bf16``: forward precision of the quantized linears in ``eval()`` mode
+``mxfp6_prequant_gather``  false (default): pack each FSDP2 shard of the ``mxfp6`` linears' weights on the all-gather stream and
+                      gather the MXFP6 / MXFP4 packs instead of the bf16 weight (``distributed/mx6_prequant_gather.py``). The
+                      gathered packs are bit for bit those the forward packs from the bf16 weight (an eager run is bitwise the
+                      same with and without the key; per-block ``torch.compile`` is equal to compile noise only). Needs ``linear: mxfp6`` with
+                      ``mxfp6_backward: mxfp4`` and ``mxfp6_backend: flydsl_hybrid`` (the two packs it carries), no
+                      ``eval_precision: bf16`` (the quantized weight has no bf16 copy), and, in ``primus_diffusion_parallel``,
+                      FSDP2 with ``bf16_all_gather: blocks`` or ``true``
 
 Capabilities a mode needs: ``fp8`` -> ``fp8``; ``mxfp8``, ``mxfp6`` and ``mxfp4`` -> ``mx``.
 
@@ -72,6 +79,7 @@ options.declare(
     "fprop_switch_step",
     "fprop_after_switch",
     "eval_precision",
+    "mxfp6_prequant_gather",
 )
 
 _GRANULARITY_REFUSED = (
@@ -159,6 +167,7 @@ class Precision:
     fprop_switch_step: int = 0
     fprop_after_switch: str = "fp8"
     eval_precision: str = "same"
+    mxfp6_prequant_gather: bool = False
 
     @classmethod
     def from_options(cls) -> "Precision":
@@ -179,6 +188,7 @@ class Precision:
             fprop_switch_step=_count("fprop_switch_step", 0),
             fprop_after_switch=_choice("fprop_after_switch", "fp8", AFTER_SWITCH),
             eval_precision=_choice("eval_precision", "same", EVAL_PRECISIONS),
+            mxfp6_prequant_gather=options.flag(f"{SECTION}.mxfp6_prequant_gather", False),
         )
         p.validate_recipe()
         return p
@@ -205,6 +215,8 @@ class Precision:
                 f"{SECTION}.mxfp6_backend={self.mxfp6_backend} but no linear runs mxfp6 (set linear: "
                 "mxfp6 or a groups entry with mxfp6)"
             )
+        if self.mxfp6_prequant_gather:
+            self._validate_prequant_gather()
         modes = self.modes_in_use()
         if self.mxfp4_gradient_sr and "mxfp6" in modes and not self._other_fp4_backward():
             raise ValueError(
@@ -244,6 +256,30 @@ class Precision:
                 "backward) needs a Turbo op that runs the forward in tensorwise fp8 or bf16 with an MXFP4 backward; "
                 "gemm_fp6 gives an MXFP6 forward with an MXFP4 backward, and no Turbo op gives this forward. Set "
                 "mxfp4_backward to the same value."
+            )
+
+    def _validate_prequant_gather(self) -> None:
+        """``mxfp6_prequant_gather`` carries the forward MXFP6 pack and the MXFP4 dgrad pack in the tilescale layout, and the
+        weight has no bf16 copy: every other recipe is refused rather than run on a weight that cannot serve it.
+        """
+        key = f"{SECTION}.mxfp6_prequant_gather"
+        if "mxfp6" not in self.modes_in_use():
+            raise ValueError(
+                f"{key} packs the weights of mxfp6 linears, but no linear runs mxfp6 (set linear: mxfp6)"
+            )
+        if self.mxfp6_backward != "mxfp4":
+            raise ValueError(
+                f"{key} carries the MXFP4 dgrad pack of each weight: set {SECTION}.mxfp6_backward: mxfp4 (got "
+                f"{self.mxfp6_backward})"
+            )
+        if self.mxfp6_backend != "flydsl_hybrid":
+            raise ValueError(
+                f"{key} carries the tilescale layout, which only the FLYDSL_HYBRID GEMMs read: set "
+                f"{SECTION}.mxfp6_backend: flydsl_hybrid (got {self.mxfp6_backend})"
+            )
+        if self.eval_precision == "bf16":
+            raise ValueError(
+                f"{key} holds no bf16 copy of the weights, so {SECTION}.eval_precision: bf16 cannot run"
             )
 
     def _other_fp4_backward(self) -> bool:

@@ -67,3 +67,46 @@ def test_the_attention_disclosure_follows_the_installed_backend_with_the_key_uns
     assert cb._precisions(_trainer(False))["attn"] == "bfloat16"
     monkeypatch.setattr(db, "check_turbo_attention", lambda fp8=False: None)  # a fake Turbo imports
     assert cb._precisions(_trainer(False))["attn"] == "fp8"
+
+
+MXFP6_RECIPE = {"linear": "mxfp6", "mxfp6_backward": "mxfp4", "mxfp6_backend": "flydsl_hybrid"}
+
+
+def _comm_of(fsdp: bool, precision=None, parallel=None) -> str:
+    options.load(
+        {
+            "primus_diffusion_precision": {**MXFP6_RECIPE, **(precision or {})},
+            "primus_diffusion_parallel": parallel or {},
+        }
+    )
+    cb = cbmod.MLPerfCallback.__new__(cbmod.MLPerfCallback)
+    return cb._precisions(_trainer(fsdp))["comm"]
+
+
+def test_the_prequantized_gather_discloses_the_packs_on_the_wire_only_when_fsdp_gathers_them():
+    gather = {"mxfp6_prequant_gather": True}
+    assert _comm_of(True, gather) == "mxfp4"
+    assert _comm_of(False, gather) == "fp32"  # no FSDP: nothing is gathered
+    assert _comm_of(True) == "fp32"  # the key off: the fp32 module gathers fp32 and reduces fp32
+
+
+def test_a_bf16_reduce_scatter_is_disclosed_and_is_inert_without_fsdp():
+    assert _comm_of(True, parallel={"reduce_dtype": "bfloat16"}) == "bfloat16"
+    assert _comm_of(False, parallel={"reduce_dtype": "bfloat16"}) == "fp32"
+
+
+@pytest.mark.parametrize("sharding", ["ddp", "zero1"])
+def test_a_bf16_reduce_dtype_with_a_replicated_sharding_is_refused(sharding):
+    """The replicated shardings have no reduce-scatter, so ``reduce_dtype`` would not describe their gradient reduce: the disclosure
+    would say fp32 for a run configured with bfloat16. Refused at setup and at train begin; fp32 and the FSDP shardings are not.
+    """
+    parallel = {"sharding": sharding, "reduce_dtype": "bfloat16"}
+    with pytest.raises(ValueError, match=f"reduce_dtype=bfloat16 with sharding: {sharding}"):
+        _comm_of(False, parallel=parallel)
+    options.load({"primus_diffusion_parallel": parallel})
+    with pytest.raises(ValueError, match="reduce_dtype=bfloat16"):
+        cbmod.MLPerfCallback._check_reduce_dtype()  # the check on_setup runs before the model is built
+    assert _comm_of(False, parallel={"sharding": sharding}) == "fp32"
+    assert _comm_of(False, parallel={"sharding": sharding, "reduce_dtype": "float32"}) == "fp32"
+    for fsdp_sharding in ("zero2", "zero3"):
+        assert _comm_of(True, parallel={"sharding": fsdp_sharding, "reduce_dtype": "bfloat16"}) == "bfloat16"
