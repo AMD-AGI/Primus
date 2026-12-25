@@ -6,13 +6,16 @@
 
 """A stand-in for Primus-Turbo's ``grouped_gemm(..., wgrad_sink=...)`` on the CPU (Turbo does not import on a host without a GPU).
 
-It carries the contract of ``primus_turbo/pytorch/core/deferred_wgrad.py`` (branch ``feat/grouped-gemm-deferred-wgrad``, dc3d93692),
-condensed: the sink call is refused unless the weight is a plain leaf (``check_wgrad_sink_call``, the exact leaf check: a view, a cast or a
-``to_local`` of a parameter raises ``ValueError``), the Function is applied to ``b.detach().requires_grad_(True)`` (``prepare_wgrad_sink``),
-the backward computes the input gradient only, pushes a task and returns ``None`` for the weight, and the task's ``compute()`` runs the
-weight-gradient call once (version counters of its operands checked, a second call raises) and ``release()`` drops the operands. The math
-is the reference of ``ep_token_choice_worker.fake_turbo_grouped_gemm`` (slices by ``group_offs``), forward and both gradients, in the
-operand dtype.
+It carries the contract of ``primus_turbo/pytorch/core/deferred_wgrad.py`` as the Primus-Turbo pull request "feat(grouped_gemm): defer the
+weight gradient of the grouped ops to a sink with wgrad_sink" has it (branch ``feat/grouped_gemm/deferred-wgrad-sink``, built on the dense
+op's pull request, branch ``feat/gemm/deferred-wgrad-sink``), condensed: the sink call is refused unless the weight is a plain leaf
+(``check_wgrad_sink_call``, the exact leaf check: a view, a cast or a ``to_local`` of a parameter raises ``ValueError``), the Function is
+applied to ``b.detach().requires_grad_(True)`` (``prepare_wgrad_sink``), the backward computes the input gradient only, pushes a task and
+returns ``None`` for the weight. The ``WgradTask`` contract: ``params`` (the parameters the task produces gradients for), ``label``,
+``nbytes``, ``compute()`` (returns a tuple with one gradient per entry of ``params``; runs the weight-gradient call once, the version
+counters of its operands checked, a second call raises) and ``release()`` (drops the operands; allowed after ``compute()`` or instead of it).
+The math is the reference of ``ep_token_choice_worker.fake_turbo_grouped_gemm`` (slices by ``group_offs``), forward and both gradients, in
+the operand dtype.
 
 ``install(monkeypatch)`` puts the stand-in where ``ep_token_choice.turbo_grouped_gemm`` imports Turbo from, so the real wrapper (with its
 dtype handling and, with a store, its leaf alias) is the code under test.
