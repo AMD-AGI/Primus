@@ -15,6 +15,9 @@ import pytest
 torch = pytest.importorskip("torch")
 import torch.distributed as dist  # noqa: E402
 
+from primus.backends.diffusion.diffusers.attention import (  # noqa: E402  (declares its options at import)
+    turbo,
+)
 from primus.backends.diffusion.diffusers.distributed import (  # noqa: E402
     mesh as mesh_module,
 )
@@ -84,6 +87,18 @@ def test_a_one_rank_run_makes_no_group_and_destroys_none(rig):
     rig._build_parallel_mesh()
     assert rig.calls == [] and not dist.is_initialized()
     rig.cleanup()
+
+
+def test_cleanup_forgets_the_attention_backend_the_build_hook_recorded(rig, clean_options, monkeypatch):
+    """A second trainer in the process asks ``installed_backend()`` at setup, before its own build hook has run: it must
+    get what its options select (here ``sdpa``), not the answer of the first trainer's hook (``fp8``)."""
+    monkeypatch.setattr(turbo, "_installed", "fp8")  # what the first trainer's hook recorded
+    clean_options.load({"primus_diffusion_attention": {"backend": "sdpa"}})  # the second trainer's options
+    assert turbo.installed_backend() == "fp8"  # stale
+    rig.cleanup()
+    assert turbo.installed_backend() == "sdpa"
+    rig.cleanup(on_error=True)  # a second call changes nothing and does not raise
+    assert turbo.installed_backend() == "sdpa"
 
 
 def test_a_failing_destroy_does_not_mask_the_run(rig, monkeypatch):
