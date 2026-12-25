@@ -277,6 +277,15 @@ class PrimusDiffusionModel:
         """
         return getattr(self, "_cp_plan", None)
 
+    #: True when the attention keys are a different length from its queries under context parallelism (Nucleus-Image: the image queries
+    #: meet image + text keys). diffusers' Ulysses backward only handles equal lengths; ``enable_context_parallel`` patches it on the tested
+    #: diffusers series and refuses such a model on any other.
+    cp_unequal_kv: ClassVar[bool] = False
+
+    def check_cp_degrees(self, ulysses: int, ring: int) -> None:
+        """Called by ``enable_context_parallel`` before CP is enabled: raise ``ContextParallelUnsupported`` for a degree mix the model
+        cannot run (default: every mix is accepted)."""
+
     def tp_plan(self) -> Optional[Mapping[str, Any]]:
         """Tensor-parallel plan, or ``None`` (default; ``capabilities.tp`` must then be False)."""
         return None

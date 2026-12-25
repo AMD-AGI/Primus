@@ -48,12 +48,29 @@ sums over the sequence shards; they are summed over the CP ranks and averaged ov
 | Flux and Qwen-Image: an image or text sequence length that does not divide by `sp_size` | `ContextParallelUnsupported` naming the axis, before the forward. Image tokens are never padded; choose a resolution whose token count divides. (Qwen-Image text is padded under Ulysses, see below.) |
 | Wan: a video token count that does not divide by `sp_size` | Not checked by Primus: diffusers' split hook fails with its own unlabelled assertion. Choose sizes that divide. The text context is not split, so its length is unconstrained. |
 | Qwen-Image: a prompt mask, or an uneven text length that would need one, with `ring_degree > 1` | `ContextParallelUnsupported` (the ring loop has no mask path); use Ulysses only |
+| Nucleus-Image: `ring_degree > 1` | `ContextParallelUnsupported` when CP is enabled (Ulysses only; the ring loop has not been checked with image queries against image + text keys) |
+| Nucleus-Image: `sp_size > 1` on a diffusers other than 0.43.x | `ContextParallelUnsupported` naming the version: the image queries meet image + text keys of a different length, and the Primus fix of diffusers' Ulysses backward is written for 0.43.x |
+| Nucleus-Image: a text mask under CP | `ContextParallelUnsupported` (the joint image + text mask does not follow the Ulysses key order); an all-ones mask is dropped by the adapter |
+| Nucleus-Image: an image or text length that does not divide by `sp_size` | `ContextParallelUnsupported` naming the axis (for example 32,760 image tokens at `sp_size: 16`) |
+| Nucleus-Image with `primus_diffusion_moe.router: expert_choice` and `sp_size > 1` (at any `ep_size`) | `ValueError` at setup (use `token_choice`): expert-choice routing picks tokens over a sample's whole sequence, a shard would change the choice; pipeline parallelism with CP is refused |
 | The model does not declare CP support | `ContextParallelUnsupported` |
 | CP degrees in the model hook differ from the parallel layout, or the launched world differs from the CP group without the parallel mesh | `ValueError` |
 
 Model-specific notes:
 
 - Flux: the unfused attention layout only. If `fuse_qkv_projections` was applied before CP is enabled, CP is refused.
+- Nucleus-Image: the image queries meet image + text keys, so keys and queries have different lengths. Whether
+  `primus_diffusion_attention.backend: flash` serves that with Primus-Turbo depends on the installed Primus-Turbo:
+  - A Primus-Turbo whose `flash_attn_usp_func` takes a separate key/value length (the Primus override detects this from the signature of the
+    helper behind it; the install log line then carries "keys of another length than the queries included") serves the call with its Ulysses
+    kernel. Ulysses only: with a ring degree above 1 the call is not served by Primus-Turbo (Nucleus-Image refuses a ring anyway). Under `fp8`
+    it also needs both global lengths (local length times the Ulysses degree) to be multiples of 64, which 32,760 image tokens are not, so
+    `fp8` falls back there (next item).
+  - Otherwise (a Primus-Turbo whose usp attention takes equal lengths) the call is **not** served by Primus-Turbo: it falls back to torch SDPA
+    (diffusers' native backend; one warning per rank, reason "keys of length ... meet queries of length ...") through the same Ulysses class,
+    with the backward replaced on diffusers 0.43.x so that the key and value gradients use their own length. The same holds for the `sdpa`
+    backend.
+  - Pipeline stages carry the text at its full length; each block splits it again.
 - Qwen-Image: a prompt mask is supported under Ulysses only (the ring loop has no mask path, so ring refuses a mask). Text that
   does not divide by the CP degree is zero-padded to the next multiple under a mask, which leaves the attention result
   unchanged; this also applies when every prompt of a batch has the same length and no mask was passed. A masked call runs on
@@ -63,6 +80,15 @@ Model-specific notes:
   83x83 = 6889 packed tokens and does not split; use for example 1024x1024 (4096 tokens) or 1664x928 (6032 tokens, divisible
   by 4).
 
+## Which kernel served attention
+
+With `primus_diffusion_attention.backend: flash`, the log shows one line when Primus-Turbo first serves a context-parallel call
+and one warning per fallback reason. `primus_diffusion_metrics.attention_calls: true` adds per-step counts to the step metrics, the minimum and
+maximum over ranks: `attn_calls_usp_fwd_min` / `_max` (Primus-Turbo Ulysses forward calls, the activation-checkpoint recompute included, so a
+full-AC block counts twice), `attn_calls_usp_bwd_min` / `_max` (their backward executions) and `attn_calls_fallback_max` (calls that took the
+torch SDPA or the original kernel; 0 means no rank fell back). The counts cover the whole step, all micro-batches. Off by default (no collective when off); not
+available in the sync-free loop; a compiled call is not counted (compile is refused with CP).
+
 ## Supported models
 
 | Model | Split | Output |
@@ -70,6 +96,7 @@ Model-specific notes:
 | Wan | video tokens (the text context is not split: every rank attends to the full text) | gathered before the loss |
 | Qwen-Image | image and text tokens, their rope tables, the prompt mask (Ulysses only) | `proj_out` gathered |
 | Flux | image and text tokens, `img_ids`, `txt_ids` | `proj_out` gathered |
+| Nucleus-Image MoE (Ulysses only, token-choice with EP) | image tokens at the first block, text tokens at every block (a block returns only the image stream), the rope tables from `pos_embed`; `temb` is not split | `proj_out` gathered |
 
 The `cp` column of [the support matrix](support_matrix.md) lists which models declare CP.
 

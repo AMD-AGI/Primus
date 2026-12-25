@@ -271,6 +271,43 @@ def nucleus_stage_forward(
     return model.proj_out(hidden_states)
 
 
+def nucleus_cp_carry_meta(model, img_shapes, text_len, cp, dtype):
+    """The ``(shape, dtype)`` signature of the carry one rank of a ``cp``-way Ulysses group holds between two blocks:
+    ``(hidden_states, encoder_hidden_states, temb)``, one ``((*shape), dtype)`` per tensor, so a pipeline stage can state its static
+    metadata from the config without running a prologue. Test-only groundwork: nothing under ``primus/`` calls it yet.
+
+    A rank holds ``B x S/cp x inner_dim`` image tokens between two blocks. The text travels at its **full** length,
+    ``B x T x joint_attention_dim`` (the normalised text, which a block reads and does not update): the cp plan splits it again
+    at the entry of every block (diffusers passes the same text to each block), so a block computes on ``T/cp`` text tokens
+    but the stage boundary carries all ``T``, and the stage glue builds the rotary table from the carried length. ``temb`` is per
+    sample and is **not** split (``B x inner_dim``). ``S`` is the full clip, ``F x H/2 x W/2`` of ``img_shapes`` (a list with one
+    ``(F, H/2, W/2)`` per sample); ``cp == 1`` is the unsplit carry. A pre-hook on any block after the first sees these shapes
+    (tested); inside the block the text is ``T/cp``. Raises ``ValueError`` when ``S`` or ``text_len`` does not divide by ``cp``
+    (the model's own check, ``require_even_split``, is the same rule).
+    """
+    if cp < 1:
+        raise ValueError(f"cp must be >= 1, got {cp}")
+    if not img_shapes:
+        raise ValueError("img_shapes must list one (F, H/2, W/2) per sample")
+    first = tuple(img_shapes[0])
+    frames, h2, w2 = first
+    tokens = int(frames) * int(h2) * int(w2)
+    bad = {n: v for n, v in (("image_tokens", tokens), ("text_tokens", int(text_len))) if v % cp}
+    if bad:
+        raise ValueError(
+            "context parallelism splits the sequence axes evenly over %d ranks, but %s is not divisible by %d"
+            % (cp, ", ".join(f"{n}={v}" for n, v in bad.items()), cp)
+        )
+    cfg = model.config
+    batch = len(img_shapes)
+    inner = int(cfg.num_attention_heads) * int(cfg.attention_head_dim)
+    return (
+        ((batch, tokens // cp, inner), dtype),
+        ((batch, int(text_len), int(cfg.joint_attention_dim)), dtype),
+        ((batch, inner), dtype),
+    )
+
+
 def nucleus_first_args(model, latents, timestep, conditioning):
     """The first stage's positional arguments: what ``PrimusNucleusMoEImageTransformer.predict`` passes to the stock forward."""
     return (latents, timestep, conditioning["encoder_hidden_states"])
@@ -287,10 +324,12 @@ def nucleus_stage_kwargs(model, latents, timestep, conditioning):
 @register_model(NucleusMoEImageTransformer2DModel, name="nucleus_moe")
 class PrimusNucleusMoEImageTransformer(PrimusDiffusionModel, NucleusMoEImageTransformer2DModel):
     INTERFACE_VERSION = 1
-    capabilities = Capabilities(ep=True, pp=True, ep_routers=("expert_choice", "token_choice"))
+    # cp: Ulysses only (see :meth:`cp_plan`); ring, a text mask and a length that does not divide are refused (:meth:`_check_cp_inputs`)
+    capabilities = Capabilities(cp=True, ep=True, pp=True, ep_routers=("expert_choice", "token_choice"))
     #: the packed expert weights are drawn from ``N(0, expert_init_std)`` per global expert (``meta_build.init_experts``)
     expert_init_std = EXPERT_INIT_STD
     expert_weight_names = EXPERT_WEIGHTS
+    cp_unequal_kv = True  # the image queries meet image + text keys: see ``attention.cp.fix_ulysses_backward_for_unequal_kv``
 
     def predict(self, latents, timestep, conditioning, guidance=None):
         """``latents`` packed ``[B, N, 4*C]``; ``timestep`` ``[B]`` in [0, 1]; ``conditioning`` from the adapter."""
@@ -299,6 +338,7 @@ class PrimusNucleusMoEImageTransformer(PrimusDiffusionModel, NucleusMoEImageTran
                 "this rank holds pipeline stage %d of %d: the model cannot predict on its own (use the pipeline engine)"
                 % self.pp_stage
             )
+        self._check_cp_inputs(latents, conditioning)
         return self(
             hidden_states=latents,
             timestep=timestep,
@@ -307,6 +347,83 @@ class PrimusNucleusMoEImageTransformer(PrimusDiffusionModel, NucleusMoEImageTran
             img_shapes=conditioning["img_shapes"],
             return_dict=False,
         )[0]
+
+    def cp_plan(self):
+        """Ulysses context parallelism. The stock Qwen-Image plan without its Qwen-only keys, with one change: the text split is at every
+        block. Qwen-Image's blocks return the text they were given, so splitting it at the first block carries on; a Nucleus block
+        returns only the image stream, and the stock forward hands the *same full text tensor* to every block, so a split at block 0 alone
+        leaves blocks 1 and later with the full text against a split rotary table (measured: a shape mismatch in the text key's rotary
+        embedding at block 1). So the packed image tokens are split where the first block is called, the text tokens where each block is
+        called (axis 1), the rotary table that ``pos_embed`` returns is split on axis 0 to match (the text length it sees is the full one,
+        so the text positions are right), and the prediction is gathered on axis 1 at ``proj_out`` (the loss sees the full sequence on
+        every rank). ``temb`` is per sample and is not split: the token-choice router reads ``cat(temb, x)`` for each local token. Each
+        rank's queries are its image tokens; the keys and values it contributes are its image and text shards, which Ulysses all-gathers
+        by head (the joint key order is ``[img0; txt0; img1; txt1; ...]``, to which full attention without a mask is invariant).
+        """
+        from diffusers.models._modeling_parallel import (
+            ContextParallelInput,
+            ContextParallelOutput,
+        )
+
+        return {
+            "transformer_blocks.0": {
+                "hidden_states": ContextParallelInput(split_dim=1, expected_dims=3, split_output=False),
+            },
+            "transformer_blocks.*": {
+                "encoder_hidden_states": ContextParallelInput(
+                    split_dim=1, expected_dims=3, split_output=False
+                ),
+            },
+            "pos_embed": {
+                0: ContextParallelInput(split_dim=0, expected_dims=2, split_output=True),
+                1: ContextParallelInput(split_dim=0, expected_dims=2, split_output=True),
+            },
+            "proj_out": ContextParallelOutput(gather_dim=1, expected_dims=3),
+        }
+
+    def check_cp_degrees(self, ulysses: int, ring: int) -> None:
+        """Called by ``enable_context_parallel``: Nucleus runs Ulysses only (the ring loop is untested with image queries against
+        image + text keys, which differ in length)."""
+        if ring > 1:
+            from primus.backends.diffusion.diffusers.attention.cp import (
+                ContextParallelUnsupported,
+            )
+
+            raise ContextParallelUnsupported(
+                f"Nucleus-Image ring context parallelism is not supported (parallelism.ring_degree {ring}): the image queries "
+                "meet image + text keys of a different length, which the ring loop has not been checked for; use Ulysses only "
+                "(ring_degree: 1) or train without context parallelism"
+            )
+
+    def _check_cp_inputs(self, latents, conditioning) -> None:
+        """Under CP: refuse what cannot run, in readable text (diffusers' split hook would assert deep inside a hook).
+
+        * ring degree above 1 (also refused when CP is enabled);
+        * a text mask: the joint mask ``cat(image, text)`` does not follow the Ulysses key order ``[img0; txt0; img1; txt1; ...]``;
+        * a clip or text length that does not divide by the CP degree (never padded: a pad would change the attention and the
+          router's token set).
+        """
+        from primus.backends.diffusion.diffusers.attention.cp import (
+            ContextParallelUnsupported,
+            active_cp_degree,
+            active_ring_degree,
+            require_even_split,
+        )
+
+        degree = active_cp_degree(self)
+        if degree == 1:
+            return
+        if active_ring_degree(self) > 1:
+            self.check_cp_degrees(degree, active_ring_degree(self))
+        if conditioning.get("encoder_hidden_states_mask") is not None:
+            raise ContextParallelUnsupported(
+                "Nucleus-Image under context parallelism takes no text mask (the joint image + text mask does not follow the "
+                "Ulysses key order); pass equal-length prompts (an all-ones mask is dropped by the conditioning adapter) or "
+                "train without context parallelism"
+            )
+        require_even_split(
+            self, image_tokens=latents.shape[1], text_tokens=conditioning["encoder_hidden_states"].shape[1]
+        )
 
     # ---- latents ---------------------------------------------------------------------------------
     def pack_latents(self, latents):
