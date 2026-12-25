@@ -1,0 +1,85 @@
+work_group: ${PRIMUS_TEAM:local}
+user_name: ${PRIMUS_USER:local}
+exp_name: ${PRIMUS_EXP_NAME:wan2.1_t2v_14b_diffusers-synthetic-12480tok-pretrain}
+workspace: ${PRIMUS_WORKSPACE:./output}
+
+platform:
+  config: platform_local.yaml
+
+modules:
+  pre_trainer:
+    framework: diffusion
+    config: pre_trainer.yaml
+
+    # Step-time / memory measurement of Wan 2.1 T2V 14B on the diffusers path: random latents of a fixed shape (no
+    # dataset, no data wait), FSDP2 over all GPUs, full activation checkpointing, 8 samples per GPU per step.
+    # Latent 16 x 8 x 60 x 104 (patch 1 x 2 x 2) is 12,480 video tokens per sample; text 512 x 4096.
+    model: wan2.1_t2v_14b_diffusers.yaml
+    overrides:
+      training:
+        steps: ${MAX_STEPS:40}
+        gradient_accumulation_steps: 1
+        # One directory per run: set OUTPUT_DIR to a unique path per run (the default under ./output is for a single local trial).
+        # The default is a placeholder that is only safe for a single local trial; run_summary.json and profile traces
+        # are written here.
+        output_dir: ${OUTPUT_DIR:./output/wan2.1_t2v_14b_diffusers-synthetic-12480tok-pretrain}
+        save_steps: 0
+        seed: 10007
+
+      # Measurement runs write nothing but run_summary.json (no end-of-run checkpoint, final/ weights or export) and
+      # never resume from an earlier run's checkpoint.
+      checkpoint:
+        resume: false
+        final_save: false
+
+      data:
+        source: synthetic_latents
+
+      optimizer:
+        lr: 1.0e-5
+        weight_decay: 0.01
+
+      lr_scheduler:
+        type: constant
+
+      parallelism:
+        sp_size: 1
+
+      primus_diffusion_objective:
+        name: flow_matching
+        profile: wan_reference
+
+      # Primus-Turbo flash attention (bf16). The default (sdpa) leaves the Turbo hook off and runs torch SDPA.
+      # Needs Primus-Turbo; setup
+      # fails (nothing is silently downgraded) without it.
+      primus_diffusion_attention:
+        backend: flash
+
+      primus_diffusion_data:
+        batch_size: 8
+        seed: 0
+        synthetic:
+          latent_c: 16
+          latent_t: 8
+          latent_h: 60
+          latent_w: 104
+          text_len: 512
+          text_dim: 4096
+          per_step: false
+          device_resident: true  # the batch lives on the GPU: no unpinned host copy per step
+
+      # Perf-safe defaults: this is the conservative measurement recipe (today's behaviour). The `performance` variant is this file with
+      # `policy: performance` (bf16 gather for the blocks, optimizer.impl auto, the clip folded into the fused step; see
+      # the "Performance policy" section of primus/backends/diffusion/diffusers/README.md).
+      primus_diffusion_perf:
+        policy: conservative
+
+      primus_diffusion_parallel:
+        activation_checkpointing: true
+
+      # Peak memory (max over ranks, reduced every memory_interval steps and at the end). For a profile of 5 steps on
+      # rank 0 (with 1 warm-up step before it), add
+      #   profile: {start_step: 25, num_steps: 5, ranks: [0], warmup_steps: 1}
+      # (the trace goes to training.output_dir/profile/rank0/).
+      primus_diffusion_metrics:
+        memory: true
