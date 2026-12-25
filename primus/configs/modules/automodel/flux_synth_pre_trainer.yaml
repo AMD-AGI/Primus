@@ -16,6 +16,8 @@
 # the run would die at dataloader construction.
 extends:
   - ../module_base.yaml
+  # No `mlflow:` block: this config does not track. For a tracked run
+  # use flux_synth_pre_trainer_mlflow.yaml, which composes this with mlflow.yaml.
 
 seed: 42
 

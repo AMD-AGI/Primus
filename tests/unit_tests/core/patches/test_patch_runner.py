@@ -174,3 +174,47 @@ class TestPatchRunner:
         # Stop on error
         with pytest.raises(ValueError, match="boom"):
             run_patches(backend="x", phase="y", stop_on_error=True)
+
+
+class TestPatchResults:
+    """What actually installed, which is not the same as what was configured."""
+
+    def test_applied_and_failed_are_both_recorded(self, monkeypatch):
+        monkeypatch.setattr("primus.core.patches.patch_runner.log_rank_0", lambda *a, **k: None)
+        monkeypatch.setattr("primus.core.patches.patch_runner.error_rank_0", lambda *a, **k: None)
+
+        @register_patch("ok")
+        def good(ctx):
+            pass
+
+        @register_patch("bad")
+        def broken(ctx):
+            raise ValueError("boom")
+
+        run_patches(backend="x", phase="y")
+        from primus.core.patches.patch_runner import patch_results
+
+        got = patch_results()["x/y"]
+        assert got["applied"] == ["ok"]
+        assert got["failed"] == ["bad"], "a patch that raised must not read as applied"
+
+    def test_a_dry_run_does_not_report_patches_as_applied(self, monkeypatch):
+        """dry_run counts patches in applied_ids so the log can say what WOULD
+        happen. Recording that would report them as installed when nothing ran
+        -- and would clobber a previous real run's record with a simulation."""
+        monkeypatch.setattr("primus.core.patches.patch_runner.log_rank_0", lambda *a, **k: None)
+        from primus.core.patches.patch_runner import _RESULTS, patch_results
+
+        @register_patch("p1")
+        def p1(ctx):
+            pass
+
+        run_patches(backend="real", phase="y")
+        before = patch_results()["real/y"]
+
+        run_patches(backend="real", phase="y", dry_run=True)
+        assert patch_results()["real/y"] == before, "a dry run overwrote the real record"
+
+        _RESULTS.pop("dry/y", None)
+        run_patches(backend="dry", phase="y", dry_run=True)
+        assert "dry/y" not in patch_results(), "a dry run was recorded as applied"
