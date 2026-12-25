@@ -23,6 +23,7 @@ Contracts:
 
 The in-tree routes (:mod:`.encoders`, ``primus_diffusion_data.online.route: wan | flux``) implement these contracts
 for the released Wan 2.1 / FLUX.1 pipelines; ``reader`` / ``vae`` / ``text_encoder`` callables still override any role.
+The Wan route encodes the posterior mean unless ``online.sample: true`` asks for the seeded sample described above.
 Every route logs one INFO line when its encoders are loaded (model, dtype, device) and the source logs one on its
 first encode call, so a run log shows whether encoders were in the loop.
 

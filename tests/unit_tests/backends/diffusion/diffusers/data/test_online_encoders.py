@@ -130,6 +130,9 @@ def test_online_config_validation():
     assert OnlineEncoderConfig.from_mapping(None) is None
     c = OnlineEncoderConfig.from_mapping({"route": "wan", "model": "m", "text_max_length": 100})
     assert (c.route, c.text_max_length, c.t5_max_length) == ("wan", 100, None)
+    assert c.sample is False  # the default is the posterior mean, as AutoModel
+    assert OnlineEncoderConfig.from_mapping({"route": "wan", "sample": True}).sample is True
+    assert OnlineEncoderConfig.from_mapping({"route": "flux", "sample": False}).sample is False
     for bad, msg in (
         ({"model": "m"}, "route"),
         ({"route": "hunyuan"}, "route"),
@@ -137,6 +140,8 @@ def test_online_config_validation():
         ({"route": "wan", "text_dtype": "int8"}, "text_dtype"),
         ({"route": "flux", "t5_max_length": -1}, ">= 1"),
         ({"route": "flux", "size": True}, ">= 1"),
+        ({"route": "wan", "sample": "yes"}, "true or false"),
+        ({"route": "flux", "sample": True}, "route: wan"),
     ):
         with pytest.raises(ValueError, match=msg):
             OnlineEncoderConfig.from_mapping(bad)
@@ -173,7 +178,7 @@ def test_wan_text_respects_dtype_on_a_non_cuda_device(pipelines):
 
 
 def test_wan_vae_sample_is_seeded_and_frozen(pipelines, log):
-    vae = WanVae(OnlineEncoderConfig(route="wan", model=pipelines["wan"]), "cpu")
+    vae = WanVae(OnlineEncoderConfig(route="wan", model=pipelines["wan"], sample=True), "cpu")
     assert any("online encoder loaded: vae AutoencoderKLWan" in m and "/vae" in m for m in log)
     assert not any(p.requires_grad for p in vae.vae.parameters()) and not vae.vae.training
     px = torch.randn(2, 3, 5, 16, 16)
@@ -183,6 +188,26 @@ def test_wan_vae_sample_is_seeded_and_frozen(pipelines, log):
     assert a.shape == (2, 16, 5, 8, 8) and a.dtype == torch.float32
     assert torch.equal(a, b) and not torch.equal(a, c)
     assert online._accepts_generator(vae.encode)
+    assert "posterior=sample" in vae.describe()
+
+
+def test_wan_vae_encodes_the_posterior_mean_by_default_and_a_sample_on_request(pipelines):
+    px = torch.randn(2, 3, 5, 16, 16)
+    mean_vae = WanVae(OnlineEncoderConfig(route="wan", model=pipelines["wan"]), "cpu")
+    sample_vae = WanVae(OnlineEncoderConfig(route="wan", model=pipelines["wan"], sample=True), "cpu")
+    with torch.no_grad():
+        dist = mean_vae.vae.encode(px).latent_dist
+    assert dist.std.abs().max() > 0  # a random-weight posterior is not degenerate: mean and sample differ
+    # default (sample: false): the posterior mean, whatever generator the source hands over
+    a = mean_vae.encode(px, generator=torch.Generator().manual_seed(1))
+    b = mean_vae.encode(px, generator=torch.Generator().manual_seed(2))
+    assert torch.equal(a, dist.mean.float()) and torch.equal(a, b)
+    assert "posterior=mean" in mean_vae.describe()
+    # sample: true: a draw around that mean, seeded
+    s1 = sample_vae.encode(px, generator=torch.Generator().manual_seed(1))
+    s2 = sample_vae.encode(px, generator=torch.Generator().manual_seed(1))
+    assert torch.equal(s1, s2) and not torch.equal(s1, a) and s1.shape == a.shape
+    assert torch.equal(s1, dist.sample(generator=torch.Generator().manual_seed(1)).float())
 
 
 def test_wan_route_through_the_online_source(pipelines, clips, opts, log):
@@ -205,7 +230,28 @@ def test_wan_route_through_the_online_source(pipelines, clips, opts, log):
     first = [m for m in log if "online source first encode call" in m]
     assert len(first) == 1 and "AutoencoderKLWan" in first[0] and "UMT5EncoderModel" in first[0]
     assert "device=cpu" in first[0] and "dtype=torch.float32" in first[0]
+    assert "posterior=mean" in first[0]  # the default
     assert sum("online encoder loaded" in m for m in log) == 2  # vae, text_encoder
+
+
+def test_wan_route_sample_key_reaches_the_vae_through_the_options(pipelines, clips, opts, log):
+    from primus.backends.diffusion.diffusers.data.online import OnlineEncodingSource
+
+    def first_latents(**extra):
+        opts(
+            normalize_latents=True, batch_size=2, prefetch=0, shuffle=False, bucketing="none", sync_shapes=False,
+            online=route("wan", pipelines["wan"], clips, frames=5, height=16, width=16, text_max_length=9, **extra),
+        )  # fmt: skip
+        dc = DataConfig.from_options()
+        src = OnlineEncodingSource(*build_parts(dc, {}, "cpu", route="wan"), dc, device="cpu")
+        return src.vae, next(iter(src))["latents"]
+
+    mean_vae, mean_latents = first_latents()
+    sample_vae, sample_latents = first_latents(sample=True)
+    off_vae, off_latents = first_latents(sample=False)
+    assert (mean_vae.sample, sample_vae.sample, off_vae.sample) == (False, True, False)
+    assert torch.equal(mean_latents, off_latents)  # the default is sample: false
+    assert not torch.equal(mean_latents, sample_latents)
 
 
 # ---------------------------------------------------------------------------------------------- Flux
