@@ -61,13 +61,17 @@ workspace: ${PRIMUS_WORKSPACE:./output}
 #     gradient_accumulation_fusion stays false, so the dense / head wgrads keep the separate
 #     add: hipBLASLt's bf16 -> fp32 wgrad on gfx1250 is much slower than its bf16 -> bf16 one.
 #   - env PRIMUS_TURBO_GRAD_OWNERSHIP, PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT and
-#     PRIMUS_TURBO_WGRAD_ACCUM_MERGE: 2: the grouped GEMM experts' wgrad runs once per two
-#     micro-batches (their operands held, ~1.3 GiB per layer), the step's first write stores the
-#     fp32 main_grad instead of adding to it, and the slices it replaces are not cleared. The
-#     Mega MoE experts' wgrad keeps its own accumulation.
-#   - grad_accum_group: 2 with grad_accum_first_write: the other parameters' gradients go into
-#     main_grad two micro-batches at a time, the step's first pass storing instead of adding.
+#     PRIMUS_TURBO_WGRAD_ACCUM_MERGE: 4: the expert wgrad runs once per four micro-batches
+#     (their operands held, ~1.3 GiB per layer and held micro-batch), the step's first write
+#     stores the fp32 main_grad instead of adding to it, and the slices it replaces are not
+#     cleared. 4 instead of 2: -4% step time at GBS 48 (12 micro-batches per GPU).
+#   - grad_accum_group: 4 with grad_accum_first_write: the other parameters' gradients go into
+#     main_grad four micro-batches at a time, the step's first pass storing instead of adding.
 #     Neither depends on the rank count: anything held is added before the gradient reduction.
+#   - ddp_skip_single_rank_grad_reduce: the experts' data-parallel group is one rank, so their
+#     gradient reduce-scatter / parameter all-gather are identities: skipped (-3% step time).
+#   - nccl_lazy_init: RCCL communicators at their first collective; the single-rank groups'
+#     are never made, ~80 GiB per GPU less device memory.
 #
 # Run (four GPUs):
 #   GPUS_PER_NODE=4 bash ./runner/primus-cli direct -- train pretrain \
@@ -80,7 +84,7 @@ env:
   PRIMUS_FUSED_ADAM_EXPERT_GRAD_SCALE: "1"
   PRIMUS_TURBO_GRAD_OWNERSHIP: "1"
   PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT: "1"
-  PRIMUS_TURBO_WGRAD_ACCUM_MERGE: "2"
+  PRIMUS_TURBO_WGRAD_ACCUM_MERGE: "4"
   PRIMUS_TURBO_MEGA_DISPATCH_TDM: "1"
   PRIMUS_TURBO_MEGA_COMBINE_TDM: "1"
 
@@ -133,10 +137,13 @@ modules:
       # the experts' data-parallel group is a single rank (EP 4 = DP 4): their buckets skip the identity
       # reduce-scatter / all-gather RCCL would run as a full pass over the expert gradients and parameters
       ddp_skip_single_rank_grad_reduce: true
+      # each process group's RCCL communicator at its first collective: the single-rank groups (TP, PP, CP, expert
+      # TP / DP) never create one, which leaves room for the 4-micro-batch merges above and the MXFP8 recipe
+      nccl_lazy_init: true
       # off: the dense / head wgrads keep the separate add (see the header)
       gradient_accumulation_fusion: false
       # the other parameters' gradients two micro-batches per add, the first pass storing (see the header)
-      grad_accum_group: 2
+      grad_accum_group: 4
       grad_accum_first_write: true
 
       # data

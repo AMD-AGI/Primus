@@ -17,6 +17,33 @@ namespace {
 constexpr int kBlockSize = 512;
 constexpr int kIlp = 8;
 
+// Every operand is read and written once per step: the 16-byte accesses are non-temporal, which keeps them from
+// evicting each other in the caches (faster than plain accesses on gfx1250).
+typedef float NtF4 __attribute__((ext_vector_type(4)));
+typedef unsigned int NtU4 __attribute__((ext_vector_type(4)));
+
+__device__ __forceinline__ float4 load_f4(const float* p) {
+  const NtF4 v = __builtin_nontemporal_load(reinterpret_cast<const NtF4*>(p));
+  return make_float4(v.x, v.y, v.z, v.w);
+}
+
+__device__ __forceinline__ void store_f4(float* p, float x, float y, float z, float w) {
+  const NtF4 v = {x, y, z, w};
+  __builtin_nontemporal_store(v, reinterpret_cast<NtF4*>(p));
+}
+
+template <typename T>
+__device__ __forceinline__ uint4 load_u4(const T* p) {
+  const NtU4 v = __builtin_nontemporal_load(reinterpret_cast<const NtU4*>(p));
+  return {v.x, v.y, v.z, v.w};
+}
+
+template <typename T>
+__device__ __forceinline__ void store_u4(T* p, const uint4& u) {
+  const NtU4 v = {u.x, u.y, u.z, u.w};
+  __builtin_nontemporal_store(v, reinterpret_cast<NtU4*>(p));
+}
+
 __device__ __forceinline__ void unpack_bf16x8(const uint4& packed, float* values) {
   const uint32_t words[kIlp / 2] = {packed.x, packed.y, packed.z, packed.w};
 #pragma unroll
@@ -84,9 +111,11 @@ __global__ __launch_bounds__(kBlockSize) void fused_adam_clip_kernel(
   const int n_this = static_cast<int>(
       min(sizes[tensor_idx] - elem_offset, static_cast<int64_t>(chunk_size)));
   // Optimizer shards can be views at any element offset of a flat buffer; the 16-byte vector path needs every
-  // operand 16-byte aligned (as TE's kernels check), else this chunk takes the per-element path.
+  // operand 16-byte aligned (as TE's kernels check), the bf16 parameter copy included, else this chunk takes the
+  // per-element path.
   const bool aligned = ((reinterpret_cast<uintptr_t>(grad) | reinterpret_cast<uintptr_t>(param) |
-                         reinterpret_cast<uintptr_t>(exp_avg) | reinterpret_cast<uintptr_t>(exp_avg_sq)) &
+                         reinterpret_cast<uintptr_t>(exp_avg) | reinterpret_cast<uintptr_t>(exp_avg_sq) |
+                         reinterpret_cast<uintptr_t>(model_param)) &
                         15) == 0;
   __shared__ float grad_scale_shared;
   if (threadIdx.x == 0) {
@@ -106,31 +135,31 @@ __global__ __launch_bounds__(kBlockSize) void fused_adam_clip_kernel(
     const bool vectorized = aligned && i + kIlp <= n_this;
 
     if (vectorized) {
-      const float4 p0 = *reinterpret_cast<const float4*>(param + i);
-      const float4 p1 = *reinterpret_cast<const float4*>(param + i + 4);
+      const float4 p0 = load_f4(param + i);
+      const float4 p1 = load_f4(param + i + 4);
       if constexpr (std::is_same_v<GradT, float>) {
-        const float4 g0 = *reinterpret_cast<const float4*>(grad + i);
-        const float4 g1 = *reinterpret_cast<const float4*>(grad + i + 4);
+        const float4 g0 = load_f4(grad + i);
+        const float4 g1 = load_f4(grad + i + 4);
         g[0] = g0.x; g[1] = g0.y; g[2] = g0.z; g[3] = g0.w;
         g[4] = g1.x; g[5] = g1.y; g[6] = g1.z; g[7] = g1.w;
       } else {
-        const uint4 packed_g = *reinterpret_cast<const uint4*>(grad + i);
+        const uint4 packed_g = load_u4(grad + i);
         unpack_bf16x8(packed_g, g);
       }
       p[0] = p0.x; p[1] = p0.y; p[2] = p0.z; p[3] = p0.w;
       p[4] = p1.x; p[5] = p1.y; p[6] = p1.z; p[7] = p1.w;
       if constexpr (std::is_same_v<MomentT, float>) {
-        const float4 m0 = *reinterpret_cast<const float4*>(exp_avg + i);
-        const float4 m1 = *reinterpret_cast<const float4*>(exp_avg + i + 4);
-        const float4 v0 = *reinterpret_cast<const float4*>(exp_avg_sq + i);
-        const float4 v1 = *reinterpret_cast<const float4*>(exp_avg_sq + i + 4);
+        const float4 m0 = load_f4(exp_avg + i);
+        const float4 m1 = load_f4(exp_avg + i + 4);
+        const float4 v0 = load_f4(exp_avg_sq + i);
+        const float4 v1 = load_f4(exp_avg_sq + i + 4);
         m[0] = m0.x; m[1] = m0.y; m[2] = m0.z; m[3] = m0.w;
         m[4] = m1.x; m[5] = m1.y; m[6] = m1.z; m[7] = m1.w;
         v[0] = v0.x; v[1] = v0.y; v[2] = v0.z; v[3] = v0.w;
         v[4] = v1.x; v[5] = v1.y; v[6] = v1.z; v[7] = v1.w;
       } else {
-        const uint4 packed_m = *reinterpret_cast<const uint4*>(exp_avg + i);
-        const uint4 packed_v = *reinterpret_cast<const uint4*>(exp_avg_sq + i);
+        const uint4 packed_m = load_u4(exp_avg + i);
+        const uint4 packed_v = load_u4(exp_avg_sq + i);
         unpack_bf16x8(packed_m, m);
         unpack_bf16x8(packed_v, v);
       }
@@ -161,23 +190,18 @@ __global__ __launch_bounds__(kBlockSize) void fused_adam_clip_kernel(
     }
 
     if (vectorized) {
-      *reinterpret_cast<float4*>(param + i) = {p[0], p[1], p[2], p[3]};
-      *reinterpret_cast<float4*>(param + i + 4) = {p[4], p[5], p[6], p[7]};
+      store_f4(param + i, p[0], p[1], p[2], p[3]);
+      store_f4(param + i + 4, p[4], p[5], p[6], p[7]);
       if constexpr (std::is_same_v<MomentT, float>) {
-        *reinterpret_cast<float4*>(exp_avg + i) = {m[0], m[1], m[2], m[3]};
-        *reinterpret_cast<float4*>(exp_avg + i + 4) = {m[4], m[5], m[6], m[7]};
-        *reinterpret_cast<float4*>(exp_avg_sq + i) = {v[0], v[1], v[2], v[3]};
-        *reinterpret_cast<float4*>(exp_avg_sq + i + 4) = {v[4], v[5], v[6], v[7]};
+        store_f4(exp_avg + i, m[0], m[1], m[2], m[3]);
+        store_f4(exp_avg + i + 4, m[4], m[5], m[6], m[7]);
+        store_f4(exp_avg_sq + i, v[0], v[1], v[2], v[3]);
+        store_f4(exp_avg_sq + i + 4, v[4], v[5], v[6], v[7]);
       } else {
-        *reinterpret_cast<uint4*>(exp_avg + i) = pack_bf16x8(m);
-        *reinterpret_cast<uint4*>(exp_avg_sq + i) = pack_bf16x8(v);
+        store_u4(exp_avg + i, pack_bf16x8(m));
+        store_u4(exp_avg_sq + i, pack_bf16x8(v));
       }
-      if (model_param != nullptr) {
-#pragma unroll
-        for (int j = 0; j < kIlp; ++j) {
-          model_param[i + j] = static_cast<c10::BFloat16>(p[j]);
-        }
-      }
+      if (model_param != nullptr) store_u4(model_param + i, pack_bf16x8(p));
     } else {
 #pragma unroll
       for (int j = 0; j < kIlp; ++j) {
