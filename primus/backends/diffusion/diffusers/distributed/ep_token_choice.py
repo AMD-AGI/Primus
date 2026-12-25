@@ -94,6 +94,7 @@ expert-choice. The aux loss gradient reaches the router through the same path, s
 
 from __future__ import annotations
 
+import inspect
 import logging
 import threading
 from dataclasses import dataclass
@@ -393,6 +394,30 @@ def require_grouped_mm() -> None:
             "primus_diffusion_moe.expert_backend: grouped_mm needs Primus-Turbo's grouped_gemm "
             f"(primus_turbo.pytorch.ops.grouped_gemm), which is not importable here ({type(exc).__name__}: {exc}); use expert_backend: loop"
         ) from exc
+
+
+def require_wgrad_sink() -> None:
+    """The setup refusal of ``primus_diffusion_pp.defer_wgrad: true``: a Primus-Turbo whose ``grouped_gemm`` has no ``wgrad_sink``
+    parameter. The call with ``wgrad_sink=`` would otherwise fail with a ``TypeError`` in the first expert forward of the step, on the
+    ranks whose stage has a MoE layer, while the other ranks of the pipeline wait in their point-to-point."""
+    try:
+        from primus_turbo.pytorch.ops import grouped_gemm  # noqa: PLC0415
+
+        params = inspect.signature(grouped_gemm).parameters
+    except Exception as exc:  # noqa: BLE001  (Turbo's import raises RuntimeError on a host without a GPU)
+        raise ValueError(
+            "primus_diffusion_pp.defer_wgrad: true needs Primus-Turbo's grouped_gemm with the wgrad_sink keyword, and "
+            f"primus_turbo.pytorch.ops.grouped_gemm cannot be inspected here ({type(exc).__name__}: {exc}); "
+            "use defer_wgrad: false with expert_backend: loop"
+        ) from exc
+    if "wgrad_sink" not in params:
+        raise ValueError(
+            "primus_diffusion_pp.defer_wgrad: true needs a Primus-Turbo whose grouped_gemm takes wgrad_sink, and the installed "
+            "one does not: it is added by the Primus-Turbo pull request 'feat(grouped_gemm): defer the weight gradient of the "
+            "grouped ops to a sink with wgrad_sink' (branch feat/grouped_gemm/deferred-wgrad-sink of AMD-AGI/Primus-Turbo, on the "
+            "dense wgrad_sink pull request, branch feat/gemm/deferred-wgrad-sink); use a Turbo that includes it, or "
+            "defer_wgrad: false with expert_backend: loop"
+        )
 
 
 def experts_grouped_mm(
