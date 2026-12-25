@@ -150,6 +150,10 @@ subtrees:
                 title: Diffusers path dependencies
               - file: 04-technical-guides/diffusion-models/diffusers/logging.md
                 title: Diffusers path metric sinks
+              - file: 04-technical-guides/diffusion-models/diffusers/model_api.md
+                title: Diffusers path model API (out-of-tree models)
+              - file: 04-technical-guides/diffusion-models/diffusers/model_breadth.md
+                title: Diffusers path model breadth
       - file: 04-technical-guides/recommendation/README.md
         title: Recommendation models
         subtrees:
