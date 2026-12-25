@@ -312,9 +312,11 @@ def validate_pp(
     dp_replicate: int = 1,
     ep: int = 1,
     checkpoints: bool = False,
+    resume_from: Optional[str] = None,
 ) -> None:
     """The refusals of the module docstring, at setup. Does nothing for ``pp == 1`` without a slice. (The capability check is the
     registry's: ``Capabilities.pp``.) ``primus_diffusion_pp.virtual`` (the slice run) has its own, :func:`slice_engine.validate_slice`.
+    ``resume_from``: the complete checkpoint the run would resume from, if any (two chunks per rank cannot resume).
     """
     if options.explicit(f"{SECTION}.virtual"):
         from primus.backends.diffusion.diffusers.distributed.slice_engine import (
@@ -398,7 +400,7 @@ def validate_pp(
             validate_virtual,
         )
 
-        validate_virtual(pp, cfg, grad_accum, dp_replicate, checkpoints)
+        validate_virtual(pp, cfg, grad_accum, dp_replicate, checkpoints, resume_from)
     elif cfg.schedule == "1f1b" and grad_accum < pp:
         raise ValueError(
             f"{where} with schedule 1f1b needs training.gradient_accumulation_steps >= pp_size (the micro-batches of "
