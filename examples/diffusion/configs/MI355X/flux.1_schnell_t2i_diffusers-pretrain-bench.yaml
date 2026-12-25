@@ -1,0 +1,81 @@
+work_group: ${PRIMUS_TEAM:local}
+user_name: ${PRIMUS_USER:local}
+exp_name: ${PRIMUS_EXP_NAME:flux.1_schnell_t2i_diffusers-pretrain-bench}
+workspace: ${PRIMUS_WORKSPACE:./output}
+
+platform:
+  config: platform_local.yaml
+
+modules:
+  pre_trainer:
+    framework: diffusion
+    config: pre_trainer.yaml
+
+    # Step-time / memory measurement of FLUX.1-schnell at 256 x 256 on the diffusers path: micro-batch 32 per GPU,
+    # bf16, no activation checkpointing, bf16 gradient reduce (as the native recipe), attention through Primus-Turbo
+    # (backend flash), torch.compile mode max-autotune-no-cudagraphs when compile is enabled. Data: the MLPerf Flux arrow layout (flux_precomputed) at DATASET_PATH.
+    model: flux.1_schnell_diffusers.yaml
+    overrides:
+      training:
+        steps: ${MAX_STEPS:100}
+        gradient_accumulation_steps: 1
+        # One directory per run: set OUTPUT_DIR to a unique path per run (the default under ./output is for a single local trial).
+        # The default is a placeholder that is only safe for a single local trial; run_summary.json and profile traces
+        # are written here.
+        output_dir: ${OUTPUT_DIR:./output/flux.1_schnell_t2i_diffusers-pretrain-bench}
+        save_steps: 0
+        seed: 10007
+
+      # Measurement runs write nothing but run_summary.json (no end-of-run checkpoint, final/ weights or export) and
+      # never resume from an earlier run's checkpoint.
+      checkpoint:
+        resume: false
+        final_save: false
+
+      data:
+        source: flux_precomputed
+        path: ${DATASET_PATH:}
+
+      primus_diffusion_data:
+        batch_size: 32
+        sharding: contiguous
+
+      optimizer:
+        lr: 2.0e-4
+        weight_decay: 0.1
+        betas: [0.9, 0.95]
+
+      lr_scheduler:
+        type: constant
+
+      parallelism:
+        sp_size: 1
+
+      primus_diffusion_objective:
+        name: flux_mlperf
+
+      primus_diffusion_attention:
+        backend: flash
+
+      # No `enable` here: whether the blocks compile is the run's policy, not this recipe's (set
+      # primus_diffusion_compile.enable: true for a compiled run); the mode applies when it is on.
+      primus_diffusion_compile:
+        mode: max-autotune-no-cudagraphs
+
+      # Perf-safe defaults: this is the conservative measurement recipe (today's behaviour). The `performance` variant is this file with
+      # `policy: performance` (bf16 gather for the blocks, optimizer.impl auto, the clip folded into the fused step; see
+      # the "Performance policy" section of primus/backends/diffusion/diffusers/README.md).
+      primus_diffusion_perf:
+        policy: conservative
+
+      primus_diffusion_parallel:
+        activation_checkpointing: false
+        reduce_dtype: bfloat16
+
+      # Peak memory (max over ranks, reduced every memory_interval steps and at the end). For a profile of 5 steps on
+      # rank 0 (with 1 warm-up step before it), add
+      #   profile: {start_step: 50, num_steps: 5, ranks: [0], warmup_steps: 1}
+      # (the trace goes to training.output_dir/profile/rank0/).
+      primus_diffusion_metrics:
+        memory: true
+        memory_interval: 10

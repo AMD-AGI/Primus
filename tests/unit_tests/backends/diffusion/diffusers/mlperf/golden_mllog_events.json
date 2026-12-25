@@ -1,0 +1,321 @@
+[
+ {
+  "kind": "event",
+  "key": "cache_clear",
+  "value": false,
+  "metadata": null
+ },
+ {
+  "kind": "event",
+  "key": "submission_benchmark",
+  "value": "flux1",
+  "metadata": null
+ },
+ {
+  "kind": "event",
+  "key": "submission_division",
+  "value": "open",
+  "metadata": null
+ },
+ {
+  "kind": "event",
+  "key": "submission_org",
+  "value": "AMD",
+  "metadata": null
+ },
+ {
+  "kind": "event",
+  "key": "submission_platform",
+  "value": "test-platform",
+  "metadata": null
+ },
+ {
+  "kind": "event",
+  "key": "submission_poc_name",
+  "value": "reference",
+  "metadata": null
+ },
+ {
+  "kind": "event",
+  "key": "submission_poc_email",
+  "value": "reference",
+  "metadata": null
+ },
+ {
+  "kind": "event",
+  "key": "submission_status",
+  "value": "onprem",
+  "metadata": null
+ },
+ {
+  "kind": "event",
+  "key": "train_samples",
+  "value": 64,
+  "metadata": null
+ },
+ {
+  "kind": "event",
+  "key": "eval_samples",
+  "value": 64,
+  "metadata": null
+ },
+ {
+  "kind": "event",
+  "key": "target_accuracy",
+  "value": 0.586,
+  "metadata": null
+ },
+ {
+  "kind": "event",
+  "key": "seed",
+  "value": 7,
+  "metadata": null
+ },
+ {
+  "kind": "event",
+  "key": "global_batch_size",
+  "value": 4,
+  "metadata": null
+ },
+ {
+  "kind": "event",
+  "key": "gradient_accumulation_steps",
+  "value": 1,
+  "metadata": null
+ },
+ {
+  "kind": "event",
+  "key": "opt_name",
+  "value": "adamw",
+  "metadata": null
+ },
+ {
+  "kind": "event",
+  "key": "opt_learning_rate_warmup_steps",
+  "value": 3,
+  "metadata": null
+ },
+ {
+  "kind": "event",
+  "key": "opt_adamw_beta_1",
+  "value": 0.9,
+  "metadata": null
+ },
+ {
+  "kind": "event",
+  "key": "opt_adamw_beta_2",
+  "value": 0.95,
+  "metadata": null
+ },
+ {
+  "kind": "event",
+  "key": "opt_adamw_epsilon",
+  "value": 1e-08,
+  "metadata": null
+ },
+ {
+  "kind": "event",
+  "key": "opt_adamw_weight_decay",
+  "value": 0.1,
+  "metadata": null
+ },
+ {
+  "kind": "event",
+  "key": "opt_base_learning_rate",
+  "value": 0.001,
+  "metadata": null
+ },
+ {
+  "kind": "event",
+  "key": "opt_gradient_clip_norm",
+  "value": 1.0,
+  "metadata": null
+ },
+ {
+  "kind": "event",
+  "key": "evaluation_frequency",
+  "value": 8,
+  "metadata": null
+ },
+ {
+  "kind": "event",
+  "key": "lowest_numerical_precision_in_linear",
+  "value": "bfloat16",
+  "metadata": null
+ },
+ {
+  "kind": "event",
+  "key": "lowest_numerical_precision_in_attn",
+  "value": "bfloat16",
+  "metadata": null
+ },
+ {
+  "kind": "event",
+  "key": "lowest_numerical_precision_in_comm",
+  "value": "fp32",
+  "metadata": null
+ },
+ {
+  "kind": "event",
+  "key": "tensor_parallelism",
+  "value": 1,
+  "metadata": null
+ },
+ {
+  "kind": "event",
+  "key": "pipeline_parallelism",
+  "value": 1,
+  "metadata": null
+ },
+ {
+  "kind": "event",
+  "key": "context_parallelism",
+  "value": 1,
+  "metadata": null
+ },
+ {
+  "kind": "event",
+  "key": "expert_parallelism",
+  "value": 1,
+  "metadata": null
+ },
+ {
+  "kind": "event",
+  "key": "micro_batch_size",
+  "value": 4,
+  "metadata": null
+ },
+ {
+  "kind": "event",
+  "key": "config_filename",
+  "value": "config_test.sh",
+  "metadata": null
+ },
+ {
+  "kind": "start",
+  "key": "init_start",
+  "value": null,
+  "metadata": null
+ },
+ {
+  "kind": "end",
+  "key": "init_stop",
+  "value": null,
+  "metadata": null
+ },
+ {
+  "kind": "start",
+  "key": "run_start",
+  "value": null,
+  "metadata": null
+ },
+ {
+  "kind": "start",
+  "key": "block_start",
+  "value": "training_step",
+  "metadata": {
+   "samples_count": 0
+  }
+ },
+ {
+  "kind": "end",
+  "key": "block_stop",
+  "value": "training_step",
+  "metadata": {
+   "samples_count": 8
+  }
+ },
+ {
+  "kind": "event",
+  "key": "eval_start",
+  "value": null,
+  "metadata": {
+   "samples_count": 8
+  }
+ },
+ {
+  "kind": "event",
+  "key": "eval_accuracy",
+  "value": 9.0,
+  "metadata": {
+   "samples_count": 8
+  }
+ },
+ {
+  "kind": "end",
+  "key": "eval_stop",
+  "value": 9.0,
+  "metadata": {
+   "samples_count": 8
+  }
+ },
+ {
+  "kind": "start",
+  "key": "block_start",
+  "value": "training_step",
+  "metadata": {
+   "samples_count": 8
+  }
+ },
+ {
+  "kind": "end",
+  "key": "block_stop",
+  "value": "training_step",
+  "metadata": {
+   "samples_count": 16
+  }
+ },
+ {
+  "kind": "event",
+  "key": "eval_start",
+  "value": null,
+  "metadata": {
+   "samples_count": 16
+  }
+ },
+ {
+  "kind": "event",
+  "key": "eval_accuracy",
+  "value": 0.5,
+  "metadata": {
+   "samples_count": 16
+  }
+ },
+ {
+  "kind": "end",
+  "key": "eval_stop",
+  "value": 0.5,
+  "metadata": {
+   "samples_count": 16
+  }
+ },
+ {
+  "kind": "event",
+  "key": "time_metrics/time_to_converge(s)",
+  "value": 10.0,
+  "metadata": null
+ },
+ {
+  "kind": "event",
+  "key": "time_to_train_minutes",
+  "value": 0.16666666666666666,
+  "metadata": null
+ },
+ {
+  "kind": "event",
+  "key": "throughput_samples_per_second",
+  "value": 1.6,
+  "metadata": {
+   "samples_count": 16
+  }
+ },
+ {
+  "kind": "end",
+  "key": "run_stop",
+  "value": null,
+  "metadata": {
+   "samples_count": 16,
+   "status": "success"
+  }
+ }
+]
