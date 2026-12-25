@@ -460,6 +460,13 @@ def validate_pp(
             "stock forward by module name and keyword, which this model's stage forward has not been checked against "
             "(a model that declares Capabilities.pp_cp has; PP x CP is not supported for the others yet)"
         )
+    if cp > 1 and cfg.stage_metadata == "dynamic" and EpConfig.from_options().router == "token_choice":
+        raise ValueError(
+            f"{where} is refused with context parallelism (parallelism.sp_size {cp}), {SECTION}.stage_metadata: dynamic and "
+            "primus_diffusion_moe.router: token_choice: the PP x CP runs are tested with the static stage metadata only, "
+            "and the token-choice gates' handling of torch's metadata probe under the CP plan's hooks is not "
+            f"(use {SECTION}.stage_metadata: static)"
+        )
     if tp > 1:
         raise ValueError(
             f"{where} is refused with tensor parallelism (parallelism.tp_size {tp}): not validated (PP x TP is a "
