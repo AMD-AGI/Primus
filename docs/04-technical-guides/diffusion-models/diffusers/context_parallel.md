@@ -97,6 +97,7 @@ available in the sync-free loop; a compiled call is not counted (compile is refu
 | Wan | video tokens (the text context is not split: every rank attends to the full text) | gathered before the loss |
 | Qwen-Image | image and text tokens, their rope tables, the prompt mask (Ulysses only) | `proj_out` gathered |
 | Flux | image and text tokens, `img_ids`, `txt_ids` | `proj_out` gathered |
+| FLUX.2 / Klein (Ulysses 2 and 4 tested on CPU; no ring, no GPU run) | image and text tokens, `img_ids`, `txt_ids` (the stock diffusers `_cp_plan`; lengths must divide by the CP degree) | `proj_out` gathered |
 | Nucleus-Image MoE (Ulysses only, token-choice with EP) | image tokens at the first block, text tokens at every block (a block returns only the image stream), the rope tables from `pos_embed`; `temb` is not split | `proj_out` gathered |
 
 The `cp` column of [the support matrix](support_matrix.md) lists which models declare CP.
