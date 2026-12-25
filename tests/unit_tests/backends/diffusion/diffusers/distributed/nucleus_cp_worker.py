@@ -33,8 +33,9 @@ Rungs (the pass criteria are those of the build brief, not loosened):
   (fp32, gloo; the usp kernel gathers the rank-ordered keys and runs SDPA): the override must serve every attention call with it, the counter must
   read twice the blocks forward and once backward under activation checkpointing, and the gradients must equal the one-rank reference
   (``g1a`` bands). ``g2b_grad`` (``--device cuda``, 4 GPUs, bf16 autocast, real Primus-Turbo with a usp kernel that takes a separate key length) runs
-  the Turbo run and the fallback run (the capability check forced to "no": diffusers' kernel) with the G1b bands against the fp32 reference, the
+  the Turbo run and the fallback run (the capability check forced to "no": torch SDPA) with the G1b bands against the fp32 reference, the
   Turbo run against the fallback run directly, and the counts of each run. ``*_mut_*``: the usp output doubled, which must be killed.
+  The GPU fallback path of ``g2b_grad`` has not been run yet.
 
 ``main`` runs cases and prints the measured numbers. This file holds no pytest tests."""
 
@@ -782,8 +783,9 @@ def _apply_g2b_mutant(name):
 
 def _g2b_run(pm, spec, path):
     """One run of the G2b comparison: the engine built and one step run with the override installed for ``path`` (``turbo``: the real capability
-    check, which must read yes; ``fallback``: the check forced to no, so that keys of another length keep the original kernel), with the
-    attention call counter on. Returns the step record and the counts."""
+    check, which must read yes; ``fallback``: the check forced to no, so that keys of another length take the torch SDPA fallback; this GPU
+    path has not been run yet), with the attention call counter on.
+    Returns the step record and the counts."""
     from primus.backends.diffusion.diffusers.attention import diffusers_backend as db
 
     cp, ep, M = spec["cp"], spec["ep"], spec["M"]
