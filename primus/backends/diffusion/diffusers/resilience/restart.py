@@ -1,0 +1,200 @@
+###############################################################################
+# Copyright (c) 2026, Advanced Micro Devices, Inc.
+#
+# See LICENSE for license information.
+###############################################################################
+
+"""Restart wrapper for chained jobs: relaunch the training command until it succeeds, resuming from the
+latest valid checkpoint.
+
+```
+python -m primus.backends.diffusion.diffusers.resilience.restart --output-dir /runs/x --max-restarts 5 -- \\
+    <any launch command>
+```
+
+The command is generic (torchrun, a scheduler's step launcher, a script). It resumes by itself from the
+newest ``step_N`` under ``--output-dir`` that has the COMPLETE marker (``checkpoint.resume`` is on by
+default), so the wrapper only has to make sure a half-written step directory cannot be picked: before each
+launch it validates the checkpoints and renames an incomplete one to ``step_N.partial`` (never deleted). The
+placeholders ``{latest}`` and ``{step}`` in the command are replaced by the latest valid checkpoint path and
+step (empty and ``0`` when there is none), for launchers that take a resume path.
+
+The chain ends when the command exits 0, or after ``--max-restarts`` *consecutive* relaunches that did not
+reach a newer checkpoint (a relaunch that does resets the count). Run one wrapper around the whole job launcher
+(the command that starts all nodes), not one per node. SIGTERM/SIGINT sent to the wrapper are forwarded to the
+child, and the wrapper then exits with 128 + signal without relaunching. Exit status: 0 on success, otherwise the
+last failing status (a child killed by signal N counts as 128 + N).
+"""
+
+from __future__ import annotations
+
+import argparse
+import logging
+import os
+import re
+import signal
+import subprocess
+import sys
+from typing import Callable, List, Optional, Sequence, Tuple
+
+_LOG = logging.getLogger(__name__)
+_STEP_DIR = re.compile(r"^step_(\d+)$")
+_REQUIRED = (
+    "COMPLETE",
+    "trainer_state.pt",
+)  # COMPLETE is written last; the others must exist too
+_PAYLOAD = (
+    ".metadata",  # DCP checkpoint (FSDP2, DDP)
+    "zero1_state.pt",  # ZeRO-1 checkpoint (no DCP metadata)
+)
+
+
+def is_valid_checkpoint(path: str) -> bool:
+    """Finished writing: the COMPLETE marker (written last, atomically), the trainer state, and the model payload
+    (the DCP metadata, or ``zero1_state.pt`` for a ZeRO-1 save)."""
+    has = lambda name: os.path.isfile(os.path.join(path, name))  # noqa: E731
+    return all(has(n) for n in _REQUIRED) and any(has(n) for n in _PAYLOAD)
+
+
+def list_checkpoints(output_dir: str) -> List[Tuple[int, str]]:
+    """``(step, path)`` of every ``step_N`` directory, ascending."""
+    if not os.path.isdir(output_dir):
+        return []
+    found = []
+    for name in os.listdir(output_dir):
+        m = _STEP_DIR.match(name)
+        if m and os.path.isdir(os.path.join(output_dir, name)):
+            found.append((int(m.group(1)), os.path.join(output_dir, name)))
+    return sorted(found)
+
+
+def latest_valid_checkpoint(output_dir: str) -> Optional[Tuple[int, str]]:
+    """The newest valid ``(step, path)``; incomplete directories are ignored."""
+    for step, path in reversed(list_checkpoints(output_dir)):
+        if is_valid_checkpoint(path):
+            return step, path
+    return None
+
+
+def quarantine_partial(output_dir: str) -> List[str]:
+    """Rename each incomplete step directory to ``step_N.partial`` so the trainer can never load or overwrite
+    half of it. Returns the new names."""
+    moved = []
+    for _, path in list_checkpoints(output_dir):
+        if is_valid_checkpoint(path):
+            continue
+        target, i = path + ".partial", 0
+        while os.path.exists(target):
+            i += 1
+            target = f"{path}.partial{i}"
+        os.rename(path, target)
+        moved.append(target)
+        _LOG.warning("incomplete checkpoint %s moved to %s", path, target)
+    return moved
+
+
+def normalize_exit_code(rc: int) -> int:
+    """A child killed by signal N reports -N from ``subprocess``; shells use 128 + N."""
+    return 128 - rc if rc < 0 else rc
+
+
+def run_with_restarts(
+    launch: Callable[[Optional[str], int], int],
+    output_dir: str,
+    max_restarts: int = 3,
+    target_step: Optional[int] = None,
+    interrupted: Callable[[], Optional[int]] = lambda: None,
+) -> int:
+    """Call ``launch(latest_checkpoint_or_None, step)`` until it returns 0.
+
+    ``max_restarts`` counts *consecutive* restarts that did not get past the previous latest checkpoint: a
+    relaunch that reaches a newer checkpoint resets the count, so a long job may be restarted many times, while a
+    crash loop stops after ``max_restarts`` tries. ``target_step``: stop as soon as a valid checkpoint at or
+    beyond it exists, even after a failed launch (a job killed after its final save has finished its work).
+    ``interrupted()`` returns the signal number once the wrapper itself was asked to stop (SIGTERM/SIGINT); the
+    chain then ends with status 128 + signal, without a relaunch."""
+    first = True
+    no_progress = 0
+    last_step = -1
+    rc = 1
+    while True:
+        quarantine_partial(output_dir)
+        latest = latest_valid_checkpoint(output_dir)
+        step, path = latest if latest else (0, None)
+        if target_step is not None and step >= target_step:
+            return 0
+        if not first:
+            no_progress = 0 if step > last_step else no_progress + 1
+            if no_progress > max_restarts:
+                _LOG.error(
+                    "giving up: %d launches in a row without a newer checkpoint (latest step %d, exit status %d)",
+                    no_progress,
+                    step,
+                    rc,
+                )
+                return rc
+            _LOG.warning("restart from step %d (%s); %d without progress so far", step, path, no_progress)
+        last_step = max(last_step, step)
+        first = False
+        rc = normalize_exit_code(launch(path, step))
+        sig = interrupted()
+        if sig is not None:
+            _LOG.warning("interrupted by signal %d: not relaunching", sig)
+            return 128 + sig
+        if rc == 0:
+            return 0
+
+
+class _Launcher:
+    """Runs the command as a child and forwards SIGTERM/SIGINT to it (scheduler preemption, Ctrl-C)."""
+
+    def __init__(self, cmd: Sequence[str]):
+        self.cmd = cmd
+        self.signal: Optional[int] = None
+        self.child: Optional[subprocess.Popen] = None
+
+    def _forward(self, signum, frame) -> None:
+        self.signal = signum
+        if self.child is not None and self.child.poll() is None:
+            self.child.send_signal(signum)
+
+    def __call__(self, path: Optional[str], step: int) -> int:
+        argv = [a.replace("{latest}", path or "").replace("{step}", str(step)) for a in self.cmd]
+        self.child = subprocess.Popen(argv)
+        return self.child.wait()
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument(
+        "--output-dir", required=True, help="training.output_dir holding the step_N directories"
+    )
+    parser.add_argument(
+        "--max-restarts", type=int, default=3, help="consecutive restarts without a newer checkpoint"
+    )
+    parser.add_argument("--target-step", type=int, default=None)
+    parser.add_argument("cmd", nargs=argparse.REMAINDER, help="-- then the launch command")
+    args = parser.parse_args(argv)
+    cmd = args.cmd[1:] if args.cmd[:1] == ["--"] else args.cmd
+    if not cmd:
+        parser.error("a launch command is required after --")
+    logging.basicConfig(level=logging.INFO, format="[restart] %(message)s")
+    launcher = _Launcher(cmd)
+    old = {}
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        old[sig] = signal.signal(sig, launcher._forward)
+    try:
+        return run_with_restarts(
+            launcher,
+            args.output_dir,
+            args.max_restarts,
+            args.target_step,
+            interrupted=lambda: launcher.signal,
+        )
+    finally:
+        for sig, handler in old.items():
+            signal.signal(sig, handler)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

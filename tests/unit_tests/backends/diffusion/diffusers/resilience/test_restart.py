@@ -1,0 +1,178 @@
+###############################################################################
+# Copyright (c) 2026, Advanced Micro Devices, Inc.
+#
+# See LICENSE for license information.
+###############################################################################
+
+"""Restart wrapper: latest valid checkpoint, partial directories ignored/quarantined, bounded retries."""
+
+import os
+import sys
+
+import pytest
+
+# the engine's own constant, so a rename cannot drift from what the restart wrapper validates
+from primus.backends.diffusion.diffusers.engine.engine import DiffusersEngine
+from primus.backends.diffusion.diffusers.resilience import restart
+
+ZERO1_FILE = DiffusersEngine.ZERO1_FILE
+
+
+def _make(out, step, complete=True, metadata=True, state=True, zero1=False):
+    d = out / f"step_{step}"
+    d.mkdir(parents=True)
+    if metadata and not zero1:
+        (d / ".metadata").write_text("x")
+    if zero1:  # the ZeRO-1 save writes zero1_state.pt instead of the DCP .metadata
+        (d / ZERO1_FILE).write_text("x")
+    if state:
+        (d / "trainer_state.pt").write_text("x")
+    if complete:
+        (d / "COMPLETE").write_text("{}")
+    return str(d)
+
+
+def test_latest_valid_ignores_partial_newer_dir(tmp_path):
+    _make(tmp_path, 10)
+    _make(tmp_path, 20)
+    _make(tmp_path, 30, complete=False)  # killed mid-write: no COMPLETE
+    _make(tmp_path, 40, metadata=False)  # COMPLETE present but metadata missing: not trusted
+    assert restart.latest_valid_checkpoint(str(tmp_path)) == (20, str(tmp_path / "step_20"))
+
+
+def test_finished_zero1_checkpoint_is_valid_and_not_quarantined(tmp_path):
+    z = _make(tmp_path, 10, zero1=True)
+    partial = _make(tmp_path, 20, zero1=True, complete=False)
+    assert restart.latest_valid_checkpoint(str(tmp_path)) == (10, z)
+    assert restart.quarantine_partial(str(tmp_path)) == [partial + ".partial"]
+    assert os.path.isdir(z)
+    # a ZeRO-1 directory with neither payload file is still not trusted
+    _make(tmp_path, 30, metadata=False)
+    assert restart.latest_valid_checkpoint(str(tmp_path)) == (10, z)
+
+
+def test_no_checkpoint(tmp_path):
+    assert restart.latest_valid_checkpoint(str(tmp_path)) is None
+    assert restart.latest_valid_checkpoint(str(tmp_path / "missing")) is None
+
+
+def test_step_ordering_is_numeric_not_lexical(tmp_path):
+    _make(tmp_path, 9)
+    _make(tmp_path, 100)
+    assert restart.latest_valid_checkpoint(str(tmp_path))[0] == 100
+
+
+def test_quarantine_renames_partial_and_keeps_valid(tmp_path):
+    valid = _make(tmp_path, 10)
+    partial = _make(tmp_path, 20, complete=False)
+    moved = restart.quarantine_partial(str(tmp_path))
+    assert moved == [partial + ".partial"]
+    assert os.path.isdir(valid) and not os.path.exists(partial) and os.path.isdir(partial + ".partial")
+    assert restart.quarantine_partial(str(tmp_path)) == []  # idempotent
+
+
+def test_restarts_until_success_resuming_from_latest(tmp_path):
+    calls = []
+
+    def launch(path, step):
+        calls.append((path, step))
+        if len(calls) == 1:
+            _make(tmp_path, 5)
+            _make(tmp_path, 8, complete=False)  # crash while writing step 8
+            return 1
+        if len(calls) == 2:
+            _make(tmp_path, 8)  # the new run re-saves step 8 (the partial one was set aside), then crashes
+            return 137
+        return 0
+
+    rc = restart.run_with_restarts(launch, str(tmp_path), max_restarts=5)
+    assert rc == 0
+    assert calls == [(None, 0), (str(tmp_path / "step_5"), 5), (str(tmp_path / "step_8"), 8)]
+    assert (tmp_path / "step_8.partial").is_dir()
+
+
+def test_gives_up_after_max_restarts_without_progress(tmp_path):
+    n = []
+
+    def launch(path, step):
+        n.append(step)
+        return 3
+
+    assert restart.run_with_restarts(launch, str(tmp_path), max_restarts=2) == 3
+    assert len(n) == 3  # first launch + 2 restarts that made no progress
+
+
+def test_progress_resets_the_consecutive_failure_count(tmp_path):
+    n = []
+
+    def launch(path, step):
+        n.append(step)
+        if len(n) % 2 == 0:
+            _make(tmp_path, 10 * len(n))  # every other launch gets past the previous checkpoint
+        return 0 if len(n) == 9 else 3
+
+    # 8 failures in total, but never 2 in a row without a newer checkpoint
+    assert restart.run_with_restarts(launch, str(tmp_path), max_restarts=1) == 0
+    assert len(n) == 9
+
+
+def test_exit_codes_are_normalized():
+    assert restart.normalize_exit_code(-9) == 137 and restart.normalize_exit_code(2) == 2
+
+
+def test_wrapper_signal_is_forwarded_and_not_relaunched(tmp_path):
+    import signal
+    import subprocess
+
+    child = tmp_path / "child.py"
+    count = tmp_path / "count"
+    child.write_text(
+        "import signal,sys,time,os\n"
+        f"open({str(count)!r},'a').write('x')\n"
+        "signal.signal(signal.SIGTERM, lambda *a: sys.exit(5))\n"
+        "print('READY',flush=True)\n"
+        "time.sleep(60)\n"
+    )
+    out = tmp_path / "ckpt"
+    out.mkdir()
+    p = subprocess.Popen(
+        [sys.executable, "-m", "primus.backends.diffusion.diffusers.resilience.restart", "--output-dir", str(out),
+         "--max-restarts", "5", "--", sys.executable, str(child)],
+        stdout=subprocess.PIPE, text=True,
+    )  # fmt: skip
+    assert p.stdout.readline().strip() == "READY"
+    p.send_signal(signal.SIGTERM)
+    assert p.wait(timeout=20) == 128 + signal.SIGTERM  # forwarded to the child, then no relaunch
+    assert count.read_text() == "x"
+
+
+def test_target_step_reached_means_done(tmp_path):
+    _make(tmp_path, 50)
+    assert (
+        restart.run_with_restarts(lambda p, s: pytest.fail("must not launch"), str(tmp_path), target_step=50)
+        == 0
+    )
+
+
+def test_cli_relaunches_a_command_with_placeholders(tmp_path):
+    marker = tmp_path / "count"
+    script = (
+        "import os,sys;out=sys.argv[1];m=sys.argv[2];latest=sys.argv[3]\n"
+        "n=int(open(m).read()) if os.path.exists(m) else 0\n"
+        "open(m,'w').write(str(n+1))\n"
+        "d=os.path.join(out,'step_%d'%(n+1));os.makedirs(d)\n"
+        "[open(os.path.join(d,f),'w').write('x') for f in ('.metadata','trainer_state.pt')]\n"
+        "if n<2: sys.exit(1)\n"  # crash before COMPLETE on the first two launches
+        "open(os.path.join(d,'COMPLETE'),'w').write('{}');print('LATEST=',latest)\n"
+    )
+    f = tmp_path / "job.py"
+    f.write_text(script)
+    out = tmp_path / "ckpt"
+    out.mkdir()
+    rc = restart.main(
+        ["--output-dir", str(out), "--max-restarts", "4", "--",
+         sys.executable, str(f), str(out), str(marker), "{latest}"]
+    )  # fmt: skip
+    assert rc == 0
+    assert (out / "step_3" / "COMPLETE").exists()
+    assert (out / "step_1.partial").is_dir() and (out / "step_2.partial").is_dir()
