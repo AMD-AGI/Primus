@@ -22,6 +22,10 @@ two projections).  These tests verify:
   7. ``_build_env`` strips the tuning-agent subtree from PYTHONPATH so the
      subprocess can't pick up a nested ``primus/`` package that shadows
      the outer one.
+  8. The simulate-mode memory cap is checked against the projected total
+     for every recompute mode.
+  9. Selective-recompute trial YAMLs carry no ``recompute_method`` or
+     ``recompute_num_layers``; full-recompute trials keep them.
 """
 
 from __future__ import annotations
@@ -32,6 +36,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import yaml
 
 # Skip the whole module if the tuning-agent isn't importable in this env
 # (e.g. running unit_tests against the outer Primus alone without the
@@ -435,6 +440,80 @@ def test_evaluate_benchmark_handles_perf_failure(evaluator, tmp_path, monkeypatc
     assert result.legal is False
     assert n_calls["perf"] == 1 and n_calls["mem"] == 0
     assert "performance --benchmark failed" in (result.reason or "")
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Simulate-mode memory cap (mocked _run)
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("recompute", [None, "selective", "full"])
+@pytest.mark.parametrize("projected_gb, legal", [(250.0, True), (270.0, False)])
+def test_memory_cap_uses_raw_projection(tmp_path, monkeypatch, recompute, projected_gb, legal):
+    """The cap (288 × 0.9 = 259.2 GB) is checked against the projected total for every recompute mode."""
+    monkeypatch.setattr(
+        ev_mod,
+        "_run",
+        lambda cmd, cwd, env, timeout: (0, f"Projected Total Memory: {projected_gb} GB\n", 0.1),
+    )
+    monkeypatch.setattr(
+        ev_mod,
+        "write_trial_yaml",
+        lambda arch, cfg, out, tag: out / f"trial_{tag}.yaml",
+    )
+    _stub_legality(monkeypatch)
+    evaluator = Evaluator(
+        agent_cfg=_make_agent_cfg(tmp_path), arch=_make_arch(), primus_root=tmp_path, mode="memory-real"
+    )
+    cfg = _make_trial_cfg()
+    cfg.recompute_granularity = recompute
+
+    result = evaluator.evaluate_memory_only(cfg, "cap_sim")
+    assert result.legal is legal
+    assert result.memory_per_gpu_gb == projected_gb
+    assert result.memory_per_gpu_gb_adjusted == projected_gb
+    if not legal:
+        assert f"memory {projected_gb:.1f} GB > cap 259.2 GB" in result.reason
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# write_trial_yaml recompute fields
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    "recompute, method, num_layers",
+    [("selective", None, None), ("full", "block", 4)],
+)
+def test_write_trial_yaml_recompute_fields(tmp_path, recompute, method, num_layers):
+    """Selective trials clear the workload's recompute_method/num_layers; full keeps block/N."""
+    workload = tmp_path / "workload.yaml"
+    workload.write_text(
+        yaml.safe_dump(
+            {
+                "modules": {
+                    "pre_trainer": {
+                        "overrides": {
+                            "recompute_granularity": "full",
+                            "recompute_method": "block",
+                            "recompute_num_layers": 32,
+                        }
+                    }
+                }
+            }
+        )
+    )
+    arch = _make_arch()
+    arch.workload_path = str(workload)
+    cfg = _make_trial_cfg()
+    cfg.recompute_granularity = recompute
+    cfg.recompute_num_layers = 4
+
+    out = ev_mod.write_trial_yaml(arch, cfg, tmp_path / "trials", "rc")
+    overrides = yaml.safe_load(out.read_text())["modules"]["pre_trainer"]["overrides"]
+    assert overrides["recompute_granularity"] == recompute
+    assert overrides["recompute_method"] == method
+    assert overrides["recompute_num_layers"] == num_layers
 
 
 def test_parse_metrics_collects_op_gap_markers():

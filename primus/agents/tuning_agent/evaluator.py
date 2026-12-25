@@ -252,8 +252,13 @@ def write_trial_yaml(arch: ArchitectureRecord, cfg: TrialConfig, out_dir: Path, 
     # 5) memory levers ----------------------------------------------------
     if cfg.recompute_granularity in ("selective", "full"):
         overrides["recompute_granularity"] = cfg.recompute_granularity
-        overrides["recompute_method"] = overrides.get("recompute_method", "block")
-        overrides["recompute_num_layers"] = cfg.recompute_num_layers or 1
+        if cfg.recompute_granularity == "full":
+            overrides["recompute_method"] = overrides.get("recompute_method", "block")
+            overrides["recompute_num_layers"] = cfg.recompute_num_layers or 1
+        else:
+            # Megatron requires both to be None for selective recompute.
+            overrides["recompute_method"] = None
+            overrides["recompute_num_layers"] = None
         # Some workload yamls (DeepSeek V3) ship a more granular
         # ``recompute_layer_ids`` (a comma-separated string of layer
         # indices) which Primus's arg parser then asserts must be a real
@@ -712,26 +717,11 @@ class Evaluator:
 
         # memory cap enforcement
         #
-        # Caveat for `recompute_granularity in {"selective", "none", None}`:
-        # Primus's analytic memory model only models ``full`` recompute
-        # (see core/projection/module_profilers/language_model.py:504). For
-        # ``selective`` and ``none`` it stores **all** per-layer activations,
-        # which over-counts vs. real Megatron runs (selective saves ~50%
-        # because attention activations are recomputed). To avoid falsely
-        # pre-rejecting these in *benchmark* mode (where the actual GPU run
-        # is the ground truth and will OOM if it can't fit), we apply a
-        # heuristic correction:
-        #   - "selective": multiply projection by 0.55  (saves attention)
-        #   - "none"/None: leave as-is, trust the projection
-        # When in benchmark mode, even a still-over-cap result is treated
-        # as ADVISORY: log it but proceed to benchmark, because real OOM is
-        # the only authoritative answer. In simulate / memory-only modes
-        # the projection remains authoritative.
+        # The memory projection already accounts for ``selective`` recompute,
+        # so its total is compared to the cap as-is.
         cap = self.cfg.optimization.hbm_capacity_gb * (1 - self.cfg.optimization.memory_safety_margin)
-        adjusted_mem = result.memory_per_gpu_gb
-        if cfg.recompute_granularity == "selective" and adjusted_mem is not None:
-            adjusted_mem = adjusted_mem * 0.55
-        result.memory_per_gpu_gb_adjusted = adjusted_mem
+        mem = result.memory_per_gpu_gb
+        result.memory_per_gpu_gb_adjusted = mem
 
         # Strict memory enforcement: any trial whose projected per-GPU
         # memory exceeds the safety-margined HBM cap is rejected up-front,
@@ -742,10 +732,10 @@ class Evaluator:
         # measurement avoided the projected bottleneck — but that's a
         # measurement artefact, not a green light to deploy the config to
         # the target N-node cluster.
-        if adjusted_mem is not None and adjusted_mem > cap:
+        if mem > cap:
             result.legal = False
             result.reason = (
-                f"memory {adjusted_mem:.1f} GB > cap {cap:.1f} GB "
+                f"memory {mem:.1f} GB > cap {cap:.1f} GB "
                 f"(HBM={self.cfg.optimization.hbm_capacity_gb} GB, margin="
                 f"{self.cfg.optimization.memory_safety_margin})"
             )
