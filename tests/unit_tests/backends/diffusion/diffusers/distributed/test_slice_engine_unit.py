@@ -109,6 +109,20 @@ def test_the_slice_refuses_what_it_does_not_wire_yet(virtual, kw, match):
         _validate(**kw)
 
 
+def test_the_slice_refuses_activation_checkpointing_that_skips_the_last_blocks():
+    parallel = {"activation_checkpointing": True, "activation_checkpointing_skip_last_blocks": 1}
+    _load({}, primus_diffusion_parallel=parallel)
+    with pytest.raises(
+        ValueError, match=r"activation_checkpointing_skip_last_blocks .* is not supported yet"
+    ):
+        _validate()
+    # the key does nothing without activation checkpointing, and a count of 0 is the plain case
+    _load({}, primus_diffusion_parallel=dict(parallel, activation_checkpointing=False))
+    _validate()
+    _load({}, primus_diffusion_parallel=dict(parallel, activation_checkpointing_skip_last_blocks=0))
+    _validate()
+
+
 def test_the_slice_needs_a_world_of_one_stage():
     _load({})
     with pytest.raises(ValueError, match="needs parallelism.pp_size: 1"):
