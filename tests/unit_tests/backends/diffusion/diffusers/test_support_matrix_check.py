@@ -6,8 +6,8 @@
 
 """The generated support-matrix block of the diffusers docs is up to date (CPU).
 
-``gen_support_matrix.py`` builds the table from the model registry and the declared options. A change that adds a
-model, a capability or a key must regenerate the block (``python docs/04-technical-guides/diffusion-models/diffusers/
+``gen_support_matrix.py`` builds the table from the model registry. A change that adds a
+model or a capability must regenerate the block (``python docs/04-technical-guides/diffusion-models/diffusers/
 gen_support_matrix.py``); this test fails until it does.
 """
 
