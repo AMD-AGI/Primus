@@ -30,15 +30,16 @@ parallelism, ``stage_metadata: static`` and ``schedule: 1f1b``. Refused at setup
 schedule does not take (a multiple of ``max(1, M // pp_size)`` is needed), hybrid sharding (``dp_replicate``), a checkpoint or
 export (the chunks are not the model's FSDP root, so the model's state-dict paths do not apply yet), the recording keys
 (``record_pipeline``, ``record_actions``, ``record_warmup_steps``: the schedule built here does not attach the recorder) and an
-explicit ``primus_diffusion_parallel.no_reshard_units`` (it would apply to each chunk, not to the model). Resuming from a checkpoint is
-refused at the engine only (``load_checkpoint`` raises ``NotImplementedError``, after the build), not at setup.
+explicit ``primus_diffusion_parallel.no_reshard_units`` (it would apply to each chunk, not to the model) and resuming from a checkpoint
+(``checkpoint.resume`` on and a complete ``step_N`` in ``training.output_dir``; the engine's ``load_checkpoint`` raises
+``NotImplementedError`` as the backstop).
 Context and tensor parallelism, compile, quantization, LoRA and the other refusals of ``pp.validate_pp`` hold as they do for
 one stage per rank.
 """
 
 from __future__ import annotations
 
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 import torch
 
@@ -88,8 +89,11 @@ def validate_virtual(
     grad_accum: int,
     dp_replicate: int = 1,
     checkpoints: bool = False,
+    resume_from: Optional[str] = None,
 ) -> None:
-    """The refusals of ``virtual_stages > 1``, at setup (``pp > 1``; the refusals every pipeline has are ``pp.validate_pp``'s)."""
+    """The refusals of ``virtual_stages > 1``, at setup (``pp > 1``; the refusals every pipeline has are ``pp.validate_pp``'s).
+    ``resume_from`` is the complete checkpoint the loop would resume from (the newest ``step_N`` of ``training.output_dir`` while
+    ``checkpoint.resume`` is on; every rank sees the same directory, as the resume needs), else ``None``."""
     if cfg.virtual_stages <= 1:
         return
     where = f"{SECTION}.virtual_stages: {cfg.virtual_stages}"
@@ -140,6 +144,11 @@ def validate_virtual(
         refuse(
             "a checkpoint or export (training.save_steps, checkpoint.final_save with training.output_dir, "
             "primus_diffusion_export)"
+        )
+    if resume_from:
+        refuse(
+            f"resuming from a checkpoint ({resume_from} is complete and checkpoint.resume is on; set checkpoint.resume: false "
+            "or use an empty training.output_dir)"
         )
     if not interleaved_accepts(pp, grad_accum):
         rounds = interleaved_rounds(pp, grad_accum)
