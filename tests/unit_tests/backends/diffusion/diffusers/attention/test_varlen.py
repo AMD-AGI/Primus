@@ -351,7 +351,7 @@ def test_key_unset_the_varlen_hook_installs_its_dispatch_when_the_attention_hook
     turbo_route, fresh_options, monkeypatch
 ):
     """The default backend is Turbo flash. A varlen hook that read its own ``sdpa`` default would leave the key-padding
-    mask to reach the Turbo override, which hands it to diffusers' FLASH function, and that raises on any mask.
+    mask to reach the Turbo override, which sends it to its torch SDPA fallback, so the varlen kernel would never run.
     """
     from diffusers.models import attention_dispatch as ad
 
