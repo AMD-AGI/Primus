@@ -10,7 +10,9 @@ platform:
 # pipeline (one node per stage, EP8 inside the node; the pipeline slice engine is a separate change). A clip is the latent [16, 21, 90, 160] (21 frames; 75600 tokens
 # after the 2 x 2 packing, F x H/2 x W/2 = 21 x 45 x 80 with the 3D frame / height / width RoPE) and 512 text tokens of width 3584.
 # This file holds the model, the data, EP8 x context-parallel 8 (Ulysses; EP8 = CP8 = the node) and the token-choice router. Pipeline-stage
-# selection is not set in this file. Not validated on a GPU at this size.
+# selection is not set in this file, and pipeline parallelism with context parallelism is refused until the pipeline x context-parallel
+# change, so the per-node slice cannot be run from this file yet. One node of 8 ranks reads one clip per step (data-parallel size 1, with
+# batch_size 1 and gradient_accumulation_steps 1), where sp_size 1 read eight. Not validated on a GPU at this size.
 # The perf policy here is conservative (fp32 all-gather); a GPU memory screen sets primus_diffusion_parallel.bf16_all_gather: blocks explicitly
 # and records it, since the memory model assumes bf16 gathered weights.
 # That screen needs no change to the router_dtype: float32 below: router_dtype does not apply to the token-choice router.
