@@ -1,0 +1,43 @@
+# Muse Spark 4-layer proxy on 8 nodes of 8 MI355X: EP64 (4 experts per GPU), DP64, Turbo DeepEP across nodes, no
+# expert replication. Reference arm of the 8-node replication test
+# (docs/04-technical-guides/moe-expert-replication-ep64-test.md); the replication arm,
+# muse_Spark_Open_816B_A42B-BF16-4layer-8nodes-replica-pretrain.yaml, extends this file.
+#
+# The recipe with its first 4 layers and all 256 experts (top-8), TP1, PP1, MBS 1, GBS 256 (4 micro-batches per DP
+# rank and step), lr 3e-4 decaying to 3e-5 after 50 warmup steps, fixed seed. Inherited from the recipe: its env block
+# (hipBLASLt workspace), the data keys (mock data by default; for real data set PRIMUS_MOCK_DATA=false and
+# PRIMUS_TOKENIZED_DATA_PATH), sequence 4096, overlapped gradient reduce and parameter gather, and Turbo DeepEP at
+# 32 CUs (at most 32 at EP >= 16). 600 steps (the real-data group); the test doc passes --train_iters on every run.
+#
+# Needs a Primus-Turbo built with rocSHMEM (internode DeepEP), and on ionic NICs
+# NCCL_IB_QPS_PER_CONNECTION=1 NCCL_MAX_P2P_NCHANNELS=16 for the whole job; launch command in the test doc.
+# Not run at any node count; only loaded with Primus's config loader on CPU. The same model, batch per GPU and
+# learning-rate schedule on two nodes (EP16, GBS 64) are in docs/04-technical-guides/moe-expert-replication.md,
+# "Node scope on two nodes".
+extends:
+  - muse_Spark_Open_816B_A42B-BF16-pretrain.yaml
+exp_name: ${PRIMUS_EXP_NAME:muse_spark_4layer-8nodes-deepep}
+
+modules:
+  pre_trainer:
+    overrides:
+      num_layers: 4
+      tensor_model_parallel_size: 1
+      pipeline_model_parallel_size: 1
+      expert_model_parallel_size: 64
+      micro_batch_size: 1
+      global_batch_size: 256
+      train_iters: 600
+      log_interval: 1
+      lr: 3.0e-4
+      min_lr: 3.0e-5
+      lr_warmup_iters: 50
+      seed: 1234
+      # the public DeepSeek-V3 tokenizer instead of the gated Muse Spark one; its ids fit the fixed vocab_size
+      tokenizer_type: DeepSeekV3Tokenizer
+      tokenizer_model: deepseek-ai/DeepSeek-V3
+      use_turbo_deepep: true
+      # the reference arm: no expert replication, whatever the default
+      moe_replica_planner: null
+      # the Primus-Turbo build has rocSHMEM: keep DeepEP on for an expert group across nodes
+      muse_spark_turbo_deepep_internode: true
