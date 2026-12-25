@@ -406,8 +406,17 @@ GPU_CASES = {
     "mxfp8": ({"linear": "mxfp8"}, (0.995, 0.99, 0.98)),
     "mxfp4": ({"linear": "mxfp4"}, (0.97, 0.95, 0.9)),
     "mxfp4-bwd-fp8": ({"linear": "mxfp4", "mxfp4_backward": "fp8"}, (0.97, 0.97, 0.95)),
-    "mxfp4-bwd-bf16": ({"linear": "mxfp4", "mxfp4_backward": "bf16"}, (0.97, 0.99, 0.99)),
+    "mxfp4-bwd-bf16": ({"linear": "mxfp4", "mxfp4_backward": "bf16"}, (0.97, 0.9999, 0.9999)),
 }
+
+#: Cases whose backward is the plain bf16 backward of the saved operands: both modules get the same output gradient. With
+#: the loss ``mean(out ** 2)`` the output gradient is ``2 * out / N``, so the MXFP4 forward's rounding is carried into dX
+#: and dW (cosine about 0.99 against bf16, whatever the backward does) and a floor above that fails a correct backward.
+#: With the same gradient the two backwards are the same bf16 GEMMs on the same operands. CPU emulation over 8 seeds, the
+#: deficit 1 - cosine of dX / dW against that bf16 backward: the same GEMMs with another accumulation order 4.5e-6 /
+#: 1.8e-5 at most, a tensorwise FP8 backward 6.8e-4 / 7.1e-4, an MXFP4 backward 1.4e-2 / 1.3e-2. The floors allow a deficit
+#: of 1e-4: more than 5 times the accumulation-order deficit and 7 times less than the FP8 one.
+SAME_OUTPUT_GRAD = {"mxfp4-bwd-bf16"}
 
 
 def _cos(a, b):
@@ -434,14 +443,19 @@ def test_turbo_linears_against_bf16(case):
         lin.load_state_dict(ref.state_dict())
         (backend.fp4(p) if p.linear == "mxfp4" else backend.fp8(p))(lin)
         x = torch.randn(300, 512, device="cuda")
+        g = torch.randn(300, 512, device="cuda")  # the output gradient of the cases in SAME_OUTPUT_GRAD
         results = []
         for module in (ref, lin):
             xi = x.clone().requires_grad_()
             with torch.autocast("cuda", dtype=torch.bfloat16):
                 out = module(xi)
-            out.float().square().mean().backward()
+            if case in SAME_OUTPUT_GRAD:
+                out.backward(g.to(out.dtype))
+            else:
+                out.float().square().mean().backward()
             results.append((out.detach(), xi.grad, module.weight.grad))
         (r_out, r_dx, r_dw), (o, dx, dw) = results
+        print(f"{case}: cos out {_cos(o, r_out):.6f} dx {_cos(dx, r_dx):.6f} dw {_cos(dw, r_dw):.6f}")
         assert _cos(o, r_out) >= cos_out, _cos(o, r_out)
         assert _cos(dx, r_dx) >= cos_dx, _cos(dx, r_dx)
         assert _cos(dw, r_dw) >= cos_dw, _cos(dw, r_dw)
