@@ -9,9 +9,9 @@ activation checkpointing 300 < FSDP 400, with a save/resume of the checkpoint.
 
 What runs here (CPU, 2 gloo ranks): quantization swap (a fake linear stands in for Primus-Turbo), LoRA over the
 swapped linears, activation checkpointing, FSDP2, checkpoint save + resume into a rebuilt chain.
-What is only ordering and config validation on CPU: the attention hook (the sdpa default does not apply; the Turbo
-backends need CUDA and Primus-Turbo) and context parallelism (Ulysses needs the Turbo attention backend). Both run
-for real in a GPU test.
+What is only ordering and config validation on CPU: the attention hook (it runs on every build and, on CPU, leaves
+sdpa in place and records it; the Turbo backends need CUDA and Primus-Turbo) and context parallelism (Ulysses needs
+the Turbo attention backend). Both run for real in a GPU test.
 """
 
 import ast
