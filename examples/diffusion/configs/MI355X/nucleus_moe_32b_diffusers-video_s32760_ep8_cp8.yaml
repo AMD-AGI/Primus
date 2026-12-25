@@ -12,6 +12,7 @@ platform:
 # 4095 image tokens and 64 text tokens. Token-choice router (top-8 + 1 shared expert). Not validated on a GPU at this size.
 # The perf policy here is conservative (fp32 all-gather); a GPU memory screen sets primus_diffusion_parallel.bf16_all_gather: blocks explicitly
 # and records it, since the memory model assumes bf16 gathered weights.
+# That screen needs no change to the router_dtype: float32 below: router_dtype does not apply to the token-choice router.
 # Options flow from this YAML only (no environment switches). Activation checkpointing is on (full); other
 # activation-checkpointing settings are separate runs.
 modules:
