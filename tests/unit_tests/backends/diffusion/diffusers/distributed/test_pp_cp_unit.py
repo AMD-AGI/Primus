@@ -117,6 +117,29 @@ def test_a_cp_slice_is_accepted_only_for_a_pp_cp_model_at_the_degree_of_its_own_
     validate_pp(1, "zero3", 1, 1, lora=False, quantized=False, grad_accum=4, pp_cp=True)
 
 
+def test_a_cp_slice_keeps_traffic_replayed_timing_and_emulated_replicas_refused():
+    """The merge of the traffic / timing / replica slice (which refuses context parallelism outright) with the slice's CP support (which
+    refuses those three outright): with ``cp > 1`` they stay refused, without it they are accepted as before."""
+
+    def validate(cp):
+        validate_pp(1, "zero3", cp, 1, lora=False, quantized=False, grad_accum=4, pp_cp=True)
+
+    _load_slice(cp=2)
+    validate(2)  # replay neighbours, free timing, one replica: accepted
+    _load_slice(cp=2, rank=0, neighbours={"mode": "synthetic"})
+    validate(2)
+    for virtual, match in (
+        (dict(rank=0, neighbours="traffic"), r"neighbours: traffic with context parallelism .* is not supported yet"),
+        (dict(timing="replay"), r"timing: replay with context parallelism .* is not supported yet"),
+        (dict(dp_replicas=2), r"dp_replicas: 2 with context parallelism .* is not supported yet"),
+    ):
+        _load_slice(cp=2, **virtual)
+        with pytest.raises(ValueError, match=match):
+            validate(2)
+        _load_slice(**virtual)  # the same slice without context parallelism
+        validate(1)
+
+
 # ------------------------------------------------------------------------------------------------ the record paths and the recording
 
 

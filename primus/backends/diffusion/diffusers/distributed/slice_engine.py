@@ -39,7 +39,8 @@ Supported (everything else is refused at setup with a message): ``V: 1``, ``sche
 ``traffic`` (``synthetic`` and ``traffic`` only for the rank that owns stage 0; ``traffic`` needs an even world), ``timing: free`` or ``replay``, no tensor parallelism, no hybrid sharding
 (``parallelism.dp_replicate``; ``dp_replicas`` is its emulation), activation checkpointing off or full, expert parallelism off or token-choice, context parallelism for a model that declares
 ``Capabilities.pp_cp`` (``virtual.cp`` equal to ``parallelism.sp_size``: the slice runs on the CP ranks the stage has in the real run, its
-stage forward runs under the CP plan's hooks, and a replayed recording is per CP rank: ``{cp_rank}`` in the path).
+stage forward runs under the CP plan's hooks, and a replayed recording is per CP rank: ``{cp_rank}`` in the path; with ``cp > 1`` only
+``neighbours: replay`` or ``synthetic``, ``timing: free`` and ``dp_replicas: 1``).
 """
 
 from __future__ import annotations
@@ -152,6 +153,13 @@ def validate_slice(
                 f"{where}.cp ({cfg.cp}) must equal parallelism.sp_size ({cp}): the slice runs on the context-parallel ranks its stage "
                 "has in the real pipeline, so both name that degree"
             )
+        # traffic, replayed idle gaps and emulated replicas are validated without context parallelism
+        if cfg.neighbours == "traffic":
+            refuse(f"neighbours: traffic with context parallelism (virtual cp {cfg.cp})")
+        if cfg.timing != "free":
+            refuse(f"timing: {cfg.timing} with context parallelism (virtual cp {cfg.cp})")
+        if cfg.dp_replicas != 1:
+            refuse(f"dp_replicas: {cfg.dp_replicas} with context parallelism (virtual cp {cfg.cp})")
     if tp > 1:
         refuse(f"tensor parallelism (parallelism.tp_size {tp})")
     if dp_replicate > 1:
