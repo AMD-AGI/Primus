@@ -60,6 +60,7 @@ from primus.backends.diffusion.diffusers.distributed.fsdp import (
     FSDP_HOOK_ORDER,
     SKIP_LAST_KEY,
     apply_fsdp,
+    check_uniform_param_dtype,
     fsdp_kwargs,
     skip_last_blocks_from_options,
 )
@@ -255,6 +256,7 @@ class SliceShardBuildHook:
     def apply(self, model: Any, config: Any) -> Any:
         pm = get_parallel_mesh()
         for chunk in getattr(model, CHUNKS_ATTR):
+            check_uniform_param_dtype(chunk)  # as the engine's FSDP hook does: a clear error before FSDP2's own
             apply_fsdp(chunk, pm, **fsdp_kwargs(chunk, config))
             chunk.bind_parameters()  # the model's bare parameters become the chunk's shards before the weights are allocated
         return model
