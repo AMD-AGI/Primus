@@ -21,8 +21,8 @@ model family and ``pipeline_path`` a stock pipeline with a VAE; the VAE is loade
 
 The sigma schedule is ``primus_diffusion_sampler`` (``shift``, ``sigma_schedule``); unlike the generation CLI there is
 no pipeline scheduler to read, so Flux wants ``sigma_schedule: linspace`` and a ``shift`` there. Not supported with
-context parallelism, nor with a timestep-expert model (Wan 2.2 A14B: one expert per noise range, which would denoise
-the whole schedule alone): both are refused.
+context parallelism or tensor parallelism, nor with a timestep-expert model (Wan 2.2 A14B: one expert per noise
+range, which would denoise the whole schedule alone): all are refused.
 """
 
 from __future__ import annotations
@@ -168,6 +168,8 @@ class ValidationSampler(BaseStepCallback):
         pm = trainer.engine._pmesh()
         if pm is not None and pm.dims.cp > 1:
             raise ValueError(f"{SECTION} is not supported with context parallelism (cp={pm.dims.cp})")
+        if pm is not None and pm.dims.tp > 1:
+            raise ValueError(f"{SECTION} is not supported with tensor parallelism (tp={pm.dims.tp})")
         if _sigma_window(trainer.engine) is not None:
             raise ValueError(
                 f"{SECTION} is not supported with a timestep-expert model (Wan 2.2 A14B: one expert per noise range): "

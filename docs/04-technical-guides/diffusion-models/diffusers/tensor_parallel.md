@@ -1,0 +1,96 @@
+# Tensor parallelism (diffusers backend)
+
+> **Status: experimental.** TP shards the attention heads and the feed-forward linears of every transformer block (Wan 2.1 / 2.2,
+> Qwen-Image, Flux) to reduce the parameter memory per GPU. Most of it is tested on CPU; the GPU coverage is small and
+> uses tiny random-initialised models only (see "Evidence"); GPU validation at real model sizes is pending. No speedup and no
+> memory saving is claimed.
+
+`parallelism.tp_size: N` shards the planned linears across N consecutive ranks. The TP group is the innermost axis of the
+parallel mesh `(dp_replicate, dp_shard, ring, ulysses, tp)`, with `cp = ring x ulysses`. The data-parallel size is
+`world / (dp_replicate x cp x tp)`; TP peers read the same sample and draw the same noise and timesteps.
+
+## What is sharded
+
+| Model | Sharded | Left replicated |
+|---|---|---|
+| Wan 2.1 / 2.2 | `attn1` and `attn2` `to_q`, `to_k`, `to_v` (and the I2V `add_k_proj`, `add_v_proj`) column-wise, `to_out.0` row-wise, the QK norms as `TpAcrossHeadsRMSNorm` (weight sharded on dim 0), `attn.heads` = heads / tp; the FFN `net.0.proj` column-wise and `net.2` row-wise | block norms, `scale_shift_table`, patch embedding, condition embedders, `time_proj`, `proj_out` |
+| Qwen-Image | diffusers' `_tp_plan` read as data: `to_q/k/v`, `add_q/k/v_proj` column-wise, `to_out.0`, `to_add_out` row-wise, both MLPs; `attn.heads` keeps the full count | modulation, embedders, `proj_out`, per-head QK norm weights |
+| Flux | as Qwen-Image for the double blocks; single blocks shard `to_q/k/v` and `proj_mlp`; the packed single-block `proj_out` is `TpPackedRowLinear` (weight kept whole, this rank's columns read in the forward, output all-reduced) | modulation, embedders, the packed `proj_out` weight, model `proj_out` |
+
+Wan's plan leaves out the condition embedders, `time_proj` and `proj_out` on purpose: FSDP2 already shards their parameters,
+their compute is small, and sharding them adds collectives (including, for Wan 2.2 TI2V per-token timesteps, a large forward
+all-gather). The plan is checked strictly at setup (missing module, a module that is not a plain `nn.Linear`, a dimension that
+does not divide by `tp_size`), not at the first forward. Legal `tp_size` divides the head count; head-sharded TP under Ulysses
+needs `(heads / tp_size) % ulysses == 0`.
+
+Per block (Wan, tp 2, counted with `CommDebugMode` on a tiny CPU model): 7 forward all-reduces (three row-parallel outputs and
+the QK-norm sums of squares) and 11 backward all-reduces. Sharing one input all-reduce between q, k and v of an attention would
+remove about four of them in the backward; it is not implemented.
+
+MLPerf mode refuses `parallelism.tp_size > 1`: the warm-up clip is not mesh-aware.
+
+## Replicated parameters, gradient norm and clipping
+
+Parameters that are not sharded (norms, embedders, modulation tables, row-parallel biases) are replicated across the TP group.
+FSDP2 reduces over `dp_shard_cp` only, so those copies stay equal only if every TP peer computes the same gradient.
+`DiffusersEngine.optimizer_step` therefore averages the gradients of TP-replicated parameters over the TP group before the
+gradient norm and the clip (`distributed/tp.py: sync_tp_replicated_grads`, one flat all-reduce per dtype). Parameters whose
+per-rank gradient is only a partial sum (the Qwen-Image and Flux per-head QK norm weights, the Flux packed `proj_out` weight) are
+summed instead. The gradient norm is mesh-aware (`grad_norm_sq_by_mesh`): each tensor is counted once per mesh it is sharded on.
+
+`primus_diffusion_metrics.tp_replica_check_steps: [1, 100]` compares the replicated copies across the TP group at the listed steps
+and logs the largest absolute difference as `tp_replica_diff` (0 means bitwise equal). It is off by default and does nothing
+without TP.
+
+## Attention under TP
+
+`tp_size > 1` works with any `primus_diffusion_attention.backend` except `fp8`. `deterministic: true` stays an optional
+existing key for debugging reproducibility. A call the Primus-Turbo kernel cannot serve (an attention mask, grouped-query
+attention, a dtype other than bf16/fp16, a non-GPU input) runs torch SDPA, as it does without TP; every TP peer computes its own
+heads and takes the same branch, because the mask, the dtype and the shapes are the same on all of them. Set
+`primus_diffusion_attention.backend: sdpa` to run torch SDPA for every call. A Qwen-Image run with padded text batches takes
+the SDPA path for its masked calls.
+
+## Composition
+
+Refused at setup: `sharding: ddp` or `zero1`, quantized linears, the fp8 attention backend, LoRA, validation sampling
+(`primus_diffusion_validation.every_n_steps > 0`), `primus_diffusion_compile.enable:
+true`, `keep_ffn_up_outputs`, and models without the `tp` capability. The performance policy
+turns compile off under TP.
+
+Supported: `zero2` / `zero3`, including HSDP (`dp_replicate > 1`; the TP parameters then live on `(dp_replicate, dp_shard_cp, tp)`),
+`tp_size` 2 and 4, full activation checkpointing, `optimizer.impl: auto`, gradient clipping, distributed checkpoints (a
+checkpoint saved at one TP degree resumes at another) and export (`full_tensor()` gather).
+
+Context parallelism composes with TP (`sp_size > 1` and `tp_size > 1`): the CP groups are the `ring` and `ulysses` axes of the same
+mesh, so CP ranks are strided by `tp`. Hook order is CP, TP, activation checkpointing, FSDP. FSDP2 shards over the flattened
+`dp_shard x cp` group and its divide factor stays the data-parallel size, because TP gradients are not partial sums over TP.
+
+Per-GPU throughput metrics are divided by the TP degree taken from the mesh, and the run disclosure records the TP degree that actually ran.
+
+## Evidence
+
+| Check | Status |
+|---|---|
+| TP 2 and 4 vs one process, fp32, gloo: loss, per-step gradient norm, weights (tiny Wan, Qwen-Image, Flux); bf16 autocast case | tested on CPU |
+| DP x TP, HSDP x TP, CP x TP and HSDP x CP x TP against one process; noise identity across CP and TP peers | tested on CPU |
+| DCP save at TP 2, resume at TP 1, 2, 4; export | tested on CPU |
+| Each sharded-dimension check, the strict plan check, each refusal above, mutants of the replicated-gradient sync | tested on CPU |
+| Tiny Wan (4 blocks), 2 ranks, GPU (`tp_gpu_diag.py`): TP 2 against one device, fp32 and bf16 | run on GPU; within the test's tolerance bands |
+| 20-step trainer smokes on GPU, tiny random-initialised models, synthetic latents: TP 2 for Wan, Qwen-Image and Flux; Wan with the flash attention backend; CP 2 x TP 2; TP 4; dp_shard 2 x TP 2; HSDP 2 x TP 2 | run on GPU; every run completed with finite losses, TP-sharded parameters on every rank, and the TP-replicated parameters equal across the TP peers at steps 1, 10 and 20 |
+| Noise sampling on GPU in the same smokes | the TP peers (and the CP peers) draw identical timesteps and noisy latents (first 5 steps checked) |
+| The replicated-gradient sync on GPU | GPU validation pending (the GPU control run without the sync did not differ at this tiny size; the CPU mutant tests above cover it) |
+| Flux and Qwen-Image TP against one device, CP x TP and HSDP x TP numerics, the mesh-aware clip, on GPU | GPU validation pending |
+| Wan 2.1 1.3B and 14B, Wan 2.2, per-GPU memory against FSDP, step time, ring x TP, masked Qwen-Image text, resume at another TP degree, export, convergence | GPU validation pending |
+
+Compare a TP run with a reference at equal data-parallel size: the data slice, the per-step noise and the global batch depend on
+the data-parallel size only, so a TP run on `tp x N` GPUs and a reference on `N` GPUs see the same samples. Configs for the
+equivalence pairs are in `examples/diffusion/configs/MI355X/tp_ddp/`.
+
+## Diagnostics
+
+`tests/integration_tests/backends/diffusion/diffusers/distributed/tp_gpu_diag.py` is a two-rank cuda/RCCL diagnostic (run it with
+`torchrun --nproc_per_node 2`; it is not a pytest test). `tools/diffusion/grad_probe.py`, run through
+`tools/diffusion/train_with_grad_probe.py`, dumps per rank the norm and sha1 of named parameters' gradients and of the input
+gradient of named modules (`primus_diffusion_metrics.grad_probe_params`, `grad_probe_input_modules`, `grad_probe_step`) to
+`<output_dir>/grad_probe_rank<R>.json`. Both are optional diagnostic helpers for comparing runs; neither is part of the product package.

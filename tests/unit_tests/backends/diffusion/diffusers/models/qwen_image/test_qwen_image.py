@@ -56,7 +56,7 @@ def test_registered_and_hooks():
     m = tiny()
     assert len(m.fsdp_wrap_units()) == CFG["num_layers"]
     registry.validate_requests(m, {"fp8": True, "lora": True})
-    for unsupported in ({"mx": True}, {"cp": 2}):  # cp needs token padding
+    for unsupported in ({"mx": True}, {"ep": 2}):  # cp is declared (tests/qwen_image/test_cp_qwen_image.py)
         with pytest.raises(registry.RegistryError):
             registry.validate_requests(m, unsupported)
     flt = m.quant_filters()
