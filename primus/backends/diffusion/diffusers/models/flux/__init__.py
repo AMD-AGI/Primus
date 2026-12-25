@@ -9,6 +9,7 @@
 
 from primus.backends.diffusion.diffusers.models.flux import (  # noqa: F401
     data,
+    fused_linear1,
     fused_mlp,
     fused_ops,
     fused_qkv,

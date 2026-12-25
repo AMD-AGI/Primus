@@ -62,9 +62,9 @@ def is_split(block: nn.Module) -> bool:
     return bool(_sizes(block))
 
 
-def _half(old: nn.Linear, weight: torch.Tensor, bias: Optional[torch.Tensor]) -> nn.Linear:
-    """A ``Float6Linear`` (``old``'s class and settings: config, ``eval_bf16``, ``min_tokens``, mode) holding ``weight`` and
-    ``bias`` as its own parameters."""
+def linear_like(old: nn.Linear, weight: torch.Tensor, bias: Optional[torch.Tensor]) -> nn.Linear:
+    """A linear of ``old``'s class and settings (a ``Float6Linear``: config, ``eval_bf16``, ``min_tokens``, mode) holding ``weight``
+    and ``bias`` as its own parameters (``fused_linear1`` builds its fused first linear with it as well)."""
     with torch.device("meta"):
         new = nn.Linear(weight.shape[1], weight.shape[0], bias=bias is not None)
     new.weight = nn.Parameter(weight, requires_grad=old.weight.requires_grad)
@@ -87,8 +87,8 @@ def split_block(block: nn.Module, features: int) -> Tuple[int, int]:
     ko = proj_out.in_features - features
     weight = proj_out.weight.detach()
     bias = None if proj_out.bias is None else proj_out.bias.detach().clone()
-    attn = _half(proj_out, weight[:, :ko].contiguous(), bias)
-    mlp = _half(proj_out, weight[:, ko:].contiguous(), None)
+    attn = linear_like(proj_out, weight[:, :ko].contiguous(), bias)
+    mlp = linear_like(proj_out, weight[:, ko:].contiguous(), None)
     rebuilt: "OrderedDict[str, nn.Module]" = OrderedDict()
     for name, mod in block._modules.items():
         if name == STOCK:
