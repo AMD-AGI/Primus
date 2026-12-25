@@ -528,7 +528,9 @@ jobs:
           MAXFAIL_ARGS=()
           [[ "${PRIMUS_CI_FULL:-0}" == "1" ]] || MAXFAIL_ARGS=(--maxfail=1)
           # Single-process test modules run one per GPU, then the multi-process ones (tests/unit_tests/conftest.py).
-          ARGS=("${MAXFAIL_ARGS[@]}" ./tests/unit_tests/ "${TIER_ARGS[@]}" --cov=primus --cov-branch
+          # The image carries the pins of primus/backends/diffusion/diffusers/requirements.txt (see the Dockerfile),
+          # so --require-diffusers makes a missing or unmet diffusers a collection error, not a skipped module.
+          ARGS=("${MAXFAIL_ARGS[@]}" ./tests/unit_tests/ "${TIER_ARGS[@]}" --require-diffusers --cov=primus --cov-branch
             --deselect=tests/unit_tests/megatron/cco/test_tp_overlap.py::TPOverlapTestCase::test_fp8_te_linear
             --deselect=tests/unit_tests/megatron/cco/test_tp_overlap.py::TPOverlapTestCase::test_te_linear
             --deselect=tests/unit_tests/megatron/transformer/moe/test_token_dispatcher.py::TestFlexDispatcher::test_forward_backward
@@ -929,7 +931,9 @@ jobs:
           MAXFAIL_ARGS=()
           [[ "${PRIMUS_CI_FULL:-0}" == "1" ]] || MAXFAIL_ARGS=(--maxfail=1)
           # Single-process test modules run one per GPU, then the multi-process ones (tests/unit_tests/conftest.py).
-          ARGS=("${MAXFAIL_ARGS[@]}" ./tests/unit_tests/ "${TIER_ARGS[@]}" --cov=primus --cov-branch
+          # The image carries the pins of primus/backends/diffusion/diffusers/requirements.txt (see the Dockerfile),
+          # so --require-diffusers makes a missing or unmet diffusers a collection error, not a skipped module.
+          ARGS=("${MAXFAIL_ARGS[@]}" ./tests/unit_tests/ "${TIER_ARGS[@]}" --require-diffusers --cov=primus --cov-branch
             --deselect=tests/unit_tests/megatron/cco/test_tp_overlap.py::TPOverlapTestCase::test_fp8_te_linear
             --deselect=tests/unit_tests/megatron/cco/test_tp_overlap.py::TPOverlapTestCase::test_te_linear
             --deselect=tests/unit_tests/megatron/transformer/moe/test_token_dispatcher.py::TestFlexDispatcher::test_forward_backward
