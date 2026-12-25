@@ -423,6 +423,14 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
 
         parallelism = args.sections["parallelism"]
         precision = options.string("primus_diffusion_precision.linear", "bf16").lower()
+        output_dir = args.sections["training"].get("output_dir")
+        resume_from = None
+        if output_dir and bool((args.sections.get("checkpoint") or {}).get("resume", True)):
+            from primus.backends.diffusion.diffusers.trainer.loop import (
+                latest_checkpoint,
+            )
+
+            resume_from = latest_checkpoint(str(output_dir))
         pp_validate(
             pp_degree(parallelism),
             ddp.sharding_from_options(),
@@ -444,6 +452,7 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
                 "primus_diffusion_export" in options.loaded_sections()
                 and PpConfig.from_options().virtual_stages > 1
             ),
+            resume_from=resume_from,
         )
 
     def _validate_ep(self, args) -> None:
