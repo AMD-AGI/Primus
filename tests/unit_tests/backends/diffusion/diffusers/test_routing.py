@@ -108,6 +108,13 @@ def _native_example_configs():
     return [f for f in files if "_diffusers" not in f.name]
 
 
+def _diffusers_example_configs():
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[5]
+    return sorted((root / "examples/diffusion/configs").glob("*/*_diffusers*.yaml"))
+
+
 @pytest.mark.parametrize("path", _native_example_configs(), ids=lambda p: f"{p.parent.name}/{p.name}")
 def test_every_native_example_stays_native(path, tmp_path, monkeypatch):
     """No shipped config selects the new path, and all of them still resolve."""
@@ -126,3 +133,34 @@ def test_every_native_example_stays_native(path, tmp_path, monkeypatch):
         DiffusionAdapter().convert_config(module_cfg.params)
         checked += 1
     assert checked, f"{path.name}: no module was checked"
+
+
+@pytest.mark.parametrize("path", _diffusers_example_configs(), ids=lambda p: f"{p.parent.name}/{p.name}")
+def test_diffusers_examples_resolve_to_the_diffusers_builder(path, tmp_path, monkeypatch):
+    """Every *_diffusers* example selects the new path and passes the argument builder."""
+    pytest.importorskip("yaml")
+    from primus.core.config.primus_config import get_module_config, load_primus_config
+
+    monkeypatch.setenv("PRIMUS_WORKSPACE", str(tmp_path))
+    monkeypatch.setenv("OUTPUT_DIR", str(tmp_path / "run"))  # keeps the run directory under tmp_path
+    cfg = load_primus_config(path)
+    module = "post_trainer" if "posttrain" in path.name else "pre_trainer"
+    module_cfg = get_module_config(cfg, module)
+    assert get_impl(module_cfg.params) == "diffusers"
+    args = DiffusionAdapter().convert_config(module_cfg.params)
+    from primus.backends.diffusion.diffusers import (
+        components,
+        models,
+        options,
+        registry,
+    )
+
+    models.load_all()
+    components.load_all()
+    assert args.model["name"] in registry.registered_names()
+    assert args.stage == ("posttrain" if module == "post_trainer" else "pretrain")
+    assert args.sections["training"]["steps"]
+    from primus.backends.diffusion.diffusers.args import validate_public_keys
+
+    validate_public_keys(args.sections)  # the setup() key check, after the components declared theirs
+    options.validate()  # every option in the example is declared by a loaded package

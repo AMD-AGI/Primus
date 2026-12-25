@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import inspect
 import logging
 import os
 from typing import Any
@@ -120,6 +121,12 @@ def resolve_objective_name(stage: str, data_source_name: str) -> str:
     return name
 
 
+def _load_kwargs(model_cls: Any, device: str) -> dict:
+    """Keywords of ``model_cls.load`` beyond the config and the dtype: the run's device, for a class whose ``load``
+    takes one (Flux builds its random init on it, so a gloo run on a GPU node stays on the CPU)."""
+    return {"device": device} if "device" in inspect.signature(model_cls.load).parameters else {}
+
+
 def assert_sharded(engine: Any, pmesh: Any) -> None:
     """A multi-rank run must have an FSDP-wrapped (``sharding: zero2 | zero3``) or DDP-wrapped (``ddp | zero1``)
     model: without it every rank trains its own unsynchronised replica while the logged loss (a data-parallel
@@ -194,6 +201,9 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
         through ``options`` (``performance`` only; explicit options are never overwritten) and logged once."""
         precision = options.string("primus_diffusion_precision.linear", "bf16").lower()
         registration = registry.get_by_name(args.model["name"])
+        from primus.backends.diffusion.diffusers.attention import (
+            turbo as attention_turbo,
+        )
         from primus.backends.diffusion.diffusers.distributed.ddp import (
             FSDP_SHARDINGS,
             sharding_from_options,
@@ -204,8 +214,7 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
             fsdp=self._world_size() > 1 and sharding in FSDP_SHARDINGS,
             sharding=sharding if self._world_size() > 1 else "zero3",
             cp=int(args.sections["parallelism"].get("sp_size", 1) or 1),
-            quantized=precision != "bf16"
-            or options.string("primus_diffusion_attention.backend", "sdpa") == "fp8",
+            quantized=precision != "bf16" or attention_turbo.installed_backend() == "fp8",
             has_wrap_units=hasattr(registration.primus_cls, "fsdp_wrap_units"),
             spike_skip=(lambda c: c.spike_factor > 0 and c.spike_action == "skip")(
                 resilience_config.ResilienceConfig.from_options()
@@ -363,7 +372,11 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
         ring = parallelism.get("ring_degree", 1)
         if ring is None or int(ring) < 1:
             raise ValueError(f"parallelism.ring_degree must be >= 1 (1 = no ring attention), got {ring!r}")
-        if int(ring) > 1 and options.string("primus_diffusion_attention.backend", "sdpa") == "fp8":
+        from primus.backends.diffusion.diffusers.attention import (
+            turbo as attention_turbo,
+        )
+
+        if int(ring) > 1 and attention_turbo.installed_backend() == "fp8":
             raise ValueError(
                 "parallelism.ring_degree > 1 is not supported with primus_diffusion_attention.backend: fp8 "
                 "(ring attention has no FP8 kernel); use Ulysses only (ring_degree: 1) or backend flash"
@@ -485,8 +498,10 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
         if device == "cuda":
             device = f"cuda:{torch.cuda.current_device()}"
         model = self.registration.primus_cls.load(
-            args.model["config"], torch_dtype=torch.float32
-        )  # fp32 masters
+            args.model["config"],
+            torch_dtype=torch.float32,  # fp32 masters
+            **_load_kwargs(self.registration.primus_cls, device),
+        )
         self._apply_profile_to_model(model)
         self._apply_sigma_window(model)
         cfg = EngineConfig.from_sections(sections, device=device)
