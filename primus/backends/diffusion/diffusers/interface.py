@@ -31,7 +31,16 @@ from __future__ import annotations
 
 import fnmatch
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, ClassVar, Mapping, Optional, Sequence, Tuple
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    ClassVar,
+    Mapping,
+    Optional,
+    Sequence,
+    Tuple,
+    Union,
+)
 
 if TYPE_CHECKING:  # pragma: no cover
     import torch
@@ -139,8 +148,10 @@ class TpHeadPlan:
 class PpPlan:
     """How a model is cut into pipeline stages (a plain description; the splitting code is ``distributed/pp.py``).
 
-    ``blocks`` names the ``nn.ModuleList`` of repeated blocks; the stage that owns blocks ``i..j`` keeps them in a
-    ``nn.ModuleDict`` under their original index, so every parameter keeps its full-model name. ``prologue`` names the
+    ``blocks`` names the ``nn.ModuleList`` of repeated blocks (a tuple of names for a model with several lists that run
+    one after the other, e.g. Flux's double and single blocks; the cut is over their concatenation); the stage that
+    owns blocks ``i..j`` keeps them in a ``nn.ModuleDict`` under their original index (the index within its own list),
+    so every parameter keeps its full-model name. ``prologue`` names the
     submodules and parameters only the first stage keeps (embedders), ``epilogue`` the ones only the last stage keeps
     (output norm and projection). Everything else (parameter-free modules such as rotary tables) stays on every stage.
 
@@ -149,13 +160,19 @@ class PpPlan:
     (the first stage gets ``first_args``); a non-last stage returns the tuple the next stage takes, the last stage
     returns the prediction. ``first_args(model, latents, timestep, conditioning)`` is what ``predict`` would pass to
     the stock forward, as the first stage's positional arguments. ``shape`` is the latent shape (a per-stage kwarg).
+
+    ``stage_kwargs(model, latents, timestep, conditioning)`` (optional) returns a dict of per-micro-batch inputs that are
+    not carried between stages and need no gradient (a model whose glue needs more than the latent shape on every stage, for
+    example the image shapes and the text mask a rotary table is built from). Every stage computes it from its own copy of
+    the micro-batch and ``forward`` receives it as extra keyword arguments. ``None`` (default): ``forward`` gets none.
     """
 
-    blocks: str
+    blocks: Union[str, Tuple[str, ...]]
     prologue: Sequence[str]
     epilogue: Sequence[str]
     forward: Any
     first_args: Any
+    stage_kwargs: Any = None
 
 
 @dataclass(frozen=True)
