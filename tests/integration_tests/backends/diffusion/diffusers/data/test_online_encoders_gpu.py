@@ -7,14 +7,15 @@
 """The in-tree Wan online encoder route on a GPU with real weights (one batch).
 
 The unit tests run the route on tiny random pipelines on the CPU in float32. This module runs it where it is meant to
-run: UMT5-XXL in bfloat16 and the Wan VAE in float16 on CUDA, a CUDA generator for the posterior sample.
+run: UMT5-XXL in bfloat16 and the Wan VAE in float16 on CUDA, a CUDA generator for the posterior sample
+(``online.sample: true``; the default takes the posterior mean).
 
 * Text: the route's embeddings against the same encoder in float32 (the AutoModel processor's ``encode_text`` calls,
   without the half-precision cast): relative error below the limit of ``check_wan_text``, rows past each prompt exactly
   zero, the mask equal to the tokenizer's attention mask.
-* VAE: the route's posterior sample against the posterior mean AutoModel caches (``encode_video(deterministic=True)``)
-  on the same VAE: the same shape, finite, within the posterior spread of the mean, repeatable from one seed, and not
-  equal to the mean (the route samples). The comparison against an AutoModel preprocessing cache entry of the same
+* VAE: the route's posterior sample (``sample: true``) against the posterior mean AutoModel caches
+  (``encode_video(deterministic=True)``) on the same VAE: the same shape, finite, within the posterior spread of the
+  mean, repeatable from one seed, and not equal to the mean (the route samples). The comparison against an AutoModel preprocessing cache entry of the same
   clip is not part of this test: it needs that tool's output directory.
 
 Skipped without a GPU or when the stock Wan2.1-T2V-1.3B-Diffusers directory is not mounted.
@@ -73,7 +74,7 @@ def check_wan_text(pipe: str, device: str, rel: float = 0.05) -> None:
 
 def check_wan_vae(pipe: str, device: str) -> None:
     """Route posterior sample against the posterior mean AutoModel caches, on the same VAE."""
-    route = WanVae(OnlineEncoderConfig(route="wan", model=pipe), device)
+    route = WanVae(OnlineEncoderConfig(route="wan", model=pipe, sample=True), device)
     gen = torch.Generator().manual_seed(0)
     pixels = torch.rand(1, 3, 9, 64, 64, generator=gen).mul(2).sub(1)  # [-1, 1], 4k + 1 frames
     a = route.encode(pixels, generator=torch.Generator(device).manual_seed(1))

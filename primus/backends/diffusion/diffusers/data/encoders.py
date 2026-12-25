@@ -9,9 +9,11 @@
 
     data: {source: online}                       # wan;  flux: source: flux_online
     primus_diffusion_data:
-      normalize_latents: true                    # wan: required (the VAE returns raw samples), checked
+      normalize_latents: true                    # wan: required (the VAE returns the raw posterior), checked
       online:
         route: wan                               # wan | flux
+        sample: false                            # wan: false (default) = posterior mean, as AutoModel; true = a seeded
+                                                 # posterior sample
         model: /models/Wan2.1-T2V-14B-Diffusers  # local pipeline dir (not a Hub id on multi-rank runs); components
                                                  # are read from its subfolders
         clips_dir: /data/clips                   # reader: media files + captions jsonl ({"file": ..., "caption": ...})
@@ -27,18 +29,21 @@ Same as AutoModel:
   ``text_encoder_2``, ``tokenizer_2``), a local directory or a Hub id (see the multi-rank note below);
 * Wan text: UMT5 in bfloat16 (float32 on CPU), the prompt cleaned as the Wan pipeline does (ftfy when installed, HTML
   unescape, whitespace), tokenized to 226 tokens with the attention mask, trimmed to the prompt length and zero-padded
-  back; Wan VAE float16 on CUDA (float32 on CPU); ``primus_diffusion_data.normalize_latents: true`` (required, checked)
-  applies the Wan 2.1 channel mean / std;
+  back; Wan VAE float16 on CUDA (float32 on CPU) encoding the posterior **mean** (``online.sample: false``, the default;
+  AutoModel's ``encode_video(deterministic=True)``); ``primus_diffusion_data.normalize_latents: true`` (required,
+  checked) applies the Wan 2.1 channel mean / std;
 * FLUX: both encoders bfloat16, tokenizers with ``padding="max_length"``, ``truncation`` and the tokenizer's
   ``model_max_length``, the T5 last hidden state and the CLIP pooled output.
 
-Differences from AutoModel (not options; change them by passing ``reader`` / ``vae`` / ``text_encoder`` callables):
+Differences from AutoModel (not options, except the first; change the others by passing ``reader`` / ``vae`` /
+``text_encoder`` callables):
 
-* Wan VAE: a posterior *sample* from a seeded generator (see ``online.py``); AutoModel caches the posterior *mean* by
-  default (``encode_video(deterministic=True)``). Each latent differs from the AutoModel one by the posterior noise
-  ``exp(0.5 * logvar) * eps`` (before the channel normalization, ``eps`` fixed per seed and sample indices), so a run on
-  this route is not the same data as a run on an AutoModel cache of the same clips. The route keeps the sample; to
-  train on the mean, pass a ``vae`` callable that returns it;
+* Wan VAE with ``online.sample: true``: a posterior *sample* from a seeded generator (see ``online.py``) instead of the
+  posterior *mean* AutoModel caches by default (``encode_video(deterministic=True)``). Each latent then differs from the
+  AutoModel one by the posterior noise ``exp(0.5 * logvar) * eps`` (before the channel normalization, ``eps`` fixed per
+  seed and sample indices), so a run with it is not the same data as a run on an AutoModel cache of the same clips. The
+  default, ``sample: false``, is the mean, as AutoModel. The key is for the ``wan`` route only: the ``flux`` route hands
+  the posterior ``mean`` / ``logvar`` to the objective, which samples each step, and refuses ``sample: true``;
 * Wan VAE tiling and slicing: AutoModel's Wan processor calls ``vae.enable_slicing()`` and ``vae.enable_tiling()``;
   this route does not. ``AutoencoderKLWan`` tiles an input larger than 256 pixels in height or width (checked on
   diffusers 0.44.0.dev0), so AutoModel's 480x832 cache entries are tiled encodes with blended seams and this route's
@@ -97,6 +102,9 @@ _DTYPES = {
 @dataclass(frozen=True)
 class OnlineEncoderConfig:
     route: str  # wan | flux
+    sample: bool = (
+        False  # wan: encode a seeded posterior sample (True) instead of the posterior mean, as AutoModel
+    )
     model: Optional[str] = None  # pipeline dir or Hub id: components come from its subfolders
     vae_path: Optional[str] = None  # a component directory instead of <model>/<subfolder>
     text_encoder_path: Optional[str] = None
@@ -136,6 +144,13 @@ class OnlineEncoderConfig:
             if raw.get(k) is not None and raw[k] not in _DTYPES:
                 raise ValueError(f"{KEY}.{k} must be one of {sorted(_DTYPES)}, got {raw[k]!r}")
         out = {k: v for k, v in raw.items() if v is not None}
+        if "sample" in out and not isinstance(out["sample"], bool):
+            raise ValueError(f"{KEY}.sample must be true or false, got {out['sample']!r}")
+        if out.get("sample") and raw["route"] != "wan":
+            raise ValueError(
+                f"{KEY}.sample: true is for route: wan; the {raw['route']} route returns the posterior mean and "
+                "log-variance and its objective samples them each step"
+            )
         for k in (
             "text_max_length",
             "t5_max_length",
@@ -300,26 +315,36 @@ def media_reader(cfg: OnlineEncoderConfig) -> MediaReader:
 
 # ------------------------------------------------------------------------------------------------------ Wan
 class WanVae:
-    """``encode(pixels [B,3,T,H,W], generator=None)`` -> raw posterior sample ``[B,16,T',H/8,W/8]`` float32 (the
-    data option ``normalize_latents: true`` applies the Wan 2.1 mean / std, as AutoModel's ``encode_video``).
+    """``encode(pixels [B,3,T,H,W], generator=None)`` -> raw posterior ``[B,16,T',H/8,W/8]`` float32: the posterior mean
+    (``online.sample: false``, the default, as AutoModel's ``encode_video(deterministic=True)``; ``generator`` is then
+    unused) or a sample drawn with ``generator`` (``online.sample: true``). The data option
+    ``normalize_latents: true`` applies the Wan 2.1 mean / std, as AutoModel's ``encode_video``.
     """
 
     def __init__(self, cfg: OnlineEncoderConfig, device: Optional[str]):
         from diffusers import AutoencoderKLWan
 
+        self.sample = cfg.sample
         self.dtype = _dtype(cfg.vae_dtype, torch.float16, device)
         name, kw = cfg.component("vae", "vae")
         self.vae = _frozen(AutoencoderKLWan.from_pretrained(name, torch_dtype=self.dtype, **kw), device)
         _loaded("vae", self.vae, cfg.where("vae", "vae"), self.dtype, device)
 
     def describe(self) -> str:
-        return f"{type(self.vae).__name__}(dtype={self.dtype}, device={self.vae.device})"
+        return (
+            f"{type(self.vae).__name__}(dtype={self.dtype}, device={self.vae.device}, "
+            f"posterior={'sample' if self.sample else 'mean'})"
+        )
 
     @torch.no_grad()
     def encode(self, pixels: torch.Tensor, generator: Optional[torch.Generator] = None) -> torch.Tensor:
         dist = self.vae.encode(pixels.to(device=self.vae.device, dtype=self.vae.dtype)).latent_dist
-        out = dist.sample(generator=generator).float()
-        _logged_once(self, f"WanVae pixels={tuple(pixels.shape)} -> latents={tuple(out.shape)} {out.dtype}")
+        out = (dist.sample(generator=generator) if self.sample else dist.mode()).float()
+        _logged_once(
+            self,
+            f"WanVae pixels={tuple(pixels.shape)} -> latents={tuple(out.shape)} {out.dtype}, "
+            f"posterior {'sample' if self.sample else 'mean'}",
+        )
         return out
 
 
@@ -471,7 +496,8 @@ def build_parts(
         raise ValueError(f"{KEY}.route is {enc.route!r} but this data source needs {route!r}")
     if in_tree and enc.route == "wan" and not cfg.vae and not cfg.normalize_latents:
         raise ValueError(
-            f"{KEY}.route: wan returns the raw posterior sample: set {SECTION}.normalize_latents: true "
+            f"{KEY}.route: wan returns the raw posterior (its mean, or a sample with {KEY}.sample: true): set "
+            f"{SECTION}.normalize_latents: true "
             "(the model's Wan 2.1 channel mean / std), else the model trains on unnormalized latents"
         )
     out = []
