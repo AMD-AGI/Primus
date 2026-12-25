@@ -219,8 +219,10 @@ files under `models/<name>/`, a preset, an example config and tests.
    `set_attention_backend`. A model with its own attention module calls `attention.base.get_processor(name)` by name
    (`sdpa`, `flash` or `fp8`) rather than a kernel; the option does not change that call. A model whose attention
    processor calls torch SDPA directly and does not go through that dispatch sets `attention_dispatch = False`: with
-   the backend key unset the run records `sdpa` for it, and an explicit `flash` or `fp8` fails at setup. Without the
-   flag the model is treated as dispatching, so Turbo is installed and `set_attention_backend` is called on it.
+   the backend key unset the run records `sdpa` for it. The flag does not stop an explicit `flash` or `fp8`: the hook
+   still installs Turbo, calls `set_attention_backend("flash")` on the model and records `flash`. So the model's own
+   `set_attention_backend` must refuse every backend but `native`, as Mochi's does; then an explicit `flash` or `fp8`
+   fails at setup. Without the flag the model is treated as dispatching.
 4. Config: a preset with `model: {name: foo, impl: diffusers, config: {...}}` and an example under
    `examples/diffusion/configs/MI355X/` named `*_diffusers*`. Options go in declared
    `primus_diffusion_<area>` sections, never in environment variables.
