@@ -72,5 +72,6 @@ PP. A PP checkpoint resumes only under the same `pp_size`, block split and data-
 | Checkpoint save and resume, export, bf16 autocast, a non-finite gradient on one stage, buffering and drop-last edge cases, an uneven stage split | tested on CPU (gloo) |
 | Mesh layout and group membership of the `pp` axis, each refusal above, the MLPerf refusal | tested on CPU |
 | NCCL / RCCL runs of the worker cases of the GPU smoke on the tiny Wan model (`pp_worker.py --device cuda`: PP 2 and 4, also with data parallel and HSDP, activation checkpointing, dynamic stage metadata, checkpoint save and resume, export, a non-finite gradient, a mismatched micro-batch shape, the FSDP-root guard) and of `pp4_uneven`, on 2 and 4 GPUs | run on GPU (tiny model) |
+| `pp_worker.py --device cuda --cases trainer` on 2 GPUs (tiny Wan, `primus_diffusion_attention.backend` unset): the attention hook installed the Primus-Turbo flash backend and Primus did not fall back to torch SDPA (at the tiny head size Primus-Turbo itself picks its AITER kernel) | run on GPU (tiny model) |
 | The other worker cases (`--cases all` beyond the GPU smoke) and Wan 2.2 A14B | not run on a GPU at this revision |
 | Real Wan sizes, memory, step time, convergence, the example configs in this guide | GPU validation pending |
