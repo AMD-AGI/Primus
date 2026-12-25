@@ -2,7 +2,7 @@
 
 > **Status: experimental. GPU validation pending for real model sizes and the shipped example configs.** Pipeline parallelism (PP) splits the transformer blocks of a model into
 > stages, one stage per rank of the `pp` mesh axis, to fit models whose parameters, gradients and optimizer state do not fit
-> next to FSDP2 alone. It is tested on CPU (gloo), and the same worker cases and short trainer smokes have run on MI355X GPUs (RCCL) on tiny Wan 2.1 and Wan 2.2 A14B models; real model sizes and the example configs below have not been run on a GPU. Only Wan 2.1 and Wan 2.2 A14B declare
+> next to FSDP2 alone. It is tested on CPU (gloo). On MI355X GPUs (RCCL) the GPU smoke of the worker cases and the `pp4_uneven` case passed on the tiny Wan model with 2 and 4 GPUs; the other worker cases, Wan 2.2 A14B, real model sizes and the example configs below have not been run on a GPU. Only Wan 2.1 and Wan 2.2 A14B declare
 > it. No speedup and no memory saving is claimed; per-GPU memory is expected to be higher than FSDP over the same GPUs.
 > MLPerf mode refuses `parallelism.pp_size > 1`.
 
@@ -71,5 +71,6 @@ PP. A PP checkpoint resumes only under the same `pp_size`, block split and data-
 | PP 2 and 4 (also PP x data parallel, HSDP) against one-process gradient accumulation: gradients, global clip norm, loss, noise replay | tested on CPU (gloo) |
 | Checkpoint save and resume, export, bf16 autocast, a non-finite gradient on one stage, buffering and drop-last edge cases, an uneven stage split | tested on CPU (gloo) |
 | Mesh layout and group membership of the `pp` axis, each refusal above, the MLPerf refusal | tested on CPU |
-| NCCL / RCCL runs of the worker cases (`pp_worker.py --device cuda` on 2 and 4 GPUs) and short trainer smokes on tiny Wan 2.1 / 2.2 A14B models (PP 2 and 4, with data parallel and HSDP) | meant for GPU; not run at this revision |
+| NCCL / RCCL runs of the worker cases of the GPU smoke on the tiny Wan model (`pp_worker.py --device cuda`: PP 2 and 4, also with data parallel and HSDP, activation checkpointing, dynamic stage metadata, checkpoint save and resume, export, a non-finite gradient, a mismatched micro-batch shape, the FSDP-root guard) and of `pp4_uneven`, on 2 and 4 GPUs | run on GPU (tiny model) |
+| The other worker cases (`--cases all` beyond the GPU smoke) and Wan 2.2 A14B | not run on a GPU at this revision |
 | Real Wan sizes, memory, step time, convergence, the example configs in this guide | GPU validation pending |
