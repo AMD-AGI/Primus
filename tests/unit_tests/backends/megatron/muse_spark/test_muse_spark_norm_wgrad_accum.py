@@ -222,12 +222,14 @@ def test_centered_norm_accum_against_the_compiled_region():
     w.data.copy_(torch.randn(1024, device="cuda", generator=gen) * 0.1)
     out_ref = cn.compiled(cn.centered_norm_math)(x, centered_gain(w), 1e-5)
     dx_ref, dw_ref = torch.autograd.grad(out_ref, (x, w), g)
+    with torch.no_grad():  # the forward as the autograd.Function runs it: no grad
+        out_fwd = cn.compiled(cn.centered_norm_math)(x, centered_gain(w), 1e-5)
     runs = []
     for _ in range(2):
         w.main_grad.zero_()
         w.grad_added_to_main_grad = False
         out = nwa.centered_norm_accum(x, w, 1e-5)
-        assert torch.equal(out, out_ref)  # the same compiled forward
+        assert torch.equal(out, out_fwd)  # the same compiled forward
         out.backward(g)
         assert w.grad_added_to_main_grad is True
         runs.append((x.grad.clone(), w.main_grad.clone()))
