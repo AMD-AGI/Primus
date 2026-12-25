@@ -435,6 +435,16 @@ iterations from 1, and an evaluation "after train step N" as iteration N+1,
 so both backends line up. With `--x tokens`, MaxText runs are plotted against
 the tokens actually trained (`total_weights`, padding excluded).
 
+The diffusion trainers log a shorter step line. The native diffusion trainer
+prints `step=N loss=X ...`; the diffusers backend prints `[diffusers] step N
+key=value ...`, with N counted from 1 and `loss`, `grad_norm` and `lr` read by
+key name (the key order depends on the trainer path). A step that also prints
+`eval_loss=` (an MLPerf evaluation step) keeps its training fields and gives a
+validation point at that step. Neither line carries a step time, tokens/s or the
+total number of iterations, so `--budget-hours` reports that there is not enough
+timing data, the throughput panels stay empty, the summary has no `(of N)`, and
+a run that stopped early is only caught when you pass `--expect-iters`.
+
 You get a PNG, a CSV, and a summary:
 
 ```
