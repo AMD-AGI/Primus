@@ -10,6 +10,7 @@ action lists for the layouts the slice plays, the synthetic neighbours, the reco
 
 import re
 import socket
+import types
 
 import pytest
 
@@ -108,6 +109,44 @@ def test_timing_replay_refuses_for_now():
 def test_neighbours_traffic_refuses_at_the_runner():
     with pytest.raises(NotImplementedError, match="not supported yet"):
         sr.SliceRunner(_cfg(neighbours="traffic"), torch.nn.Module())
+
+
+# ------------------------------------------------------------------------------------------------ torch's pipelining members
+
+
+def test_the_torch_in_use_has_every_pipelining_member_the_runner_calls():
+    sr.require_torch_pipelining()
+
+
+def test_a_missing_or_reshaped_pipelining_member_is_refused_by_name(monkeypatch):
+    from torch.distributed.pipelining import PipelineStage, schedules
+
+    monkeypatch.setattr(PipelineStage, "_retrieve_recv_grads", None, raising=False)
+    monkeypatch.setattr(PipelineStage, "forward_one_chunk", lambda self, chunk, args, kwargs=None: None)
+    monkeypatch.setattr(schedules, "_add_reduce_grad", lambda actions, n: actions)
+    kinds = {name: name for name in sr._COMPUTATION_TYPES if name != "WAIT_REDUCE_GRAD"}
+    monkeypatch.setattr(schedules, "_ComputationType", types.SimpleNamespace(**kinds))
+    with pytest.raises(NotImplementedError) as err:
+        sr.require_torch_pipelining()
+    message = str(err.value)
+    assert f"torch {torch.__version__}" in message
+    assert "PipelineStage._retrieve_recv_grads is missing" in message
+    assert "PipelineStage.forward_one_chunk(chunk, args, kwargs) has no 'fwd_chunk_id'" in message
+    assert "schedules._add_reduce_grad(actions, n) has no 'n_microbatches'" in message
+    assert "_ComputationType.WAIT_REDUCE_GRAD is missing" in message
+    assert (
+        "PipelineStage.backward_one_chunk" not in message
+    )  # the members that are as expected are not listed
+
+
+def test_the_runner_and_the_recorder_check_torch_at_setup(monkeypatch):
+    from torch.distributed.pipelining import PipelineStage
+
+    monkeypatch.setattr(PipelineStage, "_retrieve_recv_activations", None, raising=False)
+    with pytest.raises(NotImplementedError, match=r"PipelineStage\._retrieve_recv_activations is missing"):
+        sr.SliceRunner(_cfg(), torch.nn.Module())
+    with pytest.raises(NotImplementedError, match=r"PipelineStage\._retrieve_recv_activations is missing"):
+        sr.PipelineRecorder(2, 1, 0, "1f1b", 2)
 
 
 # ------------------------------------------------------------------------------------------------ torch's action lists
