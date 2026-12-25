@@ -28,6 +28,7 @@ options.declare(
     "log_interval",  # sync-free loop: pack and read the step metrics every N steps (default 1), one collective per window
     "memory",  # report the peak allocated / reserved GPU memory (max over ranks) at log steps (default off)
     "memory_interval",  # memory metrics every N steps (default 1)
+    "attention_calls",  # report the per-step Turbo usp / fallback attention call counts (min / max over ranks) (default off)
     "tp_replica_check_steps",  # TP runs: steps (1-based list, e.g. [1, 100, 200]) at which to compare the TP-replicated parameters across the TP peers; off when unset
     "profile",  # torch.profiler window: {start_step, num_steps, ranks, warmup_steps}; off when unset
 )
