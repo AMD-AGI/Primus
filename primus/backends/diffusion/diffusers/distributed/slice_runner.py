@@ -82,6 +82,7 @@ the world is larger than one). Kernels are not part of this module.
 from __future__ import annotations
 
 import contextlib
+import inspect
 import logging
 import time
 from dataclasses import dataclass, field
@@ -220,6 +221,125 @@ class SliceConfig:
 
 
 # --------------------------------------------------------------------------------------------- torch's action order
+
+
+#: What the slice runner and the pipeline recorder call or patch on torch's private ``torch.distributed.pipelining``, with the
+#: parameters they pass (in the order of the call). :func:`require_torch_pipelining` checks them at setup.
+_STAGE_MEMBERS = {
+    "__init__": (
+        "submodule",
+        "stage_index",
+        "num_stages",
+        "device",
+        "input_args",
+        "output_args",
+        "output_grads",
+        "input_grads",
+        "group",
+    ),
+    "_prepare_forward_infra": ("num_microbatches", "args", "kwargs", "has_backward"),
+    "_prepare_backward_infra": ("num_microbatches",),
+    "_retrieve_recv_activations": ("fwd_chunk_id",),
+    "_retrieve_recv_grads": ("bwd_chunk_id",),
+    "set_local_fwd_input": ("prev_stage_outputs", "mb_index"),
+    "set_local_bwd_input": ("next_stage_bwd_outputs", "mb_index"),
+    "get_local_bwd_output": ("mb_index",),
+    "forward_one_chunk": ("fwd_chunk_id", "args", "kwargs"),
+    "backward_one_chunk": ("bwd_chunk_id", "loss", "full_backward", "last_backward"),
+    "backward_weight_one_chunk": ("bwd_chunk_id", "last_backward"),
+    "clear_runtime_states": (),
+    "start_gradient_reduction": (),
+    "wait_for_gradient_reduction": ("grad_scale_factor",),
+}
+_SCHEDULE_MEMBERS = {
+    "_add_reduce_grad": ("actions", "n_microbatches"),
+    "_add_unshard_reshard": ("compute_actions", "max_active_stages", "unshard_lookahead"),
+}
+_COMPUTATION_TYPES = (
+    "FORWARD",
+    "BACKWARD_INPUT",
+    "BACKWARD_WEIGHT",
+    "FULL_BACKWARD",
+    "UNSHARD",
+    "RESHARD",
+    "REDUCE_GRAD",
+    "WAIT_REDUCE_GRAD",
+)
+
+
+def _signature_problem(owner: str, fn: Any, names: Sequence[str]) -> Optional[str]:
+    """What is wrong with ``fn`` for a caller that passes ``names`` in this order (``None``: nothing)."""
+    if fn is None:
+        return f"{owner} is missing"
+    try:
+        params = [p for p in inspect.signature(fn).parameters if p != "self"]
+    except (TypeError, ValueError):
+        return f"{owner} has no readable signature"
+    at = 0
+    for name in names:
+        if name not in params[at:]:
+            return f"{owner}({', '.join(params)}) has no '{name}' where the runner passes it"
+        at += params[at:].index(name) + 1
+    return None
+
+
+def require_torch_pipelining() -> None:
+    """Refuse a torch whose ``torch.distributed.pipelining`` lacks a member the slice runner and the pipeline recorder use, or has it
+    with other parameters, with every such member named. They are private to torch, so a torch bump can rename or reshape one; most of
+    them would fail at the first step, but a recorder that patches a renamed receive would not notice. The slice tests (``-k slice``
+    in ``tests/unit_tests/backends/diffusion/diffusers/distributed``) are what to run on a torch bump."""
+    problems: List[str] = []
+    try:
+        from torch.distributed.pipelining import (
+            PipelineStage,
+            Schedule1F1B,
+            ScheduleInterleaved1F1B,
+            ScheduleZBVZeroBubble,
+            _utils,
+            schedules,
+        )
+    except ImportError as exc:
+        raise NotImplementedError(
+            f"torch {torch.__version__} has no torch.distributed.pipelining the slice runner can use: {exc}"
+        ) from exc
+    if not hasattr(getattr(_utils, "InferenceMode", None), "STATIC"):
+        problems.append("pipelining._utils.InferenceMode.STATIC is missing")
+    for name, names in _STAGE_MEMBERS.items():
+        problem = _signature_problem(f"PipelineStage.{name}", getattr(PipelineStage, name, None), names)
+        if problem:
+            problems.append(problem)
+    for name, names in _SCHEDULE_MEMBERS.items():
+        problem = _signature_problem(f"pipelining.schedules.{name}", getattr(schedules, name, None), names)
+        if problem:
+            problems.append(problem)
+    problem = _signature_problem(
+        "pipelining.schedules._Action",
+        getattr(schedules, "_Action", None),
+        ("stage_index", "computation_type", "microbatch_index"),
+    )
+    if problem:
+        problems.append(problem)
+    kinds = getattr(schedules, "_ComputationType", None)
+    problems += [
+        f"pipelining.schedules._ComputationType.{name} is missing"
+        for name in _COMPUTATION_TYPES
+        if not hasattr(kinds, name)
+    ]
+    for cls in (ScheduleInterleaved1F1B, ScheduleZBVZeroBubble):
+        problem = _signature_problem(
+            f"{cls.__name__}._calculate_single_rank_operations",
+            getattr(cls, "_calculate_single_rank_operations", None),
+            ("rank",),
+        )
+        if problem:
+            problems.append(problem)
+    if not isinstance(Schedule1F1B, type):
+        problems.append("pipelining.Schedule1F1B is missing")
+    if problems:
+        raise NotImplementedError(
+            f"torch {torch.__version__} does not provide what the slice runner uses of torch.distributed.pipelining: "
+            + "; ".join(problems)
+        )
 
 
 def _bare_schedule(schedule: str, pp: int, V: int, microbatches: int):
@@ -839,6 +959,7 @@ class PipelineRecorder:
     compared to. The wrappers change no value."""
 
     def __init__(self, pp: int, V: int, rank: int, schedule: str, microbatches: int):
+        require_torch_pipelining()
         self.rec = Recording(pp, V, rank, schedule, microbatches)
         self.trace: List[Action] = []
         #: while False the wrappers keep the trace but copy no tensor (a trainer records the steps after its warm-up)
@@ -985,6 +1106,7 @@ class SliceRunner:
         fsdp: Optional[Mapping[str, Any]] = None,
         chunks: Optional[Sequence[StageChunk]] = None,
     ):
+        require_torch_pipelining()
         if cfg.timing != "free":
             raise NotImplementedError(
                 f"{SECTION}.{VIRTUAL_KEY}.timing: {cfg.timing} (idle gaps from the schedule simulator) is not "
