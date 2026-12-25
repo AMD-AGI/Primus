@@ -68,6 +68,16 @@ def validate_sharding(sharding: str, world: int, dp_replicate: int, cp: int, asy
                 )
     if sharding not in REPLICATED:
         return
+    from primus.backends.diffusion.diffusers.distributed.sdma_all_gather import (
+        BACKEND_KEY,
+        all_gather_backend_from_options,
+    )
+
+    if all_gather_backend_from_options() != "nccl":
+        raise ValueError(
+            f"{KEY}: {sharding} has no FSDP parameter all-gather, so {BACKEND_KEY} has nothing to replace; "
+            f"remove it or use sharding: zero2 / zero3"
+        )
     if dp_replicate > 1:
         raise ValueError(
             f"{KEY}: {sharding} is refused with parallelism.dp_replicate > 1 (HSDP exists for zero2 / zero3 only; "
