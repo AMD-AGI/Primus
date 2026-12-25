@@ -47,6 +47,7 @@ from typing import Any, Optional, Tuple
 from primus.backends.diffusion.diffusers import options
 from primus.backends.diffusion.diffusers.distributed import fsdp
 from primus.backends.diffusion.diffusers.distributed.ddp import (
+    FLAT_SHARDINGS,
     FSDP_SHARDINGS,
     sharding_from_options,
 )
@@ -161,7 +162,8 @@ def validate_parallel_options(pmesh: Any) -> None:
     if sharding_from_options() not in FSDP_SHARDINGS or pmesh is None or pmesh.mesh is None:
         raise ValueError(
             f"{KEY} packs each rank's FSDP shard and gathers the packs: it needs FSDP2 sharding over a device mesh "
-            "(primus_diffusion_parallel), but the model is not wrapped in FSDP (single process, or DDP / zero1)"
+            "(primus_diffusion_parallel), but the model is not wrapped in FSDP (single process, or DDP / zero1; "
+            "zero1_flat has its own flat-bucket gather)"
         )
     if fsdp.bf16_gather_mode_from_options() == "off":
         raise ValueError(
@@ -176,7 +178,8 @@ class MXFP6PrequantGatherBuildHook:
     order = PREQUANT_HOOK_ORDER
 
     def applies(self, model: Any, config: Any) -> bool:
-        return enabled_from_options()
+        # ``zero1_flat`` has no FSDP2 shard to pack: its flat-bucket gather is ``flat_prequant``'s, built with the buckets
+        return enabled_from_options() and sharding_from_options() not in FLAT_SHARDINGS
 
     def apply(self, model: Any, config: Any) -> Any:
         pmesh = get_parallel_mesh()

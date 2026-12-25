@@ -20,9 +20,9 @@ The ops are not autocast-aware: every Turbo op takes BF16 operands only. :func:`
 forward hands its operands over. Under BF16 autocast (the trainer's default over FP32 master weights) it casts the
 floating operands that are not BF16 (an FP32 parameter, the FP32 output of autocast's LayerNorm) with a differentiable
 ``.to(torch.bfloat16)``, the cast autocast makes for a linear, so a gradient reaches the FP32 master. BF16 parameters
-(``bf16_all_gather`` gathers them in BF16 under autocast) go through as they are. Without autocast every operand must
-already be BF16 (a model whose parameters and activations are all BF16 runs that way), and a call with any other operand
-raises instead of silently running diffusers' forward. Any autocast dtype but BF16 raises.
+(``bf16_all_gather`` and ``zero1_flat`` gather them in BF16 under autocast; ``param_dtype: bfloat16`` runs without
+autocast) go through as they are. Without autocast every operand must already be BF16, and a call with any other
+operand raises instead of silently running diffusers' forward. Any autocast dtype but BF16 raises.
 
 The second family (``primus_diffusion_flux.fused_ln_modulate_bwd``) calls Turbo's ``adaln_modulate_bsh_rows_alias`` and
 ``adaln_modulate_bsh_rows_split`` (``ops/adaln_bsh.py``): LayerNorm + adaLN modulation of one ``[B, S, H]`` tensor whose
@@ -236,7 +236,7 @@ def op_operands(key: str, ref: torch.Tensor, **operands: torch.Tensor) -> tuple:
     """``operands`` (keyword order) as a Turbo op takes them: BF16. Parameters, and the activations that the unfused
     forward hands to a linear (which autocast casts).
 
-    * Every operand BF16 (BF16 parameters from ``bf16_all_gather``, BF16
+    * Every operand BF16 (BF16 parameters from ``bf16_all_gather`` / ``zero1_flat`` / ``param_dtype: bfloat16``, BF16
       activations): handed back as they are, with no cast and nothing in the traced graph.
     * BF16 autocast active on ``ref``'s device: a floating operand of another dtype is cast with a differentiable
       ``.to(torch.bfloat16)`` (an FP32 master weight, the FP32 output of autocast's LayerNorm), as autocast casts the
