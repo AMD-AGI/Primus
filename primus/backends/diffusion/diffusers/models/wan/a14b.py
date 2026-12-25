@@ -170,9 +170,14 @@ class PrimusWan22A14BTransformer(PrimusWanTransformer):
         other.window_mode = self.window_mode
 
     def runtime_state(self) -> Mapping[str, object]:
-        return {"wan22_stage": self.stage, "wan22_boundary_ratio": self.boundary_ratio}
+        return {
+            **super().runtime_state(),
+            "wan22_stage": self.stage,
+            "wan22_boundary_ratio": self.boundary_ratio,
+        }
 
     def check_resume_state(self, saved) -> None:
+        super().check_resume_state(saved)  # the fused-qkv record
         stage, boundary = self._require_stage()
         recorded = dict(saved or {})
         if "wan22_stage" not in recorded:

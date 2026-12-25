@@ -4,7 +4,7 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""Model build hook for projection fusion (``primus_diffusion_flux.fused_qkv``).
+"""Model build hook for projection fusion (the Flux and Wan ``fused_qkv`` keys, :data:`KEYS`).
 
 The hook is model-agnostic: it asks the model to fuse its own attention projections (``fuse_qkv_for_training()``). It
 runs at order 150: after the attention backend (100) and before quantization (200), LoRA (250), context parallelism
@@ -21,7 +21,9 @@ PROJECTION_FUSION_HOOK_ORDER = 150
 #: declared by ``models/flux/fused_qkv.py`` (the model's option code); not imported here, so ``distributed`` does not
 #: pull in the model packages
 FLUX_KEY = "primus_diffusion_flux.fused_qkv"
-KEYS = (FLUX_KEY,)
+#: declared by ``models/wan/fused_qkv.py``
+WAN_KEY = "primus_diffusion_wan.fused_qkv"
+KEYS = (FLUX_KEY, WAN_KEY)
 
 
 class ProjectionFusionBuildHook:

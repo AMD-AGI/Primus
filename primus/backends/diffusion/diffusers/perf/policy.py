@@ -22,8 +22,7 @@ knob                                   ``performance``
 ``perf.fold_grad_clip``                ``true``: the clip coefficient is the fused step's ``grad_scale``
 ``compile.enable``                     ``true`` for CP = 1 and FSDP (``COMPILE_DEFAULT_ON``); pinned off
                                        under ``parallel.sharding`` ``ddp`` / ``zero1`` (an explicit ``true`` is refused),
-                                       when ``keep_ffn_up_outputs`` is set (selective AC cannot see a compiled GEMM) or when a quantized linear / fp8
-                                       attention is active unless every active mode has compile evidence (``COMPILE_EVIDENCE_MODES``: ``mxfp6`` only;
+                                       or when a quantized linear / fp8 attention is active unless every active mode has compile evidence (``COMPILE_EVIDENCE_MODES``: ``mxfp6`` only;
                                        explicit ``true`` still honoured)
 ``perf.sync_free``                     ``true`` (``SYNC_FREE_DEFAULT_ON``): the loop keeps the
                                        loss, the gradient norm and the finite check on the device and reads the metrics a step
@@ -373,23 +372,10 @@ def resolve(facts: Facts, public_sections: Optional[Dict[str, Any]] = None) -> R
                 f"{sorted(COMPILE_EVIDENCE_MODES)} has a compile run); set primus_diffusion_compile.enable: true "
                 "explicitly to compile anyway"
             )
-        elif _keep_ffn_up_requested():
-            reason = (
-                "primus_diffusion_parallel.keep_ffn_up_outputs is set: selective AC cannot keep the GEMM of a compiled "
-                "block (set primus_diffusion_compile.enable: true explicitly to get the refusal instead)"
-            )
         knob(K_COMPILE, True, False, pin_reason=reason)
 
     items[K_SYNC] = _resolve_sync_free(facts, items[K_IMPL].value, perf, bool(items[K_COMPILE].value))
     return res
-
-
-def _keep_ffn_up_requested() -> bool:
-    from primus.backends.diffusion.diffusers.distributed.selective_ac import (
-        KEEP_FFN_UP_KEY,
-    )
-
-    return options.explicit(KEEP_FFN_UP_KEY) and options.flag(KEEP_FFN_UP_KEY, False)
 
 
 def _resolve_sync_free(facts: Facts, impl: str, perf: bool, compile_on: bool = False) -> Item:

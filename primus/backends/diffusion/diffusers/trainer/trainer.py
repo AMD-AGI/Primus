@@ -11,7 +11,7 @@ from __future__ import annotations
 import inspect
 import logging
 import os
-from typing import Any
+from typing import Any, Callable, NamedTuple
 
 from primus.backends.diffusion.diffusers import options, registry
 from primus.backends.diffusion.diffusers.args import (
@@ -58,6 +58,93 @@ _NO_TRAINER_CONSUMER = {
     "primus_diffusion_sampler": "the sampler is built by the RL / engine API (DiffusersEngine(sampler=...), "
     "samplers.factory.build_sampler); the trainer loop samples only for primus_diffusion_validation"
 }
+
+
+class KeyRefusal(NamedTuple):
+    """One option key that setup refuses with some parallelism axes (and with LoRA), before any model is built.
+
+    ``key`` is the option path, read by name: no model package is imported for it. ``family`` is the model family of
+    the key; it selects the reason given for a tensor or pipeline refusal. ``axes`` are the ``parallelism`` keys that
+    refuse it when their degree is above 1. ``on`` says whether the key is on (a reader may itself raise for a
+    missing dependency). ``lora`` also refuses it with ``primus_diffusion_lora.rank > 0``, giving ``lora_why`` as the
+    reason when it is set."""
+
+    key: str
+    family: str
+    axes: "tuple[str, ...]"
+    on: Callable[[], bool]
+    lora: bool = False
+    lora_why: str = ""
+
+
+#: ``parallelism`` key -> (name used in the message, reason by key family). A family without a reason gets none.
+_REFUSED_AXES = {
+    "sp_size": ("context", {}),
+    "tp_size": ("tensor", {"wan": "tensor parallelism shards the q/k/v weights these keys keep or fuse"}),
+    "pp_size": (
+        "pipeline",
+        {"wan": "pipeline stages run only a slice of the blocks and are not tested with them"},
+    ),
+}
+
+
+def wan_key_refusals() -> "tuple[KeyRefusal, ...]":
+    """The Wan projection and fused-op keys that setup refuses with a parallelism axis, one row per key. The axes are
+    read by name, like ``sp_size``: ``tp_size`` and ``pp_size`` exist only once the tensor and pipeline-parallel
+    backends are merged, so on a base without them those axes are inert. A refusal lifts only together with a CPU
+    parity test of the key under that axis. The Flux fused keys join this table when the PRs that carry them are
+    merged, instead of another check."""
+    from primus.backends.diffusion.diffusers.distributed import selective_ac
+
+    all_axes = ("sp_size", "tp_size", "pp_size")
+    return (
+        KeyRefusal(
+            "primus_diffusion_parallel.keep_qkv_outputs", "wan", all_axes, selective_ac.keep_qkv_option
+        ),
+        KeyRefusal(
+            "primus_diffusion_wan.fused_qkv",
+            "wan",
+            all_axes,
+            lambda: options.flag("primus_diffusion_wan.fused_qkv", False),
+            lora=True,
+            lora_why="a LoRA on the fused to_qkv is a different adapter and cannot be exported to diffusers LoRA names",
+        ),
+        *(
+            KeyRefusal(
+                f"primus_diffusion_wan.{name}",
+                "wan",
+                all_axes,
+                lambda name=name: options.flag(f"primus_diffusion_wan.{name}", False),
+                lora=True,
+                lora_why="a LoRA wrapper replaces the patch embedding and proj_out modules the head/tail forward reads",
+            )
+            for name in ("patch_embed_linear", "compile_head_tail")
+        ),
+        # without AC or without the Turbo op the reader fails; context parallelism is refused here
+        KeyRefusal(
+            "primus_diffusion_wan.ffn_down_fused", "wan", ("sp_size",), selective_ac.ffn_down_fused_option
+        ),
+    )
+
+
+def refuse_keys(rows: "tuple[KeyRefusal, ...]", parallelism: Any, lora_on: bool) -> None:
+    """Raise ``ValueError`` for the first key in ``rows`` that is on with LoRA or with a refused parallelism axis."""
+    for row in rows:
+        if not row.on():
+            continue
+        if row.lora and lora_on:  # also refused by the build hook; this fails at setup
+            raise ValueError(
+                f"{row.key} is not supported with LoRA (primus_diffusion_lora.rank > 0)"
+                + (f": {row.lora_why}" if row.lora_why else "")
+            )
+        for axis in row.axes:
+            if int(parallelism.get(axis, 1) or 1) > 1:
+                name, reasons = _REFUSED_AXES[axis]
+                why = reasons.get(row.family)
+                raise ValueError(
+                    f"{row.key} is not supported with {name} parallelism (parallelism.{axis} > 1) yet"
+                    + (f": {why}" if why else "")
+                )
 
 
 def resolve_objective_name(stage: str, data_source_name: str) -> str:
@@ -376,6 +463,12 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
                 "gradient before one backward do not work through the DDP wrapper or the flat buckets); use "
                 "sharding: zero2 or zero3"
             )
+        if options.flag(
+            "primus_diffusion_wan.compile_head_tail", False
+        ):  # read by name: no Wan import otherwise
+            from primus.backends.diffusion.diffusers.models.wan import head_tail
+
+            head_tail.check_sharding(ddp.sharding_from_options(), self._world_size())
         ddp.validate_sharding(
             ddp.sharding_from_options(),
             self._world_size(),
@@ -428,6 +521,7 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
         from primus.backends.diffusion.diffusers.distributed import selective_ac
 
         selective_ac.keep_options()  # keep_* without activation_checkpointing (ignored by the hook) fails here
+        refuse_keys(wan_key_refusals(), parallelism, lora_on)
         for axis, name, why in (
             (
                 "tp_size",

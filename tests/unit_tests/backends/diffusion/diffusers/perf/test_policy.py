@@ -97,20 +97,6 @@ def test_compile_default_can_be_switched_back_off_by_the_constant(monkeypatch):
     assert item.value is False and "COMPILE_DEFAULT_ON" in item.note
 
 
-def test_compile_default_is_pinned_off_when_keep_ffn_up_is_set():
-    load(
-        primus_diffusion_perf={"policy": "performance"},
-        primus_diffusion_parallel={"activation_checkpointing": True, "keep_ffn_up_outputs": True},
-    )
-    res = pp.resolve(FSDP, {})
-    assert res.value(pp.K_COMPILE) is False and pp.K_COMPILE in res.pinned()
-    assert "keep_ffn_up_outputs" in res.items[pp.K_COMPILE].note
-    pp.apply(res)
-    from primus.backends.diffusion.diffusers.distributed import selective_ac
-
-    assert selective_ac.keep_options() == (False, True)  # no refusal: compile is off
-
-
 def test_compile_default_is_pinned_off_when_quantized_but_explicit_true_is_honoured():
     load(primus_diffusion_perf={"policy": "performance"})
     res = pp.resolve(pp.Facts(fsdp=True, quantized=True), {})
@@ -244,17 +230,23 @@ def test_compile_default_is_still_pinned_off_when_quantized_and_the_modes_are_un
     assert pp.Facts(fsdp=True, quantized=True, quant_modes=("mxfp6",)).compile_evidence
 
 
-def test_explicit_compile_with_keep_ffn_up_is_still_refused():
+def test_compile_default_stays_on_with_keep_ffn_up():
+    """kept_linear is a custom op the policy sees under compile: no pin, no refusal."""
+    from primus.backends.diffusion.diffusers.distributed import selective_ac
+
+    load(
+        primus_diffusion_perf={"policy": "performance"},
+        primus_diffusion_parallel={"activation_checkpointing": True, "keep_ffn_up_outputs": True},
+    )
+    res = pp.resolve(FSDP, {})
+    assert res.value(pp.K_COMPILE) is True and pp.K_COMPILE not in res.pinned()
     load(
         primus_diffusion_perf={"policy": "performance"},
         primus_diffusion_compile={"enable": True},
         primus_diffusion_parallel={"activation_checkpointing": True, "keep_ffn_up_outputs": True},
     )
     pp.apply(pp.resolve(FSDP, {}))
-    from primus.backends.diffusion.diffusers.distributed import selective_ac
-
-    with pytest.raises(ValueError, match="compile"):
-        selective_ac.keep_options()
+    assert selective_ac.keep_options() == (False, True)  # explicit compile is not refused either
 
 
 def test_compile_default_stays_on_with_keep_attention_only():

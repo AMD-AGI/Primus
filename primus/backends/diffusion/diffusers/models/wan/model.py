@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import json
 import os
-from typing import Optional
+from typing import Any, Mapping, Optional
 
 from diffusers import WanTransformer3DModel
 
@@ -29,6 +29,7 @@ from primus.backends.diffusion.diffusers.interface import (
 )
 from primus.backends.diffusion.diffusers.metrics import flops as flops_lib
 from primus.backends.diffusion.diffusers.models._subfolder import resolve_subfolder
+from primus.backends.diffusion.diffusers.models.wan import fused_qkv
 from primus.backends.diffusion.diffusers.models.wan.conditioning import (
     WanConditioningAdapter,
     wan_latent_stats,
@@ -45,6 +46,8 @@ NUM_TRAIN_TIMESTEPS = 1000
 @register_model(WanTransformer3DModel, name="wan")
 class PrimusWanTransformer(PrimusDiffusionModel, WanTransformer3DModel):
     INTERFACE_VERSION = 1
+    #: the projection-fusion build hook (``distributed/projection_fusion.py``) fuses this model on this key
+    projection_fusion_key = fused_qkv.KEY
     capabilities = Capabilities(
         cp=True,
         fp8=True,
@@ -63,6 +66,11 @@ class PrimusWanTransformer(PrimusDiffusionModel, WanTransformer3DModel):
     def predict(self, latents, timestep, conditioning, guidance=None):
         """``latents`` ``[B, C, F, H, W]``; ``timestep`` ``[B]`` in [0, 1] (or ``[B, seq]`` per token, for
         TI2V's separated timestep); ``conditioning["encoder_hidden_states"]`` ``[B, L, text_dim]``."""
+        if getattr(self, "_ffn_down_fused", False) and timestep.ndim >= 2:
+            raise ValueError(
+                "primus_diffusion_wan.ffn_down_fused takes one timestep per sample ([B]); a per-token timestep "
+                f"(shape {tuple(timestep.shape)}, Wan 2.2 TI2V) has a per-token gate the fused op does not support"
+            )
         return self(
             hidden_states=latents,
             timestep=timestep * self.timestep_scale,
@@ -77,7 +85,25 @@ class PrimusWanTransformer(PrimusDiffusionModel, WanTransformer3DModel):
         other.timestep_scale, other.objective_profile = self.timestep_scale, self.objective_profile
 
     def save_pretrained(self, save_directory, *args, **kwargs):
-        """Stock ``save_pretrained`` plus the ``primus_wan.json`` sidecar (timestep scale, objective profile)."""
+        """Stock ``save_pretrained`` plus the ``primus_wan.json`` sidecar (timestep scale, objective profile). A model
+        with fused qkv/kv projections (``primus_diffusion_wan.fused_qkv``) is saved through an unfused meta copy, so the
+        files carry the stock diffusers names."""
+        if getattr(self, "_primus_fused_qkv", False):
+            import torch
+
+            state = self.state_dict()  # a fresh dict: stock_state_dict may consume it
+            if any(fused_qkv._is_dtensor(t) for t in state.values()):
+                raise ValueError(
+                    "a sharded (DTensor) fused-qkv model cannot be saved directly: use DiffusersEngine.save_pretrained"
+                )
+            state = {k: v.detach().cpu() for k, v in state.items()}
+            with torch.device("meta"):
+                plain = type(self).from_config(self.config)
+            self.copy_runtime_settings(plain)
+            plain.load_state_dict(self.stock_state_dict(state), assign=True)
+            return plain.save_pretrained(
+                save_directory, *args, **kwargs
+            )  # unfused: no recursion; writes the sidecar
         out = super().save_pretrained(save_directory, *args, **kwargs)
         if kwargs.get("is_main_process", True):
             with open(os.path.join(save_directory, SIDECAR), "w") as f:
@@ -101,6 +127,87 @@ class PrimusWanTransformer(PrimusDiffusionModel, WanTransformer3DModel):
         """Each block's FFN up-projection (``dim -> ffn_dim``), whose output selective AC can keep."""
         return [block.ffn.net[0].proj for block in self.blocks]
 
+    def ac_qkv_linears(self):
+        """Each block's self-attention ``to_q``, ``to_k``, ``to_v`` (three per block, in block order; the one fused
+        ``to_qkv`` when ``primus_diffusion_wan.fused_qkv`` is on), whose outputs selective AC can keep
+        (``primus_diffusion_parallel.keep_qkv_outputs``)."""
+        if getattr(self, "_primus_fused_qkv", False):
+            return [block.attn1.to_qkv for block in self.blocks]
+        return [
+            lin for block in self.blocks for lin in (block.attn1.to_q, block.attn1.to_k, block.attn1.to_v)
+        ]
+
+    def ac_qkv_linears_per_block(self) -> int:
+        """How many linears :meth:`ac_qkv_linears` lists per block: 3, or 1 when the projections are fused."""
+        return 1 if getattr(self, "_primus_fused_qkv", False) else 3
+
+    def fuse_qkv_for_training(self) -> int:
+        """Fuse each block's self-attention ``to_q/to_k/to_v`` into ``to_qkv`` and cross-attention ``to_k/to_v`` into
+        ``to_kv``, deleting the originals (``primus_diffusion_wan.fused_qkv``; ``models/wan/fused_qkv.py``). Run before
+        quantization, LoRA, AC, FSDP and the optimizer. Idempotent; refuses a partially fused model. Returns the
+        blocks fused."""
+        count, _ = fused_qkv.fuse_blocks(list(self.blocks))
+        self._primus_fused_qkv = True
+        fused_qkv.log(f"fused qkv: {count} self-attention to_qkv, {count} cross-attention to_kv")
+        return count
+
+    def export_splits(self):
+        """``{fused name: [(stock name, row offset, rows), ...]}`` while the projections are fused, else ``None``."""
+        if not getattr(self, "_primus_fused_qkv", False):
+            return None
+        return fused_qkv.split_table(self)
+
+    def stock_state_dict(self, state: Mapping[str, Any]) -> dict:
+        """``state`` (a mutable state dict of this model, full tensors) with the fused entries split back to the stock
+        diffusers names (cloned row blocks); every other entry is passed through uncopied under its clean name. This
+        **consumes and empties** ``state`` (each fused tensor is popped before it is split), so the host never holds a
+        fused tensor and its split copy together. Not fused: returns a copy of ``state`` and leaves it intact.
+        """
+        from primus.backends.diffusion.diffusers.export.names import clean_name
+
+        splits = self.export_splits()
+        if not splits:
+            return dict(state)
+        out = {}
+        for key in list(state):
+            name = clean_name(key)
+            pieces = splits.get(name)
+            value = state.pop(key)
+            if pieces is None:
+                out[name] = value
+            else:
+                out.update(fused_qkv.split_rows(value.detach(), pieces))
+                del value
+        return out
+
+    def runtime_state(self) -> Mapping[str, Any]:
+        state = dict(super().runtime_state())
+        if getattr(self, "_primus_fused_qkv", False):
+            state["wan_fused_qkv"] = True  # recorded only when fused: unfused checkpoints stay byte-identical
+        return state
+
+    def check_resume_state(self, saved) -> None:
+        super().check_resume_state(saved)
+        was = bool(dict(saved or {}).get("wan_fused_qkv", False))  # a missing record means unfused
+        now = bool(getattr(self, "_primus_fused_qkv", False))
+        if was != now:
+            raise ValueError(
+                f"the checkpoint was written with primus_diffusion_wan.fused_qkv={str(was).lower()}, this run has "
+                f"{str(now).lower()}: set it to match (resume needs the same parameter names)"
+            )
+
+    def use_ffn_down_fused(self, limit=None) -> int:
+        """Run each block's FFN down-projection + gated residual as one Primus-Turbo op whose output selective AC keeps
+        (``primus_diffusion_wan.ffn_down_fused``; ``models/wan/ffn_down_fused.py``). Refuses a DTensor, frozen or non-plain
+        FFN-down; fp32 parameters need bf16 autocast at run time; a per-token timestep (TI2V) is refused when it
+        reaches the model. ``limit``: switch only the first ``limit`` blocks (the checkpointed ones; the rest keep the
+        stock forward). Returns the blocks switched."""
+        from primus.backends.diffusion.diffusers.models.wan import ffn_down_fused
+
+        count = ffn_down_fused.enable(list(self.blocks)[:limit])
+        self._ffn_down_fused = True
+        return count
+
     def quant_filters(self) -> QuantFilters:
         # The transformer-block linears; embeddings, modulation tables, norms and the output projection stay
         # in high precision (the numerics recipe of the native backend and the Wan reference).
@@ -118,6 +225,10 @@ class PrimusWanTransformer(PrimusDiffusionModel, WanTransformer3DModel):
         rules = [  # first match wins; unlisted layers see the image tokens
             ("blocks.*.attn2.to_k", txt),
             ("blocks.*.attn2.to_v", txt),
+            (
+                "blocks.*.attn2.to_kv",
+                txt,
+            ),  # fused k/v (primus_diffusion_wan.fused_qkv): text tokens, not image
             ("blocks.*.attn2.add_k_proj", ctx_img),
             ("blocks.*.attn2.add_v_proj", ctx_img),
             ("condition_embedder.text_embedder", txt),

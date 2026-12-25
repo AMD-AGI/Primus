@@ -148,15 +148,15 @@ def test_non_boolean_value_is_refused(fresh_options):
         selective_ac.keep_options()
 
 
-def test_ffn_up_with_compile_is_refused(fresh_options):
+def test_ffn_up_with_compile_is_allowed(fresh_options):
+    """kept_linear is a custom op the policy sees under compile (the compile refusal is gone)."""
     options.load(
         {
             SEC: {"activation_checkpointing": True, "keep_ffn_up_outputs": True},
             "primus_diffusion_compile": {"enable": True},
         }
     )
-    with pytest.raises(ValueError, match="compile"):
-        selective_ac.keep_options()
+    assert selective_ac.keep_options() == (False, True)
 
 
 def test_attention_only_with_compile_is_allowed(fresh_options):
@@ -178,6 +178,9 @@ def test_model_without_ffn_up_linears_is_refused(opts):
         def fsdp_wrap_units(self):
             return list(self.blocks)
 
+        def activation_checkpoint_units(self):  # the units are listed before ``prepare`` (S1)
+            return list(self.blocks)
+
     opts(activation_checkpointing=True, keep_ffn_up_outputs=True)
     with pytest.raises(ValueError, match="ac_ffn_up_linears"):
         fsdp.apply_activation_checkpointing(Bare())
@@ -192,7 +195,7 @@ def test_default_off_is_plain_full_ac(opts):
     model(x, ctx).sum().backward()
     # full AC: forward + recompute for both ops
     assert counts(model) == [{"attn": 2, "up": 2}] * 2
-    assert not any(getattr(b._checkpoint_wrapped_module.up, "_primus_ac_marked", False) for b in model.blocks)
+    assert not any(getattr(b._checkpoint_wrapped_module.up, "_primus_ac_routed", False) for b in model.blocks)
 
 
 def test_kept_outputs_skip_exactly_the_recomputed_dispatches(opts):
@@ -293,7 +296,9 @@ def test_saved_tensor_accounting(opts, kept_ops):
         "scaled_dot_product" in k for k in attn
     )  # one per block; cross-attention not kept
     up = run(keep_ffn_up_outputs=True)
-    assert len(up) == 2 and all("addmm" in k for k in up)  # only the marked up-projection, not qkv/out/down
+    assert len(up) == 2 and all(
+        "kept_linear" in k for k in up
+    )  # only the routed up-projection, not qkv/out/down
     both = run(keep_self_attention_outputs=True, keep_ffn_up_outputs=True)
     assert sorted(both) == sorted(attn + up)
 
@@ -474,7 +479,7 @@ def test_real_tiny_wan_gradients_match_full_ac(opts, kept_ops):
     selective = run(keep_self_attention_outputs=True, keep_ffn_up_outputs=True)
     # equal gradients alone would also hold if nothing were kept: 2 blocks keep 1 self-attention + 1 FFN-up each
     attention = [k for k in kept_ops if "scaled_dot_product" in k]
-    ffn_up = [k for k in kept_ops if "addmm" in k]
+    ffn_up = [k for k in kept_ops if "kept_linear" in k]
     assert len(attention) == 2 and len(ffn_up) == 2 and len(kept_ops) == 4
     assert len(full) == len(selective) > 10
     for f, s in zip(full, selective):
