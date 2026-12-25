@@ -1,0 +1,57 @@
+work_group: ${PRIMUS_TEAM:local}
+user_name: ${PRIMUS_USER:local}
+exp_name: ${PRIMUS_EXP_NAME:wan2.1_t2v_1.3b_diffusers-dpo-posttrain}
+workspace: ${PRIMUS_WORKSPACE:./output}
+
+platform:
+  config: platform_local.yaml
+
+modules:
+  post_trainer:
+    framework: diffusion
+    config: post_trainer.yaml  # stage: posttrain
+
+    # Diffusion-DPO with a LoRA adapter on the diffusers path (model.impl: diffusers). The reference is the same
+    # model with the adapter off, so no second copy of the weights is held.
+    model: wan2.1_t2v_1.3b_diffusers.yaml
+    overrides:
+      training:
+        steps: ${MAX_STEPS:50}
+        gradient_accumulation_steps: 1
+        output_dir: ${OUTPUT_DIR:./output/wan2.1_t2v_1.3b_diffusers-dpo-posttrain}
+        save_steps: 0
+        seed: 10007
+
+      # Two latent caches of the same prompts with the same cache file names in the same order (checked at
+      # start): the preferred (chosen) and the dispreferred (rejected) videos.
+      data:
+        source: preference_pairs
+        path: ${CHOSEN_PATH:/data/preference/chosen}
+        rejected_path: ${REJECTED_PATH:/data/preference/rejected}
+
+      optimizer:
+        lr: 5.0e-6
+        weight_decay: 0.0
+
+      lr_scheduler:
+        type: constant
+
+      parallelism:
+        sp_size: ${SP_SIZE:1}
+
+      primus_diffusion_objective:
+        name: dpo
+        timestep_scheme: logit_normal
+        shift: 3.0
+
+      # Primus-Turbo flash attention (bf16). The default (sdpa) leaves the Turbo hook off and runs torch SDPA.
+      # Needs Primus-Turbo; setup
+      # fails (nothing is silently downgraded) without it.
+      primus_diffusion_attention:
+        backend: flash
+
+      primus_diffusion_lora:
+        rank: 16
+
+      primus_diffusion_dpo:
+        beta: 2000.0  # not calibrated for flow matching: sweep it

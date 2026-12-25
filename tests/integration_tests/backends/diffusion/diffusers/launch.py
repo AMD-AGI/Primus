@@ -45,14 +45,16 @@ def _read(f) -> str:
 
 
 def run_group(
-    cmd, *, timeout, env=None, cwd=None, capture_output=True, grace=10.0
+    cmd, *, timeout, env=None, cwd=None, capture_output=True, grace=40.0
 ) -> subprocess.CompletedProcess:
     """Run ``cmd`` like ``subprocess.run(cmd, env=env, cwd=cwd, timeout=timeout, text=True)`` and return the
     ``CompletedProcess``, with ``stdout`` / ``stderr`` captured unless ``capture_output`` is false.
 
     On a timeout (or an interrupt) the group is stopped as described above, and ``subprocess.TimeoutExpired`` is raised
     with the output written so far in ``stdout`` / ``stderr``. The call returns within ``timeout + grace`` plus the
-    time the kill takes, whether or not the workers are still alive."""
+    time the kill takes, whether or not the workers are still alive. The default ``grace`` is longer than the 30 s
+    the torchrun agent waits after SIGTERM before it kills workers that ignore the signal, so they are not orphaned.
+    """
     with tempfile.TemporaryFile("w+", errors="replace") as out, tempfile.TemporaryFile(
         "w+", errors="replace"
     ) as err:

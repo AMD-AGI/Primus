@@ -38,8 +38,11 @@ CORE_PACKAGES = frozenset(
         "distributed",
         "export",
         "generate",
+        "metrics",
+        "mlperf",
         "objectives",
         "quantization",
+        "resilience",
         "samplers",
     }
 )
@@ -83,6 +86,12 @@ def _samplers():
     return set(factory._SAMPLERS)
 
 
+def _guards():
+    from primus.backends.diffusion.diffusers.protocols import extension_points
+
+    return {type(g).__name__ for g in extension_points.step_guards}
+
+
 def _export_options():
     from primus.backends.diffusion.diffusers import options
 
@@ -99,6 +108,15 @@ REQUIRES = {
         ("model build hook", _hook_names, {"quantization"}),
         ("state provider", _providers, {"precision"}),
         ("step callback", _callback_kinds, {"FpropSwitchSchedule"}),
+    ],
+    "resilience": [
+        ("step callback", _callback_kinds, {"ResilienceCallback"}),
+        ("step guard", _guards, {"_SpikeGuardAdapter"}),
+    ],
+    "metrics": [("step callback", _callback_kinds, {"MetricsCallback"})],
+    "mlperf": [
+        ("step callback", _callback_kinds, {"MLPerfCallback"}),
+        ("step guard", _guards, {"MLPerfStopGuard"}),
     ],
     "data": [("data sources", _sources, {"latents", "online"})],
     "objectives": [("objective", _objectives, {"dpo"})],
