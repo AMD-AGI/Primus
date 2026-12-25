@@ -1,0 +1,669 @@
+###############################################################################
+# Copyright (c) 2026, Advanced Micro Devices, Inc.
+#
+# See LICENSE for license information.
+###############################################################################
+
+"""Turbo attention wiring on CPU: the override seam, fallbacks, processors, hooks, CP plumbing.
+
+The kernels themselves need a GPU and Primus-Turbo. Where a test needs Primus-Turbo's import it installs a fake
+``primus_turbo.pytorch.ops`` (``fake_turbo``).
+"""
+
+import logging
+import sys
+import types
+
+import pytest
+
+torch = pytest.importorskip("torch")
+# requires-diffusers: collected only when diffusers imports (see conftest.py)
+
+from primus.backends.diffusion.diffusers.attention import turbo  # noqa: E402
+from primus.backends.diffusion.diffusers.attention import base, cp  # noqa: E402
+from primus.backends.diffusion.diffusers.attention import (  # noqa: E402
+    diffusers_backend as db,
+)
+from primus.backends.diffusion.diffusers.interface import Capabilities  # noqa: E402
+from tests.unit_tests.backends.diffusion.diffusers.fixtures import (  # noqa: E402
+    tiny_models as tm,
+)
+
+
+@pytest.fixture
+def fake_turbo(monkeypatch):
+    """An importable ``primus_turbo.pytorch.ops`` with flash attention kernels (plain SDPA math), so the probe passes
+    and the override installs without a GPU."""
+    import torch.nn.functional as F
+
+    def flash(q, k, v, softmax_scale=None, causal=False, deterministic=False):
+        out = F.scaled_dot_product_attention(
+            q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2), is_causal=causal, scale=softmax_scale
+        )
+        return out.transpose(1, 2)
+
+    ops = types.ModuleType("primus_turbo.pytorch.ops")
+    ops.flash_attn_func = flash
+    ops.flash_attn_fp8_func = flash
+    pkg, sub = types.ModuleType("primus_turbo"), types.ModuleType("primus_turbo.pytorch")
+    pkg.__path__, sub.__path__ = [], []
+    for name, mod in (
+        ("primus_turbo", pkg),
+        ("primus_turbo.pytorch", sub),
+        ("primus_turbo.pytorch.ops", ops),
+    ):
+        monkeypatch.setitem(sys.modules, name, mod)
+    return ops
+
+
+@pytest.fixture
+def turbo_unusable(monkeypatch):
+    def refuse(fp8=False):
+        raise ImportError("no Primus-Turbo here")
+
+    monkeypatch.setattr(db, "check_turbo_attention", refuse)
+
+
+def sdpa_orig(query, key, value, attn_mask=None, dropout_p=0.0, is_causal=False, scale=None, window_size=None,
+              return_lse=False, _parallel_config=None, **kw):  # fmt: skip
+    return "orig"
+
+
+def make(kernel=None, **kw):
+    calls = []
+
+    def k(q, k_, v, softmax_scale=None, causal=False):
+        calls.append((softmax_scale, causal))
+        return "kernel"
+
+    fn = db.make_override(
+        sdpa_orig, "flash", True, kernel=kernel or k, override_name="t", log_prefix="[t]", **kw
+    )
+    return fn, calls
+
+
+Q = torch.zeros(1, 4, 2, 8)
+
+
+def test_plain_call_runs_kernel():
+    fn, calls = make()
+    assert fn(Q, Q, Q, scale=0.5, is_causal=True) == "kernel" and calls == [(0.5, True)]
+
+
+@pytest.mark.parametrize("kwargs", [{"window_size": (4, 4)}, {"return_lse": True}])
+def test_calls_sdpa_cannot_express_keep_the_original_kernel(kwargs):
+    fn, calls = make()
+    assert fn(Q, Q, Q, **kwargs) == "orig" and not calls
+
+
+def test_a_refused_ring_context_parallel_call_keeps_the_original_kernel(monkeypatch):
+    # diffusers' native backend cannot run a ring call (its ring loop asks the forward op for the log-sum-exp)
+    monkeypatch.setattr(db, "_native_sdpa", lambda *a, **k: "sdpa")
+
+    def config(ring_degree):
+        return types.SimpleNamespace(context_parallel_config=types.SimpleNamespace(ring_degree=ring_degree))
+
+    fn, calls = make()  # no CP kernel: every context-parallel call is refused
+    assert fn(Q, Q, Q, _parallel_config=config(2)) == "orig"
+    assert fn(Q, Q, Q, _parallel_config=config(1)) == "sdpa"  # Ulysses only: torch SDPA takes it
+    assert not calls
+
+
+def test_a_masked_call_falls_back_to_torch_sdpa_with_a_warning(caplog):
+    import torch.nn.functional as F
+
+    torch.manual_seed(0)
+    q, k, v = (torch.randn(2, 5, 3, 8) for _ in range(3))
+    mask = torch.rand(2, 1, 5, 5) > 0.3
+    fn, calls = make()
+    with caplog.at_level(logging.WARNING, logger=db.logger.name):
+        out = fn(q, k, v, attn_mask=mask)
+    ref = F.scaled_dot_product_attention(
+        q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2), attn_mask=mask
+    ).transpose(1, 2)
+    torch.testing.assert_close(out, ref)
+    assert not calls and any("falling back to torch SDPA" in r.getMessage() for r in caplog.records)
+
+
+def test_dropout_and_grouped_query_calls_reach_torch_sdpa_with_their_arguments(monkeypatch):
+    seen = []
+    monkeypatch.setattr(db, "_native_sdpa", lambda q, k, v, **kw: seen.append(kw) or "sdpa")
+    fn, calls = make(
+        unsupported=lambda q, k, v, causal: "grouped-query attention" if k.shape[2] != q.shape[2] else None
+    )
+    assert fn(Q, Q, Q, dropout_p=0.1, scale=0.5) == "sdpa"
+    assert seen[-1]["dropout_p"] == 0.1 and seen[-1]["scale"] == 0.5 and seen[-1]["attn_mask"] is None
+    kv = torch.zeros(1, 4, 1, 8)
+    assert fn(Q, kv, kv) == "sdpa" and not calls
+
+
+def test_a_2d_key_padding_mask_is_reshaped_like_the_native_backend():
+    import torch.nn.functional as F
+
+    q, k, v = (torch.randn(2, 5, 3, 8) for _ in range(3))
+    mask = torch.tensor([[True] * 5, [True, True, True, False, False]])
+    fn, _ = make()
+    ref = F.scaled_dot_product_attention(
+        q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2), attn_mask=mask[:, None, None, :]
+    ).transpose(1, 2)
+    torch.testing.assert_close(fn(q, k, v, attn_mask=mask), ref)
+
+
+def test_masked_call_with_turbo_flash_installed_equals_torch_sdpa_and_does_not_raise(fake_turbo):
+    """diffusers 0.43's FLASH function raises on any mask: the installed override must not hand a masked call to it."""
+    import torch.nn.functional as F
+    from diffusers.models.attention_dispatch import AttentionBackendName
+    from diffusers.models.attention_dispatch import _AttentionBackendRegistry as reg
+
+    q, k, v = (torch.randn(2, 6, 2, 8, dtype=torch.bfloat16) for _ in range(3))
+    mask = torch.tensor([[True] * 6, [True] * 4 + [False] * 2])
+    original = reg._backends[AttentionBackendName.FLASH]
+    with pytest.raises(ValueError, match="attn_mask"):
+        original(query=q, key=k, value=v, attn_mask=mask)  # the problem the fallback avoids
+    assert db.install_turbo_attention("flash", configured_backend="flash")
+    out = reg._backends[AttentionBackendName.FLASH](query=q, key=k, value=v, attn_mask=mask)
+    ref = F.scaled_dot_product_attention(
+        q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2), attn_mask=mask[:, None, None, :]
+    ).transpose(1, 2)
+    torch.testing.assert_close(out, ref)
+    served = reg._backends[AttentionBackendName.FLASH](
+        query=q, key=k, value=v
+    )  # the unmasked call runs the kernel
+    assert served.shape == q.shape
+
+
+def test_cp_without_cp_kernel_falls_back_and_with_it_runs(monkeypatch):
+    sdpa = []
+    monkeypatch.setattr(db, "_native_sdpa", lambda *a, **k: sdpa.append(k["parallel_config"]) or "sdpa")
+    fn, calls = make()
+    pc = object()
+    assert fn(Q, Q, Q, _parallel_config=pc) == "sdpa" and sdpa == [pc]  # no cp kernel -> torch SDPA
+    seen = {}
+
+    def cpk(q, k, v, softmax_scale=None, causal=False, parallel_config=None):
+        seen["pc"] = parallel_config
+        return "cp"
+
+    cfg = type(
+        "C",
+        (),
+        {
+            "context_parallel_config": type(
+                "X", (), {"_ulysses_mesh": 1, "_ring_mesh": 1, "ulysses_degree": 2}
+            )()
+        },
+    )()
+    fn2, _ = make(cp_kernel=cpk)
+    assert fn2(Q, Q, Q, _parallel_config=cfg) == "cp" and seen["pc"] is cfg
+    # uneven heads for the ulysses degree -> falls back
+    odd = torch.zeros(1, 4, 3, 8)
+    assert fn2(odd, odd, odd, _parallel_config=cfg) == "sdpa" and sdpa[-1] is cfg
+
+
+def test_shape_dtype_guard():
+    assert (
+        db._unsupported_shape(torch.zeros(1, 4, 2, 8), torch.zeros(1, 4, 2, 8), None, False) is not None
+    )  # fp32
+    bf = torch.zeros(1, 4, 2, 8, dtype=torch.bfloat16)
+    assert db._unsupported_shape(bf, bf, bf, False) is None
+    gqa = torch.zeros(1, 4, 1, 8, dtype=torch.bfloat16)
+    assert "grouped" in db._unsupported_shape(bf, gqa, gqa, False)
+
+
+def test_install_rebinds_and_uninstalls(monkeypatch):
+    from diffusers.models.attention_dispatch import AttentionBackendName
+    from diffusers.models.attention_dispatch import _AttentionBackendRegistry as reg
+
+    name = AttentionBackendName.FLASH  # registered in the pinned diffusers; a KeyError here is a real break
+    orig = reg._backends[name]
+    monkeypatch.setattr(db, "_cp_kernel_if_available", lambda fp8, det: None)
+    try:
+        ok = db.install_override(
+            kernel=lambda *a, **k: "k", override_name=db.OVERRIDE_FLASH, log_prefix="[t]", description="t", probe=lambda: None,
+            configured_backend="flash",
+        )  # fmt: skip
+        assert ok and getattr(reg._backends[name], db.MARKER) == db.OVERRIDE_FLASH
+        assert reg._backends[name]._primus_orig_fn is orig
+        # a second, different override is refused as a whole
+        assert not db.install_override(
+            kernel=lambda *a, **k: "k", override_name=db.OVERRIDE_FP8, log_prefix="[t]", description="t", probe=lambda: None,
+        )  # fmt: skip
+        assert db.uninstall_turbo_attention() >= 1
+        assert reg._backends[name] is orig
+    finally:
+        db.uninstall_turbo_attention()
+
+
+def test_install_rejects_unknown_mode_and_missing_turbo():
+    with pytest.raises(ValueError, match="unknown turbo attention mode"):
+        db.install_turbo_attention("bogus")
+    try:
+        import primus_turbo.pytorch.ops  # noqa: F401
+
+        pytest.skip("Primus-Turbo imports here")
+    except (ImportError, RuntimeError):  # RuntimeError: Turbo initializes CUDA at import
+        with pytest.raises((ImportError, RuntimeError)):
+            db.install_turbo_attention("flash")  # probe fails before anything is rebound
+
+
+def test_fp8_guards():
+    bf = lambda s: torch.zeros(1, s, 2, 8, dtype=torch.bfloat16)  # noqa: E731
+    assert db._unsupported_fp8(bf(128), bf(128), bf(128), False) is None
+    assert db._unsupported_fp8(bf(100), bf(128), bf(128), False) is None  # unaligned queries are padded
+    assert "key length" in db._unsupported_fp8(bf(128), bf(100), bf(100), False)  # unaligned keys fall back
+    assert "causal" in db._unsupported_fp8(bf(100), bf(128), bf(128), True)
+    half = lambda s: torch.zeros(1, s, 2, 8, dtype=torch.float16)  # noqa: E731
+    assert db._unsupported_fp8(half(128), half(128), half(128), False) is not None  # fp8 backward needs bf16
+    assert db._unsupported_shape(half(128), half(128), half(128), False) is None  # plain flash takes fp16
+
+
+def test_pad_to_block():
+    t = torch.ones(1, 100, 2, 4)
+    padded, real = db.pad_to_block(t)
+    assert padded.shape[1] == 128 and real == 100 and padded[:, 100:].abs().sum() == 0
+    same, real = db.pad_to_block(torch.ones(1, 128, 2, 4))
+    assert same.shape[1] == 128 and real == 128
+
+
+def test_override_names_do_not_collide_with_automodel():
+    from primus.backends.automodel.attention import fp8 as am_fp8
+
+    assert db.OVERRIDE_FP8 != am_fp8.OVERRIDE_NAME and db.MARKER == "_primus_attn_override"
+
+
+def test_hook_raises_when_install_refused(clean_options, monkeypatch):
+    clean_options.declare("primus_diffusion_attention", "backend", "deterministic")
+    clean_options.load({"primus_diffusion_attention": {"backend": "fp8"}})
+    monkeypatch.setattr(db, "install_turbo_attention", lambda *a, **k: False)
+    with pytest.raises(RuntimeError, match="could not be installed"):
+        turbo.AttentionBuildHook().apply(object(), None)
+
+
+def test_hook_order_convention():
+    LORA_ORDER = 250  # engine.engine.LORA_ORDER; the engine is not imported here
+    assert turbo.ATTENTION_HOOK_ORDER < 200 < LORA_ORDER < cp.CP_HOOK_ORDER < 300
+
+
+def test_turbo_processor_falls_back_to_sdpa_on_cpu():
+    q, k, v = (torch.randn(2, 5, 3, 8) for _ in range(3))
+    ref = base.SDPAProcessor()(q, k, v)
+    for mode in db.MODES:
+        torch.testing.assert_close(turbo.TurboProcessor(mode)(q, k, v), ref)
+    with pytest.raises(ValueError):
+        turbo.TurboProcessor("bogus")
+
+
+def test_processors_registered():
+    turbo.register_processors()
+    assert {"flash", "fp8"} <= set(base.available_processors())
+    assert isinstance(base.get_processor("flash"), turbo.TurboProcessor)
+
+
+def test_attention_hook_installs_only_when_configured(clean_options, monkeypatch):
+    hook = turbo.AttentionBuildHook()
+    clean_options.declare("primus_diffusion_attention", "backend", "deterministic")
+    seen = {}
+    monkeypatch.setattr(
+        db, "install_turbo_attention", lambda mode, **kw: seen.update(mode=mode, **kw) or True
+    )
+    assert hook.applies(None, None)  # every build goes through apply, so the backend it leaves is recorded
+    hook.apply(None, None)
+    assert (
+        seen == {} and turbo.installed_backend() == "sdpa"
+    )  # key unset, Turbo not the default: nothing installed
+    clean_options.load({"primus_diffusion_attention": {"backend": "flash"}})
+    assert hook.applies(None, None)
+
+    class M:
+        def set_attention_backend(self, name):
+            seen["set"] = name
+
+    hook.apply(M(), None)
+    assert seen == {"mode": "flash", "deterministic": False, "configured_backend": "flash", "set": "flash"}
+    clean_options.load({"primus_diffusion_attention": {"backend": "bogus"}})
+    with pytest.raises(ValueError, match="must be one of"):
+        hook.apply(M(), None)
+
+
+def test_cp_plan_resolution():
+    model = tm.tiny_wan()
+    assert cp.resolve_plan(model)  # the stock _cp_plan through the hook
+
+    class NoPlan(tm.TinyQwenImage):
+        _cp_plan = None
+
+        def cp_plan(self):
+            return None
+
+    with pytest.raises(cp.ContextParallelUnsupported, match="no context-parallel plan"):
+        cp.resolve_plan(NoPlan(**tm.QWEN_CONFIG))
+
+
+def test_model_without_stock_plan_supplies_its_own():
+    class Mochi(tm.TinyQwenImage):
+        _cp_plan = None
+
+        def cp_plan(self):
+            return {"blocks.0": {"hidden_states": object()}}
+
+    assert "blocks.0" in cp.resolve_plan(Mochi(**tm.QWEN_CONFIG))
+
+
+def test_cp_mesh_none_without_process_group():
+    assert cp.build_cp_mesh(2, 1) is None
+
+
+def test_enable_cp_degree_one_is_noop_and_capability_checked():
+    model = tm.tiny_wan()
+    assert cp.enable_context_parallel(model, 1) is model
+
+    class NoCp(tm.TinyWan):
+        capabilities = Capabilities()
+
+    with pytest.raises(cp.ContextParallelUnsupported, match="does not declare"):
+        cp.enable_context_parallel(NoCp(**tm.WAN_CONFIG), 2)
+
+
+def test_cp_mean_without_dist_is_identity():
+    v = torch.tensor(3.0)
+    assert cp.cp_mean(v) is v
+
+
+def test_cp_hook_applies_from_the_parallel_layout():
+    """parallelism.sp_size / ring_degree is the one CP setting: the hook reads the layout, not attention options."""
+    from primus.backends.diffusion.diffusers.distributed.mesh import (
+        ParallelDims,
+        ParallelMesh,
+    )
+    from primus.backends.diffusion.diffusers.distributed.state import set_parallel_mesh
+
+    hook = cp.ContextParallelBuildHook()
+    assert not hook.applies(None, None) and cp.cp_degrees() == (1, 1)  # no layout
+    set_parallel_mesh(ParallelMesh(ParallelDims(1, 1, 1), None))
+    assert not hook.applies(None, None)
+    set_parallel_mesh(ParallelMesh(ParallelDims(1, 1, 4, cp_ring=2), None))
+    assert hook.applies(None, None) and cp.cp_degrees() == (2, 2)
+    set_parallel_mesh(ParallelMesh(ParallelDims(1, 1, 2), None))
+    assert cp.cp_degrees() == (2, 1)  # all Ulysses by default
+
+
+def test_cp_degrees_are_not_attention_options(fresh_options):
+    fresh_options.load({"primus_diffusion_attention": {"cp_ulysses_degree": 2}})
+    with pytest.raises(ValueError, match=r"unknown primus_diffusion option.*cp_ulysses_degree"):
+        fresh_options.validate()
+
+
+def test_register_is_idempotent():
+    from primus.backends.diffusion.diffusers import components
+    from primus.backends.diffusion.diffusers.protocols import extension_points
+
+    components.load_all()  # the snapshot below must hold the real hooks, or restoring it would drop them
+    names = lambda: [h.name for h in extension_points.model_build_hooks]  # noqa: E731
+    before = list(extension_points.model_build_hooks)
+    try:
+        import importlib
+
+        from primus.backends.diffusion.diffusers.attention import register
+
+        importlib.reload(register)
+        importlib.reload(register)
+        assert names().count("attention") == 1 and names().count("context_parallel") == 1
+        orders = [h.order for h in extension_points.model_build_hooks]
+        assert orders == sorted(orders)
+    finally:
+        extension_points.model_build_hooks[:] = before
+
+
+def test_autocast_inputs_cast_fp32_qkv_to_the_autocast_dtype_on_gpu_only():
+    import torch
+
+    from primus.backends.diffusion.diffusers.attention import diffusers_backend as db
+
+    q = torch.randn(1, 4, 2, 8)
+    with torch.autocast("cpu", dtype=torch.bfloat16):  # CPU tensors are left alone
+        assert db._autocast_inputs(q, q, q)[0] is q
+    if torch.cuda.is_available():
+        g = q.cuda()
+        assert db._autocast_inputs(g, g, g)[0] is g  # no autocast active
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            assert all(t.dtype == torch.bfloat16 for t in db._autocast_inputs(g, g, g))
+            b = g.bfloat16()
+            assert db._autocast_inputs(b, b, b)[0] is b
+
+
+# ---------------------------------------------------------------- the accessor: which backend runs
+def _declare(opts):
+    opts.declare("primus_diffusion_attention", "backend", "deterministic")
+
+
+def test_accessor_key_unset_follows_the_shipped_default(clean_options, turbo_unusable):
+    _declare(clean_options)
+    assert (
+        turbo.configured_backend() == turbo.installed_backend() == "sdpa" or turbo.DEFAULT_BACKEND != "sdpa"
+    )
+
+
+def test_accessor_key_unset_turbo_unusable_gives_sdpa_and_fake_turbo_gives_the_default(
+    clean_options, monkeypatch, request
+):
+    _declare(clean_options)
+    for default in (
+        "flash",
+        "fp8",
+    ):  # a default that needs Turbo: the answer depends on whether Turbo is usable
+        monkeypatch.setattr(turbo, "DEFAULT_BACKEND", default)
+        monkeypatch.setattr(
+            db, "check_turbo_attention", lambda fp8=False: (_ for _ in ()).throw(ImportError("x"))
+        )
+        assert turbo.configured_backend() == turbo.installed_backend() == "sdpa"
+        monkeypatch.setattr(db, "check_turbo_attention", lambda fp8=False: None)  # fake Turbo imports
+        assert turbo.configured_backend() == turbo.installed_backend() == default
+    # no GPU: Turbo imports but initialising it raises RuntimeError
+    monkeypatch.setattr(
+        db, "check_turbo_attention", lambda fp8=False: (_ for _ in ()).throw(RuntimeError("no GPU"))
+    )
+    assert turbo.configured_backend() == "sdpa"
+
+
+def test_accessor_explicit_value_stands_even_when_turbo_is_unusable(
+    clean_options, monkeypatch, turbo_unusable
+):
+    _declare(clean_options)
+    monkeypatch.setattr(turbo, "DEFAULT_BACKEND", "flash")
+    for value in ("sdpa", "flash", "fp8"):
+        clean_options.load({"primus_diffusion_attention": {"backend": value}})
+        assert turbo.configured_backend() == value  # an explicit flash then fails loudly in the hook
+    clean_options.load({"primus_diffusion_attention": {"backend": "bogus"}})
+    with pytest.raises(ValueError, match="must be one of"):  # the setup readers and the hook say so first
+        turbo.configured_backend()
+
+
+def test_accessor_empty_value_is_unset(clean_options, monkeypatch, turbo_unusable):
+    _declare(clean_options)
+    clean_options.load({"primus_diffusion_attention": {"backend": ""}})
+    assert not clean_options.explicit("primus_diffusion_attention.backend")  # as string() reads it
+    monkeypatch.setattr(turbo, "DEFAULT_BACKEND", "flash")
+    assert (
+        turbo.configured_backend() == "sdpa"
+    )  # unset: the default, which needs Turbo, which is unusable here
+
+
+def test_accessor_injected_value_is_not_explicit(clean_options, monkeypatch, turbo_unusable):
+    _declare(clean_options)
+    clean_options.inject(
+        "primus_diffusion_attention.backend", "flash"
+    )  # a resolved default of the perf policy
+    assert turbo.configured_backend() == "sdpa"
+    monkeypatch.setattr(db, "check_turbo_attention", lambda fp8=False: None)
+    assert turbo.configured_backend() == "flash"
+
+
+def test_hook_and_accessor_agree_with_the_key_unset(clean_options, monkeypatch, fake_turbo):
+    from diffusers.models.attention_dispatch import AttentionBackendName
+    from diffusers.models.attention_dispatch import _AttentionBackendRegistry as reg
+
+    _declare(clean_options)
+    hook = turbo.AttentionBuildHook()
+    monkeypatch.setattr(turbo, "DEFAULT_BACKEND", "flash")
+    # Turbo usable: the hook installs, and the accessor says flash before and after
+    assert turbo.installed_backend() == "flash"
+    assert hook.capability_requests() == {"fp8": False}
+    hook.apply(object(), None)
+    assert turbo.installed_backend() == "flash"
+    assert getattr(reg._backends[AttentionBackendName.FLASH], db.MARKER) == db.OVERRIDE_FLASH
+    db.uninstall_turbo_attention()
+    turbo.reset_installed()
+    # Turbo unusable: the hook installs nothing and the accessor says sdpa before and after
+    monkeypatch.setattr(
+        db, "check_turbo_attention", lambda fp8=False: (_ for _ in ()).throw(ImportError("x"))
+    )
+    assert turbo.installed_backend() == "sdpa"
+    assert hook.capability_requests() == {"fp8": False}
+    hook.apply(object(), None)  # nothing to install: the registry keeps diffusers' own FLASH function
+    assert turbo.installed_backend() == "sdpa"
+    assert not hasattr(reg._backends[AttentionBackendName.FLASH], db.MARKER)
+
+
+def test_installed_backend_is_what_the_hook_installed(clean_options, monkeypatch):
+    _declare(clean_options)
+    seen = []
+    monkeypatch.setattr(db, "install_turbo_attention", lambda mode, **kw: seen.append(mode) or True)
+    for value in ("flash", "fp8"):
+        turbo.reset_installed()
+        clean_options.load({"primus_diffusion_attention": {"backend": value}})
+        turbo.AttentionBuildHook().apply(object(), None)
+        assert turbo.installed_backend() == value
+    assert seen == ["flash", "fp8"]
+    # an explicit request the hook cannot install raises, and nothing is recorded as installed
+    turbo.reset_installed()
+    monkeypatch.setattr(db, "install_turbo_attention", lambda *a, **k: False)
+    with pytest.raises(RuntimeError, match="could not be installed"):
+        turbo.AttentionBuildHook().apply(object(), None)
+    assert turbo._installed is None
+
+
+def test_a_later_sdpa_build_is_recorded_as_sdpa(clean_options, monkeypatch, fake_turbo):
+    """Through ``ExtensionPoints.build_model``, as the engine builds: a second build on sdpa replaces the first's
+    answer, so a reader after it never hears ``flash`` from the earlier build."""
+    from primus.backends.diffusion.diffusers.protocols import ExtensionPoints
+
+    _declare(clean_options)
+    points = ExtensionPoints()
+    points.add_model_build_hook(turbo.AttentionBuildHook())
+    for value in ("flash", "sdpa"):
+        clean_options.load({"primus_diffusion_attention": {"backend": value}})
+        points.build_model(object(), None)
+        assert turbo.installed_backend() == value
+
+
+# ---------------------------------------------------------------- processor, mode switching, static reasons
+def test_processor_applies_autocast_inputs_first_and_logs_its_fallback_reason_once(monkeypatch, caplog):
+    seen = []
+
+    def cast(q, k, v):
+        seen.append(q.dtype)
+        return q.bfloat16(), k.bfloat16(), v.bfloat16()
+
+    monkeypatch.setattr(db, "_autocast_inputs", cast)
+    monkeypatch.setattr(db, "_warned", set())
+    proc = turbo.TurboProcessor("flash")
+    q, k, v = (torch.randn(1, 5, 2, 8) for _ in range(3))
+    with caplog.at_level(logging.WARNING, logger=db.logger.name):
+        out = proc(q, k, v)
+        proc(q, k, v)
+        proc(q, k, v, attn_mask=torch.ones(1, 1, 5, 5, dtype=torch.bool))
+    assert seen == [torch.float32] * 3 and out.dtype == torch.bfloat16  # cast first, then the SDPA fallback
+    msgs = [r.getMessage() for r in caplog.records if "falling back to torch SDPA" in r.getMessage()]
+    assert len(msgs) == 2 and "not on a GPU" in msgs[0] and "attn_mask" in msgs[1]
+
+
+def test_installing_the_other_turbo_mode_replaces_the_first(fake_turbo):
+    from diffusers.models.attention_dispatch import AttentionBackendName
+    from diffusers.models.attention_dispatch import _AttentionBackendRegistry as reg
+
+    name = AttentionBackendName.FLASH
+    orig = reg._backends[name]
+    assert (
+        db.install_turbo_attention("flash") and getattr(reg._backends[name], db.MARKER) == db.OVERRIDE_FLASH
+    )
+    assert db.install_turbo_attention("fp8") and getattr(reg._backends[name], db.MARKER) == db.OVERRIDE_FP8
+    assert reg._backends[name]._primus_orig_fn is orig  # the original, not the first override's wrapper
+    assert (
+        db.install_turbo_attention("flash") and getattr(reg._backends[name], db.MARKER) == db.OVERRIDE_FLASH
+    )
+    assert db.uninstall_turbo_attention() >= 1 and reg._backends[name] is orig
+
+
+def test_static_fallback_reasons_are_read_at_build_time():
+    import torch.nn as nn
+
+    class Model(nn.Module):
+        def __init__(self, dtype, gqa=False):
+            super().__init__()
+            self.attn = nn.Linear(2, 2).to(dtype)
+            self.attn.inner_dim = 16
+            self.attn.inner_kv_dim = 8 if gqa else 16
+
+    assert db.static_fallback_reasons(Model(torch.bfloat16)) == []
+    assert db.static_fallback_reasons(Model(torch.float16)) == []
+    assert any("grouped-query" in r for r in db.static_fallback_reasons(Model(torch.bfloat16, gqa=True)))
+    fp32 = db.static_fallback_reasons(Model(torch.float32))
+    assert len(fp32) == 1 and "float32" in fp32[0] and "autocast" in fp32[0]
+    assert any("float16" in r for r in db.static_fallback_reasons(Model(torch.float16), fp8=True))
+    assert db.static_fallback_reasons(object()) == []  # not a torch module: nothing to read
+
+
+def test_hook_logs_the_static_reasons_once_at_build_time(clean_options, monkeypatch, caplog):
+    import torch.nn as nn
+
+    _declare(clean_options)
+    clean_options.load({"primus_diffusion_attention": {"backend": "flash"}})
+    monkeypatch.setattr(db, "install_turbo_attention", lambda *a, **k: True)
+    model = nn.Linear(2, 2)  # float32
+    with caplog.at_level(logging.INFO, logger=turbo.logger.name):
+        turbo.AttentionBuildHook().apply(model, None)
+    assert [r for r in caplog.records if "float32" in r.getMessage() and "autocast" in r.getMessage()]
+
+
+def test_the_notice_callback_says_once_that_turbo_is_installed_and_nothing_announced_itself(
+    monkeypatch, caplog
+):
+    monkeypatch.setattr(db, "_announced", set())
+    monkeypatch.setattr(turbo, "_installed", "flash")
+    callback = turbo.CompiledAttentionNoticeCallback()
+    with caplog.at_level(logging.INFO, logger=turbo.logger.name):
+        callback.on_step_end(None, 1, {})
+        callback.on_step_end(None, 2, {})
+    messages = [r.getMessage() for r in caplog.records]
+    assert len(messages) == 1
+    assert "backend 'flash' is installed" in messages[0] and "compiled blocks" in messages[0]
+
+
+@pytest.mark.parametrize(
+    "installed, announced",
+    [
+        ("flash", {"hf-turbo-flash:FLASH:plain"}),
+        ("fp8", {"hf-turbo-fp8:FLASH:plain"}),
+        ("sdpa", set()),
+        (None, set()),
+    ],
+)
+def test_the_notice_callback_is_silent_when_a_call_announced_itself_or_turbo_is_not_installed(
+    monkeypatch, caplog, installed, announced
+):
+    monkeypatch.setattr(db, "_announced", set(announced))
+    monkeypatch.setattr(turbo, "_installed", installed)
+    with caplog.at_level(logging.INFO, logger=turbo.logger.name):
+        turbo.CompiledAttentionNoticeCallback().on_step_end(None, 1, {})
+    assert not caplog.records
+
+
+def test_the_notice_callback_is_registered_once():
+    from primus.backends.diffusion.diffusers import components
+    from primus.backends.diffusion.diffusers.protocols import extension_points
+
+    components.load_all()
+    assert (
+        sum(isinstance(c, turbo.CompiledAttentionNoticeCallback) for c in extension_points.step_callbacks)
+        == 1
+    )
