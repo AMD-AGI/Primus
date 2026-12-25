@@ -39,6 +39,22 @@ is to call it; the argument builder does not).
 
 The quantization and samplers packages are added by the changes that implement them.
 
+## Loss-spike guard
+
+Off by default (`primus_diffusion_resilience.spike_factor: 0`). A loss above `spike_factor` x the running median of the
+accepted losses, or a non-finite loss, is a spike; skipped losses never enter the median. Both actions are bounded
+(unless `max_consecutive_skips` is 0), so a permanent shift of the loss level ends the run with an error instead of
+skipping every later step.
+
+| Key | Default | Effect |
+|---|---|---|
+| `spike_factor` | 0 (off) | spike threshold, must be > 1 |
+| `spike_action` | `skip` | `skip` drops the step (no optimizer or LR step); `rollback` restores the last complete checkpoint and skips the data since it |
+| `spike_window` | 50 | accepted losses in the running median, at least 1 |
+| `spike_min_steps` | 10 | no decision before this many accepted losses (0 = no warm-up); a non-finite loss is a spike even during warm-up |
+| `max_rollbacks` | 3 | consecutive rollbacks without getting past the spike before the run stops with an error; 0 = stop at the first spike |
+| `max_consecutive_skips` | 20 | consecutive skipped spikes before the run stops with an error; an accepted loss resets the count; 0 = no cap |
+
 ## Add a model
 
 A model is a subclass of a stock diffusers class plus the `PrimusDiffusionModel` hooks. You only add
@@ -67,7 +83,10 @@ files under `models/<name>/`, a preset, an example config and tests.
 
 2. Import it from `models/<name>/__init__.py` (`from . import model  # noqa: F401`). `models.load_all()` discovers every
    subpackage, so no shared file is edited.
-3. Use `attention.base.get_processor(...)` for attention rather than calling kernels.
+3. Attention needs nothing from the model: the stock diffusers attention modules go through diffusers' dispatch, and
+   `primus_diffusion_attention.backend` makes the build hook rebind it to Primus-Turbo and call
+   `set_attention_backend`. A model with its own attention module calls `attention.base.get_processor(name)` by name
+   (`sdpa`, `flash` or `fp8`) rather than a kernel; the option does not change that call.
 4. Tests go under `tests/unit_tests/backends/diffusion/diffusers/models/<name>/`; start from `test_fixtures.py`
    and the tiny self-contained models in `fixtures/tiny_models.py`.
 5. Verify what you declared: `registry.validate_requests(model, {"cp": 2, "fp8": True, ...})`.
