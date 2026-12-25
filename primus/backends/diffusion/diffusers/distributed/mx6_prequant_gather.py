@@ -10,8 +10,11 @@ Without it every rank all-gathers each bf16 weight of a wrap unit and then packs
 (forward) and MXFP4 (dgrad) on the compute stream before the GEMMs. With it each rank packs only its shard on the all-gather
 copy-in stream and the packs are gathered instead: about two thirds of the bytes of the bf16 weight, ``1 / world`` of the
 packing, off the critical path, and no bf16 copy of the gathered weight. The gathered bytes are bit for bit the packs of the
-full weight (Primus-Turbo's ``tests/pytorch/ops/test_mxfp6_prequant.py``), so the GEMMs and the numerics are those of the
-default path. It is the MXFP6 counterpart of the native trainer's A6W4 gather.
+full weight (Primus-Turbo's ``tests/pytorch/ops/test_mxfp6_prequant.py``), so the GEMMs see the same bits as in the default path
+and an eager run (``compile.enable: false``) is bitwise the same as without the key. Under per-block ``torch.compile`` the
+compiled graph is not the same graph (the weight arrives as packed buffers, not as a bf16 weight packed inside the block), and
+Inductor does not reproduce its reduction kernels across graphs or across cold compiles, so a compiled run with the key is
+equal to one without it to compile noise, not bit for bit. It is the MXFP6 counterpart of the native trainer's A6W4 gather.
 
 The build hook (order 350: after LoRA, context parallelism and activation checkpointing, before FSDP wrapping) wraps the weight
 of each eligible ``Float6Linear`` of the model's FSDP wrap units in :class:`~.mx6_prequant_shard.MXFP6ShardWeight`; FSDP2 then

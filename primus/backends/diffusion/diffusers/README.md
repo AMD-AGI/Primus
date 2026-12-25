@@ -757,9 +757,13 @@ The MLPerf disclosure lists `mxfp6` as the lowest linear precision, or `mxfp4` w
 its own weight shard on the all-gather copy-in stream (Turbo's `ops.mxfp6_prequant`: the MXFP6 forward pack and the MXFP4 dgrad
 pack, one packer launch per weight, or one CUDA graph replay per wrap unit: Turbo's `MXFP6UnitShardPacker` packs the shards of a unit's weights together and falls back to one packer launch per weight, with a warning, where it cannot capture; the unit's payload buffers, about two thirds of the unit's bf16 shard bytes, then stay allocated) and the packs are all-gathered instead of the bf16 weight, about two thirds of its bytes. The unsharded
 parameter is then a Turbo `MXFP6PrequantizedWeight` that `gemm_fp6` / `mlp_fp6` / `mlp_proj_fp6` read in place of the bf16 weight,
-so the forward no longer packs the whole weight on the compute stream and no bf16 copy of it exists. The gathered bytes are meant to
-be bit for bit the full weight's packs (Turbo's `tests/pytorch/ops/test_mxfp6_prequant.py` is the gate), so the GEMMs and the
-numerics are those of the default path. The collective itself is not touched: it gathers opaque per-rank buffers, so it is
+so the forward no longer packs the whole weight on the compute stream and no bf16 copy of it exists. The gathered bytes are bit for
+bit the full weight's packs (Turbo's `tests/pytorch/ops/test_mxfp6_prequant.py` is the gate; measured again on the Flux shapes, with
+the shard packer and the unit graph packer, at every step of a 2-GPU run), so the GEMMs read the same bits as the default path and an
+eager run (`compile.enable: false`) is bitwise the same with and without the key. Under per-block `torch.compile` it is not: with the
+key the weight enters the compiled block as packed buffers instead of being packed inside it, Inductor generates other kernels, and
+it does not reproduce its tuned reduction kernels across graphs or across cold compiles, so the two runs differ by compile noise
+(see below). The collective itself is not touched: it gathers opaque per-rank buffers, so it is
 independent of `all_gather_backend` (`rccl_sdma` or the RCCL kernels); `reshard_after_forward` is supported (the unsharded
 parameter is refilled in place).
 `distributed/mx6_prequant_gather.py` (the build hook, order 350) wraps the weights; `mx6_prequant_shard.py` is the FSDP2 extension
@@ -771,11 +775,13 @@ and why). A GEMM whose plan would need another pack (e.g. an MXFP4 dgrad that Tu
 raises naming the pack. The sharded parameter keeps the bf16/fp32 master values (`state_dict` and the optimizer see a plain
 shard), so a checkpoint does not record the key.
 
-Per-block `torch.compile` with `mxfp6_prequant_gather` has not run on a GPU. The compile evidence the `performance` policy cites
-(`COMPILE_EVIDENCE_MODES`, `perf/policy.py`) was taken with the default gather, and the CPU tests that cover the key use fake ops and
-do not compile it. The policy keys on the mode name only, so under `policy: performance` an `mxfp6` run with the key on gets
-per-block compile over the gathered `MXFP6PrequantizedWeight` unless `compile.enable: false` is set. Check a short run for graph
-breaks and recompiles before relying on the pair.
+Per-block `torch.compile` with `mxfp6_prequant_gather` has run on 2 GPUs (reduced Flux, 12 steps) without graph breaks, but the
+pair is not bit for bit: with the key the run differs from the run without it by about as much as a compiled run of the default
+path differs from an eager one, or as two cold-cache compiles of the same config differ from each other. The first difference is in
+the gradients of the modulation linears, which are not `mxfp6` linears. The compile evidence the `performance` policy cites
+(`COMPILE_EVIDENCE_MODES`, `perf/policy.py`) was taken with the default gather. The policy keys on the mode name only, so under
+`policy: performance` an `mxfp6` run with the key on gets per-block compile over the gathered `MXFP6PrequantizedWeight` unless
+`compile.enable: false` is set.
 
 Opting a model in: set `capabilities.fp8` (fp8) and/or `capabilities.mx` (mxfp8, mxfp6, mxfp4) **and override
 `quant_filters()`** (the hook refuses a model that inherits the default, which would swap every linear). Exclude
