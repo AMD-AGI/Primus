@@ -45,3 +45,10 @@ def test_wan_pp2_x_fsdp3_with_activation_checkpointing_and_uneven_non_empty_shar
 
 def test_nucleus_pp2_x_ep2_with_activation_checkpointing():
     meta_worker.spawn_case("nucleus_pp2_ep2_ac")
+
+
+def test_token_choice_nucleus_pp2_x_ep2_builds_on_meta_and_equals_the_full_models_weights():
+    """The token-choice swap (build hook 271) replaces the gate and class-swaps the experts on the meta model: the router weight and the
+    expert rows still get the init of the non-meta build, bitwise, and no parameter is left without an init rule.
+    """
+    meta_worker.spawn_case("nucleus_tc_pp2_ep2")
