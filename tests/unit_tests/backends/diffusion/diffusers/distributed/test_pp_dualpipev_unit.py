@@ -11,6 +11,7 @@ overlap hooks (identity outside the step, the barrier protocol of the two thread
 The multi-process runs against the interleaved 1F1B are ``test_pp_dualpipev_cpu.py``."""
 
 import random
+import sys
 import threading
 import time
 from types import SimpleNamespace
@@ -42,6 +43,9 @@ from primus.backends.diffusion.diffusers.distributed.pp_virtual import (  # noqa
     engine_class,
     placement,
     stage_rank,
+)
+from tests.unit_tests.backends.diffusion.diffusers.distributed import (  # noqa: E402
+    fake_turbo_wgrad as fake,
 )
 
 
@@ -282,13 +286,45 @@ def test_the_defer_wgrad_key_defaults_to_off_and_is_read(fresh_options):
 
 @pytest.mark.parametrize("schedule", ["zbv", "dualpipev"])
 @pytest.mark.parametrize("overlap", [None, "threaded"])
-def test_defer_wgrad_lifts_the_grouped_gemm_refusal_on_the_v_schedules(fresh_options, schedule, overlap):
+def test_defer_wgrad_lifts_the_grouped_gemm_refusal_on_the_v_schedules(
+    fresh_options, monkeypatch, schedule, overlap
+):
+    fake.install(monkeypatch)  # a Turbo whose grouped_gemm takes wgrad_sink
     section = {"defer_wgrad": True, **({"overlap": overlap} if overlap and schedule == "dualpipev" else {})}
     # accepted: the key is on and the backend is the grouped GEMM
     _check(schedule, GROUPED, pp_section=section)
     # the same configuration with the key off (explicitly)
     with pytest.raises(ValueError, match="expert_backend: grouped_mm"):
         _check(schedule, GROUPED, pp_section={**section, "defer_wgrad": False})
+
+
+@pytest.mark.parametrize("schedule", ["zbv", "dualpipev"])
+@pytest.mark.parametrize("overlap", [None, "threaded"])
+def test_defer_wgrad_is_refused_at_setup_by_a_turbo_whose_grouped_gemm_has_no_wgrad_sink(
+    fresh_options, monkeypatch, schedule, overlap
+):
+    fake.install(monkeypatch)
+
+    def grouped_gemm_without_the_sink(a, b, group_lens, group_offs, trans_b=False):
+        raise AssertionError("not called at setup")
+
+    monkeypatch.setattr(
+        sys.modules["primus_turbo.pytorch.ops"], "grouped_gemm", grouped_gemm_without_the_sink
+    )
+    section = {"defer_wgrad": True, **({"overlap": overlap} if overlap and schedule == "dualpipev" else {})}
+    with pytest.raises(
+        ValueError, match=r"grouped_gemm takes wgrad_sink.*feat/grouped_gemm/deferred-wgrad-sink"
+    ):
+        _check(schedule, GROUPED, pp_section=section)
+    # the key off: the same Turbo is not asked (the grouped GEMM is refused for its own reason, the loop backend is accepted)
+    _check(schedule, {"primus_diffusion_moe": {"expert_backend": "loop"}})
+
+
+@pytest.mark.parametrize("schedule", ["zbv", "dualpipev"])
+def test_defer_wgrad_is_refused_at_setup_when_turbo_cannot_be_inspected(fresh_options, monkeypatch, schedule):
+    monkeypatch.setitem(sys.modules, "primus_turbo.pytorch.ops", None)  # an import of it raises ImportError
+    with pytest.raises(ValueError, match=r"defer_wgrad: true needs .*grouped_gemm cannot be inspected here"):
+        _check(schedule, GROUPED, pp_section={"defer_wgrad": True})
 
 
 @pytest.mark.parametrize("schedule", ["zbv", "dualpipev"])
