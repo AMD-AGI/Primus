@@ -271,6 +271,38 @@ def test_the_slice_shards_a_chunk_with_the_engines_fsdp_policy(parallel, monkeyp
     assert engine == sliced and engine["autocast_dtype"] is torch.bfloat16
 
 
+def test_the_slice_refuses_a_chunk_with_mixed_parameter_dtypes_before_fsdp_wraps_it(monkeypatch):
+    """The engine's FSDP hook refuses a ``param_dtype: bfloat16`` model that keeps some parameters in another dtype (FSDP2 needs one
+    dtype per wrap unit); the slice shards its chunks (also the chunks of two per rank) and refuses them the same way, with the clear
+    error and before ``apply_fsdp`` runs."""
+
+    class Chunk(torch.nn.Module):
+        def __init__(self, router_dtype):
+            super().__init__()
+            self.block = torch.nn.Linear(1, 1).to(torch.bfloat16)
+            self.router = torch.nn.Linear(1, 1).to(router_dtype)
+
+        def fsdp_wrap_units(self):
+            return [self.block]
+
+        def bind_parameters(self):
+            pass
+
+    options.load({"primus_diffusion_parallel": {"param_dtype": "bfloat16"}})
+    mesh = object()
+    wrapped = []
+    monkeypatch.setattr(se, "get_parallel_mesh", lambda: types.SimpleNamespace(mesh=mesh, fsdp_mesh=mesh))
+    monkeypatch.setattr(se, "apply_fsdp", lambda chunk, pmesh, **kw: wrapped.append(chunk) or chunk)
+    config = types.SimpleNamespace(autocast_dtype=torch.bfloat16)
+    mixed = types.SimpleNamespace(**{se.CHUNKS_ATTR: [Chunk(torch.float32)]})  # an fp32 router in a bf16 chunk
+    with pytest.raises(ValueError, match=r"param_dtype: bfloat16 cannot be used with FSDP for Chunk.*router"):
+        se.SliceShardBuildHook().apply(mixed, config)
+    assert wrapped == []  # refused before apply_fsdp ran
+    uniform = Chunk(torch.bfloat16)
+    se.SliceShardBuildHook().apply(types.SimpleNamespace(**{se.CHUNKS_ATTR: [uniform]}), config)
+    assert wrapped == [uniform]
+
+
 def test_the_engines_fsdp_hook_leaves_a_slice_stage_to_the_slice(monkeypatch):
     options.load({})
     monkeypatch.setattr(fsdp, "get_parallel_mesh", lambda: types.SimpleNamespace(mesh=object()))
