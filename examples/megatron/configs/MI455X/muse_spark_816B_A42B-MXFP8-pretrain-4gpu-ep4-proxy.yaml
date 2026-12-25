@@ -19,6 +19,8 @@ modules:
       turbo_grouped_gemm_wgrad_accum_fusion: true
       turbo_grouped_gemm_without_padding: true
       turbo_fused_grouped_gemm: true
-      moe_permute_quant_fusion: true
-      moe_backward_permute_quant_fusion: true
+      # off: the permute / quantize fusions serve the EP 1 all-to-all dispatcher only (they need EP 1 and refuse
+      # DeepEP and Mega MoE)
+      moe_permute_quant_fusion: false
+      moe_backward_permute_quant_fusion: false
       turbo_gemm_wgrad_accum_fusion: true
