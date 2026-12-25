@@ -43,8 +43,10 @@ PUBLIC_KEYS = {
     "data": {"source", "path", "rejected_path"},
     # sp_size: the context-parallel degree (the one place it is set); ring_degree: how much of it is ring
     # attention (the rest is Ulysses); dp_replicate: HSDP replicate groups (dp_shard is the remainder);
-    # tp_size: the tensor-parallel degree (1 = off; the innermost mesh dimension, see distributed/tp.py)
-    "parallelism": {"dp_replicate", "sp_size", "ring_degree", "tp_size"},
+    # tp_size: the tensor-parallel degree (1 = off; the innermost mesh dimension, see distributed/tp.py);
+    # tp_sequence_parallel: opt-in sequence parallelism over the TP group (default false; Wan only, needs tp_size > 1; not
+    # the context-parallel degree, which is sp_size)
+    "parallelism": {"dp_replicate", "sp_size", "ring_degree", "tp_size", "tp_sequence_parallel"},
     "optimizer": {"lr", "weight_decay", "betas", "eps", "max_grad_norm", "impl"},
     "lr_scheduler": {"type", "warmup_steps"},
     # resume: load the newest complete checkpoint of output_dir at start (default true);
