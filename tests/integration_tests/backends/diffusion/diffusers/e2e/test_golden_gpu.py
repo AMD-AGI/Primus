@@ -10,8 +10,9 @@ format and the tolerance rule).
 
 * G1-G3: the tiny Flux / Wan / Qwen-Image smoke configs, 1 GPU.
 * G4: a reduced Flux (2 + 4 blocks at the real width) with MXFP6 forward / MXFP4 backward Turbo linears and the Inductor
-  compile in its deterministic mode, 1 GPU, with cold Inductor and Triton caches. Until its golden file is recorded
-  (``golden.UNRECORDED``) it carries the ``weekly`` mark, so the slim CI tier skips it; recording the file drops the mark.
+  compile in its deterministic mode, 1 GPU, with cold Inductor and Triton caches.
+  A case listed in ``golden.UNRECORDED`` (no golden file yet) carries the ``weekly`` mark, so the slim CI tier skips it;
+  recording the file takes the case out of that set and drops the mark.
 * G5: the G1 model with FSDP2 over 2 ranks, in a worker process group (as ``distributed/test_composed_gpu.py``).
 
 Every case runs in a fresh worker process (``golden_worker.py``), for the comparison and for ``--update-golden``
