@@ -273,8 +273,8 @@ def nucleus_stage_forward(
 
 def nucleus_cp_carry_meta(model, img_shapes, text_len, cp, dtype):
     """The ``(shape, dtype)`` signature of the carry one rank of a ``cp``-way Ulysses group holds between two blocks:
-    ``(hidden_states, encoder_hidden_states, temb)``, in the format of ``slice_runner.carry_meta_from_prologue`` (a tuple of
-    ``((*shape), dtype)``), so a pipeline stage can state its static metadata from the config without running a prologue.
+    ``(hidden_states, encoder_hidden_states, temb)``, one ``((*shape), dtype)`` per tensor, so a pipeline stage can state its static
+    metadata from the config without running a prologue. Test-only groundwork: nothing under ``primus/`` calls it yet.
 
     A rank holds ``B x S/cp x inner_dim`` image tokens between two blocks. The text travels at its **full** length,
     ``B x T x joint_attention_dim`` (the normalised text, which a block reads and does not update): the cp plan splits it again
