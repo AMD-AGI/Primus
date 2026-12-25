@@ -105,6 +105,7 @@ K_IMPL = "optimizer.impl"
 K_FOLD = f"{SECTION}.fold_grad_clip"
 K_COMPILE = "primus_diffusion_compile.enable"
 K_SYNC = f"{SECTION}.sync_free"
+K_RESHARD = "primus_diffusion_parallel.reshard_after_forward"  # a pipeline run only (see ``resolve``)
 
 #: What the code did before this section existed: the value of every knob under ``conservative``.
 LEGACY = {
@@ -145,6 +146,7 @@ class Facts:
     )
     varlen: bool = False  #: ``primus_diffusion_varlen.enable``: packed variable-length batches
     tp: int = 1  #: ``parallelism.tp_size``
+    pp: int = 1  #: ``parallelism.pp_size``
 
     @property
     def compile_evidence(self) -> bool:
@@ -333,6 +335,11 @@ def resolve(facts: Facts, public_sections: Optional[Dict[str, Any]] = None) -> R
     impl = items[K_IMPL].value
     if _explicit(K_FOLD) is not None:
         want = options.flag(K_FOLD)
+        if want and facts.pp > 1:
+            raise ValueError(
+                f"{K_FOLD}: true is refused with parallelism.pp_size > 1: a pipeline run clips with the global norm "
+                "(all-reduced over the stages) explicitly"
+            )
         if want and impl == "torch":
             raise ValueError(
                 f"{K_FOLD}: true needs optimizer.impl auto, local_shard or fused: the foreach AdamW (impl: torch) "
@@ -345,9 +352,13 @@ def resolve(facts: Facts, public_sections: Optional[Dict[str, Any]] = None) -> R
             True,
             False,
             pin_reason=(
-                "optimizer.impl is torch (foreach AdamW), which does not honour grad_scale"
-                if impl == "torch"
-                else None
+                f"parallelism.pp_size {facts.pp} > 1: a pipeline run clips with the global norm explicitly"
+                if facts.pp > 1
+                else (
+                    "optimizer.impl is torch (foreach AdamW), which does not honour grad_scale"
+                    if impl == "torch"
+                    else None
+                )
             ),
         )
 
@@ -363,6 +374,11 @@ def resolve(facts: Facts, public_sections: Optional[Dict[str, Any]] = None) -> R
         reason = None
         if facts.cp > 1:
             reason = f"parallelism.sp_size {facts.cp} > 1: compile is refused with context parallelism"
+        elif facts.pp > 1:
+            reason = (
+                f"parallelism.pp_size {facts.pp} > 1: pp: per-block compile was gated on the stock forward only (an "
+                "explicit primus_diffusion_compile.enable: true is refused at setup)"
+            )
         elif facts.varlen:
             reason = (
                 "primus_diffusion_varlen.enable: the per-forward varlen state and the host-built cu_seqlens are not "
@@ -397,6 +413,17 @@ def resolve(facts: Facts, public_sections: Optional[Dict[str, Any]] = None) -> R
         knob(K_COMPILE, True, False, pin_reason=reason)
 
     items[K_SYNC] = _resolve_sync_free(facts, items[K_IMPL].value, perf, bool(items[K_COMPILE].value))
+    if (
+        facts.pp > 1
+    ):  # a pipeline stage's weights stay gathered across the M micro-batches of a step, under either policy
+        if _explicit(K_RESHARD) is not None:
+            items[K_RESHARD] = Item(options.flag(K_RESHARD, True), "explicit")
+        else:
+            items[K_RESHARD] = Item(
+                False,
+                "policy",
+                "pipeline parallelism: resharding after every micro-batch forward would all-gather the stage again M times",
+            )
     return res
 
 
@@ -406,6 +433,10 @@ def _resolve_sync_free(facts: Facts, impl: str, perf: bool, compile_on: bool = F
     is off (else pinned off: the default does not combine sync-free with compile; an explicit ``true`` does).
     """
     blockers = []
+    if facts.pp > 1:
+        blockers.append(
+            "parallelism.pp_size > 1: the loss lives on the last pipeline stage and the schedule owns the step"
+        )
     if impl == "torch":
         blockers.append(
             "optimizer.impl is torch (foreach AdamW), which does not honour the fused kernel's found_inf: a non-finite "
@@ -449,7 +480,11 @@ def _resolve_sync_free(facts: Facts, impl: str, perf: bool, compile_on: bool = F
 
 def apply(res: ResolvedPerf) -> None:
     """Make the resolved defaults visible to the code that reads ``options`` (explicit values are left alone).
-    ``conservative`` injects nothing. ``optimizer.impl`` and the fold are read by the trainer from ``res``."""
+    ``conservative`` injects nothing (a pipeline run's ``reshard_after_forward: false`` default excepted, which holds under
+    either policy). ``optimizer.impl`` and the fold are read by the trainer from ``res``."""
+    reshard = res.items.get(K_RESHARD)
+    if reshard is not None and reshard.source == "policy":
+        options.inject(K_RESHARD, reshard.value)
     if res.policy != "performance":
         return
     for key in (K_BF16, K_ROOT, K_UNITS, K_COMPILE):

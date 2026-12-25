@@ -62,9 +62,12 @@ present) and its Turbo still lacks the `linear_nt` / gated-residual ops, as v26.
 
 ## Other requirements
 
-* **Primus-Turbo**: needed for `primus_diffusion_attention.backend: flash` (the Flux and Wan 2.1 presets set it) and for
-  the FP8 / MX linears. Setup fails, with a message, when it is requested and does not import; there is no silent fallback
-  to SDPA. It is imported by three modules, `quantization/turbo.py`, `attention/diffusers_backend.py` and `attention/varlen.py` (`flash_attn_varlen_func`); `distributed/selective_ac.py` refers to a Turbo op by name only. Kernels live in Primus-Turbo, never in Primus.
+* **Primus-Turbo**: needed for `primus_diffusion_attention.backend: flash` (the default; the Flux and Wan 2.1 presets also
+  set it) and for the FP8 / MX linears. Setup fails, with a message, when `flash` / `fp8` is set explicitly and does not
+  import (or finds no GPU); with the key unset it logs a warning and runs torch SDPA. It is imported by three modules, `quantization/turbo.py`, `attention/diffusers_backend.py` and `attention/varlen.py` (`flash_attn_varlen_func`); `distributed/selective_ac.py` refers to a Turbo op by name only. Kernels live in Primus-Turbo, never in Primus.
+* **flash_attn**: diffusers' `set_attention_backend("flash")`, which the Turbo flash backend goes through, checks that
+  `flash-attn>=2.6.3` (diffusers 0.43.0) is installed. With the key unset a missing `flash_attn` runs torch SDPA
+  with a warning; with `backend: flash` / `fp8` set explicitly, model build fails.
 * **GPU**: the recipes target MI355X (gfx950); CI has a gfx942 job, which runs the unit suite, and a gfx950 job, which runs the unit suite and the integration step. The CPU unit suite needs no GPU.
 * **No environment variables** configure the backend: options come from the YAML sections.
 

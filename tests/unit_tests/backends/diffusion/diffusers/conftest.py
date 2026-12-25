@@ -159,6 +159,16 @@ def _no_attention_state_leaks():
     reset()
 
 
+@pytest.fixture
+def flash_attn_present(monkeypatch):
+    """diffusers' FLASH name needs the flash_attn package, and the key-unset attention answer reads that flag: a test
+    that expects the shipped flash (or fp8) default to install sets it rather than depend on the image. The missing-package
+    branch sets it False itself."""
+    from diffusers.models import attention_dispatch as ad
+
+    monkeypatch.setattr(ad, "_CAN_USE_FLASH_ATTN", True, raising=False)
+
+
 @pytest.fixture(autouse=True)
 def _fresh_process_logging(monkeypatch):
     """Each test sees the logging of a fresh process, whatever ran earlier on the same xdist worker.

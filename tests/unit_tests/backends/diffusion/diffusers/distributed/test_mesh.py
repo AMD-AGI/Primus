@@ -196,3 +196,79 @@ def test_tp_infers_the_shard_dimension_and_checks_the_world():
         resolve_dims(8, dp_replicate=2, cp=2, dp_shard=3, tp=2)
     with pytest.raises(ValueError, match=">= 1"):
         resolve_dims(8, tp=0)
+
+
+# ---------------------------------------------------------------- pipeline parallelism (pp outermost)
+def test_pp_is_the_outermost_dimension_and_peers_on_other_stages_share_a_sample_stream():
+    """Golden layout for (pp, replicate, shard, cp, tp) = (2, 1, 2, 1, 2): rank = (pp_rank*2 + shard)*2 + tp."""
+    dims = ParallelDims(1, 2, 1, tp=2, pp=2)
+    assert dims.world_size == 8 and dims.stage_size == 4 and dims.dp_size == 2
+    assert [dims.pp_rank(r) for r in range(8)] == [0, 0, 0, 0, 1, 1, 1, 1]
+    assert [dims.coords(r) for r in range(8)] == [
+        (0, s, 0, t) for _ in range(2) for s in range(2) for t in range(2)
+    ]
+    assert [dims.dp_rank(r) for r in range(8)] == [0, 0, 1, 1, 0, 0, 1, 1]
+    # one rank per (cp, tp) group is the provider source on stage 0, the loss holder on the last stage
+    assert [r for r in range(8) if dims.is_mp_src(r)] == [0, 2]
+    assert [r for r in range(8) if dims.is_loss_holder(r)] == [4, 6]
+
+
+def test_without_pp_the_source_and_the_loss_holder_are_the_same_ranks():
+    dims = ParallelDims(1, 2, 2, tp=2)
+    assert (
+        [r for r in range(8) if dims.is_mp_src(r)]
+        == [r for r in range(8) if dims.is_loss_holder(r)]
+        == [0, 4]
+    )
+    assert all(dims.pp_rank(r) == 0 for r in range(8))
+
+
+@pytest.mark.parametrize(
+    "rep,shard,cp,tp,pp", [(1, 2, 1, 1, 2), (1, 2, 1, 2, 2), (2, 1, 2, 1, 2), (1, 1, 1, 2, 4)]
+)
+def test_pp_coordinates_cover_the_world_once(rep, shard, cp, tp, pp):
+    dims = resolve_dims(rep * shard * cp * tp * pp, dp_replicate=rep, cp=cp, tp=tp, pp=pp)
+    assert (dims.dp_shard, dims.pp) == (shard, pp)
+    seen = {(dims.pp_rank(r),) + dims.coords(r) for r in range(dims.world_size)}
+    assert seen == set(itertools.product(range(pp), range(rep), range(shard), range(cp), range(tp)))
+
+
+def test_pp_infers_the_shard_dimension_and_checks_the_world():
+    assert resolve_dims(8, pp=2).dp_shard == 4
+    assert resolve_dims(8, tp=2, pp=2).dp_shard == 2
+    with pytest.raises(ValueError, match="not divisible"):
+        resolve_dims(8, pp=3)
+    with pytest.raises(ValueError, match="does not match"):
+        resolve_dims(8, dp_shard=3, pp=2)
+    with pytest.raises(ValueError, match=">= 1"):
+        resolve_dims(8, pp=0)
+
+
+@pytest.mark.parametrize(
+    "rep,shard,ring,uly,tp,pp", [(1, 2, 1, 1, 1, 2), (1, 1, 1, 2, 2, 2), (2, 1, 2, 1, 1, 2)]
+)
+def test_the_pp_group_strides_over_one_stage_and_the_other_axes_stay_within_it(
+    fake_world, rep, shard, ring, uly, tp, pp
+):
+    import torch.distributed as dist
+
+    stage = rep * shard * ring * uly * tp
+    world = pp * stage
+    dims = ParallelDims(rep, shard, ring * uly, cp_ring=ring, tp=tp, pp=pp)
+    for rank in range(world):
+        fake_world(rank, world)
+        pm = build_mesh(dims, "cpu")
+        assert pm.mesh.mesh_dim_names[0] == "pp" and pm.mesh.mesh_dim_names[-1] == "tp"
+        assert dist.get_process_group_ranks(pm.pp_group) == [rank % stage + s * stage for s in range(pp)]
+        # every other group stays inside the rank's own stage
+        stage_ranks = range(rank // stage * stage, rank // stage * stage + stage)
+        assert set(dist.get_process_group_ranks(pm.mesh["tp"].get_group())) <= set(stage_ranks)
+        assert set(dist.get_process_group_ranks(pm.dp_group)) <= set(stage_ranks)
+        assert pm.is_first_stage == (rank < stage) and pm.is_last_stage == (rank >= world - stage)
+
+
+def test_pp_one_builds_the_same_mesh_as_before_without_a_pp_axis(fake_world):
+    fake_world(0, 4)
+    pm = build_mesh(ParallelDims(1, 2, 1, tp=2), "cpu")
+    assert pm.mesh.mesh_dim_names == ("dp_replicate", "dp_shard", "ring", "ulysses", "tp")
+    assert pm.pp_group is None and pm.pp_mesh is None

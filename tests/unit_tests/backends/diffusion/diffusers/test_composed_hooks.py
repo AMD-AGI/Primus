@@ -105,6 +105,7 @@ def test_hook_orders_and_discovery(fresh_options):
         ("tensor_parallel", 270),
         ("compile_prepare", 290),
         ("activation_checkpointing", 300),
+        ("pipeline_parallel", 350),
         ("mxfp6_prequant_gather", 350),
         ("fsdp", 400),
         ("ddp", 400),

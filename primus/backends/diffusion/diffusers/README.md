@@ -24,7 +24,7 @@ raises with a did-you-mean hint and the accepted list):
 |---|---|
 | `training` | `steps`, `gradient_accumulation_steps`, `output_dir`, `save_steps`, `seed` |
 | `data` | `source`, `path`, `rejected_path` (`preference_pairs` only) |
-| `parallelism` | `dp_replicate` (HSDP groups), `sp_size` (context-parallel degree), `ring_degree` (ring part of `sp_size`, default 1), `tp_size` (tensor-parallel degree, default 1; TP 2 is supported for Wan 2.2 A14B (loss-curve check) and verified in fp32 for Flux (step-1 gradients and the optimizer path, not training steps) and Qwen-Image (step-1 gradients on synthetic input, not training steps or real data), in the configurations listed under "Support levels" in `docs/04-technical-guides/diffusion-models/diffusers/tensor_parallel.md`, every other use is experimental), `tp_sequence_parallel` (opt-in sequence parallelism over the TP group, default false, Wan only; not the context-parallel degree) |
+| `parallelism` | `dp_replicate` (HSDP groups), `sp_size` (context-parallel degree), `ring_degree` (ring part of `sp_size`, default 1), `tp_size` (tensor-parallel degree, default 1; TP 2 is supported for Wan 2.2 A14B (loss-curve check) and verified in fp32 for Flux (step-1 gradients and the optimizer path, not training steps) and Qwen-Image (step-1 gradients on synthetic input, not training steps or real data), in the configurations listed under "Support levels" in `docs/04-technical-guides/diffusion-models/diffusers/tensor_parallel.md`, every other use is experimental), `tp_sequence_parallel` (opt-in sequence parallelism over the TP group, default false, Wan only; not the context-parallel degree), `pp_size` (pipeline-parallel degree, default 1; experimental, GPU validation pending, see `docs/04-technical-guides/diffusion-models/diffusers/pipeline_parallel.md`; stages are cut by `primus_diffusion_pp.{schedule, split, stage_metadata}`, micro-batches are `training.gradient_accumulation_steps`) |
 | `optimizer` | `lr`, `weight_decay`, `betas`, `eps`, `max_grad_norm`, `impl` (`torch` default: `torch.optim.AdamW`; `local_shard`: fused AdamW run on each FSDP2 shard's local tensor, a port of native `LocalShardAdamW`, same `state_dict`; `fused`: `AdamW(fused=True)` on plain tensors; `auto`: `local_shard` when every parameter is a Shard/Replicate DTensor, else `fused`, else `torch` with the reason logged; the impl is re-applied after a checkpoint load, so a resume under the other impl runs the configured one) |
 | `lr_scheduler` | `type`, `warmup_steps` |
 | `checkpoint` | `resume` |
@@ -32,8 +32,9 @@ raises with a did-you-mean hint and the accepted list):
 * Context parallelism is configured in one place: `parallelism.sp_size` is the total degree, `parallelism.ring_degree` the ring part
   (Ulysses degree = `sp_size / ring_degree`). `primus_diffusion_attention.cp_ulysses_degree` / `cp_ring_degree` do not exist (use the
   two keys above); they fail validation as unknown keys.
-* PP and EP are not supported on this path: `pp_size`, `ep_size` (and the Megatron long names) raise. TP is `parallelism.tp_size` and its opt-in
-  `parallelism.tp_sequence_parallel` (experimental outside the supported Wan 2.2 A14B configuration listed under "Support levels" of the TP guide; compile under TP is the other opt-in); other tensor-parallel keys raise.
+* EP is not supported on this path: `ep_size` (and the Megatron long names) raises. TP is `parallelism.tp_size` and its opt-in
+  `parallelism.tp_sequence_parallel` (experimental outside the supported Wan 2.2 A14B configuration listed under "Support levels" of the TP guide; compile under TP is the other opt-in) and PP is `parallelism.pp_size` only
+  (experimental, opt-in, no interleaved schedules); other tensor- and pipeline-parallel keys raise.
 * `runtime` and `metrics` top-level sections were never read and are rejected; use `primus_diffusion_resilience.*` and
   `primus_diffusion_metrics.*`.
 * A component that reads a new public key declares it at import with `args.declare_public_keys(section, key)` (a data source
@@ -85,11 +86,13 @@ the recipe that draws the timestep and builds the noise, target and loss weight.
 model; the Wan 2.1 example presets set `wan_reference`, so a config that extends one of them (the 14B preset, a
 measurement recipe) inherits it.
 
-**`primus_diffusion_attention.backend`** (`sdpa` | `flash` | `fp8`, default `sdpa`): `sdpa` leaves the Turbo hook off and runs
-torch SDPA. The Flux and all Wan 2.1 diffusers example presets set `flash` (Primus-Turbo bf16 flash attention, rebinding
-diffusers' FLASH backend). `flash` requires Primus-Turbo: if it does not import, or another attention override owns the
-diffusers backends, model build fails with an error (there is no silent fallback to SDPA; individual calls Turbo cannot
-serve do fall back). To run a preset on SDPA, set `backend: sdpa` in the config.
+**`primus_diffusion_attention.backend`** (`sdpa` | `flash` | `fp8`, default `flash`): `flash` is Primus-Turbo bf16 flash
+attention, rebinding diffusers' FLASH backend. Calls Turbo cannot serve (a mask, dropout, odd shapes) run on torch SDPA,
+diffusers' native backend. It is the default because torch SDPA's backward runs AOTriton kernels, which are much slower
+than the aiter backward behind Turbo flash for Wan 2.1 14B self-attention. `sdpa` leaves the Turbo hook off and runs
+plain torch SDPA. With the key unset, a Primus-Turbo that cannot be used (it does not import, finds no GPU, another
+override owns the diffusers backends, or diffusers has no `flash_attn` for its FLASH name) logs a warning and runs torch
+SDPA; an explicit `flash` / `fp8` raises at model build instead (there is no silent fallback).
 
 | Profile | What it does |
 |---|---|
@@ -1434,6 +1437,7 @@ repository's third-party attribution, not here.
 | `objectives/timesteps.py` (formulas) | diffusers `training_utils.compute_density_for_timestep_sampling` | https://github.com/huggingface/diffusers |
 | `models/flux/convert.py` | diffusers `scripts/convert_flux_to_diffusers.py` (key mapping), The HuggingFace Team | https://github.com/huggingface/diffusers |
 | `models/flux/init.py` | TorchTitan `experiments/flux` (`init_weights` rules), Meta Platforms, Inc. and affiliates, BSD 3-Clause License; TorchTitan's own comment on these rules reads "Adapted from DiT weight initialization" | https://github.com/pytorch/torchtitan |
+| `models/wan/model.py` (`wan_stage_forward`: prologue and epilogue glue of the pipeline-stage forward) | diffusers `models/transformers/transformer_wan.py` (`WanTransformer3DModel.forward`), The Wan Team and The HuggingFace Team, Apache License 2.0 | https://github.com/huggingface/diffusers |
 | `objectives/profiles.py` (the Wan time-shifted timestep weighting lines) | DiffSynth-Studio v1.1.8 `diffsynth/schedulers/flow_match.py`, Zhongjie Duan, Apache License 2.0 | https://github.com/modelscope/DiffSynth-Studio |
 | `objectives/dpo.py` | diffusers `train_diffusion_dpo.py` (loss form), The HuggingFace Team | https://github.com/huggingface/diffusers |
 | `models/wan/head_tail.py` (`build_forward`, `tail`) | diffusers `models/transformers/transformer_wan.py` (`WanTransformer3DModel.forward`), The Wan Team and The HuggingFace Team, Apache License 2.0 | https://github.com/huggingface/diffusers |

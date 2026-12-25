@@ -44,7 +44,7 @@ modules:
         timestep_scheme: logit_normal
         shift: 3.0
 
-      # Primus-Turbo flash attention (bf16). The default (sdpa) leaves the Turbo hook off and runs torch SDPA.
+      # Primus-Turbo flash attention (bf16), also the default. Set sdpa to run torch SDPA.
       # Needs Primus-Turbo; setup
       # fails (nothing is silently downgraded) without it.
       primus_diffusion_attention:
