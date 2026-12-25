@@ -10,6 +10,9 @@ from primus.backends.diffusion.diffusers.distributed import ddp, ep, fsdp, pp, t
 from primus.backends.diffusion.diffusers.distributed.ep_token_choice import (
     TokenChoiceCallback,
 )
+from primus.backends.diffusion.diffusers.models.meta_build import (
+    MetaMaterializeBuildHook,
+)
 from primus.backends.diffusion.diffusers.protocols import (
     extension_points,
     register_model_build_hook,
@@ -28,6 +31,7 @@ for _hook in (
     ep.EpFsdpBuildHook(),
     fsdp.FsdpBuildHook(),
     ddp.DdpBuildHook(),
+    MetaMaterializeBuildHook(),
 ):
     if not any(h.name == _hook.name for h in extension_points.model_build_hooks):
         register_model_build_hook(_hook)
