@@ -4,7 +4,7 @@
 # take widths they can tile (an in_features that is not a multiple of 1024 is refused by the MXFP4 backward).
 # Not a launch recipe: the golden worker runs these overrides through DiffusersTrainer (golden_worker.py), and the test
 # launches it with the `env` block in its process environment before torch loads, as the Primus runtime does for a launched config.
-# grad_norm is part of the golden, so the sync-free loop (which does not report it) stays off.
+# grad_norm is part of the golden. The sync-free loop reports it too, one step late; this case keeps the plain loop (sync_free: false below).
 env:
   TORCHINDUCTOR_COORDINATE_DESCENT_TUNING: '0'
   TORCHINDUCTOR_MAX_AUTOTUNE_POINTWISE: '0'
