@@ -158,7 +158,8 @@ class AttentionBuildHook:
     order = ATTENTION_HOOK_ORDER
 
     def capability_requests(self, config: Any = None) -> dict:
-        """The fp8 attention backend needs the model's ``fp8`` capability (a wrong backend name fails in ``apply``)."""
+        """The fp8 attention backend needs the model's ``fp8`` capability (a wrong backend name raises ``ValueError``
+        here, from :func:`configured_backend`)."""
         return {"fp8": configured_backend() == "fp8"}
 
     def applies(self, model: Any, config: Any) -> bool:
