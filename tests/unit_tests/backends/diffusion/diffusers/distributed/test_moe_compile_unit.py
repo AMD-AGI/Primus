@@ -499,12 +499,14 @@ def test_the_policy_compiles_what_the_step_time_check_timed_without_pp(fresh_opt
 
 
 def test_the_expert_choice_default_does_not_depend_on_the_loop_paths_the_policy_turns_on(fresh_options):
-    """The check ran the sync loop and the explicit clip; expert choice at ep_size 1 gets sync-free and the folded clip from the policy (token
-    choice pins them off), and the default stays on with them: they act outside the compiled blocks, so no pin follows them.
+    """The check ran the sync loop and the explicit clip; expert choice at ep_size 1 gets the folded clip from the policy and keeps the sync
+    loop (the policy default does not combine sync-free with compile; token choice pins both off), and the compile default stays on with
+    either: they act outside the compiled blocks, so no pin follows them.
     """
     res = _moe_resolve("expert_choice_ep1")
     assert res.items[pol.K_COMPILE].value is True and res.items[pol.K_COMPILE].source == "policy", res.items
-    assert res.items[pol.K_SYNC].value is True and res.items[pol.K_SYNC].source == "policy", res.items
+    assert res.items[pol.K_SYNC].value is False and res.items[pol.K_SYNC].source == "pinned", res.items
+    assert "per-block compile is on" in res.items[pol.K_SYNC].note, res.items
     assert res.items[pol.K_FOLD].value is True and res.items[pol.K_FOLD].source == "policy", res.items
     res = _moe_resolve("token_choice_ep4")  # token choice pins both off: the timed loop, and compile is on
     assert res.items[pol.K_COMPILE].value is True and res.items[pol.K_COMPILE].source == "policy", res.items

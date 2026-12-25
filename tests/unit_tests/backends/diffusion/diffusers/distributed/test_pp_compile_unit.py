@@ -18,6 +18,9 @@ torch = pytest.importorskip("torch")
 from primus.backends.diffusion.diffusers.distributed.pp import (  # noqa: E402
     _eager_dry_run,
 )
+from tests.unit_tests.backends.diffusion.diffusers.distributed import (  # noqa: E402
+    fake_turbo_wgrad as fake,
+)
 
 # ---------------------------------------------------------------- the dry-run scope
 
@@ -187,7 +190,9 @@ def test_zbv_with_a_grouped_gemm_and_no_defer_wgrad_gets_the_compile_refusal_fir
         _validate_v("zbv", moe="grouped_mm")
 
 
-def test_zbv_with_defer_wgrad_passes_compile_setup(fresh_options):
+def test_zbv_with_defer_wgrad_passes_compile_setup(fresh_options, monkeypatch):
+    # setup reads the signature of Turbo's grouped_gemm, which does not import on a host without a GPU
+    fake.install(monkeypatch)
     _validate_v("zbv", {"defer_wgrad": True}, moe="grouped_mm")
 
 
@@ -197,7 +202,9 @@ def test_zbv_with_defer_wgrad_and_no_grouped_gemm_keeps_the_defer_refusal(fresh_
 
 
 @pytest.mark.parametrize("overlap", [None, "sequential", "threaded"])
-def test_dualpipev_passes_compile_setup_with_and_without_defer_wgrad(fresh_options, overlap):
+def test_dualpipev_passes_compile_setup_with_and_without_defer_wgrad(fresh_options, monkeypatch, overlap):
+    # setup reads the signature of Turbo's grouped_gemm, which does not import on a host without a GPU
+    fake.install(monkeypatch)
     section = {} if overlap is None else {"overlap": overlap}
     _validate_v("dualpipev", section)
     _validate_v("dualpipev", {**section, "defer_wgrad": True}, moe="grouped_mm")
