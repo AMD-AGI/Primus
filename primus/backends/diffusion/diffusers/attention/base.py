@@ -4,11 +4,13 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""The attention processor base that model subclasses use.
+"""The attention processor base, for models that pick their attention by name.
 
-Models never call a kernel directly. Their attention modules use an :class:`AttentionProcessor`,
-and the Primus-Turbo kernels install themselves as a model-build hook that swaps the
-processor. SDPA is the default, so every model works without Primus-Turbo.
+A model whose attention module calls ``get_processor(name)`` gets the processor registered under that name: ``sdpa``
+(the default, so the model works without Primus-Turbo), and ``flash`` / ``fp8`` from ``attention.turbo``.
+``get_processor()`` without a name does not read ``primus_diffusion_attention.backend``. Stock diffusers attention
+modules, which every in-tree model uses, do not go through this base: for them the build hook in ``attention.turbo``
+rebinds diffusers' attention dispatch to Primus-Turbo.
 
 ``q``, ``k``, ``v`` are ``[batch, seq, heads, head_dim]`` (the layout flash kernels read).
 Import-light: torch is imported on first call.
