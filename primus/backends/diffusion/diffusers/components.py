@@ -103,7 +103,9 @@ def _export_options():
 REQUIRES = {
     "attention": [("model build hooks", _hook_names, {"attention", "context_parallel"})],
     "compile": [("model build hook", _hook_names, {"compile"})],
-    "distributed": [("model build hooks", _hook_names, {"activation_checkpointing", "ddp", "fsdp"})],
+    "distributed": [
+        ("model build hooks", _hook_names, {"activation_checkpointing", "ddp", "fsdp", "projection_fusion"})
+    ],
     "quantization": [
         ("model build hook", _hook_names, {"quantization"}),
         ("state provider", _providers, {"precision"}),

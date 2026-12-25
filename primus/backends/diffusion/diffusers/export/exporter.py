@@ -87,6 +87,9 @@ def export_tensors(
     state = named_state(model)
     base = model.get_base_model() if peft else model
     rename: Mapping[str, str] = (base.export_map() or {}) if hasattr(base, "export_map") else {}
+    splits: Mapping[str, list] = (
+        (base.export_splits() or {}) if hasattr(base, "export_splits") and not lora_only else {}
+    )
     if lora_only:
         if not peft:
             raise ValueError("lora_only export needs a LoRA model")
@@ -105,7 +108,9 @@ def export_tensors(
             }
         else:
             selected = state
-        selected = {rename.get(k, k): v for k, v in selected.items()}
+        # a fused parameter (model.export_splits()) keeps its own name here and is split after it is gathered; the
+        # pieces get the export_map rename
+        selected = {(k if k in splits else rename.get(k, k)): v for k, v in selected.items()}
     emit = True
     if rank0_only and torch.distributed.is_available() and torch.distributed.is_initialized():
         emit = torch.distributed.get_rank() == 0
@@ -114,7 +119,12 @@ def export_tensors(
             tensor, dtype, to_cpu and emit
         )  # a rank that drops the tensor skips the host copy
         if emit:
-            yield name, full
+            pieces = splits.get(name)
+            if pieces is None:
+                yield name, full
+            else:  # rows of a fused tensor -> stock names; cloned, safetensors refuses shared storage
+                for stock, off, rows in pieces:
+                    yield rename.get(stock, stock), full.narrow(0, off, rows).clone()
         del full
 
 
