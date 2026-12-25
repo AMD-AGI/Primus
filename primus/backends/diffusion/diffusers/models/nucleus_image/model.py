@@ -29,6 +29,7 @@ from __future__ import annotations
 import contextlib
 import glob
 import json
+import logging
 import math
 import os
 
@@ -199,7 +200,11 @@ def load_local_checkpoint(model, directory: str, ep_slice, files) -> None:
 
 
 class NucleusConditioningAdapter(QwenImageConditioningAdapter):
-    """Qwen-Image's adapter with the flat ``img_shapes`` ``[(1, H/2, W/2)] * B`` of the Nucleus pipeline."""
+    """Qwen-Image's adapter with the flat ``img_shapes`` ``[(F, H/2, W/2)] * B`` of the Nucleus pipeline (F = 1 for an image;
+    a video latent ``[B, C, F, H, W]`` keeps its F frames, see ``PrimusNucleusMoEImageTransformer.pack_latents``).
+    """
+
+    allow_frames = True
 
     def adapt(self, batch):
         latents, cond = super().adapt(batch)
@@ -216,6 +221,21 @@ def _active_experts_per_token(layer) -> float:
             return float(value)
     cfg = getattr(layer, "cfg", None) or getattr(getattr(layer, "gate", None), "cfg", None)
     return float(getattr(cfg, "top_k", 1) or 1)
+
+
+_NO_LENGTH_WARNED: list = []
+
+
+def _synthetic_tokens():
+    """``(image tokens, text tokens)`` of one sample of the synthetic source in the options, ``(None, None)`` without one."""
+    from primus.backends.diffusion.diffusers import options
+    from primus.backends.diffusion.diffusers.data.synthetic import SyntheticConfig
+
+    raw = options.get("primus_diffusion_data.synthetic")
+    if raw is None:
+        return None, None
+    cfg = SyntheticConfig.from_mapping(raw)
+    return cfg.tokens_per_sample(), cfg.text_len
 
 
 def nucleus_stage_forward(
@@ -427,19 +447,21 @@ class PrimusNucleusMoEImageTransformer(PrimusDiffusionModel, NucleusMoEImageTran
 
     # ---- latents ---------------------------------------------------------------------------------
     def pack_latents(self, latents):
-        """``[B, C, 1, H, W]`` -> ``[B, (H/2)*(W/2), 4*C]`` (the pipeline's ``_pack_latents``)."""
-        bsz, ch, _, height, width = latents.shape
+        """``[B, C, F, H, W]`` -> ``[B, F*(H/2)*(W/2), 4*C]``: 2x2 spatial patches as the pipeline's ``_pack_latents`` does, tokens in
+        frame, row, column order (the order ``NucleusMoEEmbedRope`` lays its ``(F, H/2, W/2)`` positions out in), each token's
+        features ordered ``(C, 2, 2)``. ``F = 1`` is the image packing, unchanged."""
+        bsz, ch, frames, height, width = latents.shape
         if height % 2 or width % 2:
             raise ValueError(f"latent height and width must be even to pack, got {height}x{width}")
-        x = latents.reshape(bsz, ch, height // 2, 2, width // 2, 2).permute(0, 2, 4, 1, 3, 5)
-        return x.reshape(bsz, (height // 2) * (width // 2), ch * 4)
+        x = latents.reshape(bsz, ch, frames, height // 2, 2, width // 2, 2).permute(0, 2, 3, 5, 1, 4, 6)
+        return x.reshape(bsz, frames * (height // 2) * (width // 2), ch * 4)
 
     def unpack_latents(self, latents, conditioning):
-        """Inverse of :meth:`pack_latents`; the grid comes from ``conditioning["img_shapes"]``."""
+        """Inverse of :meth:`pack_latents`; the ``(F, H/2, W/2)`` grid comes from ``conditioning["img_shapes"]``."""
         bsz, _, packed = latents.shape
-        _, h2, w2 = conditioning["img_shapes"][0]
-        x = latents.reshape(bsz, h2, w2, packed // 4, 2, 2).permute(0, 3, 1, 4, 2, 5)
-        return x.reshape(bsz, packed // 4, 1, h2 * 2, w2 * 2)
+        frames, h2, w2 = conditioning["img_shapes"][0]
+        x = latents.reshape(bsz, frames, h2, w2, packed // 4, 2, 2).permute(0, 4, 1, 2, 5, 3, 6)
+        return x.reshape(bsz, packed // 4, frames, h2 * 2, w2 * 2)
 
     def conditioning_adapter(self, normalize_latents: bool = False) -> NucleusConditioningAdapter:
         """Encoded datasets hold model-space latents (no normalisation statistics are known for this model)."""
@@ -466,20 +488,70 @@ class PrimusNucleusMoEImageTransformer(PrimusDiffusionModel, NucleusMoEImageTran
             stage_kwargs=nucleus_stage_kwargs,
         )
 
-    def pp_block_costs(self):
+    def pp_block_costs(self, image_tokens=None, text_tokens=None):
         """Analytic per-block costs for ``balance: cost``: forward FLOPs of one token with the **active** experts only (the
         packed expert weights are 3-D parameters the default count cannot see), and the bytes one token moves through the
         expert-parallel all-to-alls (dispatch + combine, at the activation width of 2 bytes). Total parameters, which decide memory,
-        are counted from the modules by the layout report. Shapes only: works on a meta model."""
+        are counted from the modules by the layout report. Shapes only: works on a meta model.
+
+        **Attention term.** The linear layers cost the same per token at any sequence length; the joint attention does not: an image
+        token's query meets all ``image_tokens + text_tokens`` keys, ``4 * (image_tokens + text_tokens) * inner_dim`` forward FLOPs per
+        token (QK^T and PV; the projections are in the linear count). At 32,760 tokens of a 6144-wide MoE block the attention is about
+        half of the block's FLOPs (about two-thirds at 75,600), so a layout balanced on the linear count alone misjudges the blocks. The
+        lengths are the arguments, else the synthetic source's ``(F, H/2, W/2)`` grid and ``text_len``
+        (``primus_diffusion_data.synthetic``), each resolved on its own: an argument that is given wins, the other comes from the
+        synthetic source (0 text tokens without one); with no image length the term is zero (the linear-only count, which is also
+        the behaviour before this term).
+
+        **Multiplicity.** Once the lengths are known every layer is counted at its real multiplicity per image token: the
+        modulation (``img_mod``, ``time_text_embed``, ``norm_out``) runs once per sample, so it weighs ``1 / image_tokens``; the
+        text-side layers (``encoder_proj``, ``add_k_proj``, ``add_v_proj``, ``txt_norm``) run on ``text_tokens`` tokens, so they weigh
+        ``text_tokens / image_tokens``. Without lengths the old per-token count is kept.
+
+        **Unit and CP.** The unit is forward FLOPs (the same as the default count); backward and kernel-efficiency weights belong to the
+        projection tool. Under context parallelism each local query still sees all keys, so ``image_tokens`` is the full clip, never
+        ``S / cp``."""
         from primus.backends.diffusion.diffusers.metrics.flops import layer_flops
+
+        if image_tokens is None or text_tokens is None:
+            synthetic_image, synthetic_text = _synthetic_tokens()
+            image_tokens = synthetic_image if image_tokens is None else image_tokens
+            text_tokens = synthetic_text if text_tokens is None else text_tokens
+        keys = int(image_tokens) + int(text_tokens or 0) if image_tokens else 0
+        # multiplicity per image token of the per-sample and per-text-token layers (1.0 each when the length is unknown)
+        per_sample = 1.0 / int(image_tokens) if image_tokens else 1.0
+        per_text = int(text_tokens or 0) / int(image_tokens) if image_tokens else 1.0
+
+        if not image_tokens:
+            from primus.backends.diffusion.diffusers import options
+
+            if options.get("primus_diffusion_pp.balance") == "cost" and not _NO_LENGTH_WARNED:
+                _NO_LENGTH_WARNED.append(True)
+                logging.getLogger(__name__).warning(
+                    "pp_block_costs: no image-token count (the data source is not synthetic), so the attention term is zero and "
+                    "balance: cost sees the linear count only"
+                )
+
+        def weight(name):
+            segs = name.split(".")
+            if "img_mod" in segs or "time_text_embed" in segs or "norm_out" in segs:
+                return per_sample
+            if segs[-1] in ("encoder_proj", "add_k_proj", "add_v_proj", "txt_norm"):
+                return per_text
+            return 1.0
 
         blocks = self.transformer_blocks
         blocks = list(blocks.values()) if isinstance(blocks, nn.ModuleDict) else list(blocks)
         flops, a2a = [], []
         for block in blocks:
-            f = float(sum(layer_flops(m, 1) for m in block.modules()))
+            f = float(sum(layer_flops(m, 1) * weight(n) for n, m in block.named_modules()))
+            f += (
+                4.0
+                * keys
+                * sum(m.inner_dim for m in block.modules() if hasattr(m, "inner_dim") and hasattr(m, "to_q"))
+            )
             moved = 0.0
-            for layer in (m for m in block.modules() if isinstance(m, NucleusMoELayer)):
+            for layer in (m for m in block.modules() if isinstance(m, (NucleusMoELayer, TokenChoiceMoE))):
                 experts = layer.experts
                 # one expert's tensor (the shape after the leading expert dim): a local-slice build holds fewer experts than
                 # ``num_experts`` counts, so numel // num_experts would undercount
@@ -494,7 +566,13 @@ class PrimusNucleusMoEImageTransformer(PrimusDiffusionModel, NucleusMoEImageTran
         from primus.backends.diffusion.diffusers.distributed.pp_layout import PpCosts
 
         def part(names):
-            return float(sum(layer_flops(m, 1) for n in names for m in getattr(self, n).modules()))
+            return float(
+                sum(
+                    layer_flops(m, 1) * weight(f"{n}.{k}" if k else n)
+                    for n in names
+                    for k, m in getattr(self, n).named_modules()
+                )
+            )
 
         plan = self.pp_plan()
         return PpCosts(tuple(flops), part(plan.prologue), part(plan.epilogue), tuple(a2a))

@@ -39,6 +39,9 @@ EXPECTED = {
     # the pipeline x expert pair (4 GPUs) and its no-pipeline reference (2 GPUs)
     "nucleus_moe_reduced_diffusers-pp2_ep2_dp2_m2.yaml": "conservative",
     "nucleus_moe_reduced_diffusers-ref_ep2_dp2_m2.yaml": "conservative",
+    # the moe100b video slice presets (S 32,760 and 75,600)
+    "nucleus_moe_100b_diffusers-video_s32760.yaml": "conservative",
+    "nucleus_moe_100b_diffusers-video_s75600.yaml": "conservative",
     # the nucleus32 expert x context-parallel carrier (EP8 x CP8, S 32,760)
     "nucleus_moe_32b_diffusers-video_s32760_ep8_cp8.yaml": "conservative",
 }

@@ -827,14 +827,27 @@ def test_the_reduced_preset_predicts_as_wide_as_the_packed_latents_it_trains_on(
     # a lower bound, not an exact count (other changes add presets): the six reduced-arch presets (ep1/2/4/8 on 8 GPUs, the
     # pipeline x expert pair and its reference) are always there, and every file found is checked by the loop below
     assert len(files) >= 6, files
+    models = {}  # model preset name -> the transformer on the meta device (each preset is built once)
     for f in files:
-        ov = yaml.safe_load(open(f))["modules"]["pre_trainer"]["overrides"]
+        ov = yaml.safe_load(open(f))["modules"]["pre_trainer"]
+        preset = ov["model"]
+        if preset not in models:
+            mcfg = yaml.safe_load(open(os.path.join(root, "primus/configs/models/diffusion", preset)))[
+                "model"
+            ]["config"]["arch"]
+            with torch.device("meta"):
+                m = NucleusMoEImageTransformer2DModel(**mcfg)
+            assert m.proj_out.out_features == m.img_in.in_features, preset
+            models[preset] = m
+        m = models[preset]
+        ov = ov["overrides"]
         syn = ov["primus_diffusion_data"]["synthetic"]
-        assert 4 * syn["latent_c"] == model.img_in.in_features, f  # the 2 x 2 packing of latent_c channels
-        assert syn["text_dim"] == model.config.joint_attention_dim, f
-        tokens = (syn["latent_h"] // 2) * (syn["latent_w"] // 2)
-        assert math.ceil(model.config.capacity_factors * tokens / model.config.num_experts) <= tokens
-        assert model.config.num_experts % ov["parallelism"]["ep_size"] == 0, f
+        assert 4 * syn["latent_c"] == m.img_in.in_features, f  # the 2 x 2 packing of latent_c channels
+        assert syn["text_dim"] == m.config.joint_attention_dim, f
+        # an image latent [C, H, W] packs to (H/2) x (W/2) tokens; a video latent [C, F, H, W] to F x (H/2) x (W/2)
+        tokens = syn.get("latent_t", 1) * (syn["latent_h"] // 2) * (syn["latent_w"] // 2)
+        assert math.ceil(m.config.capacity_factors * tokens / m.config.num_experts) <= tokens
+        assert m.config.num_experts % ov["parallelism"]["ep_size"] == 0, f
 
 
 def test_load_refuses_an_arch_whose_prediction_is_wider_than_the_packed_latents():
