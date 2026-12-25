@@ -140,7 +140,8 @@ def validate_virtual(
 ) -> None:
     """The refusals of two chunks per rank (``virtual_stages > 1`` or a V schedule), at setup (``pp > 1``; the refusals every pipeline
     has are ``pp.validate_pp``'s). ``resume_from`` is the complete checkpoint the loop would resume from (the newest ``step_N`` of
-    ``training.output_dir`` while ``checkpoint.resume`` is on; every rank sees the same directory, as the resume needs), else ``None``."""
+    ``training.output_dir`` while ``checkpoint.resume`` is on; every rank sees the same directory, as the resume needs), else ``None``.
+    """
     v_schedule = cfg.schedule in V_SCHEDULES
     if cfg.virtual_stages <= 1 and not v_schedule:
         return
@@ -239,6 +240,12 @@ def _validate_v_schedule(pp: int, cfg: PpConfig, grad_accum: int) -> None:
             f"{SECTION}.defer_wgrad: true defers the weight gradient of the grouped GEMM experts and needs {EXPERT_BACKEND_KEY}: "
             "grouped_mm (the loop and batched backends have nothing to defer)"
         )
+    if cfg.defer_wgrad:
+        from primus.backends.diffusion.diffusers.distributed.ep_token_choice import (
+            require_wgrad_sink,
+        )
+
+        require_wgrad_sink()  # a Turbo without wgrad_sink would fail in the first expert forward, not at setup
     if cfg.schedule == "dualpipev" and not dualpipev_accepts(pp, grad_accum):
         raise ValueError(
             f"{what} with parallelism.pp_size: {pp} needs training.gradient_accumulation_steps (the micro-batches) >= "
