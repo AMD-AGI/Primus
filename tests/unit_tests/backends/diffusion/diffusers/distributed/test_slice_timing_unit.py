@@ -7,8 +7,6 @@
 """``primus_diffusion_pp.virtual.timing: replay``: the schedule simulator (closed forms, torch's own simulator, the idle gaps), the host
 and the device wait (fakes: no GPU here) and the runner that inserts the gaps before its receives."""
 
-import socket
-
 import pytest
 
 torch = pytest.importorskip("torch")
@@ -276,11 +274,9 @@ def test_the_runner_picks_a_device_wait_on_cuda_and_a_host_wait_on_the_cpu():
 
 
 @pytest.fixture
-def world_of_one():
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        port = sock.getsockname()[1]
-    dist.init_process_group("gloo", init_method=f"tcp://127.0.0.1:{port}", rank=0, world_size=1)
+def world_of_one(tmp_path):
+    # a file rendezvous: a port picked with bind(0) and closed again can be claimed by a test running in parallel before this one binds it
+    dist.init_process_group("gloo", init_method=f"file://{tmp_path / 'rendezvous'}", rank=0, world_size=1)
     try:
         from primus.backends.diffusion.diffusers import components
 
