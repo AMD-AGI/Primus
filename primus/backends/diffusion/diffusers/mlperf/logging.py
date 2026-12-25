@@ -45,6 +45,8 @@ UNDERSTOOD_KEYS = {
     "primus_diffusion_parallel": {
         "activation_checkpointing", "reshard_after_forward", "bf16_all_gather",
         "reshard_root_after_forward", "no_reshard_units",
+        # transport of the same parameter bytes (RCCL copy-engine all-gather): no value is rounded differently
+        "all_gather_backend", "sdma_modules",
     },
     "primus_diffusion_precision": {
         "linear", "fp8_granularity", "fp8_format", "mxfp4_backward", "mxfp6_backward", "mxfp6_backend", "mxfp4_gradient_sr", "mxfp4_preshuffle",
