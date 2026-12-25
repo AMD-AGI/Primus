@@ -15,8 +15,9 @@ run: UMT5-XXL in bfloat16 and the Wan VAE in float16 on CUDA, a CUDA generator f
   zero, the mask equal to the tokenizer's attention mask.
 * VAE: the route's posterior sample (``sample: true``) against the posterior mean AutoModel caches
   (``encode_video(deterministic=True)``) on the same VAE: the same shape, finite, within the posterior spread of the
-  mean, repeatable from one seed, and not equal to the mean (the route samples). The comparison against an AutoModel preprocessing cache entry of the same
-  clip is not part of this test: it needs that tool's output directory.
+  mean, repeatable from one seed, and not equal to the mean (the route samples). The route with the default
+  configuration (``sample: false``) returns that posterior mean exactly. The comparison against an AutoModel
+  preprocessing cache entry of the same clip is not part of this test: it needs that tool's output directory.
 
 Skipped without a GPU or when the stock Wan2.1-T2V-1.3B-Diffusers directory is not mounted.
 """
@@ -73,7 +74,7 @@ def check_wan_text(pipe: str, device: str, rel: float = 0.05) -> None:
 
 
 def check_wan_vae(pipe: str, device: str) -> None:
-    """Route posterior sample against the posterior mean AutoModel caches, on the same VAE."""
+    """Route sample and default route against the posterior mean AutoModel caches, on the same VAE."""
     route = WanVae(OnlineEncoderConfig(route="wan", model=pipe, sample=True), device)
     gen = torch.Generator().manual_seed(0)
     pixels = torch.rand(1, 3, 9, 64, 64, generator=gen).mul(2).sub(1)  # [-1, 1], 4k + 1 frames
@@ -90,6 +91,12 @@ def check_wan_vae(pipe: str, device: str) -> None:
     assert (
         spread <= 2e-3 * (1.0 + mean.abs())
     ).all(), "the sample is within 6 sigma of the mean (fp16 rounding)"
+
+    # The default route (sample false) encodes the posterior mean, as encode_video(deterministic=True) does.
+    default = WanVae(OnlineEncoderConfig(route="wan", model=pipe), device)
+    c = default.encode(pixels, generator=torch.Generator(device).manual_seed(1))
+    assert c.dtype == torch.float32 and torch.equal(c, mean), "the default route encodes the posterior mean"
+    assert torch.equal(c, default.encode(pixels)), "the mean needs no generator"
 
 
 @pytest.fixture(scope="module")
