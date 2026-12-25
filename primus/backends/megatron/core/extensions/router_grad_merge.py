@@ -13,9 +13,11 @@ router dX GEMM to an identity autograd join on the MoE input and computes
 ``bf16(dY @ W) + expert_grad`` in one Triton kernel, rounding exactly like the
 unfused GEMM output followed by the BF16 gradient accumulation.
 
-Only the fused residual/RMSNorm transformer-layer forward opens the join, since
-its normalized activation is consumed by the MLP alone. Any layer, MoE, or
-router configuration outside the guards below runs Megatron's path unchanged.
+Only the fused residual/RMSNorm paths open the join, since their normalized
+activation is consumed by the MLP alone: the fused transformer-layer forward
+(around ``layer.mlp``) and the fused combined-1F1B pre-dispatch callable
+(around ``route`` and ``preprocess``, :func:`open_route_join`). Any layer, MoE,
+or router configuration outside the guards below runs Megatron's path unchanged.
 The first fused joins are compared bitwise with the unfused sum; a mismatch
 disables the join for the rest of the run.
 """
@@ -215,7 +217,22 @@ def _no_global_hooks() -> bool:
     )
 
 
-def _layer_eligible(layer, residual, inference_context, padding_mask) -> bool:
+def _graphs_allow_join(cfg, attn_graph_ok: bool) -> bool:
+    """No CUDA graphs, or (for callers that run the router eagerly) local graphs of attention only."""
+    impl = getattr(cfg, "cuda_graph_impl", "none")
+    if impl in (None, "none"):
+        return True
+    if not attn_graph_ok or impl != "local":
+        return False
+    try:
+        from megatron.core.transformer.enums import CudaGraphModule
+    except ImportError:
+        return False
+    modules = getattr(cfg, "cuda_graph_modules", None) or []
+    return set(modules) == {CudaGraphModule.attn}
+
+
+def _layer_eligible(layer, residual, inference_context, padding_mask, attn_graph_ok=False) -> bool:
     from megatron.core.transformer.moe.moe_layer import MoELayer
 
     cfg = layer.config
@@ -237,7 +254,7 @@ def _layer_eligible(layer, residual, inference_context, padding_mask) -> bool:
         for name in ("recompute_mlp", "recompute_pre_mlp_layernorm", "offload_mlp_norm")
     ):
         return False
-    if getattr(cfg, "cuda_graph_impl", "none") not in (None, "none"):
+    if not _graphs_allow_join(cfg, attn_graph_ok):
         return False
     if getattr(cfg, "mlp_chunks_for_prefill", 1) != 1 or getattr(cfg, "mlp_chunks_for_training", 1) != 1:
         return False
@@ -284,8 +301,12 @@ def _moe_eligible(moe, x, intermediate_tensors, padding_mask, parent) -> bool:
         return False
     if getattr(cfg, "moe_router_dtype", None) != "fp32":
         return False
-    if getattr(cfg, "moe_router_force_load_balancing", False):
-        return False
+    # Forced load balancing (moe_router_force_load_balancing, "uniform" or "even") is allowed: it changes
+    # which experts the forward routes to, not how the input gradient is formed. The router gating
+    # GEMM still runs on this input and its backward still receives the logits' gradient from autograd
+    # (through the straight-through random logits, or through the scores the even routing keeps); the
+    # join only moves that dX GEMM and adds it to the expert gradient with the same two roundings,
+    # which the first VERIFY_CALLS joins check bitwise.
     if set(moe.fwd_execution_map) != {"route", "expert_compute", "postprocess"}:
         return False
     if not all(
@@ -324,6 +345,35 @@ def begin_fused_scope(layer, normalized, residual, inference_context, padding_ma
 def end_fused_scope(token) -> None:
     if token is not None:
         _PARENT_SCOPE.reset(token)
+
+
+def open_route_join(layer, normalized, residual):
+    """Open the join where ``layer.mlp.route`` and ``preprocess`` are called directly.
+
+    For Megatron's combined-1F1B pre-dispatch callable, which runs the router and
+    the dispatch preprocess without ``MoELayer.forward``. ``normalized`` must be
+    consumed only by those two calls. Returns the tensor to pass to them and a
+    token for :func:`close_route_join`; without the join, ``normalized`` itself.
+    The router runs eagerly there, so attention-only local CUDA graphs are allowed.
+    """
+    if not _ORIGINALS or _STATE["disabled"]:
+        return normalized, None
+    if not _layer_eligible(layer, residual, None, None, attn_graph_ok=True):
+        return normalized, None
+    parent = dict(
+        moe=layer.mlp,
+        residual_storage=residual.untyped_storage().data_ptr(),
+        private_pointer=normalized.data_ptr(),
+    )
+    if not _moe_eligible(layer.mlp, normalized, None, None, parent):
+        return normalized, None
+    record = _MergeRecord(normalized)
+    return _RouterGradientJoin.apply(normalized, record), _ROUTE_SCOPE.set(record)
+
+
+def close_route_join(token) -> None:
+    if token is not None:
+        _ROUTE_SCOPE.reset(token)
 
 
 def install(uses_bf16_backward: Callable) -> bool:

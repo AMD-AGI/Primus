@@ -1,0 +1,66 @@
+# GPT-OSS-120B FP8 tensorwise on 64 MI355X (8 nodes): the tuned config with the settings an
+# automated performance campaign kept. Measured at 3,524 ms per step (61.4 % MFU against the BF16
+# dense peak) against the tuned config's 4,136 ms (52.3 %), median of steps 3-100 over two seeds,
+# with the training loss within the reference's seed-to-seed spread in every window; peak memory
+# 246.4 GiB per GPU.
+#
+# Every key below is a Primus option in this tree or a Megatron argument at the pinned Megatron
+# (cuda_graph_impl, cuda_graph_modules).
+#
+# What each setting does:
+#   PP 1 (no pipeline), micro-batch 4, no recompute. The deferred output-layer weight gradient, the
+#   forward prefix and the early expert gather need two pipeline stages and are off; the 8-bit
+#   expert gather stays on. Combined-1F1B overlap of the expert-parallel dispatch and combine across
+#   micro-batches (overlap_moe_expert_parallel_comm), DeepEP on 64 CUs; sync-free MoE stage 2 over the
+#   received rows (turbo_sync_free_moe_row_bounded); BF16
+#   router backward; no attention mask from the dataloader; local CUDA graphs limited to attention
+#   (cuda_graph_modules [attn], as measured; on the combined-1F1B path no attention graph is
+#   captured); the dense FP8 weight gradient accumulated in the GEMM epilogue; the router-gradient
+#   merge and the fused residual norm on the combined-1F1B path; the fused FP8 grouped MLP's expert
+#   wgrad deferred to the schedule's backward_dw; the expert gradients reduce-scattered in FP8; the
+#   8-bit expert gather buffers released between micro-batch 1 and the optimizer step; eight hardware
+#   queues and 16 collective CTAs and channels per communicator.
+#   The FP8 output layer (turbo_fp8_output_layer) is not used: it made the loss drift from the
+#   reference at two seeds.
+# The env block lists every variable the measured runs had: the parents' (which this tree's runtime
+# also inherits through extends) and the queue and collective settings.
+extends:
+  - gpt_oss_120B-FP8-tensorwise-64gpu-tuned.yaml
+env:
+  PYTORCH_CUDA_ALLOC_CONF: expandable_segments:True
+  NCCL_IB_QPS_PER_CONNECTION: "2"
+  PRIMUS_FUSED_ADAM_CLIP: "1"
+  PRIMUS_FUSED_ADAM_BF16_WRITEBACK: "1"
+  PRIMUS_STATIC_BF16_LOSS_SCALE_CPU: "1"
+  PRIMUS_FUSED_RESIDUAL_NORM: "1"
+  GPU_MAX_HW_QUEUES: "8"
+  NCCL_MAX_CTAS: "16"
+  NCCL_MAX_NCHANNELS: "16"
+  NCCL_MIN_CTAS: "16"
+  NCCL_MIN_NCHANNELS: "16"
+modules:
+  pre_trainer:
+    overrides:
+      create_attention_mask_in_dataloader: false
+      cuda_graph_impl: local
+      cuda_graph_modules:
+        - attn
+      decoder_first_pipeline_num_layers: null
+      defer_output_wgrad_compute: false
+      early_expert_param_gather: false
+      expert_fp8_gather_release_u8: true
+      expert_grad_reduce_fp8: true
+      micro_batch_size: 4
+      moe_router_bwd_bf16: true
+      moe_router_grad_merge: true
+      overlap_moe_expert_parallel_comm: true
+      pipeline_forward_prefix_layers: 0
+      pipeline_model_parallel_size: 1
+      recompute_granularity: null
+      recompute_method: null
+      recompute_num_layers: null
+      turbo_deepep_num_cu: 64
+      turbo_fused_grouped_gemm_delay_wgrad: true
+      turbo_gemm_wgrad_accum_fusion: true
+      turbo_sync_free_moe_stage: 2
+      turbo_sync_free_moe_row_bounded: true

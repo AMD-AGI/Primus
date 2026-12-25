@@ -426,6 +426,48 @@ def validate_args_on_rocm(args):
     warn_turbo_grouped_gemm_without_expandable_segments(args)
     validate_mxfp8_on_gfx1250(args)
 
+    # These features' configurations are validated here as well as in their patches: an exception
+    # raised here stops the run by itself, whatever the patch runner does with one raised in a patch.
+    # After sync-free MoE, which may auto-enable use_turbo_grouped_gemm, which they check.
+    if any(
+        getattr(args, name, None)
+        for name in (
+            "defer_output_wgrad_compute",
+            "defer_output_wgrad_check",
+            "defer_output_wgrad_microbatches",
+        )
+    ):
+        from primus.backends.megatron.patches.parallelism.output_wgrad_deferral_patches import (
+            validate_output_wgrad_deferral,
+        )
+
+        validate_output_wgrad_deferral(args)
+    if any(
+        getattr(args, name, None)
+        for name in (
+            "expert_fp8_param_gather",
+            "expert_fp8_param_gather_check",
+            "expert_fp8_gather_release_u8",
+        )
+    ):
+        from primus.backends.megatron.patches.parallelism.expert_fp8_gather_patches import (
+            validate_expert_fp8_gather,
+        )
+
+        validate_expert_fp8_gather(args)
+    if getattr(args, "expert_grad_reduce_fp8", None):
+        from primus.backends.megatron.patches.parallelism.expert_grad_reduce_fp8_patches import (
+            validate_expert_grad_reduce_fp8,
+        )
+
+        validate_expert_grad_reduce_fp8(args)
+    if getattr(args, "turbo_fused_grouped_gemm_delay_wgrad", False):
+        from primus.backends.megatron.patches.moe_patches.deferred_expert_wgrad_patches import (
+            validate_turbo_fused_grouped_gemm_delay_wgrad,
+        )
+
+        validate_turbo_fused_grouped_gemm_delay_wgrad(args)
+
     # turbo deepep
     if args.use_turbo_deepep:
         assert (

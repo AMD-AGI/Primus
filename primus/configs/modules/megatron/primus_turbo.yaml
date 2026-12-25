@@ -112,6 +112,15 @@ turbo_fused_grouped_gemm: false
 # gfx1250, it applies where Primus-Turbo's accumulate gate admits the main_grad (fp32, or bf16 from a
 # Primus-Turbo whose gate takes out_dtype, AMD-AGI/Primus-Turbo#735); other main_grads keep the separate add.
 turbo_grouped_gemm_wgrad_accum_fusion: null
+# Run the fused grouped MLP's two expert wgrad GEMMs (FP8 tensorwise, accumulating into main_grad) in the
+# combined-1F1B mlp node's backward_dw instead of its backward, so DeepEP's dispatch-backward starts after
+# the dgrad. The same GEMM calls in the same order: gradient values are bitwise identical; the experts' DDP
+# grad-ready hooks fire after the wgrad, so their bucket's reduce starts later, and the wgrad's FP8 operands
+# stay alive until backward_dw (more peak activation memory). Requires turbo_fused_grouped_gemm and
+# overlap_moe_expert_parallel_comm (refused otherwise, and with zero-bubble, the Primus pipeline schedule or
+# Megatron-FSDP); it has no effect unless the op runs Turbo FP8 tensorwise and accumulates its wgrad into
+# main_grad (turbo_grouped_gemm_wgrad_accum_fusion or gradient_accumulation_fusion).
+turbo_fused_grouped_gemm_delay_wgrad: false
 # Hand the fused grouped MLP its input and output gradient already in FP8 (tensorwise current
 # scaling only): the DeepEP dispatcher quantizes the dispatched tokens before permute, and the
 # combine gradient before un-permute's backward, instead of their topk-times larger permuted
@@ -140,6 +149,12 @@ turbo_deepep_use_comm_stream: false
 
 # ===== Sync-Free MoE =====
 turbo_sync_free_moe_stage: 0
+# At stage 2, bound the FP8 cast of the dispatched tokens (and of the combine gradient) and the unpermute
+# to the received rows of DeepEP's worst-case buffer, and count the permuted rows without a host sync of
+# the compute stream (moe_row_bound.py). Values on the received rows are bit-identical to Turbo's path.
+# Needs DeepEP's worst-case mode, Turbo's permute backend and float32 routing probabilities. Off: Turbo's
+# own path, as at stage 3.
+turbo_sync_free_moe_row_bounded: false
 
 # ===== Mega MoE =====
 # fused MegaMoE layer replacement (EP-only/TP=1/bf16)
