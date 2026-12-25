@@ -95,8 +95,9 @@ COMPILE_DEFAULT_ON = True
 #: explicit ``compile.fullgraph: true`` (refused for a model with MoE layers once compile is on). The default does not depend on these other
 #: differences from the timed runs; they are covered without a step-time check: the model size and shapes, the gradient accumulation, resharding
 #: after forward (``reshard_after_forward``, true by default; the check ran without it), the optimizer implementation (the policy resolves
-#: ``auto``, which is ``local_shard`` under FSDP2; the check ran ``torch``), the sync-free loop and the folded clip (expert choice at ``ep_size`` 1
-#: gets both from the policy; the check ran the sync loop and the explicit clip), the autocast dtype, the gather dtype and ``router_dtype`` (the
+#: ``auto``, which is ``local_shard`` under FSDP2; the check ran ``torch``), the folded clip (expert choice at ``ep_size`` 1
+#: gets it from the policy; the check ran the explicit clip), the sync-free loop (the policy default keeps it off while compile is on, so the
+#: default runs the sync loop the check ran; an explicit ``sync_free: true`` next to compile has no step-time check), the autocast dtype, the gather dtype and ``router_dtype`` (the
 #: default float32 router pins the bf16 gather off; the check ran bf16 block gathers with ``router_dtype: model``), the attention backend and the
 #: compile backend, mode and ``dynamic``. Under pipeline parallelism ``COMPILE_PP_DEFAULT_ON`` and the pipeline branch of
 #: :func:`_moe_compile_pin` decide. ``False`` makes ``performance`` resolve ``compile.enable`` to false for such a model without pipeline parallelism.

@@ -127,7 +127,7 @@ point-to-point for the previous stage's compile, and the first backwards wait in
 `max-autotune-no-cudagraphs` at a real size it can reach the collective timeout: raise it for that step if it does. **Default.** The
 performance policy turns the compile default on under PP for `schedule: 1f1b` (one chunk or the interleaved 1F1B) and for `dualpipev` with
 `defer_wgrad: true` (`perf.policy.COMPILE_PP_DEFAULT_ON`, `COMPILE_PP_DEFAULT_SCHEDULES`; this is a changed default: the policy used to keep it
-off under PP), and, for a model with MoE layers, only with `router: token_choice`. Of the dense models only Wan runs under PP, and `dualpipev`
+off under PP), and, for a model with MoE layers, only with `router: token_choice` and without activation checkpointing. Of the dense models only Wan runs under PP, and `dualpipev`
 with `defer_wgrad` needs the token-choice experts' `grouped_mm` backend, so for a dense model the default covers Wan under `1f1b` (one chunk or
 interleaved). `gpipe`, `zbv` with `defer_wgrad` and `dualpipev` without `defer_wgrad` stay opt-in (no step-time check), and so does expert
 choice under PP (not validated on a GPU): an explicit `primus_diffusion_compile.enable: true` compiles them. An explicit `enable: false` and
@@ -136,7 +136,9 @@ choice under PP (not validated on a GPU): an explicit `primus_diffusion_compile.
 `fullgraph: true` (refused once compile is on). The default rests on a compile on / off step-time check on a reduced token-choice Nucleus
 (`dualpipev` with the threaded overlap and `defer_wgrad`, and the interleaved 1F1B) and on the tiny-model GPU smokes. It also covers,
 without a step-time check: the one-chunk 1F1B, the sequential overlap of `dualpipev` (the default overlap), an `ep_size` other than 4, the `loop` expert backend
-(the token-choice default), activation checkpointing with MoE blocks, and any dense model (no dense real-size check yet). What stays refused
+(the token-choice default), and any dense model (no dense real-size check yet; the tiny dense smokes ran activation checkpointing). A model with
+MoE layers and `primus_diffusion_parallel.activation_checkpointing` keeps the default off (no run has compile with it and an eagerly run MoE layer;
+an explicit `enable: true` compiles it; the V schedules refuse activation checkpointing anyway). What stays refused
 with compile on: a CUDA-graph mode or backend (`primus_diffusion_compile.mode: reduce-overhead` or
 `max-autotune`, or `backend: cudagraphs`; use `default` or `max-autotune-no-cudagraphs` with the `inductor` backend, because a replay
 reuses an output pool while the pipeline still holds the outputs of earlier micro-batches), `stage_metadata: dynamic` (torch would
