@@ -21,8 +21,8 @@ Standard library only (no torch, no pytest), so the compare / write logic is uni
   image with the CI step's environment (``HSA_NO_SCRATCH_RECLAIM=1 TORCH_DISABLE_NATIVE_JIT=1`` exported): the values
   depend on the torch / ROCm / kernel stack, so a golden made on another image fails the first CI run. Commit the
   JSON; its diff is the review artifact.
-* The trace has ``loss`` on every step and ``grad_norm`` when the loop reports it: a case on the sync-free loop,
-  which does not report ``grad_norm``, has a golden of ``loss`` only (the golden file holds the metrics its trace had).
+* The trace has ``loss`` on every step and ``grad_norm`` when the loop reports it (the sync-free loop does, one step late):
+  a trace without ``grad_norm`` has a golden of ``loss`` only (the golden file holds the metrics its trace had).
 """
 
 from __future__ import annotations
@@ -237,8 +237,8 @@ def write_golden(golden: Golden, directory: Optional[Path] = None) -> Path:
 
 def trace_from_metrics(metrics: Mapping[int, Mapping[str, float]], steps: int = STEPS) -> Trace:
     """The golden trace of a run's ``{step: metrics}``: steps 1..``steps``, ``loss`` on every step, finite. ``grad_norm``
-    is kept when the first step has it and must then be on every step; the sync-free loop does not report it, and its
-    trace is ``loss`` only."""
+    is kept when the first step has it and must then be on every step (the sync-free loop reports it, one step late); a
+    trace without it is ``loss`` only."""
     if sorted(metrics) != list(range(1, steps + 1)):
         raise ValueError(f"expected steps 1..{steps}, got {sorted(metrics)}")
     held = _metrics_of(metrics)

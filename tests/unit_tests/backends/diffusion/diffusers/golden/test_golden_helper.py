@@ -206,7 +206,7 @@ def test_trace_round_trip_and_validation():
     assert (
         g.trace_from_metrics({s: {**m, "lr": 1e-3} for s, m in t.items()}, 3) == t
     )  # other metrics are dropped
-    loss_only = {s: {"loss": m["loss"]} for s, m in t.items()}  # the sync-free loop reports no grad_norm
+    loss_only = {s: {"loss": m["loss"]} for s, m in t.items()}  # a loop that reports no grad_norm
     assert g.trace_from_metrics(loss_only, 3) == loss_only
     assert g.load_trace(g.dump_trace(loss_only)) == loss_only
     with pytest.raises(ValueError, match="no \\['grad_norm'\\], which step 1 has"):

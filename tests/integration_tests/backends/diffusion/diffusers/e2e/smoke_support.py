@@ -90,8 +90,9 @@ def write_tiny_model(kind: str, path: Path) -> None:
 
 def run_params(params: Dict[str, Any]) -> Dict[int, Dict[str, float]]:
     """Train ``params`` (see :func:`config_params`) through ``DiffusersTrainer`` and return ``{step: metrics}`` of the
-    steps this run executed (``loss``, and ``grad_norm`` unless the sync-free loop is on). Device: CUDA when available
-    (the trainer decides), else CPU. Under ``torchrun`` every rank calls this; the rank-local metrics are returned.
+    steps this run executed (``loss`` and ``grad_norm``; the sync-free loop reports ``grad_norm`` one step late).
+    Device: CUDA when available (the trainer decides), else CPU. Under ``torchrun`` every rank calls this; the
+    rank-local metrics are returned.
     """
     from primus.backends.diffusion.diffusers import options
     from primus.backends.diffusion.diffusers.args import DiffusersArgBuilder
