@@ -49,7 +49,18 @@ compile               allowed with an explicit ``compile.enable: true`` (per-blo
                       (``perf.policy.COMPILE_TP_DEFAULT_ON``)
 keep_ffn_up_outputs   refused: the selective-AC GEMM count sees DTensor dispatch (not validated)
 model without tp      refused by the capability check (``Capabilities.tp``)
+sequence parallel     opt-in (``parallelism.tp_sequence_parallel: true``, default false), Wan only; refused with
+                      ``tp_size`` 1, with context parallelism and with a model that has no ``tp_sequence_plan()``;
+                      validation sampling is refused with it as with any TP run;
+                      composes with activation checkpointing, FSDP2 and the TP replica check
 ====================  ==========================================================================================
+
+Sequence parallelism (opt-in, ``parallelism.tp_sequence_parallel: true``; Wan T2V and I2V): torchtitan's TP + SP layout, see
+``tp_sp.py`` and ``PrimusWanTransformer.tp_sequence_plan()``. The residual stream between the blocks is sharded on the
+sequence over the TP group; the attention and FFN inputs are all-gathered and the row-parallel outputs reduce-scatter, so the
+norms, modulation and residual adds run on ``S / tp`` tokens and each block moves one all-gather and one reduce-scatter per
+region instead of an all-reduce. Results equal the run without it (CPU-tested); it saves activation memory and elementwise
+work, and no speedup is claimed. ``apply_tp(..., sequence_parallel=True)`` applies the model's plan on top of ``tp_plan()``.
 
 Replicated parameters (embedders, ``norm1/2/3``, ``scale_shift_table``, the row-parallel biases): FSDP reduces their
 gradients over ``dp_shard_cp`` only, so ``DiffusersEngine.optimizer_step`` first combines them over the TP group
@@ -94,6 +105,50 @@ def tp_degree(parallelism: Mapping[str, Any]) -> int:
     if value < 1:
         raise ValueError(f"parallelism.tp_size must be >= 1 (1 = no tensor parallelism), got {value!r}")
     return value
+
+
+def tp_sequence_parallel(parallelism: Mapping[str, Any]) -> bool:
+    """``parallelism.tp_sequence_parallel`` (default false): sequence parallelism under TP, see ``tp_sp.py``."""
+    value = parallelism.get("tp_sequence_parallel", False)
+    if value is None:
+        return False
+    if not isinstance(value, bool):
+        raise ValueError(
+            f"parallelism.tp_sequence_parallel must be true or false (default false), got {value!r}"
+        )
+    return value
+
+
+def supports_sequence_parallel(model_cls: Any) -> bool:
+    """Whether a model class overrides ``tp_sequence_plan()`` (the mixin's default is ``None``)."""
+    from primus.backends.diffusion.diffusers.interface import PrimusDiffusionModel
+
+    plan = getattr(model_cls, "tp_sequence_plan", None)
+    return plan is not None and plan is not PrimusDiffusionModel.tp_sequence_plan
+
+
+def validate_tp_sequence_parallel(tp: int, cp: int, model_cls: Any = None) -> None:
+    """The refusals of ``parallelism.tp_sequence_parallel: true`` (call it only when the key is on): ``tp_size`` 1 (nothing to
+    shard: refused rather than ignored, so a config that believes it is sequence-parallel never runs without it), context
+    parallelism (the CP split of the sequence happens at the first block, the SP scatter at the patch embedding: not
+    composed), and a model without a ``tp_sequence_plan()``. The TP refusals of :func:`validate_tp` apply as usual.
+    """
+    where = "parallelism.tp_sequence_parallel: true"
+    if tp <= 1:
+        raise ValueError(
+            f"{where} needs parallelism.tp_size > 1 (got {tp}): it shards the sequence over the TP group; remove the key "
+            "or raise tp_size"
+        )
+    if cp > 1:
+        raise ValueError(
+            f"{where} is refused with context parallelism (parallelism.sp_size: {cp}): the two sequence splits are not "
+            "composed; use one of them"
+        )
+    if model_cls is not None and not supports_sequence_parallel(model_cls):
+        raise ValueError(
+            f"{where} is supported for Wan only (T2V and I2V; per-token TI2V timesteps are refused): "
+            f"{getattr(model_cls, '__name__', model_cls)} has no tp_sequence_plan()"
+        )
 
 
 def validate_tp(
@@ -245,10 +300,45 @@ def check_plan(model: Any, tp: int, ulysses: int = 1) -> Mapping[str, Any]:
     return plan
 
 
-def apply_tp(model: Any, tp_mesh: Any, ulysses: int = 1) -> Any:
+def _has_module(model: Any, name: str) -> bool:
+    try:
+        model.get_submodule(name)
+        return True
+    except AttributeError:
+        return False
+
+
+def _check_partial_grad_coverage(model: Any, styles: Any, partial_grad_params: Any) -> None:
+    """Sequence parallelism: in every wrap unit (block), a parameter outside the planned modules (the TP-sharded linears and
+    the all-gathered attention / FFN regions, i.e. the keys of ``styles``) runs on this rank's token shard only, so its
+    gradient is a partial sum over ``tp`` and must be in ``partial_grad_params`` (summed, not averaged, by
+    ``sync_tp_replicated_grads``). Raises on one that is not: a model change that adds such a parameter (an affine
+    ``norm1`` / ``norm3``, a per-block modulation linear) would otherwise train with that gradient scaled by ``1 / tp``,
+    silently."""
+    keys = tuple(styles)
+    partial = set(partial_grad_params)
+    names = {id(m): n for n, m in model.named_modules()}
+    uncovered = []
+    for unit in model.fsdp_wrap_units():
+        base = names[id(unit)]
+        for pname, _ in unit.named_parameters():
+            full = f"{base}.{pname}"
+            if full not in partial and not any(full == k or full.startswith(k + ".") for k in keys):
+                uncovered.append(full)
+    if uncovered:
+        raise ValueError(
+            f"parallelism.tp_sequence_parallel: {type(model).__name__} has parameters in its blocks that see only this rank's "
+            f"tokens and are not in its tp_sequence_plan().partial_grad_params, so their gradient would be averaged instead of "
+            f"summed over the TP group (scaled by 1 / tp): {uncovered[:5]}"
+        )
+
+
+def apply_tp(model: Any, tp_mesh: Any, ulysses: int = 1, sequence_parallel: bool = False) -> Any:
     """Shard the planned linears over ``tp_mesh`` in place; every planned parameter must end up a DTensor. With a
     ``tp_head_plan()``: swap the QK norms to ``TpAcrossHeadsRMSNorm`` and set every attention's ``heads`` to the local
-    count (the full count stays in ``attn._tp_full_heads``)."""
+    count (the full count stays in ``attn._tp_full_heads``). ``sequence_parallel``: also apply the model's
+    ``tp_sequence_plan()`` (its styles replace the ``tp_plan()`` entries of the same name; its partial-gradient
+    parameters are marked for the sum rule of ``sync_tp_replicated_grads``)."""
     from torch.distributed.tensor import DTensor
     from torch.distributed.tensor.parallel import parallelize_module
 
@@ -261,7 +351,32 @@ def apply_tp(model: Any, tp_mesh: Any, ulysses: int = 1) -> Any:
 
     tp = tp_mesh.size()
     plan = check_plan(model, tp, ulysses)
-    parallelize_module(model, tp_mesh, dict(plan))
+    styles = dict(plan)
+    sp_plan = None
+    if sequence_parallel:
+        sp_plan = model.tp_sequence_plan() if hasattr(model, "tp_sequence_plan") else None
+        if sp_plan is None:
+            raise ValueError(
+                f"parallelism.tp_sequence_parallel: true is supported for Wan only (T2V and I2V; per-token TI2V timesteps "
+                f"are refused): {type(model).__name__} has no tp_sequence_plan()"
+            )
+        absent = [n for n in sp_plan.styles if not _has_module(model, n)]
+        if absent:  # parallelize_module only warns about a key it cannot resolve
+            raise ValueError(
+                f"the sequence-parallel plan of {type(model).__name__} names modules it does not have: {absent[:5]}"
+            )
+        styles.update(sp_plan.styles)
+        _check_partial_grad_coverage(model, styles, sp_plan.partial_grad_params)
+    parallelize_module(model, tp_mesh, styles)
+    if (
+        sp_plan is not None
+    ):  # replicated parameters applied to this rank's tokens only: their gradients are partial sums
+        for full_name in sp_plan.partial_grad_params:
+            module_name, _, leaf = full_name.rpartition(".")
+            module = model.get_submodule(module_name)
+            module._tp_partial_grad_params = tuple(
+                dict.fromkeys((*getattr(module, "_tp_partial_grad_params", ()), leaf))
+            )
     head_plan = model.tp_head_plan() if hasattr(model, "tp_head_plan") else None
     if head_plan is not None:
         for name in head_plan.norms:
@@ -299,7 +414,12 @@ class TpBuildHook:
         if base is not model:
             raise ValueError("parallelism.tp_size > 1 is refused with a PEFT-wrapped model (LoRA)")
         pmesh = get_parallel_mesh()
-        return apply_tp(base, pmesh.tp_mesh, ulysses=pmesh.dims.cp // pmesh.dims.cp_ring)
+        sp = pmesh.dims.tp_sequence_parallel
+        if sp:  # the trainer refuses these at setup; a hook run without it (tests, scripts) refuses here
+            validate_tp_sequence_parallel(pmesh.dims.tp, pmesh.dims.cp, type(base))
+        return apply_tp(
+            base, pmesh.tp_mesh, ulysses=pmesh.dims.cp // pmesh.dims.cp_ring, sequence_parallel=sp
+        )
 
 
 # ------------------------------------------------------------------ TP-replica consistency check
