@@ -59,6 +59,12 @@
       "path": "third_party/HunyuanWorld-Mirror-rocm",
       "url": "https://github.com/Tencent-Hunyuan/HunyuanWorld-Mirror.git",
       "commit": "c61300e47ce06db2f02c8e2551aae68be7ae3a0b"
+    },
+    {
+      "name": "DeepSpeed",
+      "path": "third_party/DeepSpeed",
+      "url": "https://github.com/deepspeedai/DeepSpeed.git",
+      "commit": "df62f05630635be9288d1291c791e80b555d6c29"
     }
   ]
 }

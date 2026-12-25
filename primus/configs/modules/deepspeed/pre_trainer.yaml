@@ -1,0 +1,88 @@
+# DeepSpeed backend: default pre-training params.
+# Hyper-parameter names follow the Megatron backend so experiment overrides port
+# between the two. Everything under `deepspeed_config` is deep-merged verbatim
+# over the generated DeepSpeed config (any DeepSpeed option, no new Primus key).
+extends:
+  - ../module_base.yaml
+
+trainable: true
+
+# training
+train_iters: 100
+micro_batch_size: 1
+global_batch_size: 8
+seq_length: 4096
+seed: 1234
+bf16: true
+fp16: false
+
+# optimizer (AdamW) + Megatron-style LR schedule
+optimizer_impl: deepspeed      # deepspeed: DS FusedAdam (JIT-built) | torch: torch.optim.AdamW(fused=True)
+lr: 3.0e-4
+min_lr: 0.0
+lr_warmup_iters: 0
+lr_decay_iters: null           # null -> train_iters
+lr_decay_style: cosine         # constant | linear | cosine
+weight_decay: 0.1              # not applied to biases / norms
+adam_beta1: 0.9
+adam_beta2: 0.95
+adam_eps: 1.0e-8
+clip_grad: 1.0
+init_method_std: null          # -> HF config initializer_range when set
+
+# model (HF transformers). The model YAML (primus/configs/models/deepspeed/) sets
+#   hf_config:             dict passed to AutoConfig (needs model_type), and/or
+#   hf_model_name_or_path: HF id/path to load the config from (random init, no weights).
+# They are intentionally NOT defaulted here: module keys take precedence over
+# model-preset keys when the two are merged, so a default would mask the model.
+attn_implementation: sdpa         # sdpa | primus_turbo (Turbo flash attn, ROCm) | flash_attention_2 | eager
+experts_implementation: grouped_mm       # MoE only: grouped_mm | batched_mm | eager
+recompute_activations: false   # HF gradient checkpointing
+
+# ZeRO (pure data parallel)
+zero_stage: 2                  # 0 | 1 | 2 | 3
+zero_overlap_comm: true
+zero_contiguous_gradients: true
+zero_reduce_bucket_size: 500000000
+zero_allgather_bucket_size: 500000000
+zero_stage3_prefetch_bucket_size: 500000000
+zero_stage3_param_persistence_threshold: 1000000
+zero_stage3_max_live_parameters: 1000000000
+zero_offload_optimizer: null   # null | cpu | nvme
+zero_offload_param: null       # null | cpu | nvme (stage 3 only)
+zero_offload_pin_memory: true
+
+# Expert parallelism via DeepSpeed AutoEP: MoE blocks of supported HF models
+# (qwen3_moe/qwen2_moe, mixtral, deepseek_v2/v3, qwen3_5_moe, minimax_m3) are
+# replaced inside deepspeed.initialize() by EP layers (grouped GEMM + AllToAll).
+autoep_enabled: false
+expert_parallel_size: 1        # autoep_size; must divide world size and #experts
+autoep_preset: null            # null -> auto-detect from hf_config.model_type
+autoep_compile_non_moe: false  # regional torch.compile of non-MoE decoder work (engine.compile())
+# Primus-Turbo token path for AutoEP layers (ROCm; same DeepEP dispatcher as the Megatron
+# backend): intranode DeepEP dispatch/combine + fused permute instead of RCCL all-to-all.
+autoep_turbo_deepep: false
+turbo_deepep_num_cu: 80           # CUs for DeepEP kernels (64-80 best for EP8)
+autoep_turbo_grouped_gemm: false  # experts as grouped GEMMs (needs autoep_turbo_deepep)
+# grouped GEMM implementation: turbo (Primus-Turbo, device group sizes) or gmm (grouped_gemm.ops.gmm,
+# per-expert hipBLASLt, host group sizes; correct with zero-row experts and fast under skewed routing)
+autoep_grouped_gemm_impl: turbo
+# other AutoEP options: deepspeed_config.expert_parallel.<option>
+deepspeed_config: {}
+
+# data
+mock_data: true                # only mock data is supported for now
+
+# logging
+log_interval: 1
+log_avg_skip_iterations: 2
+
+# torch.profiler over iterations [profile_step_start, profile_step_end) on profile_ranks;
+# chrome trace + top-kernel table written to profile_dir (null -> $PRIMUS_WORKSPACE/profile)
+profile: false
+profile_ranks: [0]
+profile_step_start: 10
+profile_step_end: 12
+profile_dir: null
+profile_record_shapes: false
+profile_table_rows: 60

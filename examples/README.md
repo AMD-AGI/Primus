@@ -71,6 +71,7 @@ examples/
 ├── maxdiffusion/          # framework: maxdiffusion
 ├── automodel/             # framework: automodel
 ├── hummingbirdxt/         # framework: hummingbirdxt
+├── deepspeed/             # framework: deepspeed (HF transformers models + DeepSpeed ZeRO)
 ├── specforge/             # framework: specforge
 ├── mlperf/                # MLPerf submissions; spans several backends
 └── hardware_configs/      # per-GPU bandwidth/latency inputs for primus projection
