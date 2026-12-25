@@ -405,9 +405,13 @@ def test_key_unset_records_sdpa_for_mochi_whatever_the_default_is(fresh_options,
     """Mochi's processor calls torch SDPA directly (``attention_dispatch = False``): with the backend key unset the run
     records ``sdpa`` for it even when the default is ``flash`` and Turbo is usable; a model that dispatches on the
     backend still gets the default."""
+    from diffusers.models import attention_dispatch as ad
+
     from primus.backends.diffusion.diffusers.attention import diffusers_backend as db
     from primus.backends.diffusion.diffusers.attention import turbo
 
+    # a flash default needs the package flag: set it here so the test does not depend on flash_attn being installed
+    monkeypatch.setattr(ad, "_CAN_USE_FLASH_ATTN", True, raising=False)
     monkeypatch.setattr(turbo, "DEFAULT_BACKEND", "flash")
     monkeypatch.setattr(db, "check_turbo_attention", lambda fp8=False: None)  # a usable Turbo
     installs = []
