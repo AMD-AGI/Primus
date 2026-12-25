@@ -112,11 +112,14 @@ comparison exists.
 
 ## Interaction with other parallel modes
 
-`ffn_down_fused` and `keep_ffn_up_outputs` are not validated with tensor or pipeline parallelism. When those modes land
-in this backend, each should refuse `ffn_down_fused` (the fused op takes plain bf16 weights; a pipeline-stage forward
-walks `model.blocks`, which may hold placeholders) and say that the kept linear is not validated on DTensor weights.
+`ffn_down_fused` and `keep_ffn_up_outputs` are not validated with tensor or pipeline parallelism. Under pipeline
+parallelism `ffn_down_fused` is refused at setup (a row of the table below: a stage forward walks only its slice of
+`model.blocks`, which may hold placeholders) and `keep_ffn_up_outputs` by the pipeline-parallel setup itself (the
+selective-AC rule counts GEMMs by block depth). Under tensor parallelism both are refused at build, on the DTensor
+weights (the fused op takes plain bf16 weights; the kept linear is not validated on DTensor weights).
 
-`keep_qkv_outputs` and `fused_qkv` are refused at setup with context, tensor and pipeline parallelism, one row per key in
+`keep_qkv_outputs` and `fused_qkv` are refused at setup with context, tensor and pipeline parallelism (and `ffn_down_fused` with context
+and pipeline parallelism), one row per key in
 `trainer.wan_key_refusals()` (the table that every key refused with a parallelism axis joins; `tp_size` and `pp_size` are
 read by name and exist only once the tensor and pipeline-parallel backends are merged). Each refusal lifts only together
 with a CPU parity test of the key under that axis:
