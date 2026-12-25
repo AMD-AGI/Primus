@@ -427,7 +427,7 @@ was validated on a local NVMe dataset, not a shared filesystem.
 **Online encoding.** `reader`, `vae`, `text_encoder` are `"pkg.module:callable"` called as
 `callable(config=..., device=...)` (or come from an in-tree route, below); contracts and the threading model (device bound in the prefetch thread, a dedicated
 CUDA stream with event synchronisation and `record_stream` on the consumer side; both streams share the GPU's compute, so a compute-saturating encoder gains nothing from overlap, a dedicated `torch.Generator` seeded from
-the batch's sample indices so sampled latents resume exactly and the global RNG is untouched) are in `data/online.py`. The Wan VAE posterior std is small (median about 1e-4 on the test clip), below the float16 resolution of the latents, so `online.sample: true` draws the sample in float32.
+the batch's sample indices so the noise of sampled latents resumes exactly, up to the encoder's own GPU rounding, and the global RNG is untouched) are in `data/online.py`. The Wan VAE posterior std is small (median about 1e-4 on the test clip), below the float16 resolution of the latents, so `online.sample: true` draws the sample in float32.
 The encoders are resident frozen modules (a T5/UMT5-XXL takes its parameter count times the dtype size on every rank: two
 bytes per parameter in bf16 on the GPU, four in float32 on the host with `text_encoder_device: cpu`, twice as much, and
 every rank holds its own copy; the `online` dtype keys `vae_dtype` and `text_dtype` apply on CUDA only, and an explicit
