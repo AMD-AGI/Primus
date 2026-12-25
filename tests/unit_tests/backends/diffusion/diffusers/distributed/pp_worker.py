@@ -6,7 +6,7 @@
 
 """Runs of pipeline parallelism on the tiny Wan (4 blocks; 6 for the uneven-split case), against one-process gradient accumulation. Gloo / CPU / fp32
 by default (the unit tests); ``--device cuda`` (``python -m ...pp_worker``) runs the same cases on nccl / RCCL with fp32
-and TF32 off, which is the GPU smoke (meant for 2 and 4 GPUs; not run at this revision, neither the ``pp4_uneven`` case; real model sizes and the shipped example configs are not yet validated on GPU).
+and TF32 off, which is the GPU smoke (2 and 4 GPUs on the tiny Wan model: its cases and ``pp4_uneven`` passed on MI355X; the other cases have not been run on a GPU, and real model sizes and the shipped example configs are not yet validated on GPU).
 
 ``run(rank, world, init_file, case, result_dir, device="cpu")``. The reference (``_reference``) is the plain ``DiffusersEngine`` on the whole
 model in one process: for every data-parallel rank ``d`` it feeds the same micro-batches (distinct latents and text per
@@ -1165,8 +1165,8 @@ def case_world(case):
 
 
 def main(argv=None):
-    """``python -m tests.unit_tests...pp_worker --device cuda [--cases gpu-smoke|all|a,b]``: the GPU smoke (meant for 2 and 4 GPUs on the tiny Wan model; not run
-    at this revision, and real sizes are not yet validated). The device is a worker argument, not an environment switch. Exit 0 when every selected case passed.
+    """``python -m tests.unit_tests...pp_worker --device cuda [--cases gpu-smoke|all|a,b]``: the GPU smoke (2 and 4 GPUs on the tiny Wan model; it and
+    ``pp4_uneven`` passed on MI355X, the other cases have not been run on a GPU, and real sizes are not yet validated). The device is a worker argument, not an environment switch. Exit 0 when every selected case passed.
     """
     ap = argparse.ArgumentParser(description=main.__doc__)
     ap.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")

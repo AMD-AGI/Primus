@@ -218,8 +218,11 @@ including 1. `top_k` and `shared_expert` are read by `to_token_choice()` only, s
 * The worker cases also run on GPU with a `--device cuda` worker argument (fp32, TF32 off), and
   `tools/diffusion_parity/grouped_mm_probe.py` checks Turbo `grouped_gemm` against the loop. The worker cases (EP2, EP4,
   EP8, EP x CP, resume under another placement), the `grouped_gemm` check tool and 20-step trainer smokes on tiny models at EP2,
-  EP4 and EP8 passed on a GPU, on an earlier revision of this branch; they were not repeated on this base. Not run on a GPU:
-  `grouped_mm` inside the EP trainer or the workers (the workers refuse it on a GPU), the `ep_band_gate.py` band at trainer
+  EP4 and EP8 passed on a GPU, on an earlier revision of this branch; they were not repeated on this base. On this base a
+  20-step trainer smoke of `expert_backend: grouped_mm` on a tiny token-choice model (aux loss and bias update, activation
+  checkpointing, zero3 over the dense parts, bf16 autocast over fp32 masters) passed at EP2 on 2 GPUs and at EP4 on 4 GPUs: every loss finite and the
+  real Turbo `grouped_gemm` called on every rank. Not run on a GPU: `grouped_mm` inside the workers (they refuse it on a GPU),
+  the `ep_band_gate.py` band at trainer
   level, real model sizes, multi-node, step time and convergence.
 * EP x PP: CPU (gloo, fp32) equivalence of PP2 x dp2 x EP2 (1F1B and GPipe, with activation checkpointing), PP2 x dp4 x EP2 and EP4,
   and PP4 with a dense-only first stage against one-process gradient accumulation (loss, global norm, every gradient, weights,

@@ -27,7 +27,8 @@ compared with the one-process gradient accumulation of ``pp_worker._reference`` 
 
 ``python -m ...vpp_worker --device cuda [CASE ...]`` runs the cases on NCCL / RCCL, fp32 with TF32 off, one GPU per rank (a case needs as
 many GPUs as its ``world``; one that needs more is skipped and named). ``--cases gpu-smoke`` (the default) is the Wan cases, ``all`` every
-case. Meant for GPU; not run at this revision (the unit tests run it on gloo / CPU only).
+case. The Wan cases of the GPU smoke passed on MI355X (the four ``pp`` 2 cases on 4 GPUs, the three ``pp`` 4 cases on 8); the
+other cases have not been run on a GPU. The unit tests run it on gloo / CPU only.
 
 The ``*_compile_*`` cases run both engines with ``primus_diffusion_compile`` (``fullgraph: true``; ``compile`` names the backend): the same
 comparison, between two compiled runs (each run starts from a fresh dynamo state). Each run also records dynamo's graph count after every

@@ -6,7 +6,7 @@
 """``expert_backend: grouped_mm``: token-choice experts through Primus-Turbo's ``grouped_gemm``.
 
 CPU only. Turbo is replaced by a reference that follows its documented contract (``fake_turbo_grouped_gemm``: slices by ``group_offs``);
-the equivalence is against the ``loop`` backend and the naive per-token reference. GPU numerics and speed of the real op are not covered here.
+the equivalence is against the ``loop`` backend and the naive per-token reference. GPU numerics and speed of the real op are not covered here (the guide lists the GPU smoke of the EP trainer with the real op).
 """
 
 import sys

@@ -2,7 +2,7 @@
 
 > **Status: experimental. GPU validation pending for real model sizes and the shipped example configs.** Pipeline parallelism (PP) splits the transformer blocks of a model into
 > stages, one stage per rank of the `pp` mesh axis, to fit models whose parameters, gradients and optimizer state do not fit
-> next to FSDP2 alone. It is tested on CPU (gloo), and the same worker cases and short trainer smokes have run on MI355X GPUs (RCCL) on tiny Wan 2.1 and Wan 2.2 A14B models; real model sizes and the example configs below have not been run on a GPU. Only Wan 2.1, Wan 2.2 A14B and the Nucleus-Image MoE (`nucleus_moe`, with expert parallelism: see
+> next to FSDP2 alone. It is tested on CPU (gloo). On MI355X GPUs (RCCL) the GPU smoke of the worker cases and the `pp4_uneven` case passed on the tiny Wan model with 2 and 4 GPUs; the other worker cases, Wan 2.2 A14B, real model sizes and the example configs below have not been run on a GPU. Only Wan 2.1, Wan 2.2 A14B and the Nucleus-Image MoE (`nucleus_moe`, with expert parallelism: see
 > [expert_parallel.md](expert_parallel.md)) declare it. No speedup and no memory saving is claimed; per-GPU memory is expected to be higher than FSDP over the same GPUs.
 > MLPerf mode refuses `parallelism.pp_size > 1`.
 
@@ -393,7 +393,9 @@ each takes: the step-0 loss and every gradient shard are bitwise equal; the clip
 agree to within the regrouping of the squared-norm sum; with no clip every loss and parameter is bitwise equal; the executed
 action list of every rank equals the list torch lowered. `vpp_worker.py --device cuda` runs the same cases on NCCL / RCCL (`pp_size` 2 and
 4 with a shard group of 2 need 4 and 8 GPUs; `--cases gpu-smoke` runs the Wan cases that fit the visible GPUs): the point-to-point order of two
-chunks that exchange with the same neighbour rank is what gloo cannot show. No GPU run of this setting is recorded here.
+chunks that exchange with the same neighbour rank is what gloo cannot show. The Wan cases of `--cases gpu-smoke` passed on
+MI355X GPUs (the four `pp_size` 2 cases on 4 GPUs, the three `pp_size` 4 cases on 8 GPUs; no case runs on fewer than 4); the cases with the
+Nucleus-Image MoE, with ZeRO-2 and without a clip (`--cases all` beyond the GPU smoke) have not been run on a GPU.
 
 ## Zero-bubble V and DualPipeV (`schedule: zbv`, `schedule: dualpipev`)
 
@@ -610,8 +612,11 @@ PP. A PP checkpoint resumes only under the same `pp_size`, block split and data-
 | PP 2 and 4 (also PP x data parallel, HSDP) against one-process gradient accumulation: gradients, global clip norm, loss, noise replay | tested on CPU (gloo) |
 | Checkpoint save and resume, export, bf16 autocast, a non-finite gradient on one stage, buffering and drop-last edge cases, an uneven stage split | tested on CPU (gloo) |
 | Mesh layout and group membership of the `pp` axis, each refusal above, the MLPerf refusal | tested on CPU |
-| NCCL / RCCL runs of the worker cases (`pp_worker.py --device cuda` on 2 and 4 GPUs) and short trainer smokes on tiny Wan 2.1 / 2.2 A14B models (PP 2 and 4, with data parallel and HSDP) | meant for GPU; not run at this revision |
-| NCCL / RCCL runs of the two-chunk worker cases (`vpp_worker.py --device cuda`, the Wan cases at `pp_size` 2 and 4) | meant for GPU; not run at this revision |
+| NCCL / RCCL runs of the worker cases of the GPU smoke on the tiny Wan model (`pp_worker.py --device cuda`: PP 2 and 4, also with data parallel and HSDP, activation checkpointing, dynamic stage metadata, checkpoint save and resume, export, a non-finite gradient, a mismatched micro-batch shape, the FSDP-root guard) and of `pp4_uneven`, on 2 and 4 GPUs | run on GPU (tiny model) |
+| `pp_worker.py --device cuda --cases trainer` on 2 GPUs (tiny Wan, `primus_diffusion_attention.backend` unset): the attention hook installed the Primus-Turbo flash backend and Primus did not fall back to torch SDPA (at the tiny head size Primus-Turbo itself picks its AITER kernel) | run on GPU (tiny model) |
+| The other worker cases (`--cases all` beyond the GPU smoke) and Wan 2.2 A14B | not run on a GPU at this revision |
+| NCCL / RCCL runs of the two-chunk worker cases of the GPU smoke (`vpp_worker.py --device cuda`, the Wan cases: `pp_size` 2 on 4 GPUs and `pp_size` 4 on 8 GPUs), with the checks of the CPU run | run on GPU (tiny model) |
+| The two-chunk worker cases beyond the Wan GPU smoke (the Nucleus-Image MoE, ZeRO-2 and no-clip cases) | not run on a GPU at this revision |
 | Slice runner with replayed neighbours against a real PP4 x V2 pipeline (interleaved and ZBV; tiny Wan and token-choice Nucleus MoE): action order, parameter gradients, losses and gate statistics bitwise equal on every virtual rank | tested on CPU (gloo) |
 | The trainer's slice run (`primus_diffusion_pp.virtual`, pp 2 x shard 2 real pipeline, tiny Wan and token-choice Nucleus MoE at EP 1 and 2, with and without activation checkpointing): gradient shards, losses, token-choice statistics, bias and every parameter after the optimizer step bitwise equal to the real rank's at every step of a 3-step run (each step replays the real step with its number); per-action records of both | tested on CPU (gloo) |
 | Zero-bubble V and DualPipeV (sequential and threaded overlap) against the one-chunk engine (tiny Wan pp 2 and 4; token-choice and expert-choice Nucleus, EP 2): action lists; step 0: losses, gradients and aux values bitwise; loads and bias bitwise at every step; later steps and the parameters within 1e-6 where the clip is active (the clip norm's partial sums regroup), bitwise at every step without a clip (the reported clip norm itself within 1e-6); threaded bitwise equal to sequential; forced interleave of the two threads (20 seeded delay patterns, bf16 autocast) | tested on CPU (gloo) |
