@@ -317,6 +317,7 @@ class WanPretrainTrainer(DiffusionPretrainTrainer):
         """
         from primus.backends.megatron.training.diffusion.loss_computation import (
             compute_weighted_flow_matching_loss,
+            train_loss_report,
         )
         from primus.backends.megatron.training.diffusion.wan_forward_step import (
             wan_forward_step_func,
@@ -374,7 +375,7 @@ class WanPretrainTrainer(DiffusionPretrainTrainer):
                 self._last_weight,
                 self._last_loss_mask,
             )
-            return loss, {"reduced_train_loss": loss.detach().clone()}
+            return loss, {"reduced_train_loss": train_loss_report(loss)}
 
         return noise_pred, wan_loss_func
 

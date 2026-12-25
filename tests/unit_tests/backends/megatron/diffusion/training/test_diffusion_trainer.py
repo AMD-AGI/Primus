@@ -17,6 +17,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+import torch
 
 from primus.backends.megatron.diffusion_trainer import DiffusionPretrainTrainer
 
@@ -291,8 +292,7 @@ class TestDiffusionPretrainTrainer:
 
         # Test loss function - mock compute_flow_matching_loss to avoid real computation
         # It's imported inside the loss function, so patch at the import location
-        mock_loss = Mock()
-        mock_loss.detach.return_value = mock_loss
+        mock_loss = torch.tensor(0.5)
         monkeypatch.setattr(
             "primus.backends.megatron.training.diffusion.loss_computation.compute_flow_matching_loss",
             lambda *args, **kwargs: mock_loss,

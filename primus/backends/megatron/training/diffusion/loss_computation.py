@@ -170,7 +170,24 @@ def compute_weighted_flow_matching_loss(
     return (weighted * loss_mask).sum() / torch.where(count > 0, count, torch.ones_like(count))
 
 
+def train_loss_report(loss: Tensor) -> Tensor:
+    """
+    Report a micro-batch's training loss as a ``(sum, count)`` pair for logging.
+
+    Megatron's ``train_step`` sums two-element values over micro-batches,
+    all-reduces them over the data-parallel group (with context parallel) and
+    divides; a one-element value is only averaged over the local micro-batches
+    and logged from the last rank. ``loss`` is already a per-micro-batch mean
+    and every micro-batch weighs the same in the gradient, so each one counts
+    once. Stacking copies the value, so Megatron's in-place rescale of the
+    backward tensor does not reach it.
+    """
+    loss = loss.detach()
+    return torch.stack([loss, torch.ones_like(loss)])
+
+
 __all__ = [
     "compute_flow_matching_loss",
     "compute_weighted_flow_matching_loss",
+    "train_loss_report",
 ]
