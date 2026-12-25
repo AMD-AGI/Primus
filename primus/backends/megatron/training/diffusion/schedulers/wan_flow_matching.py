@@ -1,5 +1,12 @@
 # Copyright (c) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Licensed under the Apache License, Version 2.0.
+#
+# Portions adapted from DiffSynth-Studio v1.1.8, diffsynth/schedulers/flow_match.py
+# (https://github.com/modelscope/DiffSynth-Studio, Apache License 2.0): the timestep
+# loss-weight table (_build_training_weights) and its nearest-entry lookup
+# (training_weight). Modified by Advanced Micro Devices, Inc.: built in float32 over
+# this class's schedule, with a batched lookup.
+# Copyright [2023] [Zhongjie Duan]
 
 """
 Wan-template flow matching scheduler.
