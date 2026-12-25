@@ -55,6 +55,8 @@ def test_a_declared_capability_shows_as_yes(gen, isolated_registry_for_matrix):
     class Extra(PrimusWanTransformer):
         capabilities = Capabilities(tp=True)
 
+    # The matrix lists only in-tree model classes, so give the probe an in-tree module name.
+    Extra.__module__ = "primus.backends.diffusion.diffusers.models.matrix_probe"
     isolated_registry_for_matrix.register_model(WanTransformer3DModel, name="matrix-probe")(Extra)
     row = next(ln for ln in gen.render().splitlines() if ln.startswith("| `matrix-probe`"))
     cells = [c.strip() for c in row.strip("|").split("|")[3:]]
