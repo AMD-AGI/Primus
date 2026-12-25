@@ -312,10 +312,16 @@ def _mesh(world, cp, ep):
 
 
 def _engine(pm, ep, cp, ac=False):
+    from primus.backends.diffusion.diffusers.distributed.mesh import (
+        ParallelDims,
+        ParallelMesh,
+    )
     from primus.backends.diffusion.diffusers.distributed.state import set_parallel_mesh
     from primus.backends.diffusion.diffusers.engine import DiffusersEngine, EngineConfig
 
-    set_parallel_mesh(pm)
+    # the unsharded reference runs on every rank of the world: a one-rank layout without a device mesh (the engine wants a layout on
+    # several ranks, and no hook wraps it)
+    set_parallel_mesh(ParallelMesh(ParallelDims(), None) if pm is None else pm)
     _load_options(ep, cp, ac, distributed=pm is not None)
     eng = DiffusersEngine(
         _module(), EngineConfig(lr=LR, max_grad_norm=1e6, device=DEVICE, autocast_dtype=AUTOCAST)
@@ -431,9 +437,6 @@ def _run(eng, pm, M, dp_ranks, dp, steps=1, cb_group=None):
 
 
 def _reference(M, dp, steps=1):
-    from primus.backends.diffusion.diffusers.distributed.state import set_parallel_mesh
-
-    set_parallel_mesh(None)
     eng = _engine(None, 1, 1)
     out = _predict(eng)
     rec = _run(eng, None, M, list(range(dp)), dp, steps)
