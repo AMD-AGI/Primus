@@ -1,0 +1,355 @@
+###############################################################################
+# Copyright (c) 2026, Advanced Micro Devices, Inc.
+#
+# See LICENSE for license information.
+###############################################################################
+
+"""Flux blocks that call Primus-Turbo's fused FLUX ops (``primus_diffusion_flux.fused_gelu`` / ``fused_adaln`` /
+``fused_adaln_dual``).
+
+The ops live in Primus-Turbo (``primus_turbo.pytorch.ops``); this module only wires them, with no kernel and no custom
+autograd of its own. The block forwards (``fused_forwards.py``, the wiring of the AutoModel backend's FLUX patches, copied so that this
+backend does not import that package) are bound to the
+block *instances* of the model (``module.forward = MethodType(...)``) instead of patched onto the diffusers classes, so
+a run that does not ask for them, and every other model in the process, keeps diffusers' code.
+
+=====================  =================================  ====================================================
+key                    Turbo op                           replaces
+=====================  =================================  ====================================================
+``fused_gelu``         ``linear_gelu``                    MLP up-projection + tanh GELU (both block types) and,
+                                                          in a single-stream block, the concat for ``proj_out``
+``fused_adaln``        ``adaln_modulate``                 single-stream cat + LayerNorm + modulation (gfx950)
+``fused_adaln_dual``   ``gated_residual_adaln``           dual-stream gated residual + second adaLN (gfx950)
+=====================  =================================  ====================================================
+
+``fused_adaln`` re-implements the single-stream forward of ``fused_gelu``, so it needs ``fused_gelu``. The fused q/k
+RMSNorm + RoPE op (``dit_qk_norm_rope``) is not wired by these keys.
+
+Where the options differ from the AutoModel patches: a request that cannot be honoured **raises** at model build
+(missing Turbo op, not gfx950 for the adaLN ops, diffusers forward not the pinned one, a block that is quantized, LoRA'd
+or tensor-parallel) instead of declining with a warning. What is decided per call stays a fallback to diffusers' forward,
+as in AutoModel, for what the op cannot serve: a non-CUDA activation, a block with a hook or another norm. A shape limit of
+the op (tile multiples of the sequence lengths and the hidden size) raises on the first CUDA call with such a shape,
+naming the key (``fused_forwards.TILES``); the token counts are not known before that call.
+
+The ops are not autocast-aware, they take BF16 operands only, so every forward hands its operands over through
+``fused_forwards.op_operands``, per call. Under BF16 autocast, the trainer's default over FP32 master weights, a floating operand that is not BF16 (an FP32 parameter, the FP32
+output of autocast's LayerNorm) is cast with a differentiable ``.to(torch.bfloat16)``, as autocast does for a linear: the
+gradient reaches the FP32 master. BF16 parameters (``bf16_all_gather``) are used as they
+are. Without autocast every operand must be BF16, and under autocast in another dtype the call stops: both raise, naming
+the key and the operand, and never fall back to diffusers' forward silently. The first forward of an eager run logs how
+many fused calls ran (``call_counts``), and a compiled run shows them in a profiler trace.
+
+The build hook runs at order 160: after projection fusion (150), before quantization (200), the LoRA slot (250), context
+parallelism, activation checkpointing, compile preparation and FSDP.
+"""
+
+from __future__ import annotations
+
+import functools
+import logging
+import types
+from typing import Any, Callable, Dict
+
+import torch
+from torch import nn
+
+from primus.backends.diffusion.diffusers import options
+from primus.backends.diffusion.diffusers.models.flux import fused_forwards as fwd
+
+_LOG = logging.getLogger(__name__)
+
+SECTION, GELU_KEY, ADALN_KEY, ADALN_DUAL_KEY = fwd.SECTION, fwd.GELU_KEY, fwd.ADALN_KEY, fwd.ADALN_DUAL_KEY
+options.declare(SECTION, "fused_gelu", "fused_adaln", "fused_adaln_dual")  # all false
+
+FUSED_OPS_HOOK_ORDER = 160
+_FLAG = "_primus_flux_fused_ops"  # on every block / FeedForward that was bound
+CLONE_FLAG = "_primus_clone_outputs"  # set by ``PrimusFluxTransformer.prepare_for_compile`` on single blocks
+
+
+def requested() -> Dict[str, bool]:
+    return {
+        "gelu": options.flag(GELU_KEY, False),
+        "adaln": options.flag(ADALN_KEY, False),
+        "adaln_dual": options.flag(ADALN_DUAL_KEY, False),
+    }
+
+
+def any_requested() -> bool:
+    return any(requested().values())
+
+
+def _adaln_needs_gelu() -> ValueError:
+    return ValueError(
+        f"{ADALN_KEY} re-implements the single-stream forward of {GELU_KEY}: turn {GELU_KEY} on too"
+    )
+
+
+def check_keys_at_setup() -> None:
+    """The dependencies between these keys, checked from the options alone (no model, no Turbo), so a mistake fails at
+    setup and not after the transformer is built. :func:`enable` keeps the same checks for direct callers."""
+    req = requested()
+    if req["adaln"] and not req["gelu"]:
+        raise _adaln_needs_gelu()
+
+
+def log(message: str) -> None:
+    _LOG.info(message)
+    try:
+        from primus.core.utils.module_utils import log_rank_0
+
+        log_rank_0(f"[Primus:Diffusion] {message}")
+    except Exception:  # logging must never fail the build
+        _LOG.debug("rank-0 log line not written", exc_info=True)
+
+
+# --- Turbo lookup ----------------------------------------------------------------------------
+
+
+def turbo_ops(key: str, *names: str, gfx950_only: bool = False):
+    """``primus_turbo.pytorch.ops`` with every one of ``names``; ``ValueError`` (naming ``key``) when Primus-Turbo is
+    not importable, lacks an op, or (``gfx950_only``) the GPU is not gfx950, where the adaLN ops are not faster than the
+    unfused path."""
+    try:
+        import primus_turbo.pytorch.ops as ops
+    except ImportError as exc:
+        raise ValueError(f"{key}: Primus-Turbo is not importable ({exc})") from exc
+    missing = [n for n in names if not hasattr(ops, n)]
+    if missing:
+        raise ValueError(
+            f"{key}: this Primus-Turbo has no {', '.join(missing)}; it needs a version with the FLUX ops"
+        )
+    if gfx950_only:
+        try:
+            from primus_turbo.pytorch.core.utils import is_gfx950
+        except ImportError as exc:
+            raise ValueError(f"{key}: Primus-Turbo's is_gfx950 is not importable ({exc})") from exc
+        if not is_gfx950():
+            raise ValueError(
+                f"{key}: the op gains over the unfused path only on gfx950; turn the key off on this GPU"
+            )
+    return ops
+
+
+# --- pinned diffusers forwards ---------------------------------------------------------------
+
+
+def _check_pinned(gelu: bool, adaln: bool, dual: bool) -> None:
+    """The forwards below re-implement diffusers' (0.38.0 to 0.43.0); refuse any other source. Only the functions a
+    requested key re-implements are checked: ``fused_gelu`` the single block, ``FeedForward`` and ``GELU`` forwards,
+    ``fused_adaln`` also the single block's adaLN, ``fused_adaln_dual`` the double block."""
+    from diffusers.models.activations import GELU
+    from diffusers.models.attention import FeedForward
+    from diffusers.models.normalization import AdaLayerNormZeroSingle
+    from diffusers.models.transformers.transformer_flux import (
+        FluxSingleTransformerBlock,
+        FluxTransformerBlock,
+    )
+
+    wanted = {}
+    if gelu:
+        wanted["FluxSingleTransformerBlock.forward"] = (
+            FluxSingleTransformerBlock.forward,
+            fwd.SINGLE_FORWARD_DIGEST,
+        )
+        wanted["FeedForward.forward"] = (FeedForward.forward, fwd.FEED_FORWARD_DIGEST)
+        wanted["GELU.forward"] = (GELU.forward, fwd.GELU_FORWARD_DIGEST)
+    if adaln:
+        wanted["AdaLayerNormZeroSingle.forward"] = (
+            AdaLayerNormZeroSingle.forward,
+            fwd.ADA_NORM_FORWARD_DIGEST,
+        )
+    if dual:
+        wanted["FluxTransformerBlock.forward"] = (FluxTransformerBlock.forward, fwd.DUAL_FORWARD_DIGEST)
+    bad = [name for name, (fn, digest) in wanted.items() if fwd.digest(fn) != digest]
+    if bad:
+        raise ValueError(
+            f"{SECTION} fused ops re-implement diffusers 0.38.0's to 0.43.0's forwards; {', '.join(bad)} differ "
+            "(another diffusers version, or another patch wrapped them)"
+        )
+
+
+# --- build-time checks -----------------------------------------------------------------------
+
+
+def _is_dtensor(t: Any) -> bool:
+    return hasattr(t, "full_tensor") or type(t).__name__ == "DTensor"
+
+
+def _check_linear(where: str, mod: nn.Module) -> None:
+    if type(mod) is not nn.Linear or mod.bias is None:
+        raise ValueError(
+            f"{SECTION}: {where} is {type(mod).__name__}"
+            f"{' without a bias' if type(mod) is nn.Linear else ''}, not a plain nn.Linear with a bias (a quantized / "
+            "LoRA-wrapped linear is not fused; the fused ops need the stock module)"
+        )
+    if _is_dtensor(mod.weight):
+        raise ValueError(
+            f"{SECTION}: {where} is a DTensor (tensor parallelism); the fused ops are not supported with it"
+        )
+    if not mod.weight.requires_grad:
+        raise ValueError(
+            f"{SECTION}: {where} is frozen (LoRA / partial fine-tune): the fused ops compute the weight gradient "
+            "regardless; turn the fused ops off for this run"
+        )
+
+
+def check_model(model: nn.Module, gelu: bool, adaln: bool, dual: bool) -> None:
+    for i, block in enumerate(model.transformer_blocks):
+        if "forward" in vars(block) and not getattr(block, _FLAG, False):
+            raise ValueError(
+                f"{SECTION}: transformer_blocks[{i}] already has an instance forward (a diffusers hook, for example "
+                "context parallelism); replacing it would drop that hook"
+            )
+        if gelu:
+            for stream in ("ff", "ff_context"):
+                ff = getattr(block, stream)
+                if "forward" in vars(ff) and not getattr(ff, _FLAG, False):
+                    raise ValueError(
+                        f"{SECTION}: transformer_blocks[{i}].{stream} already has an instance forward"
+                    )
+                net = ff.net
+                if len(net) != 3 or type(net[0]).__name__ != "GELU" or net[0].approximate != "tanh":
+                    raise ValueError(
+                        f"{SECTION}: transformer_blocks[{i}].{stream} is not Linear -> tanh GELU -> Dropout -> Linear"
+                    )
+                _check_linear(f"transformer_blocks[{i}].{stream}.net.0.proj", net[0].proj)
+        if dual:
+            for name in ("norm2", "norm2_context"):
+                n = getattr(block, name)
+                if type(n) is not nn.LayerNorm or n.weight is not None:
+                    raise ValueError(
+                        f"{SECTION}: transformer_blocks[{i}].{name} is not an affine-free nn.LayerNorm"
+                    )
+    for i, block in enumerate(model.single_transformer_blocks):
+        inner = getattr(block, "_checkpoint_wrapped_module", block)
+        if "forward" in vars(inner) and not getattr(inner, _FLAG, False):
+            raise ValueError(f"{SECTION}: single_transformer_blocks[{i}] already has an instance forward")
+        if gelu:
+            act = inner.act_mlp
+            if not (isinstance(act, nn.GELU) and act.approximate == "tanh"):
+                raise ValueError(f"{SECTION}: single_transformer_blocks[{i}].act_mlp is not a tanh GELU")
+            _check_linear(f"single_transformer_blocks[{i}].proj_mlp", inner.proj_mlp)
+        if adaln and type(inner.norm.norm) is not nn.LayerNorm:
+            raise ValueError(f"{SECTION}: single_transformer_blocks[{i}].norm.norm is not an nn.LayerNorm")
+
+
+# --- forwards --------------------------------------------------------------------------------
+
+
+def _with_fresh_outputs(inner: Callable) -> Callable:
+    """``inner`` for a single block, cloning its two outputs when ``prepare_for_compile`` asked for it (the compiled
+    graph then returns fresh tensors, as ``_ContiguousOutputSingleBlock`` does for a stock block)."""
+
+    @functools.wraps(inner)
+    def forward(self, *args, **kwargs):
+        encoder_hidden_states, hidden_states = inner(self, *args, **kwargs)
+        if getattr(self, CLONE_FLAG, False):
+            return (
+                encoder_hidden_states.clone(memory_format=torch.contiguous_format),
+                hidden_states.clone(memory_format=torch.contiguous_format),
+            )
+        return encoder_hidden_states, hidden_states
+
+    return forward
+
+
+def _bind(module: nn.Module, fn: Callable) -> None:
+    # bound: a deepcopy rebinds to the copy's own parameters (the function is stateless)
+    module.forward = types.MethodType(fn, module)
+    setattr(module, _FLAG, True)
+
+
+def enable(model: nn.Module, gelu: bool, adaln: bool, dual: bool) -> Dict[str, int]:
+    """Bind the requested fused forwards to the blocks of ``model``; returns ``{what: count}``. Raises ``ValueError``
+    for what cannot be honoured (see the module docstring); never half-applies (everything is checked first).
+    """
+    if adaln and not gelu:
+        raise _adaln_needs_gelu()
+    if not (gelu or adaln or dual):
+        return {}
+    _check_pinned(gelu, adaln, dual)
+    fwd.reset_counts()
+    check_model(model, gelu, adaln, dual)
+    gelu_ops = turbo_ops(GELU_KEY, "linear_gelu") if gelu else None
+    adaln_ops = turbo_ops(ADALN_KEY, "adaln_modulate", "linear_gelu", gfx950_only=True) if adaln else None
+    dual_ops = turbo_ops(ADALN_DUAL_KEY, "gated_residual_adaln", gfx950_only=True) if dual else None
+
+    from diffusers.models.attention import FeedForward
+    from diffusers.models.transformers.transformer_flux import (
+        FluxSingleTransformerBlock,
+        FluxTransformerBlock,
+    )
+
+    counts = {"feed_forward": 0, "single_block": 0, "dual_block": 0}
+    if gelu:
+        # ``fusable`` is looked up through the module at call time (as single_block_fusable does)
+        ff_forward = fwd.feed_forward_forward(gelu_ops, FeedForward.forward)
+        for block in model.transformer_blocks:
+            for stream in (block.ff, block.ff_context):
+                _bind(stream, ff_forward)
+                counts["feed_forward"] += 1
+        single = fwd.single_block_forward(gelu_ops, FluxSingleTransformerBlock.forward)
+        if adaln:
+            single = fwd.adaln_single_forward(adaln_ops, single)
+        single = _with_fresh_outputs(single)
+        for block in model.single_transformer_blocks:
+            inner = getattr(block, "_checkpoint_wrapped_module", block)
+            _bind(inner, single)
+            counts["single_block"] += 1
+    if dual:
+        dual_forward = fwd.dual_block_forward(dual_ops, FluxTransformerBlock.forward)
+        for block in model.transformer_blocks:
+            _bind(block, dual_forward)
+            counts["dual_block"] += 1
+    log(
+        "fused Flux ops: "
+        + ", ".join(f"{n} {k}" for k, n in counts.items() if n)
+        + f" (gelu={gelu}, adaln={adaln}, adaln_dual={dual})"
+    )
+    return {k: v for k, v in counts.items() if v}
+
+
+def report_calls() -> None:
+    """Rank-0 line after the first forward: how many fused op calls an eager forward made. A compiled block is traced,
+    not run eagerly, so it shows 0 here; count the Turbo kernels in a profiler trace instead."""
+    counts = fwd.call_counts()
+    log(
+        f"fused Flux ops, calls in the first forward (eager only; compiled blocks are not counted): {counts or 'none'}"
+    )
+
+
+def lora_active(config: Any) -> bool:
+    return (options.integer("primus_diffusion_lora.rank", 0) or 0) > 0 or int(
+        getattr(getattr(config, "lora", None), "rank", 0) or 0
+    ) > 0
+
+
+class FusedOpsBuildHook:
+    name = "flux_fused_ops"
+    order = FUSED_OPS_HOOK_ORDER
+
+    def applies(self, model: Any, config: Any) -> bool:
+        return any_requested()
+
+    def apply(self, model: Any, config: Any) -> Any:
+        keys = [k for k, on in ((GELU_KEY, requested()["gelu"]), (ADALN_KEY, requested()["adaln"]),
+                                (ADALN_DUAL_KEY, requested()["adaln_dual"])) if on]  # fmt: skip
+        if lora_active(config):
+            raise ValueError(f"{', '.join(keys)} is not supported with LoRA (primus_diffusion_lora.rank > 0)")
+        from primus.backends.diffusion.diffusers.quantization import precision as prec
+
+        if prec.Precision.from_options().enabled:
+            raise ValueError(
+                f"{', '.join(keys)} is not supported with a quantized precision (primus_diffusion_precision): the "
+                "fused ops take stock BF16 nn.Linear modules"
+            )
+        use = getattr(model, "use_fused_ops", None)
+        if use is None:
+            raise ValueError(f"{', '.join(keys)}: {type(model).__name__} has no use_fused_ops()")
+        use(**requested())
+        return model
+
+
+def is_bound(block: nn.Module) -> bool:
+    return bool(getattr(getattr(block, "_checkpoint_wrapped_module", block), _FLAG, False))

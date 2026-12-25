@@ -397,6 +397,70 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
                 "primus_diffusion_wan.ffn_down_fused is not supported with context parallelism "
                 "(parallelism.sp_size > 1)"
             )
+        for axis, name, why in (
+            (
+                "tp_size",
+                "tensor",
+                "tensor parallelism shards the projection and MLP weights these keys fuse or hand to fused ops",
+            ),
+            (
+                "pp_size",
+                "pipeline",
+                "pipeline stages run only a slice of the blocks and are not tested with them",
+            ),
+        ):
+            # read by name, like sp_size: the tensor and pipeline-parallel keys exist only once those backends
+            # are merged, so on a base without them this check is inert; the refusal lifts only together with a
+            # CPU parity test of the projection keys under that axis
+            if int(parallelism.get(axis, 1) or 1) > 1:
+                for key, on in (
+                    (
+                        "primus_diffusion_flux.fused_qkv",
+                        options.flag("primus_diffusion_flux.fused_qkv", False),
+                    ),
+                    (
+                        "primus_diffusion_flux.fused_gelu",
+                        options.flag("primus_diffusion_flux.fused_gelu", False),
+                    ),
+                    (
+                        "primus_diffusion_flux.fused_adaln",
+                        options.flag("primus_diffusion_flux.fused_adaln", False),
+                    ),
+                    (
+                        "primus_diffusion_flux.fused_adaln_dual",
+                        options.flag("primus_diffusion_flux.fused_adaln_dual", False),
+                    ),
+                ):
+                    if on:
+                        raise ValueError(
+                            f"{key} is not supported with {name} parallelism (parallelism.{axis} > 1) yet: {why}"
+                        )
+        for fused_key in (
+            "primus_diffusion_flux.fused_qkv",
+            "primus_diffusion_flux.fused_gelu",
+            "primus_diffusion_flux.fused_adaln",
+            "primus_diffusion_flux.fused_adaln_dual",
+        ):
+            if not options.flag(fused_key, False):  # read by name: no Flux import for other models
+                continue
+            if lora_on:  # also refused by the build hook; this fails at setup
+                from primus.backends.diffusion.diffusers.distributed.projection_fusion import (
+                    lora_message,
+                )
+
+                if fused_key.endswith("fused_qkv"):
+                    raise ValueError(lora_message(fused_key))
+                raise ValueError(f"{fused_key} is not supported with LoRA (primus_diffusion_lora.rank > 0)")
+            if int(parallelism.get("sp_size", 1) or 1) > 1:
+                raise ValueError(
+                    f"{fused_key} is not supported with context parallelism (parallelism.sp_size > 1) yet"
+                )
+        if options.flag(
+            "primus_diffusion_flux.fused_adaln", False
+        ):  # read by name: no Flux import for other models; fused_adaln is the key with a dependency (fused_gelu)
+            from primus.backends.diffusion.diffusers.models.flux import fused_ops
+
+            fused_ops.check_keys_at_setup()
         from primus.backends.diffusion.diffusers.data.synthetic import validate_for_run
 
         validate_for_run(args.sections["data"])  # the synthetic_latents shape, or a stray synthetic mapping
