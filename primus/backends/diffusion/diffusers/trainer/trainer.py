@@ -109,20 +109,45 @@ class KeyRefusal(NamedTuple):
 #: ``parallelism`` key -> (name used in the message, reason by key family). A family without a reason gets none.
 _REFUSED_AXES = {
     "sp_size": ("context", {}),
-    "tp_size": ("tensor", {"wan": "tensor parallelism shards the q/k/v weights these keys keep or fuse"}),
+    "tp_size": (
+        "tensor",
+        {
+            "wan": "tensor parallelism shards the q/k/v weights these keys keep or fuse",
+            "flux": "tensor parallelism shards the projection and MLP weights these keys fuse or hand to fused ops",
+        },
+    ),
     "pp_size": (
         "pipeline",
-        {"wan": "pipeline stages run only a slice of the blocks and are not tested with them"},
+        {
+            "wan": "pipeline stages run only a slice of the blocks and are not tested with them",
+            "flux": "pipeline stages run only a slice of the blocks and are not tested with them",
+        },
     ),
 }
 
+#: The Flux fused-op keys (``primus_diffusion_flux.<name>``), read by name: no Flux import for other models.
+FLUX_FUSED_KEYS = (
+    "fused_qkv",
+    "fused_gelu",
+    "fused_adaln",
+    "fused_adaln_dual",
+    "fused_qk_norm_rope",
+    "fused_ln_modulate_bwd",
+    "fused_mlp",
+    "fused_single_mlp",
+    "fused_gated_residual",
+    "fused_bias_colsum",
+    "joint_single_stream",
+    "fused_attn_out_bias",
+    "fused_linear1",
+)
+
 
 def wan_key_refusals() -> "tuple[KeyRefusal, ...]":
-    """The Wan projection and fused-op keys that setup refuses with a parallelism axis, one row per key. The axes are
-    read by name, like ``sp_size``: ``tp_size`` and ``pp_size`` exist only once the tensor and pipeline-parallel
-    backends are merged, so on a base without them those axes are inert. A refusal lifts only together with a CPU
-    parity test of the key under that axis. The Flux fused keys join this table when the PRs that carry them are
-    merged, instead of another check."""
+    """The Wan projection and fused-op keys and the Flux fused-op keys that setup refuses with a parallelism axis (and with
+    LoRA), one row per key. The axes are read by name, like ``sp_size``. A refusal lifts only together with a CPU parity test
+    of the key under that axis. (The name is the table's first family; the Flux rows joined it when their PRs merged, in place
+    of a second check.)"""
     from primus.backends.diffusion.diffusers.distributed import selective_ac
 
     all_axes = ("sp_size", "tp_size", "pp_size")
@@ -157,6 +182,21 @@ def wan_key_refusals() -> "tuple[KeyRefusal, ...]":
             "wan",
             ("sp_size", "pp_size"),
             selective_ac.ffn_down_fused_option,
+        ),
+        *(
+            KeyRefusal(
+                f"primus_diffusion_flux.{name}",
+                "flux",
+                all_axes,
+                lambda name=name: options.flag(f"primus_diffusion_flux.{name}", False),
+                lora=True,
+                lora_why=(
+                    "a LoRA on the fused to_qkv is a different adapter and cannot be exported to diffusers LoRA names"
+                    if name == "fused_qkv"
+                    else ""
+                ),
+            )
+            for name in FLUX_FUSED_KEYS
         ),
     )
 
@@ -686,80 +726,6 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
 
         selective_ac.keep_options()  # keep_* without activation_checkpointing (ignored by the hook) fails here
         refuse_keys(wan_key_refusals(), parallelism, lora_on)
-        for axis, name, why in (
-            (
-                "tp_size",
-                "tensor",
-                "tensor parallelism shards the projection and MLP weights these keys fuse or hand to fused ops",
-            ),
-            (
-                "pp_size",
-                "pipeline",
-                "pipeline stages run only a slice of the blocks and are not tested with them",
-            ),
-        ):
-            # read by name, like sp_size: the tensor and pipeline-parallel keys exist only once those backends
-            # are merged, so on a base without them this check is inert; the refusal lifts only together with a
-            # CPU parity test of the projection keys under that axis
-            if int(parallelism.get(axis, 1) or 1) > 1:
-                for key, on in (
-                    (
-                        "primus_diffusion_flux.fused_qkv",
-                        options.flag("primus_diffusion_flux.fused_qkv", False),
-                    ),
-                    (
-                        "primus_diffusion_flux.fused_gelu",
-                        options.flag("primus_diffusion_flux.fused_gelu", False),
-                    ),
-                    (
-                        "primus_diffusion_flux.fused_adaln",
-                        options.flag("primus_diffusion_flux.fused_adaln", False),
-                    ),
-                    (
-                        "primus_diffusion_flux.fused_adaln_dual",
-                        options.flag("primus_diffusion_flux.fused_adaln_dual", False),
-                    ),
-                    (
-                        "primus_diffusion_flux.fused_qk_norm_rope",
-                        options.flag("primus_diffusion_flux.fused_qk_norm_rope", False),
-                    ),
-                    (
-                        "primus_diffusion_flux.fused_ln_modulate_bwd",
-                        options.flag("primus_diffusion_flux.fused_ln_modulate_bwd", False),
-                    ),
-                    (
-                        "primus_diffusion_flux.fused_mlp",
-                        options.flag("primus_diffusion_flux.fused_mlp", False),
-                    ),
-                    (
-                        "primus_diffusion_flux.fused_single_mlp",
-                        options.flag("primus_diffusion_flux.fused_single_mlp", False),
-                    ),
-                    (
-                        "primus_diffusion_flux.fused_gated_residual",
-                        options.flag("primus_diffusion_flux.fused_gated_residual", False),
-                    ),
-                    (
-                        "primus_diffusion_flux.fused_bias_colsum",
-                        options.flag("primus_diffusion_flux.fused_bias_colsum", False),
-                    ),
-                    (
-                        "primus_diffusion_flux.joint_single_stream",
-                        options.flag("primus_diffusion_flux.joint_single_stream", False),
-                    ),
-                    (
-                        "primus_diffusion_flux.fused_attn_out_bias",
-                        options.flag("primus_diffusion_flux.fused_attn_out_bias", False),
-                    ),
-                    (
-                        "primus_diffusion_flux.fused_linear1",
-                        options.flag("primus_diffusion_flux.fused_linear1", False),
-                    ),
-                ):
-                    if on:
-                        raise ValueError(
-                            f"{key} is not supported with {name} parallelism (parallelism.{axis} > 1) yet: {why}"
-                        )
         if options.string("primus_diffusion_flux.fused_qk_norm_rope_tables", "") and not options.flag(
             "primus_diffusion_flux.fused_qk_norm_rope", False
         ):  # read by name, like the keys below; only the main key reads the table dtype, so it would be ignored
@@ -768,35 +734,6 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
                 "is off: the table dtype is only read with the key on (turn fused_qk_norm_rope on, or remove "
                 "fused_qk_norm_rope_tables)"
             )
-        for fused_key in (
-            "primus_diffusion_flux.fused_qkv",
-            "primus_diffusion_flux.fused_gelu",
-            "primus_diffusion_flux.fused_adaln",
-            "primus_diffusion_flux.fused_adaln_dual",
-            "primus_diffusion_flux.fused_qk_norm_rope",
-            "primus_diffusion_flux.fused_ln_modulate_bwd",
-            "primus_diffusion_flux.fused_mlp",
-            "primus_diffusion_flux.fused_single_mlp",
-            "primus_diffusion_flux.fused_gated_residual",
-            "primus_diffusion_flux.fused_bias_colsum",
-            "primus_diffusion_flux.joint_single_stream",
-            "primus_diffusion_flux.fused_attn_out_bias",
-            "primus_diffusion_flux.fused_linear1",
-        ):
-            if not options.flag(fused_key, False):  # read by name: no Flux import for other models
-                continue
-            if lora_on:  # also refused by the build hook; this fails at setup
-                from primus.backends.diffusion.diffusers.distributed.projection_fusion import (
-                    lora_message,
-                )
-
-                if fused_key.endswith("fused_qkv"):
-                    raise ValueError(lora_message(fused_key))
-                raise ValueError(f"{fused_key} is not supported with LoRA (primus_diffusion_lora.rank > 0)")
-            if int(parallelism.get("sp_size", 1) or 1) > 1:
-                raise ValueError(
-                    f"{fused_key} is not supported with context parallelism (parallelism.sp_size > 1) yet"
-                )
         if options.flag(
             "primus_diffusion_flux.fused_adaln", False
         ):  # read by name: no Flux import for other models; fused_adaln is the key with a dependency (fused_gelu)
