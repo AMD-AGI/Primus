@@ -632,6 +632,38 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
         set_parallel_mesh(pmesh)
         return pmesh
 
+    def _meta_build_mode(self):
+        """``"auto"`` / ``"meta"`` when the model is to be built on the meta device (``pp_size > 1`` and a model whose ``load``
+        takes ``meta``; ``primus_diffusion_pp.build``: ``full`` keeps the whole-model build; at ``pp_size == 1`` only an explicit ``build: meta``
+        opts in), else ``False``.
+        """
+        import inspect
+
+        from primus.backends.diffusion.diffusers import options as _options
+        from primus.backends.diffusion.diffusers.distributed.pp import build_mode
+
+        if self.pmesh.dims.pp <= 1:
+            # without PP the default build is unchanged; ``build: meta`` is an opt-in (seeded per-module init, the same weights as any
+            # pipeline layout, for pp=1 vs pp=N parity runs)
+            if not (_options.explicit("primus_diffusion_pp.build") and build_mode() == "meta"):
+                return False
+            if "meta" not in inspect.signature(self.registration.primus_cls.load).parameters:
+                raise ValueError(
+                    f"primus_diffusion_pp.build: meta is not supported by {self.registration.primus_cls.__name__}.load"
+                )
+            return "meta"
+        mode = build_mode()
+        if mode == "full":
+            return False
+        if "meta" not in inspect.signature(self.registration.primus_cls.load).parameters:
+            if mode == "meta":
+                raise ValueError(
+                    f"primus_diffusion_pp.build: meta is not supported by {self.registration.primus_cls.__name__}.load "
+                    "(use build: auto or full)"
+                )
+            return False
+        return mode
+
     def init(self):
         import torch
 
@@ -655,6 +687,9 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
         if self.pmesh.ep_mesh is not None and self.registration.primus_cls.capabilities.ep:
             ep_axis = self.pmesh.ep_mesh["ep"]  # this rank builds only its experts
             load_kwargs["ep_slice"] = (ep_axis.get_local_rank(), ep_axis.size())
+        meta = self._meta_build_mode()
+        if meta:
+            load_kwargs["meta"] = meta
         # ``load`` may draw the random init from the global generators. A process starts with generators seeded at random,
         # per process and per rank: seed first, with the same seed on every rank, so the init is the same on every rank and
         # in every process

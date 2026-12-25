@@ -69,8 +69,10 @@ wait in the all-to-all: `primus_diffusion_resilience.collective_timeout_s` is th
 
 * The expert mesh is built per pipeline stage and per tensor-parallel coordinate (the flattened `dp x cp` ranks of one stage,
   unflattened into `(ep_shard, ep)`), so every EP group and every `ep_shard` group stays inside one stage. Each stage holds the
-  experts of its own MoE layers, split over its own `(ep_shard, ep)`. The expert init is the full-model one at any `pp_size` and
-  `ep_size`, so a run starts from the same weights.
+  experts of its own MoE layers, split over its own `(ep_shard, ep)`. The experts are drawn from the same values at any
+  `pp_size` and `ep_size`. The rest of the model is built on the meta device with a seed per module name under PP, and a build
+  without PP draws those layers from one global seed instead, so a no-PP reference starts from the same weights only with
+  `primus_diffusion_pp.build: meta` too (the example pair sets it in both configs).
 * A stage with no MoE layer (for example stage 0 of a 4-stage cut when the first blocks are dense) holds no experts and has no
   expert FSDP unit; the check that a run has experts applies only without pipeline parallelism.
 * `ep_size` must divide the ranks of one stage (`world / pp_size`), not the world. `ep_size` 8 with `pp_size` 2 on 8 ranks is
