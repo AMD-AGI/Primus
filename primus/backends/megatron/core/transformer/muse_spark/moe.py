@@ -574,6 +574,7 @@ class MuseSparkMoELayer(MoELayer):
         else:
             raise TypeError("Muse Spark MoE needs Muse Spark experts (see muse_spark_expert_cls)")
         self.mega_moe = config_flag(config, "muse_spark_mega_moe", False)
+        self.mega_moe_post_norm_overlap = config_flag(config, "muse_spark_mega_moe_post_norm_overlap", True)
         if self.mega_moe:
             self._check_mega_moe(config)
 
@@ -654,6 +655,7 @@ class MuseSparkMoELayer(MoELayer):
             GLUActivation.swiglu(),
             post_norm_weight=norm.weight,
             post_norm_eps=norm.eps,
+            post_norm_overlap=self.mega_moe_post_norm_overlap,
             **accum,
         )
         output, _ = self.fc2_latent_proj(y.view(*shape[:-1], y.shape[-1]))

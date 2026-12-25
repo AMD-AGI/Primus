@@ -94,6 +94,8 @@ muse_spark_triton_softcap: false
 # routed experts as Primus-Turbo Mega MoE (fused dispatch / combine with the grouped GEMMs, post-norm
 # stage2; gfx1250, bf16, Turbo grouped GEMM experts, expert parallelism within one node)
 muse_spark_mega_moe: false
+# with it: the post-norm stage2 hides its communication in fused launches (false: one after another)
+muse_spark_mega_moe_post_norm_overlap: true
 
 mtp_num_layers: null
 expert_model_parallel_size: 1
