@@ -17,8 +17,8 @@ PREPARE_EXPERIMENT = ROOT / "runner" / "helpers" / "hooks" / "train" / "pretrain
 BACKEND = "specforge"
 
 
-def dispatched_data_path(tmp_path, data_path_env=None, *extra_args):
-    """Run the dispatcher from tmp_path and return the --data_path it hands
+def dispatched_args(tmp_path, data_path_env=None, *extra_args):
+    """Run the dispatcher from tmp_path and return the arguments it hands
     to the backend's prepare.py."""
     backend_dir = PREPARE_EXPERIMENT.parent / BACKEND
     assert not list(backend_dir.glob("*.sh")), f"{backend_dir} now has shell hooks; pick another backend"
@@ -51,8 +51,6 @@ def dispatched_data_path(tmp_path, data_path_env=None, *extra_args):
             str(tmp_path / "exp.yaml"),
             "--backend",
             BACKEND,
-            "--patch_args",
-            str(tmp_path / "patch_args.txt"),
             *extra_args,
         ],
         cwd=tmp_path,
@@ -65,7 +63,19 @@ def dispatched_data_path(tmp_path, data_path_env=None, *extra_args):
     assert recorded.exists(), f"{BACKEND}/prepare.py was not dispatched:\n{result.stdout}\n{result.stderr}"
     args = recorded.read_text(encoding="utf-8").splitlines()
     assert args[0].endswith(f"{BACKEND}/prepare.py"), args
+    return args
+
+
+def dispatched_data_path(tmp_path, data_path_env=None, *extra_args):
+    """Return the --data_path the dispatcher hands to the backend's prepare.py."""
+    patch_args = ("--patch_args", str(tmp_path / "patch_args.txt"))
+    args = dispatched_args(tmp_path, data_path_env, *patch_args, *extra_args)
     return args[args.index("--data_path") + 1]
+
+
+def test_prepare_experiment_default_patch_args_is_per_user(tmp_path):
+    args = dispatched_args(tmp_path)
+    assert args[args.index("--patch_args") + 1] == f"/tmp/primus_patch_args.{os.geteuid()}.txt"
 
 
 @pytest.mark.parametrize(

@@ -494,6 +494,7 @@ jobs:
           pip install -r requirements.txt
           IN
       - name: Set UT_LOG_PATH
+        id: setup # the last step before the tests
         run: |
           ts="$(date +%Y%m%d-%H%M%S)"
           commit_id="${GITHUB_SHA::7}"
@@ -521,6 +522,8 @@ jobs:
           pytest -q ./tests/runner/ --junitxml="${GITHUB_WORKSPACE}/test-reports/runner.xml"
           IN
       - name: Run Primus Core Tests
+        # A full run goes on past a failed test step, so one failure does not hide the rest.
+        if: ${{ success() || (failure() && env.PRIMUS_CI_FULL == '1' && steps.setup.outcome == 'success') }}
         run: |
           # Note: The tests `test_fp8_te_linear` and `test_te_linear` are temporarily skipped due to intermittent failures.
           # Note: `test_limit_layers_moe_with_dense_keeps_two` is temporarily disabled pending a fix to
@@ -534,8 +537,7 @@ jobs:
           set -e
           echo "Running Primus Core tests..."
           mkdir -p "${GITHUB_WORKSPACE}/test-reports"
-          # Weekend full run also takes the @pytest.mark.slow release-tier shape
-          # gates (they self-skip off MI355X).
+          # Weekend full run also takes the @pytest.mark.slow tests.
           TIER_ARGS=()
           [[ "${PRIMUS_CI_FULL:-0}" == "1" ]] && TIER_ARGS=(--run-slow)
           # The full run keeps going past a failure so one failure does not hide the rest.
@@ -623,6 +625,7 @@ jobs:
             echo "**Test tier:** slim — one model E2E per architecture (\`-m 'not weekly'\`); the siblings run in the weekend scheduled build." >> "$GITHUB_STEP_SUMMARY"
           fi
       - name: Run Primus Model Tests -- Megatron-LM
+        if: ${{ success() || (failure() && env.PRIMUS_CI_FULL == '1' && steps.setup.outcome == 'success') }}
         env:
           HF_TOKEN: ${{secrets.HF_TOKEN}}
         run: |
@@ -657,6 +660,7 @@ jobs:
             --junitxml="${GITHUB_WORKSPACE}/test-reports/megatron-e2e.xml"
           IN
       - name: Run Primus Model Tests -- TorchTitan
+        if: ${{ success() || (failure() && env.PRIMUS_CI_FULL == '1' && steps.setup.outcome == 'success') }}
         env:
           HF_TOKEN: ${{secrets.HF_TOKEN}}
         run: |
@@ -903,22 +907,19 @@ jobs:
           mkdir -p "${CACHE_DIR}"
           touch "${CACHE_DIR}"
           find "$(dirname "${CACHE_DIR}")" -mindepth 1 -maxdepth 1 -mtime +14 -exec rm -rf {} + || true
+          # aiter compiles its modules on first use; start from the ones earlier workloads built.
+          aiter='${{ env.PRIMUS_TURBO_AITER_COMMIT }}'
+          AITER_JIT_CACHE=${CACHE_DIR}/aiter-jit-${aiter:0:12}
+          AITER_JIT="$(python3 -c 'import importlib.util as u; print(u.find_spec("aiter").submodule_search_locations[0])')/jit"
+          mkdir -p "${AITER_JIT_CACHE}"
+          touch /ci/aiter-jit-restored
+          cp -n -p "${AITER_JIT_CACHE}"/*.so "${AITER_JIT}/" 2> /dev/null || true
+          printf '%s\n' "AITER_JIT=${AITER_JIT}" "AITER_JIT_CACHE=${AITER_JIT_CACHE}" >> "$SAFE_ENV"
           printf '%s\n' "TRITON_CACHE_DIR=${CACHE_DIR}/triton" "FLYDSL_RUNTIME_CACHE_DIR=${CACHE_DIR}/flydsl" >> "$SAFE_ENV"
           # E2E tokenizers and HF assets, downloaded by the prepare hooks on first use.
           printf '%s\n' "GITHUB_WORKSPACE=${PWD}" "UT_LOG_PATH=${PWD}/ut_out" \
             "DATA_PATH=/shared_nfs/github-runners/_data-primus" >> "$SAFE_ENV"
           pip install -r requirements.txt
-      - name: Run CLI Shell and Runner Tests
-        shell: bash .github/scripts/safe_job.sh {0}
-        env:
-          SAFE_API_KEY: ${{ secrets.SAFE_API_KEY }}
-        run: |
-          set -e
-          echo "Running Primus CLI shell tests..."
-          bash ./tests/runner/run_all_tests.sh
-          echo "Running Primus runner pytest tests..."
-          mkdir -p "${GITHUB_WORKSPACE}/test-reports"
-          pytest -q ./tests/runner/ --junitxml="${GITHUB_WORKSPACE}/test-reports/runner.xml"
       - name: Run Primus Core Tests
         shell: bash .github/scripts/safe_job.sh {0}
         env:
@@ -974,7 +975,7 @@ jobs:
           printf '[run]\nparallel = true\nsource = primus\nsigterm = true\n' > .coveragerc_e2e
           printf '%s\n' "COVERAGE_PROCESS_START=${PWD}/.coveragerc_e2e" "COVERAGE_FILE=${PWD}/.coverage_e2e" >> "$SAFE_ENV"
       - name: Run Primus Model Tests -- Megatron-LM
-        if: env.RUN_MEGATRON_E2E == '1'
+        if: ${{ env.RUN_MEGATRON_E2E == '1' && (success() || (failure() && env.PRIMUS_CI_FULL == '1' && steps.gpu.outcome == 'success')) }}
         shell: bash .github/scripts/safe_job.sh {0}
         env:
           SAFE_API_KEY: ${{ secrets.SAFE_API_KEY }}
@@ -998,7 +999,7 @@ jobs:
             --deselect tests/trainer/test_megatron_trainer.py::TestMegatronTrainer::test_zebra_mamba_1B_hybrid \
             --junitxml="${GITHUB_WORKSPACE}/test-reports/megatron-e2e.xml"
       - name: Run Primus Model Tests -- TorchTitan
-        if: env.RUN_TORCHTITAN_E2E == '1'
+        if: ${{ env.RUN_TORCHTITAN_E2E == '1' && (success() || (failure() && env.PRIMUS_CI_FULL == '1' && steps.gpu.outcome == 'success')) }}
         shell: bash .github/scripts/safe_job.sh {0}
         env:
           SAFE_API_KEY: ${{ secrets.SAFE_API_KEY }}
@@ -1068,6 +1069,19 @@ jobs:
           COVERAGE_FILE=.coverage_all python -m coverage combine --keep "${parts[@]}"
           COVERAGE_FILE=.coverage_all python -m coverage json -o coverage_combined.json
           test -s coverage_combined.json
+      - name: Keep the aiter modules this workload built
+        if: ${{ !cancelled() && steps.gpu.outcome == 'success' }}
+        continue-on-error: true
+        shell: bash .github/scripts/safe_job.sh {0}
+        env:
+          SAFE_API_KEY: ${{ secrets.SAFE_API_KEY }}
+        run: |
+          # Copied under a name of this pod's own, then renamed: other workloads read and write the cache.
+          find "${AITER_JIT}" -maxdepth 1 -name '*.so' -newer /ci/aiter-jit-restored | while read -r so; do
+            name="$(basename "${so}")"
+            echo "Keeping ${name}"
+            cp "${so}" "${AITER_JIT_CACHE}/.${name}.${HOSTNAME}" && mv "${AITER_JIT_CACHE}/.${name}.${HOSTNAME}" "${AITER_JIT_CACHE}/${name}"
+          done
       - name: Fetch test reports and coverage
         if: ${{ !cancelled() && steps.gpu.outcome == 'success' }}
         env:

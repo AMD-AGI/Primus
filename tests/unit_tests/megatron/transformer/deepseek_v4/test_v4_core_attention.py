@@ -42,6 +42,8 @@ import torch
 from megatron.core.transformer.enums import AttnMaskType
 from megatron.core.transformer.spec_utils import ModuleSpec
 
+pytestmark = pytest.mark.gpus(1)
+
 # ---------------------------------------------------------------------------
 # G18 — submodules surface
 # ---------------------------------------------------------------------------
@@ -71,33 +73,37 @@ class TestSubmodulesSurface:
 
 
 @pytest.fixture
-def _tp1_distributed(tmp_path):
-    """1-rank torch.distributed (gloo) with Megatron model-parallel state."""
-    import os
-
+def _tp1_distributed(tmp_path, monkeypatch):
+    """1-rank torch.distributed (gloo) with Megatron model-parallel state and RNG states."""
     import torch.distributed as dist
     from megatron.core import parallel_state
+    from megatron.core.tensor_parallel import model_parallel_cuda_manual_seed
 
-    if dist.is_initialized():
-        yield
-        return
+    monkeypatch.setenv("WORLD_SIZE", "1")
+    monkeypatch.setenv("RANK", "0")
+    monkeypatch.setenv("LOCAL_RANK", "0")
 
-    os.environ.setdefault("WORLD_SIZE", "1")
-    os.environ.setdefault("RANK", "0")
-    os.environ.setdefault("LOCAL_RANK", "0")
-
-    dist.init_process_group(
-        backend="gloo", store=dist.FileStore(str(tmp_path / "store"), 1), world_size=1, rank=0
-    )
+    # An earlier test in this process may have left a process group behind.
+    created_pg = not dist.is_initialized()
+    if created_pg:
+        dist.init_process_group(
+            backend="gloo", store=dist.FileStore(str(tmp_path / "store"), 1), world_size=1, rank=0
+        )
     try:
+        parallel_state.destroy_model_parallel()
         parallel_state.initialize_model_parallel(
             tensor_model_parallel_size=1,
             pipeline_model_parallel_size=1,
         )
+        if torch.cuda.is_available():
+            # A recompute in an earlier test can leave an RNG tracker that counts as initialized
+            # but has no states, and the TE linears then fail to build.
+            model_parallel_cuda_manual_seed(42)
         yield
     finally:
         parallel_state.destroy_model_parallel()
-        dist.destroy_process_group()
+        if created_pg:
+            dist.destroy_process_group()
 
 
 def _make_v4_cfg(*, attn_sink: bool, attn_sliding_window: int = 0):

@@ -40,7 +40,8 @@ if [[ -n "${DATA_PATH:-}" && "${DATA_PATH}" != /* ]]; then
     DATA_PATH="${PWD}/${DATA_PATH}"
 fi
 DATA_PATH="${DATA_PATH:-./data/}"
-PATCH_ARGS="/tmp/primus_patch_args.txt"
+# One per user: where fs.protected_regular is on, nobody can open another user's file in /tmp.
+PATCH_ARGS="/tmp/primus_patch_args.${EUID}.txt"
 BACKEND_PATH=""
 BACKEND_OVERRIDE=""
 EXTRA_ARGS=()

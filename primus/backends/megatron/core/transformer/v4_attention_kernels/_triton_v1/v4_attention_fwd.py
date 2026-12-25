@@ -420,7 +420,7 @@ def _launch_v4_attention_fwd(
     # gfx1250: SWA wins at BM=128/BN=32/W4/S1 (+62-70% vs gfx950; ab_sweep/opt7c).
     from ._v4_attn_tuning import fwd_attn_defaults
 
-    _bm, _bn, _w, _s = fwd_attn_defaults(is_hca=bool(hca_local_seqlen))
+    _bm, _bn, _w, _s = fwd_attn_defaults(is_hca=bool(hca_local_seqlen), itemsize=q.element_size())
     BLOCK_M = int(os.getenv("PRIMUS_V4_ATTN_FWD_BLOCK_M", str(_bm)))
     BLOCK_N = int(os.getenv("PRIMUS_V4_ATTN_FWD_BLOCK_N", str(_bn)))
     NUM_WARPS_FWD = int(os.getenv("PRIMUS_V4_ATTN_FWD_WARPS", str(_w)))

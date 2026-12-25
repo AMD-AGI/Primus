@@ -97,11 +97,13 @@ the **`@pytest.mark.weekly`** marker (registered in `tests/conftest.py`):
 
 | Tier | Trigger | Model E2E | Unit tests |
 | --- | --- | --- | --- |
-| slim | pull request, push to `main`/tags | `-m "not weekly"` | default (slow gates skipped) |
+| slim | pull request, push to `main`/tags | `-m "not weekly"` | default (`@pytest.mark.slow` tests skipped) |
 | full | `schedule` cron (Sat 18:00 UTC), or `workflow_dispatch` with `full_tests=true` | no filter | `--run-slow` |
 
 The workflow derives every test step's arguments from a single `PRIMUS_CI_FULL`
-workflow-level env var, so there is one switch to flip.
+workflow-level env var, so there is one switch to flip. A full run also goes on past
+a failed test step of the torch jobs, so a unit-test failure does not skip the model
+E2E tests; the job still fails. A slim run stops at the first failure.
 
 Two kinds of case belong in the weekly tier: extended coverage that is not worth
 a PR's wall clock — secondary architectures, extra precisions, variants of a
@@ -150,8 +152,8 @@ From `.github/workflows/ci.yaml`:
 
 - **`code-lint`:** Python 3.12 on GitHub-hosted runners. Runs `pre-commit run --all-files --show-diff-on-failure`, so checks follow `.pre-commit-config.yaml`.
 - **`dependency-review`:** Runs `actions/dependency-review-action` on pull requests to flag dependency changes.
-- **`run-unittest-torch`:** Self-hosted GPU runner. Installs `requirements.txt`, runs `bash ./tests/runner/run_all_tests.sh`, then `pytest tests/unit_tests/` under coverage (`--cov=primus --cov-report=term-missing`), the single-process test modules on one GPU per pytest-xdist worker (`-n 8`) and then the multi-process ones (`--dist-only`) with specific tests `--deselect`ed (currently some `megatron/cco` TP-overlap and `megatron/transformer/moe` dispatcher cases—see the workflow file). Trainer steps set `MASTER_PORT`, `DATA_PATH`, `HSA_NO_SCRATCH_RECLAIM=1`, and `HF_TOKEN` for Megatron and TorchTitan trainer tests. A follow-up **coverage** step combines unit and E2E coverage.
-- **`run-unittest-torch-gfx950`:** CPU-only runner. Submits an 8-GPU MI355X (gfx950) workload to Primus-SaFE with the image `build-docker` built, then runs the same tests, tiers and coverage steps as `run-unittest-torch` on it over the SaFE SSH gateway. Skipped for fork PRs and for PRs that change only docs, other workflows or MI300X/MI325X-only configs and envs (`gfx950-scope`).
+- **`run-unittest-torch`:** Self-hosted GPU runner. Installs `requirements.txt`, runs `bash ./tests/runner/run_all_tests.sh`, then `pytest tests/unit_tests/` under coverage (`--cov=primus --cov-report=term-missing`), the tests that need at most one GPU on one GPU per pytest-xdist worker (`-n 8`) and then the multi-process GPU ones (`--dist-only`; `tests/unit_tests/conftest.py` picks them by module, and a `gpus(n)` marker overrides it) with specific tests `--deselect`ed (currently some `megatron/cco` TP-overlap and `megatron/transformer/moe` dispatcher cases—see the workflow file). Trainer steps set `MASTER_PORT`, `DATA_PATH`, `HSA_NO_SCRATCH_RECLAIM=1`, and `HF_TOKEN` for Megatron and TorchTitan trainer tests. A follow-up **coverage** step combines unit and E2E coverage.
+- **`run-unittest-torch-gfx950`:** CPU-only runner. Submits an 8-GPU MI355X (gfx950) workload to Primus-SaFE with the image `build-docker` built, then runs the same tests, tiers and coverage steps as `run-unittest-torch` on it over the SaFE SSH gateway, except the CLI shell and runner tests, which need no GPU. Skipped for fork PRs and for PRs that change only docs, other workflows or MI300X/MI325X-only configs and envs (`gfx950-scope`).
 - **`run-unittest-jax`:** JAX runner. Installs `requirements-jax.txt`, runs the same shell test script, then `python ./tests/run_unit_tests.py --jax` with CI environment variables (for example `JAX_SKIP_UT=1` and `DATA_PATH` as defined in the workflow).
 - **`run-unittest-jax-gfx950`:** CPU-only runner. When the PR touches MaxText or shared code (the same scope `run-unittest-jax` uses for its MaxText tests), submits an 8-GPU MI355X (gfx950) workload to Primus-SaFE from the same JAX image and runs `python ./tests/run_unit_tests.py --jax` on it, with the MI355X recipes and `fp8` instead of `nanoo_fp8`. Skipped for fork PRs and on the same `gfx950-scope` as `run-unittest-torch-gfx950`.
 
