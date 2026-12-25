@@ -9,6 +9,7 @@
 import json
 import os
 
+import numpy as np
 import pytest
 
 torch = pytest.importorskip("torch")
@@ -72,3 +73,33 @@ def take(source_or_iter, n):
 
 def ids(batches):
     return [sample_ids(b) for b in batches]
+
+
+def fn_source(make, n=40, device_batches=False, **cfg_kw):
+    """An in-memory ``BatchSource`` whose batch ``i`` (one sample per batch, no shuffle, in dataset order) is ``make(i)``.
+    ``src.built`` lists the batches read so far in reading order (a prefetch thread reads ahead). ``cfg_kw``: ``DataConfig``
+    fields (``prefetch``, ``epochs``, ...)."""
+    from primus.backends.diffusion.diffusers.data.config import DataConfig
+    from primus.backends.diffusion.diffusers.data.source import BatchSource
+
+    class _Src(BatchSource):
+        def _build(self, indices):
+            self.built.append(int(indices[0]))
+            return make(int(indices[0]))
+
+        @property
+        def device_batches(self):
+            return device_batches
+
+    cfg = DataConfig(
+        batch_size=1,
+        shuffle=False,
+        bucketing="none",
+        sync_shapes=False,
+        drop_last=True,
+        read_threads=1,
+        **cfg_kw,
+    )
+    src = _Src(np.zeros(n, dtype=np.int32), [(32, 32, 1)], cfg)
+    src.built = []
+    return src
