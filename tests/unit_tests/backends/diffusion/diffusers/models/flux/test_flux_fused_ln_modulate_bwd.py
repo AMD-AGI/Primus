@@ -411,16 +411,17 @@ def test_build_hook_refuses_lora_and_other_quantized_precisions(cpu_calls, load)
 # ---- the trainer's setup refusals --------------------------------------------------------------------------------
 
 
-def test_trainer_refusal_lists_name_the_key():
-    import inspect
-
+def test_trainer_refusal_table_names_the_key():
+    """The setup refusals of the Flux fused keys are the Flux rows of ``trainer.wan_key_refusals()``: the key is a row, with the
+    axes and LoRA of the sibling ``fused_adaln_dual``."""
     from primus.backends.diffusion.diffusers.trainer import trainer
 
-    source = inspect.getsource(trainer)
-    assert (
-        source.count('"primus_diffusion_flux.fused_ln_modulate_bwd"')
-        == source.count('"primus_diffusion_flux.fused_adaln_dual"')
-        > 0
+    rows = {row.key: row for row in trainer.wan_key_refusals()}
+    key, sibling = "primus_diffusion_flux.fused_ln_modulate_bwd", "primus_diffusion_flux.fused_adaln_dual"
+    assert key in rows and sibling in rows
+    assert (rows[key].axes, rows[key].lora) == (rows[sibling].axes, rows[sibling].lora) == (
+        ("sp_size", "tp_size", "pp_size"),
+        True,
     )
 
 

@@ -4,9 +4,9 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""Setup refusals of the Wan projection, fused-op and head/tail keys (``trainer.wan_key_refusals``, checked by
-``DiffusersTrainer._validate_run_options``): one case per key and refused parallelism axis, LoRA for the key that refuses it,
-and the helper on its own. They fail before any model is built, from the options alone.
+"""Setup refusals of the Wan projection, fused-op and head/tail keys and the Flux fused-op keys (``trainer.wan_key_refusals``,
+checked by ``DiffusersTrainer._validate_run_options``): one case per key and refused parallelism axis, LoRA for the key that
+refuses it, and the helper on its own. They fail before any model is built, from the options alone.
 
 ``tp_size`` / ``pp_size`` cannot come from a config on a base that has no tensor or pipeline parallelism (the argument
 validator rejects them first), so the layouts are handed to ``_validate_run_options`` directly."""
@@ -24,6 +24,7 @@ from primus.backends.diffusion.diffusers.trainer import (  # noqa: E402
     trainer as trainer_module,
 )
 from primus.backends.diffusion.diffusers.trainer.trainer import (  # noqa: E402
+    FLUX_FUSED_KEYS,
     DiffusersTrainer,
     KeyRefusal,
     refuse_keys,
@@ -34,12 +35,15 @@ from tests.unit_tests.backends.diffusion.diffusers.fixtures.trainer_args import 
 )
 
 AXIS_NAMES = {"sp_size": "context", "tp_size": "tensor", "pp_size": "pipeline"}
-CASES = [
-    pytest.param(row.key, axis, id=f"{row.key.rsplit('.', 1)[-1]}-{axis}")
-    for row in wan_key_refusals()
-    for axis in row.axes
+WAN = [row for row in wan_key_refusals() if row.family == "wan"]
+# a Flux key can need another one (fused_adaln needs fused_gelu): the cases that expect the setup to pass use the Wan rows
+FLUX = [row for row in wan_key_refusals() if row.family == "flux"]
+CASES = [pytest.param(row.key, axis, id=f"{row.key.rsplit('.', 1)[-1]}-{axis}") for row in WAN for axis in row.axes]
+FLUX_CASES = [
+    pytest.param(row.key, axis, id=f"{row.key.rsplit('.', 1)[-1]}-{axis}") for row in FLUX for axis in row.axes
 ]
-LORA_KEYS = [pytest.param(row.key, id=row.key.rsplit(".", 1)[-1]) for row in wan_key_refusals() if row.lora]
+LORA_KEYS = [pytest.param(row.key, id=row.key.rsplit(".", 1)[-1]) for row in WAN if row.lora]
+FLUX_LORA_KEYS = [pytest.param(row.key, id=row.key.rsplit(".", 1)[-1]) for row in FLUX]
 
 
 @pytest.fixture(autouse=True)
@@ -62,14 +66,14 @@ def _load(key, **extra):
 
 
 def test_the_table_lists_the_wan_projection_ffn_and_head_tail_keys():
-    assert {row.key for row in wan_key_refusals()} == {
+    assert {row.key for row in WAN} == {
         "primus_diffusion_parallel.keep_qkv_outputs",
         "primus_diffusion_wan.fused_qkv",
         "primus_diffusion_wan.ffn_down_fused",
         "primus_diffusion_wan.patch_embed_linear",
         "primus_diffusion_wan.compile_head_tail",
     }
-    assert {row.family for row in wan_key_refusals()} == {"wan"}
+    assert {row.family for row in wan_key_refusals()} == {"wan", "flux"}
     assert {a for row in wan_key_refusals() for a in row.axes} <= set(AXIS_NAMES)
 
 
@@ -77,8 +81,14 @@ def test_the_ffn_down_fused_row_refuses_context_and_pipeline_parallelism():
     """ffn_down_fused under pipeline parallelism: a stage walks only its slice of ``model.blocks``, so the key joins the
     ``pp_size`` refusal; tensor parallelism is refused at build, on the DTensor weights. The ``pp_size`` case of
     ``test_setup_refuses_the_key_with_the_axis`` below runs it through setup with ``pp_size: 2``."""
-    (row,) = [r for r in wan_key_refusals() if r.key.endswith("ffn_down_fused")]
+    (row,) = [r for r in WAN if r.key.endswith("ffn_down_fused")]
     assert row.axes == ("sp_size", "pp_size")
+
+
+def test_the_table_lists_the_flux_fused_keys_with_every_axis_and_lora():
+    assert {row.key for row in FLUX} == {f"primus_diffusion_flux.{name}" for name in FLUX_FUSED_KEYS}
+    assert len(FLUX_FUSED_KEYS) == 13
+    assert all(row.axes == ("sp_size", "tp_size", "pp_size") and row.lora for row in FLUX)
 
 
 @pytest.mark.parametrize("key, axis", CASES)
@@ -91,6 +101,30 @@ def test_setup_refuses_the_key_with_the_axis(fresh_options, key, axis):
         DiffusersTrainer._validate_run_options(_trainer_args(**{axis: 2}))
     DiffusersTrainer._validate_run_options(_trainer_args(**{axis: 1}))  # degree 1 passes
     DiffusersTrainer._validate_run_options(_trainer_args())  # the default layout (no key) passes
+
+
+@pytest.mark.parametrize("key, axis", FLUX_CASES)
+def test_setup_refuses_the_flux_key_with_the_axis(fresh_options, key, axis):
+    section, name = key.rsplit(".", 1)
+    options.load({section: {name: True}})
+    why = {
+        "sp_size": "$",
+        "tp_size": ": tensor parallelism shards the projection and MLP weights",
+        "pp_size": ": pipeline stages run only a slice of the blocks",
+    }[axis]
+    with pytest.raises(
+        ValueError,
+        match=rf"{re.escape(key)} is not supported with {AXIS_NAMES[axis]} parallelism \(parallelism\.{axis} > 1\) yet{why}",
+    ):
+        DiffusersTrainer._validate_run_options(_trainer_args(**{axis: 2}))
+
+
+@pytest.mark.parametrize("key", FLUX_LORA_KEYS)
+def test_setup_refuses_the_flux_key_with_lora(fresh_options, key):
+    section, name = key.rsplit(".", 1)
+    options.load({section: {name: True}, "primus_diffusion_lora": {"rank": 4}})
+    with pytest.raises(ValueError, match=rf"{re.escape(key)} is not supported with LoRA"):
+        DiffusersTrainer._validate_run_options(_trainer_args())
 
 
 @pytest.mark.parametrize("key, axis", CASES)
