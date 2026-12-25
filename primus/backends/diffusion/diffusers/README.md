@@ -363,11 +363,11 @@ Presets (`examples/diffusion/configs/MI355X/`): `wan2.2_t2v_a14b_diffusers-pretr
 policy and flash attention as the Wan 2.1 14B preset; low-noise expert via `overrides.model.config.stage`) and
 `wan2.2_t2v_a14b_diffusers-synthetic-480p29f-pretrain.yaml` (the counterpart of PAM's `wan2_2_t2v_a14b_480p29f-BF16-pretrain.yaml`:
 synthetic 16 x 8 x 60 x 104 latents, 2 samples per GPU; `conservative` base variant like the other measurement recipes);
-`wan2.2_t2v_a14b_diffusers-automodel-parity-480p29f-pretrain.yaml` is the same cell with the settings of the AutoModel recipe
+`wan2.2_t2v_a14b_diffusers-automodel-parity-480p29f-pretrain.yaml` is the same cell with AutoModel-style choices
 (`performance` policy, full AC of all blocks keeping the self-attention, fused qkv, FFN-up and fused FFN-down outputs,
 `reshard_after_forward: false`, bf16 reduce and all-gather incl. the root, `fused_qkv`, `patch_embed_linear`,
-`compile_head_tail`; opt-in keys, no other preset changes). It is a diffusers-backend preset with AutoModel-style
-choices, not the AutoModel recipe: the YAML header lists the differences from the two 480p29f recipes (that recipe runs with
+`compile_head_tail`; opt-in keys, no other preset changes). It is a diffusers-backend preset, not the AutoModel
+recipe: the YAML header lists the differences from the two 480p29f recipes (that recipe runs with
 activation checkpointing off; `patch_embed_linear` and `compile_head_tail` have no AutoModel counterpart). **CPU-tested
 only: it has not run on a GPU, and no peak memory or step time is claimed.** All three presets set
 `primus_diffusion_parallel.activation_checkpointing: true`. AC is expected to be needed for Wan 2.2 A14B on one 288 GB
