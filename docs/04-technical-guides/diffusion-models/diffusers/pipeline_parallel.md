@@ -134,6 +134,12 @@ tensors a `PipelineRecorder` took from a real run of the same layout. The rank t
 MoE aux loss and the token-choice statistics are the real modules' and stay stage-local. The carry between stages must have one
 shape and dtype signature (CP-local with `cp > 1`). The per-action times leave out the receive.
 
+The runner and the recorder call and patch members of torch's private `torch.distributed.pipelining` (`PipelineStage` and its
+`_prepare_forward_infra`, `_prepare_backward_infra`, `_retrieve_recv_activations` and `_retrieve_recv_grads`, the schedules' `_Action`,
+`_ComputationType`, `_add_reduce_grad` and `_add_unshard_reshard`). Building a runner or a recorder checks that each exists with the
+parameters the runner passes; a torch that lacks one is refused with the member named. After a torch bump run the slice tests
+(`tests/unit_tests/backends/diffusion/diffusers/distributed/test_slice_*.py`), which compare the slice bitwise with a real pipeline.
+
 ### The trainer's slice run
 
 With `parallelism.pp_size: 1` and `primus_diffusion_pp.virtual` set, the trainer plays pipeline rank `rank` of the emulated pipeline on
@@ -146,7 +152,7 @@ does not own the last stage logs `loss=nan` (no loss, not zero), and the global 
 (`neighbours: replay`) or the stage's local norm (`neighbours: synthetic`, said once in the log).
 
 Supported: `V: 1`, `schedule: 1f1b`, `neighbours: replay`, or `synthetic` for rank 0, `timing: free`, `cp: 1`, no tensor parallelism, no
-hybrid sharding, `dp_replicas: 1`, activation checkpointing off or full, expert parallelism off or token-choice, and no checkpoint or
+hybrid sharding, `dp_replicas: 1`, activation checkpointing off or full (`activation_checkpointing_skip_last_blocks` is refused), expert parallelism off or token-choice, and no checkpoint or
 export (`training.save_steps` unset, no `training.output_dir` with `checkpoint.final_save`). `microbatches` must equal
 `training.gradient_accumulation_steps`. Everything else is refused at setup with a message that names the key and says "not supported yet".
 
