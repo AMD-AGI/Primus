@@ -42,8 +42,10 @@ from primus.backends.diffusion.diffusers.distributed.ddp import (
 )
 from primus.backends.diffusion.diffusers.distributed.fsdp import (
     FSDP_HOOK_ORDER,
+    SKIP_LAST_KEY,
     apply_fsdp,
     fsdp_kwargs,
+    skip_last_blocks_from_options,
 )
 from primus.backends.diffusion.diffusers.distributed.pp import (
     PP_HOOK_ORDER,
@@ -140,6 +142,11 @@ def validate_slice(
         refuse(f"dp_replicas: {cfg.dp_replicas}")
     if checkpoints:
         refuse("a checkpoint or export (training.save_steps, training.output_dir with checkpoint.final_save)")
+    checkpointed = options.flag("primus_diffusion_parallel.activation_checkpointing", False)
+    if checkpointed and skip_last_blocks_from_options():
+        refuse(
+            f"{SKIP_LAST_KEY} (a slice is validated with activation checkpointing off or on for every block)"
+        )
     _refuse_unsupported_runs(where, sharding, quantized, lora, objective, data_source)
     if ep > 1:
         from primus.backends.diffusion.diffusers.distributed.ep import EpConfig
