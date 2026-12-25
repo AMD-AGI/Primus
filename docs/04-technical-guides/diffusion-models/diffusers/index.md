@@ -1,0 +1,52 @@
+# Diffusers path (`model.impl: diffusers`)
+
+Training of diffusion transformers on AMD GPUs by subclassing the model classes of the `diffusers` library
+(`FluxTransformer2DModel`, `WanTransformer3DModel`, `QwenImageTransformer2DModel`, ...) and adding what training needs:
+FSDP2 and other sharding, context parallelism, Primus-Turbo kernels, FP8 / MX linears, LoRA, checkpointing, metrics. The
+native diffusion backend is untouched and remains the default; the package is
+`primus/backends/diffusion/diffusers/`.
+
+| Page | What it answers |
+|---|---|
+| [support_matrix.md](support_matrix.md) | which model declares which capability (generated from the registry) |
+| [dependencies.md](dependencies.md) | pinned versions, how they are installed, who owns what |
+| `primus/backends/diffusion/diffusers/README.md` | every option section, defaults and limits |
+| `examples/diffusion/configs/` | runnable configs per hardware (`MI355X/` recipes, `smoke/` end-to-end smokes) |
+
+## Run something in five minutes
+
+1. Install the pins (see [dependencies.md](dependencies.md)) and Primus-Turbo as in the `rocm/primus` image.
+2. Pick a config: `examples/diffusion/configs/MI355X/wan2.1_t2v_1.3b_diffusers-pretrain.yaml` (Wan 2.1 1.3B, precomputed
+   latents) or `.../flux.1_schnell_t2i_diffusers-synthetic-pretrain.yaml` (FLUX.1-schnell on synthetic data, no dataset).
+3. Launch it with the Primus CLI as any other module (`framework: diffusion`, `model.impl: diffusers` comes from the
+   preset). `MAX_STEPS`, `OUTPUT_DIR`, `DATASET_PATH` are Primus config interpolations with defaults inside the YAML.
+4. Generate from an export: `python -m primus.backends.diffusion.diffusers.generate --config gen.yaml` (a starting point is
+   `examples/diffusion/configs/smoke/generate/wan2.1_t2v_1.3b-generate-smoke.yaml`).
+
+## Check your install without a dataset
+
+The end-to-end smokes train a tiny random-init model for 20 steps on a fixed synthetic batch and check that the loss falls
+and that a run resumed from step 10 reproduces steps 11-20:
+
+```bash
+pytest tests/integration_tests/backends/diffusion/diffusers/e2e -q -rs
+```
+
+On a machine without a GPU the same checks run on CPU (`test_smoke_cpu`); on an MI355X the `gpu`-marked variants run.
+The configs are in `examples/diffusion/configs/smoke/` (`tiny_wan_diffusers-smoke.yaml`, `tiny_qwen_image_diffusers-smoke.yaml`,
+`tiny_flux_diffusers-smoke.yaml`).
+
+## Tests and CI
+
+* CPU suite: `pytest tests/unit_tests/backends/diffusion/diffusers -q`.
+* GPU tests: `tests/integration_tests/backends/diffusion/diffusers/` (markers `gpu`, `gfx950`, `multi_gpu(n)`;
+  `--require-gpu` turns a hardware skip into a failure).
+* CI: the core unit steps collect `tests/unit_tests/backends/diffusion/diffusers` like any other backend. The CI image
+  carries the diffusers pins (`.github/workflows/docker/Dockerfile` installs them on top of `BASE_IMAGE`; see
+  `dependencies.md`), so every module runs. On an image without the pins, such as the stock `rocm/primus:v26.8` image, every
+  module marked `# requires-diffusers` is skipped when the pins are not met (trainer, engine, loop, models, objectives,
+  samplers and most resilience and sync-free tests). The GPU integration tests are not in CI.
+
+## Per-area docs
+
+Per-area pages (`docs/04-technical-guides/diffusion-models/diffusers/<area>.md`) are linked here when they exist. Features are described as validated (run on MI355X or the CPU test suite) or not validated (unit-tested only).
