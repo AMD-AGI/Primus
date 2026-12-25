@@ -19,9 +19,9 @@ Calls the kernel cannot serve (additive mask, dropout, grouped-query heads, an u
 context parallelism without ``flash_attn_usp_func``) fall back, with a one-time warning, to torch SDPA: diffusers'
 native backend, which takes such calls. They do not go to the original FLASH function, which raises on any mask.
 Calls SDPA cannot express keep the original kernel: ``return_lse``, a sliding window, and a ring context-parallel
-call (diffusers' native ring path asks for the log-sum-exp). A call the override does not handle therefore gets
-the answer it got without the override, except a context-parallel call without a CP kernel and without a ring,
-which now runs on SDPA instead of flash_attn.
+call (diffusers' native ring path asks for the log-sum-exp). The calls whose answer now comes from a different
+kernel are the ones that ran on flash_attn (diffusers' FLASH backend) and now run on SDPA: a context-parallel call
+without a CP kernel and without a ring, and a call with dropout or grouped-query heads. Masked calls raised before.
 
 Import-light: torch, diffusers and Primus-Turbo are imported when installing or running.
 """
@@ -105,9 +105,9 @@ def unsupported_reason(
     Correctness first: the overrides serve the plain, no-mask, dropout-free,
     single-output call, which is what the diffusion forwards use. Anything else
     falls back (torch SDPA where it can serve the call, else the original kernel;
-    see ``make_override``), so a call the override does not handle gets the answer
-    it got without it, except a context-parallel call without a CP kernel and
-    without a ring, which runs on SDPA instead of flash_attn.
+    see ``make_override``). The calls that ran on flash_attn before and now run on
+    SDPA are a context-parallel call without a CP kernel and without a ring, and a
+    call with dropout or grouped-query heads; masked calls raised before.
 
     Context parallelism is served only by an override that brings a CP kernel
     (``cp_capable``); for the others a run raised to ``cp_size > 1`` takes the
