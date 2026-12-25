@@ -66,6 +66,7 @@ def test_hook_orders_and_discovery(fresh_options):
         COPY_OUT_HOOK_ORDER,
         PREQUANT_HOOK_ORDER,
     )
+    from primus.backends.diffusion.diffusers.distributed.tp import TP_HOOK_ORDER
     from primus.backends.diffusion.diffusers.engine.engine import LORA_ORDER
     from primus.backends.diffusion.diffusers.quantization.hook import (
         QUANTIZATION_HOOK_ORDER,
@@ -77,6 +78,7 @@ def test_hook_orders_and_discovery(fresh_options):
         QUANTIZATION_HOOK_ORDER,
         LORA_ORDER,  # applied by the engine between the <= 249 and >= 251 halves
         CP_HOOK_ORDER,
+        TP_HOOK_ORDER,  # after CP, before the AC wrapper and FSDP: FSDP2 shards parameters that are already TP DTensors
         COMPILE_PREPARE_HOOK_ORDER,
         AC_HOOK_ORDER,
         PREQUANT_HOOK_ORDER,  # the pre-quantized FSDP2 all-gather wraps the weights FSDP is about to shard
@@ -85,7 +87,7 @@ def test_hook_orders_and_discovery(fresh_options):
     ]
 
     chain.append(COMPILE_HOOK_ORDER)  # compile runs after FSDP wrapping
-    assert chain == [100, 150, 200, 250, 260, 290, 300, 350, 400, 450, 500] and chain == sorted(chain)
+    assert chain == [100, 150, 200, 250, 260, 270, 290, 300, 350, 400, 450, 500] and chain == sorted(chain)
     # the registered hooks, strictly, in a fresh interpreter (other tests in this process swap the registry's contents)
     code = (
         "from primus.backends.diffusion.diffusers import components\n"
@@ -100,6 +102,7 @@ def test_hook_orders_and_discovery(fresh_options):
         ("projection_fusion", 150),
         ("quantization", 200),
         ("context_parallel", 260),
+        ("tensor_parallel", 270),
         ("compile_prepare", 290),
         ("activation_checkpointing", 300),
         ("mxfp6_prequant_gather", 350),

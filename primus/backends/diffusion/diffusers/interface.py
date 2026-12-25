@@ -113,6 +113,42 @@ def as_degree(value: Any) -> int:
 
 
 @dataclass(frozen=True)
+class TpHeadPlan:
+    """What head-sharded tensor parallelism needs besides the ``tp_plan()`` linears: the full head count, the
+    attention modules whose ``heads`` attribute becomes the local count (``heads / tp``) and the across-heads QK norms
+    (``nn.RMSNorm`` over ``heads * head_dim`` channels) that become :class:`TpAcrossHeadsRMSNorm`. Names are fully
+    qualified module paths."""
+
+    heads: int
+    attention: Sequence[str]
+    norms: Sequence[str] = field(default_factory=tuple)
+    #: ``False`` for processors that are TP-agnostic (Qwen-Image derives ``head_dim = inner_dim // attn.heads``, so
+    #: ``attn.heads`` must stay the full count); Wan's stock processor unflattens with ``attn.heads`` (``True``)
+    rewrite_heads: bool = True
+    #: per-head QK norms (``RMSNorm(head_dim)``, replicated weight): each TP rank sees only its heads, so the weight
+    #: gradient is a *partial* sum over ``tp`` and ``sync_tp_replicated_grads`` must SUM it (not average)
+    partial_grad_norms: Sequence[str] = field(default_factory=tuple)
+    #: ``{linear name: block sizes}`` of row-parallel linears whose input concatenates independently column-sharded
+    #: blocks (Flux single-block ``proj_out``: ``[attention | mlp]``); see ``tp_packed.py``
+    packed_rowwise: Mapping[str, Sequence[int]] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class TpSequencePlan:
+    """What opt-in sequence parallelism under TP (``parallelism.tp_sequence_parallel``) needs besides ``tp_plan()``.
+
+    ``styles`` maps fully qualified module names to ``ParallelStyle`` objects (torchtitan's ``PrepareModuleInput`` and
+    ``RowwiseParallel(output_layouts=Shard(1))``, plus the model's own entry and exit hooks); an entry of the same name
+    replaces the ``tp_plan()`` entry (the row-parallel linears then reduce-scatter instead of all-reduce).
+    ``partial_grad_params`` are the replicated parameters whose gradient becomes a *partial* sum over ``tp`` because they
+    are applied to this rank's tokens only (the per-block ``scale_shift_table`` and ``norm2`` affine): they are summed,
+    not averaged, by ``sync_tp_replicated_grads``."""
+
+    styles: Mapping[str, Any]
+    partial_grad_params: Sequence[str] = field(default_factory=tuple)
+
+
+@dataclass(frozen=True)
 class QuantFilters:
     """Which ``nn.Linear`` modules a quantization swap may touch, by fully qualified name.
 
@@ -221,6 +257,15 @@ class PrimusDiffusionModel:
 
     def tp_plan(self) -> Optional[Mapping[str, Any]]:
         """Tensor-parallel plan, or ``None`` (default; ``capabilities.tp`` must then be False)."""
+        return None
+
+    def tp_head_plan(self) -> Optional[TpHeadPlan]:
+        """Head-sharding metadata for a ``tp_plan()`` that shards attention (default ``None``: attention replicated)."""
+        return None
+
+    def tp_sequence_plan(self) -> Optional[TpSequencePlan]:
+        """Sequence parallelism under TP, or ``None`` (default: the model does not support
+        ``parallelism.tp_sequence_parallel``)."""
         return None
 
     def quant_filters(self) -> QuantFilters:

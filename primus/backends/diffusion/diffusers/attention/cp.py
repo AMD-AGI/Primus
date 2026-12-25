@@ -19,8 +19,8 @@ diffusers; it is used only when ``parallelism.ring_degree`` > 1 is set. The trai
 FP8 attention (no FP8 ring kernel) and ring_degree < 1.
 
 Mesh: the CP groups are the ``ring`` and ``ulysses`` axes of the trainer's main device mesh
-(``distributed/mesh.py``: ``(dp_replicate, dp_shard, ring, ulysses)``), which is passed to diffusers' ``ContextParallelConfig``;
-there is no private CP mesh, so a further mesh axis (for example tensor parallelism) can compose with CP.
+(``distributed/mesh.py``: ``(dp_replicate, dp_shard, ring, ulysses, tp)``), which is passed to diffusers' ``ContextParallelConfig``;
+there is no private CP mesh, so CP composes with TP (CP ranks strided by ``tp``).
 
 Loss scaling: the three stock plans (Wan, Qwen-Image, Flux) gather the output before the loss, so every CP rank
 computes the full-sequence loss and no ``cp_mean`` is needed; parameter gradients are partial sums over the sequence
@@ -124,7 +124,7 @@ def enable_context_parallel(
 
 def _parallel_root_mesh(ulysses_degree: int, ring_degree: int) -> Optional[Any]:
     """The trainer's main device mesh, whose ``ring`` and ``ulysses`` axes diffusers' ``ContextParallelConfig`` indexes
-    by name. CP ranks are then whatever the main mesh says (inside the data-parallel axes): there is
+    by name. CP ranks are then whatever the main mesh says (strided by ``tp``, inside the data-parallel axes): there is
     no second, consecutive-rank CP mesh. ``None`` (diffusers builds its own ``(ring, ulysses)`` mesh) only when the
     world *is* the CP group; a larger world without the main mesh is an error, because a private mesh would put the
     wrong ranks in a CP group."""

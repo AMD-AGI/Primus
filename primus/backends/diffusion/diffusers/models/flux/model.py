@@ -104,11 +104,45 @@ class PrimusFluxTransformer(PrimusDiffusionModel, FluxTransformer2DModel):
     # ``FluxTransformer2DModel``, FSDP2, adapter-off reference; ``tests/.../flux/test_flux_lora.py``).
     capabilities = Capabilities(
         cp=True,
+        tp=True,
         fp8=True,
         mx=True,
         lora=True,
         varlen=False,  # processor level only: no data source carries a T5 mask (see varlen.md)
     )
+
+    def tp_plan(self):
+        """the diffusers 0.43.0 ``_tp_plan`` read as data (``read_diffusers_tp_plan``): double blocks' attention
+        and both FFNs, single blocks' ``to_q/k/v`` and ``proj_mlp`` column-parallel. The single-block ``proj_out`` (packed
+        ``[attention | mlp]`` input) is handled by :meth:`tp_head_plan` (``TpPackedRowLinear``)."""
+        from primus.backends.diffusion.diffusers.distributed.tp_packed import (
+            read_diffusers_tp_plan,
+        )
+
+        return read_diffusers_tp_plan(self)[0]
+
+    def tp_head_plan(self):
+        """Head-sharded attention of every double and single block; per-head QK norms with partial weight gradients (see
+        ``PrimusQwenImageTransformer.tp_head_plan``); ``attn.heads`` unchanged (the processor reads ``attn.head_dim``).
+        """
+        from primus.backends.diffusion.diffusers.distributed.tp_packed import (
+            read_diffusers_tp_plan,
+        )
+        from primus.backends.diffusion.diffusers.interface import TpHeadPlan
+
+        double = [f"transformer_blocks.{i}.attn" for i in range(len(self.transformer_blocks))]
+        single = [f"single_transformer_blocks.{i}.attn" for i in range(len(self.single_transformer_blocks))]
+        norms = [
+            f"{a}.{leaf}" for a in double for leaf in ("norm_q", "norm_k", "norm_added_q", "norm_added_k")
+        ]
+        norms += [f"{a}.{leaf}" for a in single for leaf in ("norm_q", "norm_k")]
+        return TpHeadPlan(
+            heads=self.config.num_attention_heads,
+            attention=double + single,
+            rewrite_heads=False,
+            partial_grad_norms=norms,
+            packed_rowwise=read_diffusers_tp_plan(self)[1],
+        )
 
     def cp_plan(self):
         """The stock diffusers plan, unfused layout only: ``fuse_qkv_projections`` is refused under context parallelism.

@@ -21,6 +21,7 @@ knob                                   ``performance``
 ``optimizer.impl``                     ``auto``: ``local_shard`` under FSDP2, else ``fused``
 ``perf.fold_grad_clip``                ``true``: the clip coefficient is the fused step's ``grad_scale``
 ``compile.enable``                     ``true`` for CP = 1 and FSDP (``COMPILE_DEFAULT_ON``); pinned off
+                                       under TP (``COMPILE_TP_DEFAULT_ON`` is False until the real-size compile checks; an explicit ``true`` is honoured),
                                        under ``parallel.sharding`` ``ddp`` / ``zero1`` (an explicit ``true`` is refused), with
                                        ``primus_diffusion_varlen.enable`` (an explicit ``true`` is refused),
                                        or when a quantized linear / fp8 attention is active unless every active mode has compile evidence (``COMPILE_EVIDENCE_MODES``: ``mxfp6`` only;
@@ -82,6 +83,13 @@ COMPILE_DEFAULT_ON = True
 #: ``performance`` compile default stays pinned off for them (an explicit ``enable: true`` is honoured).
 COMPILE_EVIDENCE_MODES = frozenset({"mxfp6"})
 
+#: The performance compile default under TP (parallelism.tp_size > 1). An explicit compile.enable: true works with TP (tested
+#: on CPU with aot_eager and inductor, with and without activation checkpointing, and on GPU with tiny models and in one
+#: real-size Wan 2.2 A14B configuration; see the evidence table of the TP guide); the policy default stays pinned off. Flipping
+#: it needs the checks the guide lists as pending: the recompile count and a compile on/off step-time check at a real size. The
+#: flip is then a one-line change.
+COMPILE_TP_DEFAULT_ON = False
+
 #: The ``performance`` sync-free default. It assumes that a run without a failed safety condition (see
 #: ``_resolve_sync_free``) can keep its step metrics on the device and read them a step late. The default is pinned off while
 #: per-block compile is on, because the loop has not been run together with compile; an explicit ``sync_free: true``
@@ -136,6 +144,7 @@ class Facts:
         "zero3"  #: ``primus_diffusion_parallel.sharding`` on a multi-rank run (zero3, zero2, zero1, ddp, zero1_flat)
     )
     varlen: bool = False  #: ``primus_diffusion_varlen.enable``: packed variable-length batches
+    tp: int = 1  #: ``parallelism.tp_size``
 
     @property
     def compile_evidence(self) -> bool:
@@ -358,6 +367,12 @@ def resolve(facts: Facts, public_sections: Optional[Dict[str, Any]] = None) -> R
             reason = (
                 "primus_diffusion_varlen.enable: the per-forward varlen state and the host-built cu_seqlens are not "
                 "traceable (an explicit primus_diffusion_compile.enable: true is refused at setup)"
+            )
+        elif facts.tp > 1 and not COMPILE_TP_DEFAULT_ON:
+            reason = (
+                f"parallelism.tp_size {facts.tp} > 1: the compile default stays off under TP "
+                "(perf.policy.COMPILE_TP_DEFAULT_ON is False: the recompile count and the step time at a real size "
+                "are not checked yet); set primus_diffusion_compile.enable: true explicitly to compile"
             )
         elif facts.sharding in ("ddp", "zero1"):
             reason = (

@@ -596,6 +596,26 @@ def test_the_logged_seed_is_the_training_seed(train_ds, val_ds, fresh_options):
     assert next(e for e in logger.events if e["key"] == "seed")["value"] == 41
 
 
+@pytest.mark.parametrize("tp,refused", [(1, False), (2, True)])
+def test_tensor_parallelism_is_refused_in_mlperf_mode(
+    train_ds, val_ds, fresh_options, monkeypatch, tp, refused
+):
+    from primus.backends.diffusion.diffusers.distributed import state
+    from primus.backends.diffusion.diffusers.distributed.mesh import (
+        ParallelDims,
+        ParallelMesh,
+    )
+
+    loop, cb, *_ = build(train_ds, val_ds)
+    monkeypatch.setattr(state, "_current", ParallelMesh(ParallelDims(dp_shard=1, tp=tp), mesh=None))
+    if refused:
+        with pytest.raises(ValueError, match=r"does not support tensor parallelism .*tp_size 2"):
+            cb.on_train_begin(loop)
+    else:
+        cb.on_train_begin(loop)
+        assert cb.disclosure is not None
+
+
 def test_a_non_bfloat16_compute_dtype_is_refused(train_ds, val_ds, fresh_options):
     loop, cb, *_ = build(train_ds, val_ds)
     loop.engine.config.autocast_dtype = torch.float32

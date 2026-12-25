@@ -23,6 +23,16 @@ from primus.backends.diffusion.diffusers.data import (  # noqa: F401  (declares 
     config as _data_config,
 )
 from primus.backends.diffusion.diffusers.data import lookahead
+from primus.backends.diffusion.diffusers.distributed.tp import (
+    tp_degree,
+    tp_sequence_parallel,
+)
+from primus.backends.diffusion.diffusers.distributed.tp import (
+    validate_tp as tp_validate,
+)
+from primus.backends.diffusion.diffusers.distributed.tp import (
+    validate_tp_sequence_parallel as tp_validate_sequence_parallel,
+)
 from primus.backends.diffusion.diffusers.interface import (
     FLAG_REQUESTS,
     as_degree,
@@ -280,6 +290,7 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
 
         Precision.from_options().validate_autocast_compat()  # after the perf policy: it may have injected a bf16 gather
         self._validate_sharding(args)
+        self._validate_tp(args)
         extension_points.validate_setup(self)  # callbacks refuse their bad options here (MLPerf mode)
         self.registration = registry.get_by_name(args.model["name"])
         self.profile = self._resolve_profile()
@@ -293,6 +304,7 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
         requests = {
             "cp": int(args.sections["parallelism"].get("sp_size", 1) or 1),
             "lora": (options.integer("primus_diffusion_lora.rank", 0) or 0) > 0,
+            "tp": tp_degree(args.sections["parallelism"]),
         }
         # what the registered hooks need (precision -> fp8/mx, attention backend fp8 -> fp8); a bad value fails here
         for key, value in extension_points.capability_requests(None).items():
@@ -324,6 +336,7 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
             fsdp=self._world_size() > 1 and sharding in FSDP_SHARDINGS,
             sharding=sharding if self._world_size() > 1 else "zero3",
             cp=int(args.sections["parallelism"].get("sp_size", 1) or 1),
+            tp=tp_degree(args.sections["parallelism"]),
             quantized=precision != "bf16" or fp8_attention,
             quant_modes=perf_policy.quant_modes_from_options(),
             fp8_attention=fp8_attention,
@@ -487,6 +500,32 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
             )
 
             refuse_model_parallel(parallelism)  # tp_size / pp_size / ep_size, read by name
+
+    def _validate_tp(self, args) -> None:
+        """``parallelism.tp_size`` against sharding, CP, quantization, LoRA, compile and selective AC."""
+        from primus.backends.diffusion.diffusers.attention import (
+            turbo as attention_turbo,
+        )
+        from primus.backends.diffusion.diffusers.distributed import ddp
+
+        parallelism = args.sections["parallelism"]
+        precision = options.string("primus_diffusion_precision.linear", "bf16").lower()
+        tp_validate(
+            tp_degree(parallelism),
+            ddp.sharding_from_options(),
+            int(parallelism.get("sp_size", 1) or 1),
+            lora=(options.integer("primus_diffusion_lora.rank", 0) or 0) > 0,
+            quantized=precision != "bf16" or attention_turbo.installed_backend() == "fp8",
+            sampling=(options.integer("primus_diffusion_validation.every_n_steps", 0) or 0) > 0,
+        )
+        if tp_sequence_parallel(
+            parallelism
+        ):  # opt-in; the refusals are listed in tp.validate_tp_sequence_parallel
+            tp_validate_sequence_parallel(
+                tp_degree(parallelism),
+                int(parallelism.get("sp_size", 1) or 1),
+                registry.get_by_name(args.model["name"]).primus_cls,
+            )
 
     @staticmethod
     def _validate_run_options(args) -> None:
@@ -726,8 +765,8 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
         return "cuda" if torch.cuda.is_available() else "cpu"
 
     def _build_parallel_mesh(self):
-        """``(dp_replicate, dp_shard, ring, ulysses)`` from ``parallelism.{dp_replicate, sp_size, ring_degree}`` over the
-        launched world."""
+        """``(dp_replicate, dp_shard, ring, ulysses, tp)`` from ``parallelism.{dp_replicate, sp_size, ring_degree, tp_size}``
+        over the launched world (``tp_sequence_parallel`` rides along as a flag of the dims)."""
         import torch
         import torch.distributed as dist
 
@@ -746,6 +785,8 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
             dp_replicate=int(parallelism.get("dp_replicate", 1) or 1),
             cp=int(parallelism.get("sp_size", 1) or 1),
             cp_ring=int(parallelism.get("ring_degree", 1)),
+            tp=tp_degree(parallelism),
+            tp_sequence_parallel=tp_sequence_parallel(parallelism),
         )
         self.device_type = self._select_device_type()
         if world > 1 and not dist.is_initialized():

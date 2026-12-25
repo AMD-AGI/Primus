@@ -16,6 +16,7 @@ native diffusion backend is untouched and remains the default; the package is
 | [kept-turbo-ops.md](kept-turbo-ops.md) | keeping FFN outputs in selective AC (`keep_ffn_up_outputs`, `keep_qkv_outputs`, `ffn_down_fused`; the latter needs Primus-Turbo >= v0.8.0) and the fused Wan projections (`fused_qkv`) |
 | [varlen.md](varlen.md) | packed variable-length text batches: what changes, limits, refusals |
 | [context_parallel.md](context_parallel.md) | Ulysses / ring context parallelism: modes, YAML keys, constraints, supported models |
+| [tensor_parallel.md](tensor_parallel.md) | tensor parallelism (supported at TP 2 in the configurations it lists for Wan 2.2 A14B, on a loss-curve check; verified in fp32 for Flux and Qwen-Image, on step-1 gradients and not on training steps; everything else experimental): support levels, models, plans, composition, opt-ins (compile, sequence parallelism), refusals, evidence |
 | `primus/backends/diffusion/diffusers/README.md` | every option section, defaults and limits |
 | `examples/diffusion/configs/` | runnable configs per hardware (`MI355X/` recipes, `smoke/` end-to-end smokes) |
 

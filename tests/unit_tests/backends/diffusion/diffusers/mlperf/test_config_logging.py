@@ -448,3 +448,21 @@ def test_models_flux_alone_does_not_register_the_callback():
         capture_output=True, text=True,
     )  # fmt: skip
     assert "ok" in out.stdout, out.stderr[-2000:]
+
+
+def test_the_disclosure_reports_the_mesh_tp_and_cp_degrees_not_a_constant():
+    from types import SimpleNamespace
+
+    from primus.backends.diffusion.diffusers.distributed.mesh import resolve_dims
+    from primus.backends.diffusion.diffusers.distributed.state import set_parallel_mesh
+    from primus.backends.diffusion.diffusers.mlperf.callback import parallelism_degrees
+
+    try:
+        set_parallel_mesh(None)
+        assert parallelism_degrees() == (1, 1)
+        set_parallel_mesh(SimpleNamespace(dims=resolve_dims(8, tp=2, cp=2)))
+        assert parallelism_degrees() == (2, 2)
+        set_parallel_mesh(SimpleNamespace(dims=resolve_dims(8, tp=4)))
+        assert parallelism_degrees() == (4, 1)
+    finally:
+        set_parallel_mesh(None)
