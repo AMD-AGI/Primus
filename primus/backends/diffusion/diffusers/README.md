@@ -964,6 +964,15 @@ same config takes 32-row shards where the function installs); so does a function
 payloads (else the build is refused, naming the key: set it false). A key set to `true` explicitly is refused in both cases instead of falling back. `false` keeps the bf16
 payloads everywhere. The bytes copied out are those of the bf16 payloads, so the numerics do not change; Turbo's function compares its bytes with torch's on the first
 gather of every layout and falls back, with a warning, on a mismatch.
+With `fprop_switch_step` (the A6W4 forward switch to FP8, next section) the same key follows the forward: the A6W4 weights are gathered as A6W4 payloads before the switch
+step and as FP8 payloads from it on (`MXFP6A6W4ShardWeight` in both formats; Turbo's `FP8H16ShardPacker` and `FP8H16PrequantizedWeight`, `ops.fp8_prequant`): the E4M3 rows of the shard
+scaled by the weight's *current global abs-max* (`scale = 448 / amax`, the native FP8 weight all-gather), the same MXFP4 dgrad slabs as `AllGatherInput(dim=1)` records, and the
+scale in the gather metadata. Only the uint8 payloads of the one-pass copy-out exist in this format, so the switch refuses `mxfp6_prequant_gather_one_pass_copy_out: false`, a Turbo or
+torch with no route for the function, a group it cannot be installed on, and a torch whose FSDP2 has no `AllGatherInput` records (no fallback to the bf16 payloads; refused at the model build, see the refusal table of the next section). A weight is converted when it is
+eligible for both formats, i.e. also N and K multiples of 256 (`fp8_h16_shard_unsupported`); one that is only A6W4-eligible is not converted and keeps the bf16 gather throughout, where
+the native recipe gathers A6W4 payloads for it before the switch and the bf16 weight after. This has no effect on the numerics, only on the communication volume before the switch: the A6W4 payloads
+are bit for bit the packs of the bf16 weight, so the GEMMs read the same bytes either way (the log line counts the weights that keep the bf16 gather and says why; by the dimensions of
+the Flux transformer, N a multiple of 1024 and K of 1024, none of the A6W4 projections is left out at 8 and 32 ranks: arithmetic, not a run).
 Refused at setup: no `mxfp6` linear, `mxfp6_backward` other than `mxfp4`, `mxfp6_backend` other than `flydsl_hybrid` (the
 tilescale layout, the only layout both packs share; not for the A6W4 forward), `eval_precision: bf16` (there is no bf16 weight), FSDP not applied
 (single process, `sharding: ddp` / `zero1`), and `parallel.bf16_all_gather: false`; also when no weight is eligible. A weight stays on the bf16 gather when it is frozen, wrapped
@@ -1028,12 +1037,34 @@ primus_diffusion_precision:
   mxfp6_fprop_weight: mxfp4
   fprop_switch_step: 1000        # the first FP8 step; 0 (default) = no switch
   fprop_switch_scaling: delayed  # default
+  mxfp6_prequant_gather: true    # optional: gather A6W4 payloads, then FP8 ones (the native FP8 weight all-gather); false = bf16 gather
 primus_diffusion_parallel:
   sharding: zero3                # zero3 or zero2 (FSDP2); parallelism.dp_replicate > 1 is HSDP
   activation_checkpointing: false
 ```
 
-The switch has not run at the real model size, nor on more than one node (see "Limits").
+The real model size ran on one node; no run used more than one node (see "Limits").
+
+**FP8 weight all-gather** (`mxfp6_prequant_gather: true`, native's FP8 weight all-gather; no new key). Without it FSDP2 gathers the bf16 weight and the FP8 forward casts it with its
+delayed scale (native with the FP8 all-gather off). With it the weights of the A6W4 linears are gathered pre-quantized (see "mxfp6_prequant_gather" above): A6W4 payloads for steps `0 .. N-1`, FP8
+payloads from step `N` on, and the weight's FP8 scale is the *current* global amax of the weight, not a delayed one (the activation's scale stays delayed, one state per linear; the
+state's weight slot is neither read nor written, so a linear's state does not become `ready` from its weight). What the schedule does:
+
+* the amax of every converted weight is measured from the fp32 master shards once per optimizer step, after the step and before the next forward: Turbo's `fp8_weight_amax`, one fused
+  norm over the shards and one `all_reduce(MAX)` on the FSDP *shard* group (HSDP replicas hold the same shards, so every replica gets the value a reduction over all ranks would give;
+  the collective is on every rank at the same point, never inside the gather hook). It is measured again at the start of every step from `N` on and at the start of an evaluation
+  pass (`eval_scope`), so a gather always scales by the weights it gathers;
+* a change of format (the flip at step `N`, a resume at a step `>= N`, a rollback to a step `< N`) sets the format on the weights and calls Turbo's `reset_fsdp2_gather_layout`
+  (FSDP2 sizes a parameter's all-gather outputs on its first gather, so the 4-payload and the 3-payload formats need the layout rebuilt); the gathered FP8 weight is built once after
+  the reset and refilled in place on the later gathers (FSDP2 calls the post-all-gather hook with `out=`: the refill writes the new `scale_inv`). At train begin, when nothing
+  changes, the same reset is called once as a capability check, so a torch it refuses fails before step 1, not at step `N`; the end of the run puts the A6W4 format back;
+* no parameter or local tensor is swapped: the shard is the same wrapper in both formats, and the format is a property of its module (`distributed/mx6_prequant_switch.py`).
+
+This is not the native code path in five ways: the format lives in module state plus Turbo's reset, not in a swapped `_local_tensor`; the amax is reduced on the shard group, not on all
+ranks (equal values, see above); it is per projection (q/k/v and the single-block fc1 are separate here and fused in native); the gather is eager (one packer launch per weight, no
+gather CUDA graph, no compile); and after a resume at or after the switch step this trainer continues in FP8 at once, while native runs one A6W4 step and switches after it (read from native's
+code, not run). On both sides a resume after the switch is not bit-identical to an uninterrupted run, because the delayed FP8 input scales are not checkpointed and are measured again at the first resumed forward. Needs Turbo's `ops.fp8_prequant` and `dist.reset_fsdp2_gather_layout` (feature-checked at model build, naming what is missing) and a torch whose FSDP2 has
+`AllGatherInput`.
 
 **Keys.** All are in `primus_diffusion_precision`; each is declared, so a misspelled one fails `options.validate()`.
 
@@ -1059,7 +1090,11 @@ setup when no `groups` entry runs `fp8` (the key would be ignored; with such a g
 | `fprop_switch_step` with neither an `mxfp4` linear nor the A6W4 forward | option validation | nothing to switch |
 | `fprop_after_switch: bf16` with the A6W4 forward | option validation | no bf16 forward with an MXFP4 backward exists; use `fp8` |
 | `fprop_switch_step` with the A6W4 forward and `primus_diffusion_flux.fused_mlp`, `fused_single_mlp` or `fused_linear1` | option validation | the fused ops run the A6W4 recipe only and do not follow the switch to FP8; turn the keys off, or leave the switch off |
-| `mxfp6_prequant_gather: true` | option validation | the gather carries the A6W4 packs of the weight and the FP8 forward casts the bf16 weight; there is no FP8 gather, before or after the switch |
+| `mxfp6_prequant_gather: true` with `mxfp6_prequant_gather_one_pass_copy_out: false` | option validation | the FP8 payloads exist only as the uint8 ones of Turbo's one-pass copy-out |
+| `mxfp6_prequant_gather: true` and a Turbo or torch with no route for the one-pass copy-out, or a group it cannot be installed on | model build | there is no bf16-payload format for the FP8 gather to fall back to (without the switch the same config keeps the bf16 payloads, with a warning) |
+| `mxfp6_prequant_gather: true` and a Primus-Turbo without `ops.fp8_prequant` (`FP8H16ShardPacker`, `FP8H16PrequantizedWeight`, `fp8_h16_shard_unsupported`, `fp8_weight_amax`) or `dist.reset_fsdp2_gather_layout`, or a torch whose FSDP2 has no `AllGatherInput` | model build | feature checks on the symbols, naming what is missing |
+| `mxfp6_prequant_gather: true` with `parallel.all_gather_backend: rccl_sdma` | model build | the FP8 payloads have not been run through the copy-engine all-gather; use `nccl` (the default) |
+| `mxfp6_prequant_gather: true` with a reset that does not reach every converted weight, or weights that are not sharded over one process group | train begin | the format of a weight cannot change: the check fails before the first step |
 | an A6W4 rule broken (`mxfp6_backward` other than `mxfp4`, `mxfp6_backend` other than `default` / `flydsl`, a linear Turbo cannot tile) | option validation, model build | the switch starts from the A6W4 recipe, see above |
 | `parallel.sharding` other than `zero3` / `zero2` | setup | the scale states are per rank; the replicated layouts have not run them |
 | `parallelism.sp_size` > 1 | setup | context parallelism: each rank's delayed activation scale would come from its own sequence shard, and nothing has checked that |
@@ -1079,11 +1114,21 @@ setup when no `groups` entry runs `fp8` (the key would be ignored; with such a g
   scales) and HSDP 2 x 2 on 4 GPUs (`delayed` scales only) ran: each run equals the run without the key before the switch, every A6W4 linear runs one FP8 GEMM and no A6W4 GEMM
   after it, and every A6W4 weight receives a finite, non-zero gradient. The replay against the native linear covers one rank of the FSDP2 run with `delayed` scales
   only: the operands of its first FP8 steps, replayed through the native linear, give bit-equal packs, scales, outputs and gradients (see the table below for what was
-  compared). Not run: more than one node, the real model size, `torch.compile`, the MLPerf mode, resume and rollback on a GPU (CPU
-  tests only), any convergence or speed measurement.
-* No FP8 weight all-gather. FSDP2 gathers the bf16 weight, and the weight's FP8 scale is delayed like the activation's. The native recipe's multi-node settings gather an
-  FP8 weight whose scale is the current global amax (an FP8 all-gather), which is not supported here, so a run with the shipped native 4-node or 8-node settings is not
-  numerically the same recipe as this path. The comparison against the native linear was made with that FP8 gather off.
+  compared). Not run: more than one node, `torch.compile`, the MLPerf mode, a rollback on a GPU (CPU tests only), any convergence or speed
+  measurement. The real model size and a resume on a GPU are covered by the next item.
+* The FP8 weight all-gather (`mxfp6_prequant_gather: true`) was run on a GPU on the reduced Flux above (FSDP2 on 2 GPUs, HSDP 2 x 2 on 4 GPUs; validated locally in an AMD GPU
+  container) with the real packers, copy-out, amax collective and gather reset: each run equals the run without the key before the switch, every A6W4 linear runs one FP8 GEMM
+  after it on the gathered FP8 weight, and for one linear of each of the four weight shapes, at the first three FP8 steps of the FSDP2 run, the gathered FP8 weight, its scale, the
+  GEMM output and the gradients match native's FP8 weight all-gather bit for bit. It also ran at the real model size (random initialisation) on one node with 8 GPUs, FSDP2,
+  eager, validated locally in an AMD GPU container: every A6W4 linear gathers FP8 payloads after the switch, the amax the gather scales by equals the amax of the full fp32
+  weight (checked at the first FP8 step and one later step), every A6W4 weight has a finite, non-zero gradient after the switch, and a resume after the switch restores the fp32 masters bit for bit (it is not bit-identical to an uninterrupted
+  run: the delayed FP8 input scales are not checkpointed and are measured again at the first resumed forward). It also ran on a CPU through real FSDP2 (gloo, 2 ranks and HSDP 2 x 2,
+  both reshard modes; a resume at and after the switch step, a rollback, an evaluation pass) with a fake Primus-Turbo whose bytes check the layouts. Not run: more than one node
+  (world 32 or 64), HSDP at the real size, `torch.compile` and the MLPerf mode, `all_gather_backend: rccl_sdma` (refused with the switch), gradient accumulation above 1,
+  `reshard_after_forward: false`, a validation pass after the switch at the real size, a rollback on a GPU, a whole-model comparison against native (the unfused layout has more
+  GEMM sites than native's fused one), any speed or convergence measurement. A weight that is
+  only A6W4-eligible is not converted (bf16 gather throughout); native gathers its A6W4 payloads before the switch, which changes the communication volume before the switch and nothing in the numerics.
+  The gather is eager: no gather CUDA graph and no compile with it.
 * No `torch.compile` with the switch (an explicit `compile.enable: true` is refused; the `performance` policy keeps the default off), no CUDA graphs, no MLPerf mode.
 * The in-tree Flux has separate q/k/v and fc1 projections where the native one fuses them, so each tensorwise weight scale is per projection: one linear equals native's
   bit for bit, a whole-model comparison does not, even with a perfect port.
@@ -1121,8 +1166,9 @@ kernels alone, where a row says so. *Mapped* means the same setting by reading b
 | FP8 forward: E4M3, tensorwise, FlyDSL GEMM (`FLUX_FP4_FP8_GEMM_BACKEND=flydsl`, `FLUX_FP8_GEMM_BACKEND`) | `Float8QuantConfig(TENSORWISE)`, built by Primus | not needed: Turbo's `gemm_fp8` runs the FlyDSL GEMM. Measured (a, b): the FP8 operands and the GEMM output are bit-equal |
 | `FLUX_FP8_FUSE_BIAS_EPILOGUE=1`, `FLUX_FP8_CSTORE_PER_SHAPE=1` | none | not needed: the bias is added by a separate operation, which equals the fused epilogue bit for bit (measured (c), on the GEMM kernels for every Flux linear shape with a bias, not on the native linear); the C-store variant is a kernel choice with the same bytes (measured (c)) |
 | `FLUX_FP8_DUAL_PACK=1`, `FLUX_FP8_DUAL_DELAYED=1` | `fprop_switch_scaling: delayed` (default) | measured (a, b): the E4M3 activation and weight, the scale each call used and the scale it wrote, the output and both gradients are bit-equal |
-| `FLUX_FP8_ALL_GATHER=1`, `FLUX_FP4_ALL_GATHER=1`, `FLUX_A6W4_FP4_ALL_GATHER`, `FLUX_FP8_AG_PREQUANT`, `FLUX_FP8_AG_FUSED_QUANT`, `FLUX_AG_COLPACK_KMAJOR` and the other gather selectors | none; `mxfp6_prequant_gather: true` is refused with the switch | not supported. The native recipe with `FLUX_FP4_ALL_GATHER=0` (bf16 gather, delayed weight scale) is the one this path matches; the shipped node settings gather an FP8 weight with the current global amax as its scale |
-| `DP_REPLICATE=2` (8 nodes) | `parallelism.dp_replicate: 2` | mapped. HSDP 2 x 2 on 4 GPUs was run with `delayed` scales (scale states per rank, restore after evaluation); the 2 x 32 mesh was not, and the replay against the native linear did not cover HSDP |
+| `FLUX_FP8_ALL_GATHER=1`, `FLUX_FP4_ALL_GATHER=1`, `FLUX_AG_COLPACK_KMAJOR=1`, `FLUX_FP8_AG_FUSED_QUANT=1` | `mxfp6_prequant_gather: true` with the switch keys (and the one-pass copy-out at its default) | mapped. Run on a GPU on the reduced Flux (FSDP2 on 2 GPUs, HSDP 2 x 2; validated locally in an AMD GPU container), where, for one linear of each of the four weight shapes at the first three FP8 steps of the FSDP2 run, the gathered FP8 weight, scale, output and gradients equal native's FP8 weight all-gather bit for bit; also run at the real model size on one node with 8 GPUs (FSDP2, one container), and on CPU through real FSDP2 with a fake Turbo; not run on more than one node, with HSDP at the real size, or compared against native on the whole model. The four settings select the FP4 gather before the switch, the FP8 weight all-gather with the current global amax after it, the K-major dgrad planes and the fused FP8 pack: read on both sides, not compared: the key's two formats are those four settings, with no environment variable |
+| `FLUX_FP8_AG_PREQUANT`, `FLUX_A6W4_FP4_ALL_GATHER` and the other gather selectors | none | not mapped: a performance variant of the pack (not a numerics setting); the A6W4 gather before the switch is the key's own |
+| `DP_REPLICATE=2` (8 nodes) | `parallelism.dp_replicate: 2` | mapped. HSDP 2 x 2 on 4 GPUs was run with `delayed` scales (scale states per rank, restore after evaluation); the 2 x 32 mesh was not, and the replay against the native linear did not cover HSDP. With the FP8 gather the amax is reduced on the shard group of the mesh (the replicas hold the same shards); the CPU tests run HSDP 2 x 2 with it |
 | `FSDP2_REDUCE_DTYPE=bf16` | `primus_diffusion_parallel.reduce_dtype: bfloat16` | mapped |
 | bf16 compute parameters and gather (fp32 masters) | `primus_diffusion_parallel.bf16_all_gather: true` | mapped. The `performance` policy pins the blocks' bf16 gather off for a run with a quantized linear, so set the key explicitly for a switch run |
 | `FSDP2_RESHARD_AFTER_FORWARD=false` | `primus_diffusion_parallel.reshard_after_forward` | mapped, no numerics effect; it has not been run with the switch |

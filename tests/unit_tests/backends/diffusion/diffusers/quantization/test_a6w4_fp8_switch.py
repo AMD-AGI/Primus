@@ -237,6 +237,20 @@ def test_default_scaling_is_delayed_and_the_key_is_declared():
         options.validate()
 
 
+def test_the_prequantized_gather_is_accepted_with_the_switch():
+    """The gather follows the switch (A6W4 payloads before step N, FP8 ones after): the option is no longer refused, with the one-pass
+    copy-out at its default or set to true."""
+    p = mx.precision(**SWITCH, mxfp6_prequant_gather=True)
+    assert p.a6w4_fp8_switch and p.mxfp6_prequant_gather and p.mxfp6_prequant_gather_one_pass_copy_out
+    assert mx.precision(
+        **SWITCH, mxfp6_prequant_gather=True, mxfp6_prequant_gather_one_pass_copy_out=True
+    ).mxfp6_prequant_gather_one_pass_copy_out
+    # without the switch the one-pass key stays a free choice of the gather
+    assert not mx.precision(
+        **A6W4, mxfp6_prequant_gather=True, mxfp6_prequant_gather_one_pass_copy_out=False
+    ).mxfp6_prequant_gather_one_pass_copy_out
+
+
 def test_switch_off_is_not_an_a6w4_switch():
     assert not mx.precision(**A6W4).a6w4_fp8_switch and mx.precision(**A6W4).a6w4_forward
     assert not mx.precision(linear="mxfp6", mxfp6_backward="mxfp4", fprop_switch_step=0).a6w4_fp8_switch
@@ -251,8 +265,11 @@ def test_switch_off_is_not_an_a6w4_switch():
     [
         # no bf16 forward with an MXFP4 backward
         (dict(SWITCH, fprop_after_switch="bf16"), r"fprop_after_switch: fp8 \(got bf16"),
-        # the gather carries the A6W4 packs of the weight: no FP8 gather, before or after the switch
-        (dict(SWITCH, mxfp6_prequant_gather=True), r"cannot be combined with .*mxfp6_prequant_gather"),
+        # the FP8 payloads of the gather exist only as the uint8 ones of Turbo's one-pass copy-out
+        (
+            dict(SWITCH, mxfp6_prequant_gather=True, mxfp6_prequant_gather_one_pass_copy_out=False),
+            "uint8 ones of Turbo's one-pass copy-out",
+        ),
         # a scaling without an A6W4 switch would be ignored
         (
             dict(

@@ -29,6 +29,13 @@ evaluation) and restores it after, so no scale derived from evaluation activatio
 pass, not one batch: the forwards of a pass see each other's updates, as in native, and only the end of the pass puts the
 scales back. ``eval_precision: bf16`` runs the quantized linears in bf16 in evaluation instead, which touches no scale.
 
+With ``mxfp6_prequant_gather: true`` the weights of the A6W4 linears are gathered pre-quantized, and the switch changes the payloads: A6W4 before step ``N``,
+FP8 rows plus the MXFP4 dgrad planes after, scaled by the weight's current global amax (the native FP8 weight all-gather,
+``distributed/mx6_prequant_switch.py``). At the flip, on a resume at or after ``N`` and on a rollback to a step before it the schedule sets the format,
+makes FSDP2 build the new layout (Turbo's ``reset_fsdp2_gather_layout``) and measures the amax; from ``N`` on it measures it again at the start of every
+step (after the previous optimizer step, before the forward) and at the start of an evaluation pass, so that a gather always sees the amax of the weights
+it gathers. At train begin, when nothing changes, it calls the reset once as a capability check.
+
 Under ``torch.compile`` the attribute flip is a guard change, i.e. one recompile of the blocks at the switch (native
 precompiles the FP8 forward; ``switch_precompile`` is not offered here); there is no compile run behind it, so the
 ``performance`` policy keeps the compile default off (``perf.policy.quant_modes_from_options`` counts the switch as ``fp8``)
@@ -84,6 +91,9 @@ class FpropSwitchSchedule(BaseStepCallback):
             None  #: from the checkpoint's provider state, checked at train begin
         )
         self._modules: List[Any] = []
+        self._gather: Optional[Any] = (
+            None  #: ``FP8GatherSwitch`` when the weights are gathered pre-quantized (``mxfp6_prequant_gather``)
+        )
 
     # -- loop events ---------------------------------------------------------------------------------
     def on_setup(self, trainer: Any) -> None:
@@ -172,8 +182,11 @@ class FpropSwitchSchedule(BaseStepCallback):
                 )
             if p.a6w4_fp8_switch and p.fprop_switch_scaling == "delayed":
                 self._make_states()
+            if p.a6w4_fp8_switch and p.mxfp6_prequant_gather:
+                self._gather = self._make_gather(trainer)
         step = int(trainer.step)
         self._apply(step)
+        self._apply_gather(step, train_begin=True)
         # the checkpoint of step ``step`` was saved after step ``step - 1`` ended, so it recorded ``wanted(step)``
         if self.saved_switched is not None and self.saved_switched != self.wanted(step):
             _LOG.warning(
@@ -188,6 +201,7 @@ class FpropSwitchSchedule(BaseStepCallback):
 
     def on_step_begin(self, trainer: Any, step: int) -> None:
         self._apply(int(step))
+        self._apply_gather(int(step))
 
     def on_train_end(self, trainer: Any) -> None:
         self._clear()
@@ -200,7 +214,11 @@ class FpropSwitchSchedule(BaseStepCallback):
         """One evaluation pass (``TrainerLoop.eval_scope``): every delayed scale state is snapshotted on entry and restored on exit, also
         when the pass raises. Inside the pass the forwards run as in training, so each updates the scales and the next one casts with the
         result (native's evaluation does the same); the restore is what keeps those updates out of the next training step. Nothing to do,
-        and no Turbo imported, when no linear holds a state (dynamic scaling, the switch off, no model)."""
+        and no Turbo imported, when no linear holds a state (dynamic scaling, the switch off, no model). With the FP8 weight gather the pass also
+        measures the weights' amax again on entry (the last optimizer step moved them), whether or not a state exists.
+        """
+        if self._gather is not None:
+            self._gather.refresh_amax()  # the weights moved with the last optimizer step: a gather of this pass scales by their amax
         states = [m.fp8_state for m in self._fp8_modules() if getattr(m, "fp8_state", None) is not None]
         if not states:
             yield
@@ -232,6 +250,41 @@ class FpropSwitchSchedule(BaseStepCallback):
 
         for m in self._fp8_modules():
             m.fp8_state = new_fp8_state(m)
+
+    def _make_gather(self, trainer: Any) -> Any:
+        """The switch of the weights' gather format over the A6W4 linears whose weight is a pre-quantized shard (``mxfp6_prequant_gather``)."""
+        from primus.backends.diffusion.diffusers.distributed.mx6_prequant_switch import (
+            FP8GatherSwitch,
+        )
+
+        gather = FP8GatherSwitch.for_model(trainer.engine.module, [m for m in self._fp8_modules()])
+        if gather is None:
+            raise RuntimeError(
+                "primus_diffusion_precision.mxfp6_prequant_gather with fprop_switch_step: no A6W4 linear holds a pre-quantized FSDP2 shard "
+                "(the gather was not applied to this model, or its weights are not sharded by FSDP2)"
+            )
+        return gather
+
+    def _apply_gather(self, step: int, train_begin: bool = False) -> None:
+        """The gather format of the weights for ``step``: FP8 payloads from the switch step on, A6W4 before it. A change (the flip, a resume at or
+        after the switch step, a rollback before it) sets the format, resets FSDP2's gather state and measures the amax; a step that stays in FP8 measures
+        the amax of the weights the last optimizer step left; at train begin with no change the reset runs once as a capability check.
+        """
+        gather = self._gather
+        if gather is None:
+            return
+        want = self.wanted(step)
+        if want != gather.fp8:
+            gather.set_fp8(want)
+            _log(
+                f"[precision] step {step}: the weights' FSDP2 gather carries FP8 payloads"
+                if want
+                else f"[precision] step {step}: the weights' FSDP2 gather carries the A6W4 payloads again (the step is before the switch)"
+            )
+        elif want:
+            gather.refresh_amax()
+        elif train_begin:
+            gather.check_reset()
 
     def reset_states(self) -> None:
         """Back to "no scale yet" for every delayed state (the tensors stay the same tensors): call after weights were loaded into the
@@ -269,6 +322,9 @@ class FpropSwitchSchedule(BaseStepCallback):
         return any(m.fprop_override != self.after for _, m in self._modules)
 
     def _clear(self) -> None:
+        gather, self._gather = self._gather, None
+        if gather is not None:
+            gather.restore()
         for _, m in self._modules:
             m.fprop_override = None
             if getattr(m, "fp8_state", None) is not None:
