@@ -40,7 +40,8 @@ Torch-free, so the choices are validated (and a typo fails) before Primus-Turbo 
 ``eval_precision``    ``same`` (default) | ``bf16``: forward precision of the quantized linears in ``eval()`` mode
 ``mxfp6_prequant_gather``  false (default): pack each FSDP2 shard of the ``mxfp6`` linears' weights on the all-gather stream and
                       gather the MXFP6 / MXFP4 packs instead of the bf16 weight (``distributed/mx6_prequant_gather.py``). The
-                      gathered packs are bit for bit those the forward packs from the bf16 weight. Needs ``linear: mxfp6`` with
+                      gathered packs are bit for bit those the forward packs from the bf16 weight (an eager run is bitwise the
+                      same with and without the key; per-block ``torch.compile`` is equal to compile noise only). Needs ``linear: mxfp6`` with
                       ``mxfp6_backward: mxfp4`` and ``mxfp6_backend: flydsl_hybrid`` (the two packs it carries), no
                       ``eval_precision: bf16`` (the quantized weight has no bf16 copy), and, in ``primus_diffusion_parallel``,
                       FSDP2 with ``bf16_all_gather: blocks`` or ``true``
