@@ -3,7 +3,9 @@
 This guide shows how to run TorchTitan (FSDP2) training on MI355X with FSDP's parameter AllGather
 on RCCL's copy-engine (SDMA) path, and the same run with the AllGather on RCCL kernels for
 comparison. The examples use Llama 3.1 70B; the setup is the same for any TorchTitan model trained
-with FSDP2. Only the AllGather moves to the copy engine; ReduceScatter stays on RCCL kernels.
+with FSDP2. Only the AllGather moves to the copy engine; ReduceScatter stays on RCCL kernels. On the
+AutoModel backend, FSDP2's ReduceScatter can move too: see
+[Copy-engine collectives](../../examples/automodel/README.md#copy-engine-collectives).
 
 ## How it works
 
