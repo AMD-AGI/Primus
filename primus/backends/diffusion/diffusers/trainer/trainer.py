@@ -105,9 +105,14 @@ def wan_key_refusals() -> "tuple[KeyRefusal, ...]":
             lambda: options.flag("primus_diffusion_wan.fused_qkv", False),
             lora=True,
         ),
-        # without AC or without the Turbo op the reader fails; context parallelism is refused here
+        # without AC or without the Turbo op the reader fails; context and pipeline parallelism are refused here (a stage
+        # forward walks only its slice of ``model.blocks``, which may hold placeholders); tensor parallelism is refused at
+        # build, on the DTensor weights (``ffn_down_fused.check_blocks``)
         KeyRefusal(
-            "primus_diffusion_wan.ffn_down_fused", "wan", ("sp_size",), selective_ac.ffn_down_fused_option
+            "primus_diffusion_wan.ffn_down_fused",
+            "wan",
+            ("sp_size", "pp_size"),
+            selective_ac.ffn_down_fused_option,
         ),
     )
 
