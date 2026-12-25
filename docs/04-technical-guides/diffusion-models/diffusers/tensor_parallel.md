@@ -25,7 +25,7 @@ needs `(heads / tp_size) % ulysses == 0`.
 
 Per block (Wan, tp 2, counted with `CommDebugMode` on a tiny CPU model): 7 forward all-reduces (three row-parallel outputs and
 the QK-norm sums of squares) and 11 backward all-reduces. Sharing one input all-reduce between q, k and v of an attention would
-remove about four of them in the backward; it is not implemented.
+remove about four of them in the backward; opt-in sequence parallelism (see "Composition") does it for Wan.
 
 MLPerf mode refuses `parallelism.tp_size > 1`: the warm-up clip is not mesh-aware.
 
@@ -79,6 +79,21 @@ thread-local config, `torch.compiler.config.compile_on_one_rank`, fails on the a
 
 Per-GPU throughput metrics are divided by the TP degree taken from the mesh, and the run disclosure records the TP degree that actually ran.
 
+**Sequence parallelism (opt-in, Wan T2V and I2V).** `parallelism.tp_sequence_parallel: true` (default `false`; it is not the
+context-parallel degree, which is `sp_size`) is torchtitan's TP + SP layout. The residual stream between the blocks is sharded on
+the sequence over the TP group, so the norms, the modulation, the gates and the residual adds run on `S / tp` tokens; the input
+of each attention and of the FFN is all-gathered (one gather feeds q, k and v, so the backward has one reduce-scatter instead of
+three all-reduces) and the row-parallel outputs reduce-scatter. The patch embedding hands each rank its token range, the head
+runs replicated after a gather, and the text context stays replicated. `scale_shift_table` and the `norm2` affine see only this
+rank's tokens, so their gradients are partial sums and are summed over the TP group (the same rule as the per-head QK norm
+weights); results equal the run without it. It saves block-input activation memory and elementwise work; **no speedup is
+claimed** (GPU validation pending). Refused: `tp_size` 1 (nothing to shard), context parallelism (`sp_size > 1`), a token count
+`tp_size` does not divide (at the first forward; the tiny-model count is 8), Wan 2.2 TI2V per-token timesteps, and every
+model other than Wan. Validation sampling is refused with it, as with any TP run. Composes with activation checkpointing, FSDP2 /
+HSDP and the TP replica check. At setup, a parameter in a
+block that sees only this rank's tokens and is not in the plan's summed list raises (a model change that adds one would
+otherwise train with that gradient scaled by `1 / tp`).
+
 ## Evidence
 
 | Check | Status |
@@ -89,6 +104,8 @@ Per-GPU throughput metrics are divided by the TP degree taken from the mesh, and
 | Each sharded-dimension check, the strict plan check, each refusal above, mutants of the replicated-gradient sync | tested on CPU |
 | Compiled TP blocks against eager TP blocks, fp32, gloo: loss, gradient norm, per-parameter gradients and weights after three steps (tiny Wan, Qwen-Image, Flux; `aot_eager` and `inductor`, `fullgraph`; Wan and Flux with activation checkpointing; dp 2 x tp 2); one graph per block class and no recompile | tested on CPU |
 | Tiny Wan (4 blocks), 2 ranks, GPU (`tp_gpu_diag.py`): TP 2 against one device, fp32 and bf16 | run on GPU; within the test's tolerance bands |
+| Sequence parallelism (opt-in) against one process and against the same TP run without it, fp32, gloo: output, loss, per-step gradient norm, every step-0 gradient, weights (tiny Wan, tp 2 / 4, dp 2 x tp 2, HSDP 2 x tp 2, I2V attention); blocks hold `S / tp` tokens; one all-gather and one reduce-scatter per TP region; with activation checkpointing; the TP replica check; every refusal | tested on CPU |
+| Sequence parallelism on GPU (tiny Wan, tp 2, 20 steps against the run without it), real sizes, memory and step time | GPU validation pending |
 | 20-step trainer smokes on GPU, tiny random-initialised models, synthetic latents: TP 2 for Wan, Qwen-Image and Flux; Wan with the flash attention backend; CP 2 x TP 2; TP 4; dp_shard 2 x TP 2; HSDP 2 x TP 2 | run on GPU; every run completed with finite losses, TP-sharded parameters on every rank, and the TP-replicated parameters equal across the TP peers at steps 1, 10 and 20 |
 | Noise sampling on GPU in the same smokes | the TP peers (and the CP peers) draw identical timesteps and noisy latents (first 5 steps checked) |
 | The replicated-gradient sync on GPU | GPU validation pending (the GPU control run without the sync did not differ at this tiny size; the CPU mutant tests above cover it) |
