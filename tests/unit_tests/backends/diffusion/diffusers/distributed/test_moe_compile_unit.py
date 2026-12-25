@@ -628,11 +628,12 @@ def test_the_policy_still_compiles_a_model_without_moe_layers_by_default(fresh_o
 # ---------------------------------------------------------------- the MoE pin under pipeline parallelism
 
 
-def _moe_under_pp(pp_section=None, policy="performance", compile_section=None, **facts):
-    """The compile item a policy resolves for a model with MoE layers under pipeline parallelism (``facts``: the router and the rest)."""
+def _moe_under_pp(pp_section=None, policy="performance", compile_section=None, parallel=None, **facts):
+    """The compile item a policy resolves for a model with MoE layers under pipeline parallelism (``facts``: the router and the rest;
+    ``parallel``: more keys of ``primus_diffusion_parallel``)."""
     sections = {
         "primus_diffusion_perf": {"policy": policy},
-        "primus_diffusion_parallel": {"sharding": "zero3"},
+        "primus_diffusion_parallel": {"sharding": "zero3", **(parallel or {})},
     }
     if pp_section is not None:
         sections["primus_diffusion_pp"] = pp_section
@@ -696,9 +697,9 @@ def test_the_policy_keeps_token_choice_without_pp_opt_in_off_the_timed_run(fresh
 
 
 def test_the_no_pp_pins_and_switch_do_not_reach_a_pipeline_run(fresh_options, monkeypatch):
-    """Under a default-on schedule the pipeline rule decides for a model with MoE layers: token choice compiles at any ``ep_size``, with any
-    expert backend and with activation checkpointing, and ``COMPILE_MOE_DEFAULT_ON`` (the no-PP switch) changes neither it nor the
-    expert-choice pin."""
+    """Under a default-on schedule the pipeline rule decides for a model with MoE layers: token choice compiles at any ``ep_size`` and with
+    any expert backend, and ``COMPILE_MOE_DEFAULT_ON`` (the no-PP switch) changes neither it nor the expert-choice pin.
+    """
     for moe_default in (True, False):
         monkeypatch.setattr(pol, "COMPILE_MOE_DEFAULT_ON", moe_default)
         for ep in (1, 2, 4):
@@ -709,13 +710,47 @@ def test_the_no_pp_pins_and_switch_do_not_reach_a_pipeline_run(fresh_options, mo
         assert "only for router: token_choice under pipeline parallelism" in item.note, item
     sections = dict(
         primus_diffusion_perf={"policy": "performance"},
-        primus_diffusion_parallel={"sharding": "zero3", "activation_checkpointing": True},
+        primus_diffusion_parallel={"sharding": "zero3"},
         primus_diffusion_moe={"router": "token_choice", "expert_backend": "loop"},
     )
     _load(**sections)
     item = pol.resolve(pol.Facts(fsdp=True, pp=2, ep=2, moe_router=True, token_choice=True), {}).items[
         pol.K_COMPILE
     ]
+    assert item.value is True and item.source == "policy", item
+
+
+@pytest.mark.parametrize("ep", [1, 2], ids=["ep1", "ep2"])
+@pytest.mark.parametrize("pp_section", PP_ON[:2])
+def test_activation_checkpointing_pins_the_token_choice_default_off_under_pp_as_without_it(
+    fresh_options, pp_section, ep
+):
+    """The step-time check under pipeline parallelism ran without activation checkpointing and no run has compile with it and an eagerly run
+    MoE layer, so the default stays off there as it does without pipeline parallelism; an explicit ``enable: true`` still compiles (the V
+    schedules refuse activation checkpointing at setup, so the default-on schedules it can apply to are the 1F1B ones).
+    """
+    item = _moe_under_pp(pp_section, token_choice=True, ep=ep, parallel={"activation_checkpointing": True})
+    assert item.value is False and item.source == "pinned", item
+    assert "activation_checkpointing is on for a model with MoE layers" in item.note, item
+    assert "under pipeline parallelism covers only what its step-time check timed" in item.note, item
+    assert "enable: true" in item.note, item
+    item = _moe_under_pp(
+        pp_section,
+        token_choice=True,
+        ep=ep,
+        parallel={"activation_checkpointing": True},
+        compile_section={"enable": True},
+    )
+    assert item.value is True and item.source == "explicit", item
+    # off (explicit or not): the default is on
+    for parallel in ({"activation_checkpointing": False}, {}):
+        item = _moe_under_pp(pp_section, token_choice=True, ep=ep, parallel=parallel)
+        assert item.value is True and item.source == "policy", (parallel, item)
+
+
+def test_a_dense_model_keeps_the_compile_default_with_activation_checkpointing_under_pp(fresh_options):
+    """The pin is a MoE-layer pin: a model without them compiles by default with activation checkpointing under pipeline parallelism."""
+    item = _moe_under_pp(None, moe_router=False, parallel={"activation_checkpointing": True})
     assert item.value is True and item.source == "policy", item
 
 
