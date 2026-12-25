@@ -1,0 +1,22 @@
+# Generation-CLI contact smoke on the stock Wan2.1-T2V-1.3B-Diffusers directory (already a diffusers export: the
+# transformer is in its ``transformer`` subfolder, the text encoder, tokenizer, VAE and scheduler next to it). Not a
+# Primus run config: it is read by the generation CLI,
+#   python -m primus.backends.diffusion.diffusers.generate --config <this file> \
+#       --set model_path=<dir> --set pipeline_path=<dir> --set output_dir=<out>
+# Small and short on purpose (9 frames at 256 x 256, 4 steps): it proves load -> sample -> VAE decode -> files, not quality.
+primus_diffusion_generate:
+  model: wan
+  model_path: /path/to/Wan2.1-T2V-1.3B-Diffusers   # replace (--set model_path=...)
+  subfolder: transformer
+  pipeline_path: /path/to/Wan2.1-T2V-1.3B-Diffusers  # replace (--set pipeline_path=...)
+  output_dir: ./output/smoke/generate_wan
+  prompt: a red fox running through snow
+  height: 256
+  width: 256
+  frames: 9
+  num_steps: 4
+  cfg_scale: null
+  seed: 0
+  dtype: bfloat16
+  device: cuda
+  save_latents: true

@@ -9,6 +9,7 @@
 import importlib.util
 import logging
 import re
+import sys
 import warnings
 from importlib import metadata
 from pathlib import Path
@@ -138,6 +139,24 @@ def _no_parallel_mesh_leaks():
     set_parallel_mesh(None)
     yield
     set_parallel_mesh(None)
+
+
+@pytest.fixture(autouse=True)
+def _no_attention_state_leaks():
+    """What the attention build hook left in place (the backend it recorded, the rebound diffusers FLASH/AITER
+    functions) is process-wide: no test may see another's. Nothing to undo until a test imported the hook module.
+    """
+
+    def reset():
+        turbo = sys.modules.get("primus.backends.diffusion.diffusers.attention.turbo")
+        if turbo is not None:
+            turbo.reset_installed()
+            if "diffusers.models.attention_dispatch" in sys.modules:
+                turbo.db.uninstall_turbo_attention()
+
+    reset()
+    yield
+    reset()
 
 
 @pytest.fixture(autouse=True)
