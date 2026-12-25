@@ -190,6 +190,10 @@ def _fresh_dynamo():
 def _reference(dp, M, spec):
     """One process, the whole model with the compile hook: every dp rank's micro-batches with the generators the loop would hold."""
     from primus.backends.diffusion.diffusers import options
+    from primus.backends.diffusion.diffusers.distributed.mesh import (
+        ParallelDims,
+        ParallelMesh,
+    )
     from primus.backends.diffusion.diffusers.distributed.state import set_parallel_mesh
     from primus.backends.diffusion.diffusers.engine import DiffusersEngine, EngineConfig
     from primus.backends.diffusion.diffusers.engine.engine import objective_loss
@@ -198,7 +202,8 @@ def _reference(dp, M, spec):
     )
 
     _fresh_dynamo()
-    set_parallel_mesh(None)
+    # a one-rank layout without a device mesh: the engine wants a layout on several ranks, and no hook wraps it (the reference stays unsharded)
+    set_parallel_mesh(ParallelMesh(ParallelDims(), None))
     options.load(_sections(spec))
     eng = DiffusersEngine(
         _reference_model(spec), EngineConfig(lr=LR, max_grad_norm=_clip(spec), device="cpu")
