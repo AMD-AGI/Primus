@@ -347,8 +347,11 @@ def test_the_two_presets_differ_only_in_the_latent_and_the_run_name():
         assert syn["latent_t"] * (syn["latent_h"] // 2) * (syn["latent_w"] // 2) == tokens
 
 
+@pytest.mark.parametrize("bf16_gather", [None, "blocks"])  # "blocks": the GPU memory screen the header names
 @pytest.mark.parametrize("name", sorted(PRESETS))
-def test_the_presets_load_and_pass_the_setup_checks_on_eight_gpus(fresh_options, monkeypatch, name):
+def test_the_presets_load_and_pass_the_setup_checks_on_eight_gpus(
+    fresh_options, monkeypatch, name, bf16_gather
+):
     from primus.backends.diffusion.diffusers import components, options
     from primus.backends.diffusion.diffusers.args import DiffusersArgBuilder
     from primus.backends.diffusion.diffusers.data.synthetic import SyntheticConfig
@@ -359,6 +362,9 @@ def test_the_presets_load_and_pass_the_setup_checks_on_eight_gpus(fresh_options,
     ov = _overrides(name)
     for k in ("steps", "gradient_accumulation_steps", "save_steps", "seed"):
         ov["training"][k] = int(ov["training"][k])
+    # the memory screen of the header, next to the file's router_dtype: float32 (it does not apply to the token-choice router)
+    if bf16_gather:
+        ov["primus_diffusion_parallel"]["bf16_all_gather"] = bf16_gather
     builder = DiffusersArgBuilder()
     builder.update({**ov, "model": yaml.safe_load(MODEL_YAML.read_text())["model"]})
     args = builder.finalize()
@@ -372,6 +378,8 @@ def test_the_presets_load_and_pass_the_setup_checks_on_eight_gpus(fresh_options,
     trainer._validate_ep(args)
     DiffusersTrainer._validate_run_options(args)
     assert options.get("primus_diffusion_moe.router") == "token_choice"
+    assert options.get("primus_diffusion_moe.router_dtype") == "float32"
+    assert options.get("primus_diffusion_parallel.bf16_all_gather") == bf16_gather
     assert options.get("primus_diffusion_moe.top_k") == 6
     assert options.get("primus_diffusion_moe.shared_expert") is True
     assert args.sections["parallelism"]["ep_size"] == 8
