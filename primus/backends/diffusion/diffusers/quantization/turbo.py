@@ -11,15 +11,25 @@ Only wiring: the numerics (quantization recipes, GEMMs, FP8/FP4 autograd) are Pr
 (``__class__`` assignment), so Parameter objects, names and state_dict keys are untouched.
 
 * :class:`Float8Linear` runs FP8 (tensorwise) and MXFP8.
-* :class:`Float6Linear` runs MXFP6, with an MXFP6 or MXFP4 backward (Turbo's ``gemm_fp6``, ``Float6QuantConfig``).
+* :class:`Float6Linear` runs MXFP6, with an MXFP6 or MXFP4 backward (Turbo's ``gemm_fp6``, ``Float6QuantConfig``); the A6W4
+  forward of it (``mxfp6_fprop_weight: mxfp4``) switches at ``fprop_switch_step`` to Turbo's tensorwise FP8 forward with the
+  same MXFP4 backward (``gemm_fp8`` with a ``Float8QuantConfig`` whose ``dgrad_format`` / ``wgrad_format`` are ``E2M1_X2``).
 * :class:`Float4Linear` runs MXFP4 (Turbo ships only the ``gemm_fp4`` op). With ``mxfp4_backward: fp8`` its
   backward is tensorwise FP8 with the output gradient in E5M2 and the weight and the activation in E4M3, the
   recipe of ``Format.HYBRID`` in the backward of ``gemm_fp8``, which is what runs after ``fprop_switch_step``.
 
 Two runtime switches, both plain attributes the schedule / eval mode read, no new op: ``fprop_override`` (set by
 ``quantization/schedule.py`` at ``fprop_switch_step``) runs a Float4Linear in tensorwise FP8 or bf16 through the
-same ``gemm_fp8`` / ``F.linear`` calls as its high-precision-backward path, and ``eval_bf16`` runs a linear in bf16
+same ``gemm_fp8`` / ``F.linear`` calls as its high-precision-backward path, runs a Float6Linear of the A6W4 forward in
+Turbo's tensorwise FP8 forward with the A6W4 MXFP4 backward (below), and ``eval_bf16`` runs a linear in bf16
 while the module is in ``eval()`` mode (``eval_precision: bf16``).
+
+The FP8 forward of a Float6Linear (``fprop_override == "fp8"``) is ``gemm_fp8(x, w, config=fp8_config, scaling_state=fp8_state)``
+and nothing else: Turbo's op pads the tokens, packs both operands and the MXFP4 column packs of its backward, and owns the
+numerics. With delayed scales (``fprop_switch_scaling: delayed``) the scales live in ``fp8_state``, a Turbo
+``DelayedScalingStateOnUse`` the schedule makes for this linear at the start of the run (a plain attribute: not a buffer, so it
+is neither moved by ``module.to`` nor saved in a checkpoint), resets after every weight load, and snapshots and restores around an
+evaluation pass (:func:`preserve_fp8_states`).
 
 Turbo's ops are not autocast-aware: they would receive the fp32 activations and fp32 master weights of the
 production configuration (fp32 params under bf16 autocast) and ask for an unsupported fp32-output GEMM.
@@ -210,19 +220,69 @@ def _fp6_linear(x, linear: nn.Linear, config, min_tokens: int = 2, add_bias: boo
     return out.view(*x.shape[:-1], linear.out_features)
 
 
+def _fp8_switch_linear(x, linear: nn.Linear, add_bias: bool = True):
+    """The tensorwise FP8 forward with the A6W4 MXFP4 backward of ``linear`` (``linear.fp8_config``, and for delayed scales its
+    ``fp8_state``), bias outside the GEMM (``add_bias=False``: not added, for a caller that adds it itself). The tokens need no
+    padding here: Turbo's op zero-pads them to 256 and slices the output back, as ``gemm_fp6`` plus ``_pad_tokens`` do.
+    """
+    from primus_turbo.pytorch.ops import gemm_fp8
+
+    config, state = linear.fp8_config, linear.fp8_state
+    if config is None:
+        raise RuntimeError(
+            f"{SECTION}.fprop_switch_step: a Float6Linear was switched to the FP8 forward but has no fp8_config (only the A6W4 "
+            "linears converted with the switch on have one)"
+        )
+    if state is None and config.strategy.name == "DELAYED":
+        raise RuntimeError(
+            f"{SECTION}.fprop_switch_scaling=delayed: this Float6Linear has no scaling state (the fprop_switch_step schedule makes "
+            "it at the start of the run, before the first step)"
+        )
+    x2d, weight, dtype = _compute(x, linear)
+    bias = linear.bias if add_bias else None
+    if x2d.shape[0] < linear.min_tokens:
+        out = torch.nn.functional.linear(x2d, weight, bias.to(dtype) if bias is not None else None)
+        return out.view(*x.shape[:-1], linear.out_features)
+    out = gemm_fp8(
+        x2d,
+        weight,
+        trans_a=False,
+        trans_b=True,
+        out_dtype=dtype,
+        config=config,
+        **({} if state is None else {"scaling_state": state}),
+    )
+    if bias is not None:
+        out = out + bias.to(dtype)
+    return out.view(*x.shape[:-1], linear.out_features)
+
+
 # Primus-Turbo could provide this: autocast-aware Turbo Float6Linear
 class Float6Linear(nn.Linear):
-    """Linear whose matmul runs in MXFP6 (``self.config``: MXFP6 or MXFP4 backward), bias outside the GEMM."""
+    """Linear whose matmul runs in MXFP6 (``self.config``: MXFP6 or MXFP4 backward), bias outside the GEMM.
+
+    The A6W4 forward (``mxfp6_fprop_weight: mxfp4``) can switch to the tensorwise FP8 forward with the same MXFP4 backward:
+    ``fp8_config`` (set at the swap when ``fprop_switch_step`` is on) is the config of that forward, ``fprop_override`` (set by
+    ``quantization/schedule.py``) turns it on, and ``fp8_state`` holds its delayed scales. All three are class defaults, so a
+    linear of a run without the switch has none of them in its ``__dict__``."""
 
     config = None
     min_tokens = (
         2  # the single-token guard of Float8Linear (the timestep embedder at batch 1); unmeasured here
     )
     eval_bf16 = False
+    #: None or ``"fp8"``: the forward after ``fprop_switch_step`` (``quantization/schedule.py``)
+    fprop_override = None
+    #: ``Float8QuantConfig`` of the switched forward (TENSORWISE, E2M1_X2 backward); ``None`` when the linear cannot switch
+    fp8_config = None
+    #: the ``DelayedScalingStateOnUse`` of this linear's FP8 GEMM (``fprop_switch_scaling: delayed``), made by the schedule
+    fp8_state = None
 
     def forward(self, x):
         if self.eval_bf16 and not self.training:
             return nn.Linear.forward(self, x)
+        if self.fprop_override == "fp8":
+            return _fp8_switch_linear(x, self)
         return _fp6_linear(x, self, self.config, self.min_tokens)
 
     def forward_without_bias(self, x):
@@ -230,6 +290,8 @@ class Float6Linear(nn.Linear):
         (``primus_diffusion_flux.fused_qk_norm_rope``: Turbo's ``dit_qk_norm_rope`` adds the QKV bias)."""
         if self.eval_bf16 and not self.training:
             return torch.nn.functional.linear(x, self.weight)
+        if self.fprop_override == "fp8":
+            return _fp8_switch_linear(x, self, add_bias=False)
         return _fp6_linear(x, self, self.config, self.min_tokens, add_bias=False)
 
     def extra_repr(self):
@@ -296,6 +358,44 @@ def fp6_config(p: Precision):
     if p.mxfp6_backend != "default":
         kwargs["default_backend"] = getattr(BackendType, p.mxfp6_backend.upper())
     return Float6QuantConfig(**kwargs)
+
+
+def fp8_switch_config(p: Precision):
+    """The ``Float8QuantConfig`` the A6W4 linears run after ``fprop_switch_step``: tensorwise E4M3 with FP32 scales, ``strategy`` DELAYED
+    (``fprop_switch_scaling: delayed``) or DYNAMIC, and an MXFP4 backward (``dgrad_format`` = ``wgrad_format`` = ``E2M1_X2``). For
+    this combination Turbo's backward is the A6W4 one (all four operands on the 16-point Hadamard), so the switch changes the forward
+    only; the forward GEMM is Turbo's default for it (FlyDSL)."""
+    from primus_turbo.pytorch.core.low_precision import (
+        Float8QuantConfig,
+        Format,
+        ScalingGranularity,
+        ScalingStrategy,
+    )
+
+    return Float8QuantConfig(
+        granularity=ScalingGranularity.TENSORWISE,
+        strategy=getattr(ScalingStrategy, p.fprop_switch_scaling.upper()),
+        dgrad_format=Format.E2M1_X2,
+        wgrad_format=Format.E2M1_X2,
+    )
+
+
+def new_fp8_state(linear: nn.Linear):
+    """A fresh ``DelayedScalingStateOnUse`` for the FP8 GEMM of ``linear`` (its ``fp8_config``), on the device of its weight: the
+    operands of the GEMM are on that device, and Turbo's op refuses a state on another one."""
+    from primus_turbo.pytorch.core import DelayedScalingStateOnUse
+
+    return DelayedScalingStateOnUse(linear.fp8_config, device=linear.weight.device)
+
+
+def preserve_fp8_states(states):
+    """Context manager: run a block with the delayed scale ``states`` updating as usual, then put every scale and ready flag back to what it was on
+    entry (also when the block raises): Turbo's ``preserve_scaling_states``. For an evaluation pass, whose forwards must not leave scales
+    derived from their activations in a training step. The restore is in place, so the tensors keep their addresses.
+    """
+    from primus_turbo.pytorch.core import preserve_scaling_states
+
+    return preserve_scaling_states(list(states))
 
 
 def fp4_config(p: Precision):
@@ -405,6 +505,100 @@ def _require_fp6(lp, p: Precision) -> None:
         raise RuntimeError(f"{', '.join(asked)}: Turbo rejects the config: {exc}") from exc
 
 
+#: the ``Float8QuantConfig`` fields of the FP8 forward with an MXFP4 backward (Turbo, public API)
+FP8_SWITCH_FIELDS = ("strategy", "dgrad_format", "wgrad_format")
+
+
+def _require_fp8_switch(lp, p: Precision) -> None:
+    """Raise unless ``lp`` and ``primus_turbo.pytorch`` can run the A6W4 -> FP8 forward switch as ``p`` asks: ``Float8QuantConfig``
+    with ``strategy`` / ``dgrad_format`` / ``wgrad_format``, ``ScalingStrategy.DELAYED``, ``DelayedScalingStateOnUse`` (delayed scales),
+    ``preserve_scaling_states`` (an evaluation pass's updates taken back) and ``gemm_fp8(scaling_state=)``. Feature detection on public
+    symbols, never on a version number."""
+    import dataclasses
+    import importlib
+    import inspect
+
+    import primus_turbo
+
+    key = f"{SECTION}.fprop_switch_step"
+    delayed = p.fprop_switch_scaling == "delayed"
+    missing = []
+    cfg_cls = getattr(lp, "Float8QuantConfig", None)
+    if cfg_cls is None:
+        missing.append("Float8QuantConfig")
+    else:
+        have = {f.name for f in dataclasses.fields(cfg_cls)}
+        missing += [f"Float8QuantConfig.{n}" for n in FP8_SWITCH_FIELDS if n not in have]
+    strategy = getattr(lp, "ScalingStrategy", None)
+    if strategy is None or not hasattr(strategy, p.fprop_switch_scaling.upper()):
+        missing.append(f"ScalingStrategy.{p.fprop_switch_scaling.upper()}")
+    gemm_fp8 = getattr(importlib.import_module("primus_turbo.pytorch.ops"), "gemm_fp8", None)
+    if gemm_fp8 is None:
+        missing.append("ops.gemm_fp8")
+    elif delayed:
+        try:
+            params = inspect.signature(gemm_fp8).parameters
+            # a wrapper that takes **kwargs may pass it on: the two setup calls below hand it the state and tell
+            has_state = "scaling_state" in params or any(
+                q.kind is inspect.Parameter.VAR_KEYWORD for q in params.values()
+            )
+        except (TypeError, ValueError):
+            has_state = False
+        if not has_state:
+            missing.append("gemm_fp8(scaling_state=)")
+        core = importlib.import_module("primus_turbo.pytorch.core")
+        if not hasattr(core, "DelayedScalingStateOnUse"):
+            missing.append("core.DelayedScalingStateOnUse")
+        if not hasattr(core, "preserve_scaling_states"):  # takes an evaluation pass's updates back
+            missing.append("core.preserve_scaling_states")
+    if missing:
+        raise RuntimeError(
+            f"{key} with the A6W4 forward needs a Primus-Turbo with the tensorwise FP8 forward with an MXFP4 backward"
+            f"{' and delayed scales' if delayed else ''}; installed primus_turbo {getattr(primus_turbo, '__version__', 'unknown')} lacks "
+            f"{', '.join(missing)}"
+        )
+    try:
+        fp8_switch_config(p)  # Turbo validates the combination
+    except (ValueError, TypeError, AssertionError) as exc:
+        raise RuntimeError(f"{key}: Turbo rejects the FP8 switch config: {exc}") from exc
+
+
+def _preflight_fp8_switch(p: Precision) -> None:
+    """Run Turbo's FP8 forward with the A6W4 MXFP4 backward twice, eagerly, at setup (forward and backward of one 256 x 256 output
+    tile, K 1024, constants; two calls so a delayed state is used from its first call and from its second), like ``_preflight_gemm``:
+    the lazy first-call work happens here, outside any ``torch.compile`` region, and an unsupported GPU or Turbo is refused at
+    setup rather than at the first step after the switch. The state is a scratch one, not the model's."""
+    n, k = MXFP6_ALIGN, p.in_feature_multiple()
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    from primus_turbo.pytorch.ops import gemm_fp8
+
+    cfg = fp8_switch_config(p)
+    state = None
+    if p.fprop_switch_scaling == "delayed":
+        from primus_turbo.pytorch.core import DelayedScalingStateOnUse
+
+        state = DelayedScalingStateOnUse(cfg, device=device)
+    try:
+        with torch.enable_grad(), torch.autocast(device_type=device, enabled=False):
+            for _ in range(2):
+                a = torch.full((n, k), 0.5, dtype=torch.bfloat16, device=device, requires_grad=True)
+                b = torch.full((n, k), 0.5, dtype=torch.bfloat16, device=device, requires_grad=True)
+                out = gemm_fp8(
+                    a,
+                    b,
+                    trans_a=False,
+                    trans_b=True,
+                    out_dtype=torch.bfloat16,
+                    config=cfg,
+                    **({} if state is None else {"scaling_state": state}),
+                )
+                out.float().sum().backward()
+    except Exception as exc:
+        raise RuntimeError(
+            f"{SECTION}.fprop_switch_step: the two setup calls of the FP8 forward failed: {exc}"
+        ) from exc
+
+
 def _preflight_gemm(p: Precision) -> None:
     """Run Turbo's public GEMM once, eagerly, at setup (forward and backward, one 256 x 256 output tile of constants; K 256,
     or 1024 for the A6W4 forward).
@@ -457,12 +651,19 @@ class TurboBackend:
             _require_fp6(lp, p)
         if p.linear == "mxfp6":
             _preflight_gemm(p)
+        if p.a6w4_fp8_switch:  # also when the A6W4 linears are a group, not ``linear``
+            _require_fp8_switch(lp, p)
+            _preflight_fp8_switch(p)
 
     def fp6(self, p: Precision) -> Convert:
         cfg = fp6_config(p)
+        # the config of the A6W4 -> FP8 switch rides on the linear; a run without the switch sets nothing more than before
+        switch_cfg = fp8_switch_config(p) if p.a6w4_fp8_switch else None
 
         def convert(lin: nn.Linear) -> None:
             lin.__class__, lin.config = Float6Linear, cfg
+            if switch_cfg is not None:
+                lin.fp8_config = switch_cfg
 
         return convert
 

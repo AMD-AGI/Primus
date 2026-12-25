@@ -217,12 +217,22 @@ def census_mode() -> str:
 
 def quant_modes_from_options() -> Tuple[str, ...]:
     """The linear modes some linear may run in: ``primus_diffusion_precision.linear`` and the modes of ``groups``
-    (``bf16`` omitted). Read raw; the values are validated by the precision section, and an unknown one is never in
-    :data:`COMPILE_EVIDENCE_MODES`."""
+    (``bf16`` omitted), plus ``fp8`` when ``fprop_switch_step`` switches a forward to FP8 (the capability request of the
+    precision section says the same). Read raw; the values are validated by the precision section, and an unknown one is
+    never in :data:`COMPILE_EVIDENCE_MODES`."""
     modes = [options.string("primus_diffusion_precision.linear", "bf16").lower()]
     groups = options.get("primus_diffusion_precision.groups")
     if isinstance(groups, dict):
         modes += [str(m).strip().lower() for m in groups.values()]
+    try:
+        switch_step = options.integer("primus_diffusion_precision.fprop_switch_step", 0) or 0
+    except ValueError:  # malformed: the precision section reports it at setup
+        switch_step = 0
+    if (
+        switch_step > 0
+        and options.string("primus_diffusion_precision.fprop_after_switch", "fp8").lower() == "fp8"
+    ):
+        modes.append("fp8")  # a forward that switches to FP8 has no compile run
     return tuple(dict.fromkeys(m for m in modes if m != "bf16"))
 
 
