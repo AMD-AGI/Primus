@@ -130,6 +130,9 @@ modules:
       ddp_average_in_collective: true
       # smaller grad / param buckets: the reduce-scatter starts earlier in the backward
       ddp_num_buckets: 24
+      # the experts' data-parallel group is a single rank (EP 4 = DP 4): their buckets skip the identity
+      # reduce-scatter / all-gather RCCL would run as a full pass over the expert gradients and parameters
+      ddp_skip_single_rank_grad_reduce: true
       # off: the dense / head wgrads keep the separate add (see the header)
       gradient_accumulation_fusion: false
       # the other parameters' gradients two micro-batches per add, the first pass storing (see the header)
