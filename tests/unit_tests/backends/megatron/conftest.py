@@ -17,29 +17,36 @@ import torch
 from primus.core.utils import logger
 
 
-@pytest.fixture(autouse=True, scope="session")
-def setup_logger():
-    """Initialize the Primus logger for megatron tests that use log_rank_0.
+@pytest.fixture(autouse=True)
+def setup_logger(monkeypatch):
+    """Give megatron tests a Primus logger for ``log_rank_0``, and take it away afterwards.
 
     The Primus ``_logger`` global is ``None`` until configured, so tests that
-    log (e.g. test_warmup_convergence.py) raise ``AttributeError`` when run
-    without a prior logger-init. This session-scoped autouse fixture removes
-    that ordering dependency. Subdirectories may override it with an identically
-    named fixture (see diffusion/training/conftest.py).
+    log (e.g. test_warmup_convergence.py) raise ``AttributeError`` without a
+    logger. This fixture removes that ordering dependency without leaking: it
+    only sets the ``_logger`` global (monkeypatch restores it after each test)
+    and leaves loguru's sinks, the root logging handlers and the root level
+    alone. Do not call the real ``logger.setup_logger`` here or in a
+    subdirectory override: it is a once-per-process call that replaces the root
+    handlers, sets the root level to NOTSET and keeps a stderr sink, so tests
+    that read ``capsys`` / ``caplog`` could fail when they run later in the
+    same process.
     """
-    logger_cfg = logger.LoggerConfig(
-        exp_root_path=os.environ.get("UT_LOG_PATH", "ut_out"),
-        work_group="develop",
-        user_name="root",
-        exp_name="unittest",
-        module_name="UT-training",
-        file_sink_level="DEBUG",
-        stderr_sink_level="INFO",
-        node_ip="localhost",
-        rank=os.environ.get("RANK", 0),
-        world_size=os.environ.get("WORLD_SIZE", 1),
+    from loguru import logger as loguru_logger
+
+    monkeypatch.setattr(
+        logger,
+        "_logger",
+        loguru_logger.bind(
+            team="develop",
+            user="root",
+            exp="unittest",
+            module_name="UT-training",
+            node_ip="localhost",
+            rank=os.environ.get("RANK", 0),
+            world_size=os.environ.get("WORLD_SIZE", 1),
+        ),
     )
-    logger.setup_logger(logger_cfg, is_head=False)
 
 
 def _is_mxfp4_supported():
