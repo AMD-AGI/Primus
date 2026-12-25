@@ -1,0 +1,105 @@
+# FLUX.1-schnell, 256 x 256, micro-batch 32 per GPU, synthetic latents: the diffusers backend with the settings of the
+# NeMo AutoModel recipe it is compared with (flux_1_schnell_sq256_synthetic-BF16-pretrain.yaml: every setting below is one
+# that recipe uses; the data, model, optimizer and objective blocks are those of
+# flux.1_schnell_t2i_diffusers-synthetic-pretrain.yaml).
+# Every key is opt-in and read by name; nothing here changes the defaults of any other config.
+#
+# The AutoModel Flux recipe stores the parameters in bf16 (`param_dtype`), has no activation checkpointing (so no keep list),
+# reshards no FSDP unit and not the root after the forward pass, reduces in bf16, gathers in bf16 including the root, compiles each of the 19 + 38 blocks with torch.compile defaults
+# (no max-autotune mode), makes the single-stream blocks return fresh tensors (here done by the compile hook) and defers the host
+# syncs of the loop (here: the sync-free loop).
+# Not set in this preset: the recipe's fused q/k/v projections and fused Primus-Turbo Flux ops (linear + GELU, q/k RMSNorm +
+# RoPE, single-stream adaLN, dual-stream gated residual + adaLN).
+#
+# Not run on a GPU yet: sync_free: true next to the per-block compile that the performance policy turns on, with bf16
+# gradients (param_dtype: bfloat16), has no run; the user presets set sync_free: false because sync-free and compile have
+# never run together. Run this preset on 8 GPUs before relying on it.
+#
+# Needs Primus-Turbo >= v0.8.0 (flash attention) and a bf16-capable GPU. Set OUTPUT_DIR to a unique path per run.
+env:
+  # The AutoModel recipe's environment (existing ROCm / torch variables).
+  TORCHINDUCTOR_COORDINATE_DESCENT_TUNING: "1"
+  TORCHINDUCTOR_MAX_AUTOTUNE_POINTWISE: "1"
+  GPU_MAX_HW_QUEUES: "2"
+
+work_group: ${PRIMUS_TEAM:local}
+user_name: ${PRIMUS_USER:local}
+exp_name: ${PRIMUS_EXP_NAME:flux.1_schnell_t2i_diffusers-automodel-parity-256px-pretrain}
+workspace: ${PRIMUS_WORKSPACE:./output}
+
+platform:
+  config: platform_local.yaml
+
+modules:
+  pre_trainer:
+    framework: diffusion
+    config: pre_trainer.yaml
+    model: flux.1_schnell_diffusers.yaml
+    overrides:
+      training:
+        steps: ${MAX_STEPS:100}
+        gradient_accumulation_steps: 1
+        output_dir: ${OUTPUT_DIR:./output/flux.1_schnell_t2i_diffusers-automodel-parity-256px-pretrain}
+        save_steps: 0
+        seed: 10007
+
+      checkpoint:
+        resume: false
+        final_save: false
+
+      data:
+        source: synthetic_latents
+
+      primus_diffusion_data:
+        batch_size: 32
+        seed: 0
+        synthetic:
+          latent_c: 16
+          latent_h: 32
+          latent_w: 32
+          text_len: 256
+          text_dim: 4096
+          pooled_dim: 768
+          per_step: false
+          device_resident: true
+
+      optimizer:
+        lr: 2.0e-4
+        weight_decay: 0.1
+        betas: [0.9, 0.95]
+
+      lr_scheduler:
+        type: constant
+
+      parallelism:
+        sp_size: 1
+
+      primus_diffusion_objective:
+        name: flux_mlperf
+
+      primus_diffusion_attention:
+        backend: flash
+
+      # Per-block compile with the torch.compile default mode (the AutoModel recipe sets no mode; `mode` is left unset),
+      # the gradient clip folded into the optimizer step and the sync-free loop (AutoModel: fast_grad_clip, defer_host_sync).
+      primus_diffusion_perf:
+        policy: performance
+        sync_free: true
+
+      primus_diffusion_parallel:
+        # AutoModel: activation_checkpointing false, so nothing is kept or recomputed.
+        activation_checkpointing: false
+        # AutoModel's reshard policy: no block and not the root is resharded after forward (fsdp.reshard_after_forward: false).
+        reshard_after_forward: false
+        reduce_dtype: bfloat16
+        # bf16 parameter storage as the AutoModel recipe (torch_dtype == compute_dtype == bfloat16): parameters, gradients and AdamW
+        # state in bf16, no autocast. A throughput / parity preset, not for convergence (the default is fp32 master weights).
+        param_dtype: bfloat16
+        # AutoModel applies one bf16 parameter policy to every FSDP unit, the root included (the embedders, proj_out, norm).
+        # With bf16 parameter storage every unit, the root too, already gathers in bf16 (the parameters are bf16), so this key
+        # changes nothing under param_dtype: bfloat16; it is set to keep the recipe's key; it overrides the policy's `blocks` default (no effect under bf16 storage).
+        bf16_all_gather: true
+
+      primus_diffusion_metrics:
+        memory: true
+        memory_interval: 10

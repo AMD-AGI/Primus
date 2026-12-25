@@ -69,7 +69,19 @@ def compile_units(model: Any) -> List[Any]:
     return [getattr(u, "_checkpoint_wrapped_module", u) for u in model.fsdp_wrap_units()]
 
 
+def _compile_forward_only(model: Any) -> bool:
+    """True when the units are compiled through ``forward`` rather than ``nn.Module.compile``: only for a model the
+    ``zero1_flat`` build hook attached its flat-bucket manager to (see ``apply_compile``). The attached manager decides,
+    not the option: a single-process run with ``sharding: zero1_flat`` has no manager and no hook to keep out of the
+    traced region."""
+    from primus.backends.diffusion.diffusers.distributed.flat_buckets import flat_of
+
+    return flat_of(model) is not None
+
+
 def apply_compile(model: Any, cfg: CompileConfig) -> Any:
+    import torch
+
     kwargs = cfg.compile_kwargs()
     _warn_recompile_budget_once()
     if not hasattr(model, "fsdp_wrap_units"):
@@ -78,8 +90,15 @@ def apply_compile(model: Any, cfg: CompileConfig) -> Any:
     if prepare is not None:
         prepare()  # model-specific input stabilisation (e.g. Flux single blocks: contiguous outputs)
     n = 0
+    forward_only = _compile_forward_only(model)
     for unit in compile_units(model):
-        unit.compile(**kwargs)
+        if forward_only:
+            # ``sharding: zero1_flat``: the all-gather wait is a forward-pre-hook on the unit, which ``nn.Module.compile``
+            # (it compiles ``_call_impl``, hooks included) would put inside the traced region. Compiling ``forward``
+            # leaves the hooks eager and the graph the same.
+            unit.forward = torch.compile(unit.forward, **kwargs)
+        else:
+            unit.compile(**kwargs)
         n += 1
     if n == 0:
         raise ValueError("primus_diffusion_compile.enable is set but the model has no fsdp_wrap_units()")
