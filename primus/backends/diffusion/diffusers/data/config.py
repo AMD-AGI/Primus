@@ -42,6 +42,7 @@ options.declare(
     "reader",  # online source: "pkg.module:callable" building the raw sample reader
     "vae",  # online source: "pkg.module:callable" building the VAE (encode(pixels) -> latents)
     "text_encoder",  # online source: "pkg.module:callable" building the text encoder (encode(prompts))
+    "online",  # online sources: in-tree encoder route {route: wan | flux, model, clips_dir, captions, ...}, see encoders.py
     "synthetic",  # synthetic_latents source: mapping {latent_c, latent_t, latent_h, latent_w, text_len, text_dim, ...}
     "device_lookahead",  # the loop copies the next batch to the GPU before the optimizer step (data/lookahead.py; false)
 )
