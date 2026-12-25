@@ -31,6 +31,10 @@ Torch-free, so the choices are validated (and a typo fails) before Primus-Turbo 
                       ``mxfp4_backward``: a forward-only switch with an MXFP4 backward needs one op with per-pass
                       precision (not in Primus-Turbo yet) and is refused
 ``eval_precision``    ``same`` (default) | ``bf16``: forward precision of the quantized linears in ``eval()`` mode
+``autocast_dtype``    ``bf16`` (default) | ``fp32``: the compute dtype over the fp32 master weights; ``fp32`` turns
+                      autocast off (fp32 compute). Refused with a low-precision linear (they quantize bf16
+                      activations) and, at setup, with the options that need bf16 autocast
+                      (:meth:`Precision.validate_autocast_compat`)
 
 Capabilities a mode needs: ``fp8`` -> ``fp8``; ``mxfp8`` and ``mxfp4`` -> ``mx``.
 
@@ -63,6 +67,7 @@ options.declare(
     "fprop_switch_step",
     "fprop_after_switch",
     "eval_precision",
+    "autocast_dtype",
 )
 
 _GRANULARITY_REFUSED = (
@@ -78,6 +83,28 @@ BAND_PRECISIONS = ("tw_fp8", "bf16")
 GROUP_MODES = MODES  #: what a group may run in
 AFTER_SWITCH = ("fp8", "bf16")
 EVAL_PRECISIONS = ("same", "bf16")
+AUTOCAST_DTYPES = ("bf16", "fp32")  #: fp32 = autocast off, compute in the (fp32) parameter dtype
+
+#: Options of other components that run only under bf16 autocast, refused with ``autocast_dtype: fp32``
+#: (:meth:`Precision.validate_autocast_compat`): ``(option, value that needs bf16, why)``; ``True`` means "any enabled
+#: flag". Each key is declared by its own component; a component that is not in this tree leaves its key unset, so its
+#: row is inert until it lands. A component that needs bf16 autocast adds one row here.
+_FLUX_FUSED_WHY = (
+    "the fused Flux Turbo ops take BF16 operands; only bf16 autocast casts the fp32 masters for them "
+    "(without it they raise at the first step)"
+)
+BF16_AUTOCAST_ONLY = (
+    (
+        "primus_diffusion_objective.name",
+        "flux_mlperf",
+        "the flux_mlperf objective builds the model inputs in bf16 (the MLPerf reference recipe)",
+    ),
+    ("primus_diffusion_moe.expert_backend", "grouped_mm", "Turbo grouped_gemm needs bf16"),
+    ("primus_diffusion_wan.ffn_down_fused", True, "the fused FFN-down needs bf16 autocast"),
+    ("primus_diffusion_flux.fused_gelu", True, _FLUX_FUSED_WHY),
+    ("primus_diffusion_flux.fused_adaln", True, _FLUX_FUSED_WHY),
+    ("primus_diffusion_flux.fused_adaln_dual", True, _FLUX_FUSED_WHY),
+)
 
 #: Every Turbo FP8 GEMM works on multiples of 16 (the MFMA tile); MXFP8 scales blocks of 32 along K.
 FP8_ALIGN = 16
@@ -143,6 +170,7 @@ class Precision:
     fprop_switch_step: int = 0
     fprop_after_switch: str = "fp8"
     eval_precision: str = "same"
+    autocast_dtype: str = "bf16"
 
     @classmethod
     def from_options(cls) -> "Precision":
@@ -161,12 +189,18 @@ class Precision:
             fprop_switch_step=_count("fprop_switch_step", 0),
             fprop_after_switch=_choice("fprop_after_switch", "fp8", AFTER_SWITCH),
             eval_precision=_choice("eval_precision", "same", EVAL_PRECISIONS),
+            autocast_dtype=_choice("autocast_dtype", "bf16", AUTOCAST_DTYPES),
         )
         p.validate_recipe()
         return p
 
     def validate_recipe(self) -> None:
         """Combinations that cannot run on today's Turbo ops fail here, before any model is touched."""
+        if self.autocast_dtype != "bf16" and self.linear != "bf16":
+            raise ValueError(
+                f"{SECTION}.autocast_dtype={self.autocast_dtype} with linear={self.linear}: the low-precision "
+                "linears quantize bf16 activations; run them with autocast_dtype: bf16"
+            )
         if self.groups and self.linear == "bf16":
             raise ValueError(
                 f"{SECTION}.groups needs {SECTION}.linear to be the default mode of the unlisted linears "
@@ -190,6 +224,47 @@ class Precision:
                 "backward) needs a Turbo op with per-pass precision, which does not exist yet. Today's "
                 "ops switch forward and backward together: set mxfp4_backward to the same value."
             )
+
+    def torch_autocast_dtype(self):
+        """The engine's autocast dtype: ``torch.bfloat16``, or ``None`` (autocast off) for ``fp32``."""
+        import torch
+
+        return torch.bfloat16 if self.autocast_dtype == "bf16" else None
+
+    def validate_autocast_compat(self) -> None:
+        """``autocast_dtype: fp32`` runs the model without autocast: refuse, at setup, what needs bf16 autocast.
+
+        Run after the perf policy: under ``performance`` it pins the bf16 all-gather off for ``fp32`` (an explicit
+        ``bf16_all_gather`` stays and is refused here). MLPerf mode knows the key (``mlperf/logging.py``
+        ``UNDERSTOOD_KEYS``) and refuses a non-bf16 engine in its run check."""
+        if self.autocast_dtype == "bf16":
+            return
+        from primus.backends.diffusion.diffusers.attention import (
+            turbo as attention_turbo,
+        )
+        from primus.backends.diffusion.diffusers.distributed.fsdp import (
+            bf16_gather_mode_from_options,
+        )
+
+        what = f"{SECTION}.autocast_dtype={self.autocast_dtype}"
+        backend = (
+            attention_turbo.installed_backend().lower()
+        )  # the key unset: the default, if Turbo can serve it
+        if backend != "sdpa":
+            raise ValueError(
+                f"{what} with primus_diffusion_attention.backend={backend}: the fp8 / custom attention kernels take "
+                "bf16 inputs cast by autocast; use backend: sdpa or autocast_dtype: bf16"
+            )
+        if bf16_gather_mode_from_options() != "off":
+            gather = options.get("primus_diffusion_parallel.bf16_all_gather")
+            raise ValueError(
+                f"{what} with primus_diffusion_parallel.bf16_all_gather={gather!r}: the gather would silently "
+                "stay fp32 (no autocast dtype to gather in); set bf16_all_gather: false"
+            )
+        for path, needs, why in BF16_AUTOCAST_ONLY:
+            if options.flag(path) if needs is True else options.string(path, "").lower() == needs:
+                setting = path if needs is True else f"{path}={needs}"
+                raise ValueError(f"{what} with {setting}: {why}; use autocast_dtype: bf16")
 
     @property
     def enabled(self) -> bool:
