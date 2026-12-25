@@ -43,6 +43,11 @@ from primus.backends.diffusion.diffusers.quantization.precision import (
     SECTION,
     Precision,
 )
+from primus.backends.diffusion.diffusers.quantization.wgrad_args import (
+    FUSED_WGRAD_FLAG,
+    gemm_wgrad_kwargs,
+    weight_in,
+)
 
 Convert = Callable[[nn.Linear], None]
 
@@ -169,7 +174,7 @@ def _compute(x: torch.Tensor, linear: nn.Linear):
     """
     dtype = torch.get_autocast_dtype("cuda") if torch.is_autocast_enabled("cuda") else x.dtype
     x2d = x.reshape(-1, linear.in_features).to(dtype).contiguous()
-    return x2d, linear.weight.to(dtype), dtype
+    return x2d, weight_in(linear, dtype), dtype
 
 
 def _fp8_linear(x, linear: nn.Linear, config, token_align: int, min_tokens: int = 2):
@@ -190,22 +195,30 @@ def _fp8_linear(x, linear: nn.Linear, config, token_align: int, min_tokens: int 
     return out.view(*x.shape[:-1], linear.out_features)
 
 
-def _fp6_linear(x, linear: nn.Linear, config, min_tokens: int = 2):
-    """The MXFP6 forward of ``linear`` (``config``), bias outside the GEMM. Tokens are zero-padded to 256: ``gemm_fp6``
-    needs M, N and K multiples of 256 (wgrad contracts over the tokens, and zero rows add nothing to it)."""
+def _fp6_linear(x, linear: nn.Linear, config, min_tokens: int = 2, add_bias: bool = True):
+    """The MXFP6 forward of ``linear`` (``config``), bias outside the GEMM (``add_bias=False``: not added, for a caller
+    that adds it itself). Tokens are zero-padded to 256: ``gemm_fp6`` needs M, N and K multiples of 256 (wgrad contracts
+    over the tokens, and zero rows add nothing to it)."""
     from primus_turbo.pytorch.ops import gemm_fp6
 
     x2d, weight, dtype = _compute(x, linear)
+    bias = linear.bias if add_bias else None
     if x2d.shape[0] < min_tokens:
-        out = torch.nn.functional.linear(
-            x2d, weight, linear.bias.to(dtype) if linear.bias is not None else None
-        )
+        out = torch.nn.functional.linear(x2d, weight, bias.to(dtype) if bias is not None else None)
         return out.view(*x.shape[:-1], linear.out_features)
     padded, real = _pad_tokens(x2d, MXFP6_ALIGN)
-    out = gemm_fp6(padded, weight, trans_a=False, trans_b=True, out_dtype=dtype, config=config)
+    out = gemm_fp6(
+        padded,
+        weight,
+        trans_a=False,
+        trans_b=True,
+        out_dtype=dtype,
+        config=config,
+        **gemm_wgrad_kwargs(linear),
+    )
     out = out[:real]
-    if linear.bias is not None:
-        out = out + linear.bias.to(dtype)
+    if bias is not None:
+        out = out + bias.to(dtype)
     return out.view(*x.shape[:-1], linear.out_features)
 
 
@@ -224,8 +237,35 @@ class Float6Linear(nn.Linear):
             return nn.Linear.forward(self, x)
         return _fp6_linear(x, self, self.config, self.min_tokens)
 
+    def forward_without_bias(self, x):
+        """``forward`` without the bias add, for a caller that applies ``self.bias`` itself
+        (``primus_diffusion_flux.fused_qk_norm_rope``: Turbo's ``dit_qk_norm_rope`` adds the QKV bias)."""
+        if self.eval_bf16 and not self.training:
+            return torch.nn.functional.linear(x, self.weight)
+        return _fp6_linear(x, self, self.config, self.min_tokens, add_bias=False)
+
     def extra_repr(self):
         return f"{super().extra_repr()}, config={self.config}"
+
+
+class MainGradLinear(nn.Linear):
+    """A bf16 linear, left unquantized (a Flux adaLN modulation linear: M = 32 rows, not worth an MXFP6 GEMM), whose weight
+    gradient Turbo's ``linear_main_grad`` writes into ``weight.main_grad`` when ``sharding: zero1_flat`` with
+    ``flat_fused_wgrad`` has wired it (``FUSED_WGRAD_FLAG``). Until then, and in every run without the key, it is the stock
+    ``nn.Linear`` (the swap is by ``__class__`` assignment, ``models/flux/main_grad_linear.py``). The bias gradient is
+    returned as usual."""
+
+    def forward(self, x):
+        if not getattr(self, FUSED_WGRAD_FLAG, False):
+            return nn.Linear.forward(self, x)
+        from primus_turbo.pytorch.ops import linear_main_grad
+
+        # the resident weights are bf16 views of the flat buffer: under bf16 autocast the stock linear computes in bf16 too
+        if x.dtype != self.weight.dtype:
+            x = x.to(self.weight.dtype)
+        return linear_main_grad(
+            x, self.weight, self.bias, fuse_bgrad_accum_pattern="megatron", wgrad_overwrite=True
+        )
 
 
 # Primus-Turbo could provide this: autocast-aware Turbo Float8Linear

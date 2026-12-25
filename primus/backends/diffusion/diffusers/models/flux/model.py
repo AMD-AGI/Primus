@@ -31,7 +31,7 @@ from __future__ import annotations
 import json
 import math
 import os
-from typing import Optional, Tuple
+from typing import Any, Mapping, Optional, Tuple
 
 import torch
 from diffusers import FluxTransformer2DModel
@@ -44,6 +44,12 @@ from primus.backends.diffusion.diffusers.interface import (
 )
 from primus.backends.diffusion.diffusers.metrics import flops as flops_lib
 from primus.backends.diffusion.diffusers.models._subfolder import resolve_subfolder
+from primus.backends.diffusion.diffusers.models.flux import (
+    fused_linear1,
+    fused_ops,
+    fused_qkv,
+    split_proj_out,
+)
 from primus.backends.diffusion.diffusers.models.flux.init import init_torchtitan
 from primus.backends.diffusion.diffusers.registry import register_model
 
@@ -87,6 +93,8 @@ def flux_ids(
 @register_model(FluxTransformer2DModel, name="flux")
 class PrimusFluxTransformer(PrimusDiffusionModel, FluxTransformer2DModel):
     INTERFACE_VERSION = 1
+    #: the projection-fusion build hook (``distributed/projection_fusion.py``) fuses this model on this key
+    projection_fusion_key = fused_qkv.KEY
     # Declare only what is tested. Context parallelism splits image and text tokens evenly (256 + 256 at 256px) and
     # is added with the PR that tests it. ``fp8`` / ``mx``: the 418 unfused block linears swap to the Turbo FP8 /
     # MXFP8 / MXFP4 linears (CPU-tested with a fake Turbo; the GPU numerics check is open). ``lora``: PEFT on the
@@ -105,7 +113,7 @@ class PrimusFluxTransformer(PrimusDiffusionModel, FluxTransformer2DModel):
             raise ValueError("this Flux variant has a guidance embedder: pass `guidance`")
         txt = conditioning["encoder_hidden_states"]
         img_ids, txt_ids = self._ids(latents, conditioning, txt.shape[1])
-        return self(
+        out = self(
             hidden_states=latents,
             timestep=timestep,
             guidance=guidance if self.config.guidance_embeds else None,
@@ -115,6 +123,10 @@ class PrimusFluxTransformer(PrimusDiffusionModel, FluxTransformer2DModel):
             txt_ids=txt_ids,
             return_dict=False,
         )[0]
+        if getattr(self, "_primus_report_fused_calls", False):
+            self._primus_report_fused_calls = False
+            fused_ops.report_calls()
+        return out
 
     def _ids(self, latents, conditioning, text_len: int):
         img_ids, txt_ids = conditioning.get("img_ids"), conditioning.get("txt_ids")
@@ -212,6 +224,11 @@ class PrimusFluxTransformer(PrimusDiffusionModel, FluxTransformer2DModel):
             inner = getattr(block, "_checkpoint_wrapped_module", block)
             if isinstance(inner, _ContiguousOutputSingleBlock):
                 continue  # already swapped (also when wrapped afterwards)
+            if getattr(inner, fused_ops._FLAG, False):
+                # a block with a fused forward (``primus_diffusion_flux.fused_gelu`` / ``fused_ln_modulate_bwd``): that
+                # forward replaces the class's and clones the outputs itself when asked
+                setattr(inner, fused_ops.CLONE_FLAG, True)
+                continue
             if type(inner) is not FluxSingleTransformerBlock:
                 raise RuntimeError(
                     f"prepare_for_compile: single_transformer_blocks[{i}] is a {type(inner).__name__}, not a stock "
@@ -252,6 +269,7 @@ class PrimusFluxTransformer(PrimusDiffusionModel, FluxTransformer2DModel):
             ("transformer_blocks.*.attn.add_*", txt),  # the text stream of a double block
             ("transformer_blocks.*.attn.to_add_out", txt),
             ("transformer_blocks.*.ff_context.*", txt),
+            ("transformer_blocks.*.attn.to_added_qkv", txt),  # fused text-stream q/k/v (fused_qkv)
             ("single_transformer_blocks.*", img + txt),  # one joint sequence
         ]
         layers = flops_lib.matmul_flops(self, rules, default_tokens=img, training=True)
@@ -279,12 +297,190 @@ class PrimusFluxTransformer(PrimusDiffusionModel, FluxTransformer2DModel):
         other.set_qk_norm_eps(self.qk_norm_eps())
 
     def save_pretrained(self, save_directory, *args, **kwargs):
-        """Stock ``save_pretrained`` plus the ``primus_flux.json`` sidecar (QK-norm epsilon)."""
+        """Stock ``save_pretrained`` plus the ``primus_flux.json`` sidecar (QK-norm epsilon). A model with fused
+        q/k/v projections (``primus_diffusion_flux.fused_qkv``) or a split ``proj_out`` (``fused_single_mlp``) is saved
+        through an unfused meta copy, so the files carry the stock diffusers names."""
+        if self.has_stock_layout_changes():
+            state = self.state_dict()  # a fresh dict: stock_state_dict consumes it
+            if any(fused_qkv._is_dtensor(t) for t in state.values()):
+                raise ValueError(
+                    "a sharded (DTensor) model with fused or split parameters cannot be saved directly: use "
+                    "DiffusersEngine.save_pretrained"
+                )
+            state = {k: v.detach().cpu() for k, v in state.items()}
+            with torch.device("meta"):
+                plain = type(self).from_config(self.config)
+            self.copy_runtime_settings(plain)
+            plain.load_state_dict(self.stock_state_dict(state), assign=True)
+            return plain.save_pretrained(
+                save_directory, *args, **kwargs
+            )  # unfused: no recursion; writes the sidecar
         out = super().save_pretrained(save_directory, *args, **kwargs)
         if kwargs.get("is_main_process", True):
             with open(os.path.join(save_directory, SIDECAR), "w") as f:
                 json.dump({"qk_norm_eps": self.qk_norm_eps()}, f)
         return out
+
+    # ---- fused projections and Turbo ops ---------------------------------------------------------
+    def fuse_qkv_for_training(self) -> int:
+        """Fuse every attention's ``to_q/to_k/to_v`` into ``to_qkv`` and a double block's text ``add_q/k/v_proj`` into
+        ``to_added_qkv``, deleting the originals (``primus_diffusion_flux.fused_qkv``; ``models/flux/fused_qkv.py``).
+        Run before quantization, LoRA, AC, FSDP and the optimizer. Idempotent; refuses a partially fused model. Returns
+        the attentions fused."""
+        from primus.backends.diffusion.diffusers import options
+
+        if options.get("primus_diffusion_precision.groups"):
+            raise ValueError(
+                f"{fused_qkv.KEY} is not supported with primus_diffusion_precision.groups: the groups name the stock "
+                "to_q / to_k / to_v / add_*_proj linears, which fusing replaces (use the uniform `linear` mode)"
+            )
+        from primus.backends.diffusion.diffusers.quantization import precision as prec
+
+        # ``linear: mxfp6`` is allowed: its scales are per 32-element block along the contraction dimension, so
+        # concatenating the three projections along the output dimension keeps every block and the scale granularity; only
+        # the quantized linear count changes (the quantization hook, order 200, runs after this one, order 150, and converts
+        # the concatenated ``to_qkv`` / ``to_added_qkv``). Another quantized precision is refused.
+        if prec.Precision.from_options().modes_in_use() not in ((), ("mxfp6",)):
+            raise ValueError(
+                f"{fused_qkv.KEY} is not supported with a quantized precision (primus_diffusion_precision) other than "
+                "linear: mxfp6: fusing q/k/v changes the tensorwise scale granularity and the quantized linear count, "
+                "which no test covers yet"
+            )
+        count = fused_qkv.fuse_model(self)
+        self._primus_fused_qkv = True
+        fused_qkv.log(f"fused qkv: {count} attentions (to_qkv, and to_added_qkv in the double blocks)")
+        return count
+
+    def use_fused_ops(
+        self,
+        gelu: bool = False,
+        adaln: bool = False,
+        adaln_dual: bool = False,
+        qk_norm_rope: bool = False,
+        ln_modulate_bwd: bool = False,
+    ) -> dict:
+        """Bind Primus-Turbo's fused FLUX ops to the blocks (``primus_diffusion_flux.fused_gelu`` / ``fused_adaln`` /
+        ``fused_adaln_dual`` / ``fused_ln_modulate_bwd``; ``models/flux/fused_ops.py``) and, with ``qk_norm_rope``
+        (``primus_diffusion_flux.fused_qk_norm_rope``; needs the fused projections), the fused q/k RMSNorm + RoPE
+        attention processor (``models/flux/fused_qk_norm_rope.py``). Run before quantization, LoRA, AC and FSDP. Raises
+        ``ValueError`` for what cannot be honoured. Returns ``{what: count}``."""
+        counts = fused_ops.enable(
+            self,
+            gelu=gelu,
+            adaln=adaln,
+            dual=adaln_dual,
+            qk_norm_rope=qk_norm_rope,
+            ln_modulate_bwd=ln_modulate_bwd,
+        )
+        self._primus_report_fused_calls = bool(
+            counts
+        )  # logged once after the first forward (see ``report_calls``)
+        return counts
+
+    def export_splits(self):
+        """``{fused name: [(stock name, row offset, rows), ...]}`` while the projections are fused, else ``None``: the q/k/v
+        projections (``fused_qkv``) and, with ``fused_linear1``, each single block's ``linear1`` (its rows are the stock ``to_q`` /
+        ``to_k`` / ``to_v`` and ``proj_mlp``)."""
+        if not getattr(self, "_primus_fused_qkv", False):
+            return None
+        table = fused_qkv.split_table(self)
+        if getattr(self, fused_linear1.MODEL_FLAG, False):
+            table.update(fused_linear1.split_table(self))
+        return table
+
+    def export_merges(self):
+        """``{stock name: (dim, [(live name, offset, size), ...])}`` while the single blocks' ``proj_out`` is split into two
+        parameters (``primus_diffusion_flux.fused_single_mlp``), else ``None``: the stock tensor is the live ones
+        concatenated along ``dim`` (the reverse of :meth:`export_splits`; ``models/flux/split_proj_out.py``).
+        """
+        if not getattr(self, "_primus_split_proj_out", False):
+            return None
+        return split_proj_out.merge_table(self)
+
+    def has_stock_layout_changes(self) -> bool:
+        """Whether the live parameters differ from the stock diffusers ones (fused q/k/v, a fused ``linear1``, a split
+        ``proj_out``): exports and ``save_pretrained`` then go through :meth:`stock_state_dict`."""
+        return bool(
+            getattr(self, "_primus_fused_qkv", False)
+            or getattr(self, fused_linear1.MODEL_FLAG, False)
+            or getattr(self, "_primus_split_proj_out", False)
+        )
+
+    def stock_state_dict(self, state: Mapping[str, Any]) -> dict:
+        """``state`` (a mutable state dict of this model, full tensors) with the fused entries split back and the split
+        entries merged back to the stock diffusers names (cloned row blocks / concatenated column blocks); every other
+        entry is passed through uncopied under its clean name. This **consumes and empties** ``state`` (each fused or
+        split tensor is popped before it is converted). Nothing fused or split: returns a copy of ``state`` and leaves
+        it intact."""
+        from primus.backends.diffusion.diffusers.export.exporter import merge_pieces
+        from primus.backends.diffusion.diffusers.export.names import clean_name
+
+        splits, merges = self.export_splits(), self.export_merges()
+        if not splits and not merges:
+            return dict(state)
+        splits, merges = splits or {}, merges or {}
+        merge_of = {live: stock for stock, (_, pieces) in merges.items() for live, _, _ in pieces}
+        out, pending = {}, {}
+        for key in list(state):
+            name = clean_name(key)
+            value = state.pop(key)
+            if name in merge_of:
+                stock = merge_of[name]
+                pending.setdefault(stock, {})[name] = value
+                dim, pieces = merges[stock]
+                if len(pending[stock]) == len(pieces):
+                    out[stock] = merge_pieces(pending.pop(stock), dim, pieces)
+                continue
+            pieces = splits.get(name)
+            if pieces is None:
+                out[name] = value
+            else:
+                out.update(fused_qkv.split_rows(value.detach(), pieces))
+                del value
+        if pending:
+            raise ValueError(f"cannot write the stock names of {sorted(pending)}: a split part is missing")
+        return out
+
+    def runtime_state(self) -> Mapping[str, Any]:
+        state = dict(super().runtime_state())
+        if getattr(self, "_primus_fused_qkv", False):
+            state["flux_fused_qkv"] = (
+                True  # recorded only when fused: unfused checkpoints stay byte-identical
+            )
+        if getattr(self, "_primus_split_proj_out", False):
+            state["flux_split_proj_out"] = True  # likewise
+        if getattr(self, "_primus_fused_linear1", False):
+            state["flux_fused_linear1"] = (
+                True  # likewise (to_qkv and proj_mlp are one linear1, proj_out is whole)
+            )
+        return state
+
+    def check_resume_state(self, saved) -> None:
+        super().check_resume_state(saved)
+        saved = dict(saved or {})  # a missing record means unfused / unsplit
+        was = bool(saved.get("flux_fused_qkv", False))
+        now = bool(getattr(self, "_primus_fused_qkv", False))
+        if was != now:
+            raise ValueError(
+                f"the checkpoint was written with primus_diffusion_flux.fused_qkv={str(was).lower()}, this run has "
+                f"{str(now).lower()}: set it to match (resume needs the same parameter names)"
+            )
+        was = bool(saved.get("flux_fused_linear1", False))
+        now = bool(getattr(self, "_primus_fused_linear1", False))
+        if was != now:
+            raise ValueError(
+                f"the checkpoint was written with primus_diffusion_flux.fused_linear1={str(was).lower()}, this run has "
+                f"{str(now).lower()}: set it to match (the key holds each single block's to_qkv and proj_mlp as one linear1 "
+                "parameter and keeps proj_out whole, so resume needs the same parameter names)"
+            )
+        was = bool(saved.get("flux_split_proj_out", False))
+        now = bool(getattr(self, "_primus_split_proj_out", False))
+        if was != now:
+            raise ValueError(
+                f"the checkpoint was written with primus_diffusion_flux.fused_single_mlp={str(was).lower()}, this run "
+                f"has {str(now).lower()}: set it to match (the key splits each single block's proj_out into two "
+                "parameters, so resume needs the same parameter names)"
+            )
 
     def init_weights(self, seed: Optional[int] = None) -> None:
         """TorchTitan init, bit-exact with the native ``Flux.init_weights`` (see ``init.py``)."""

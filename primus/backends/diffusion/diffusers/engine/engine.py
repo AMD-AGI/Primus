@@ -110,6 +110,10 @@ class EngineConfig:
     #: dtype. Use with fp32 parameters for bf16 training with fp32 master weights; a bf16 model with a
     #: small LR would otherwise not learn (updates below the bf16 resolution round away).
     autocast_dtype: Optional[torch.dtype] = None
+    #: ``primus_diffusion_parallel.param_dtype`` of the run (``"float32"`` | ``"bfloat16"``), set by the trainer: the dtype
+    #: the parameters, gradients and optimizer state are stored in. Written to ``trainer_state.pt``; a resume under another
+    #: value is refused, because loading would round the saved weights and AdamW moments (or widen them) silently.
+    param_dtype: str = "float32"
     #: a non-finite gradient norm drops the step (no update, LR not advanced); False raises instead (MLPerf mode)
     skip_nonfinite_grad: bool = True
     #: the sync-free step (``primus_diffusion_perf.sync_free``): the loss, the gradient norm and the finite check stay on
@@ -305,13 +309,36 @@ class DiffusersEngine:
                 "with gradient before one backward, which DistributedDataParallel does not support through its "
                 "wrapper (use sharding: zero2 or zero3)"
             )
+        flat = self._flat()
+        if flat is not None:
+            if self.sampler is not None:
+                raise ValueError(
+                    f"sharding {self._sharding()} is refused with an RL sampler: compute_log_probs runs several "
+                    "forwards with gradient before one backward, and its gradient buckets reduce once per backward "
+                    "(use sharding: zero2 or zero3)"
+                )
+            # the ``model.to(device)`` above swapped the content of every pre-quantized weight (a tensor-subclass parameter) and with it
+            # the gradient hook the build had registered on it: register it again, before any backward
+            flat.rearm_grad_hooks()
+            # the optimizer steps the fp32 shard of every bucket, not the bf16 weights
+            params = flat.master_params()
+        flat_mode = self._flat_optimizer_mode(flat)
         impl, why = resolve_optimizer_impl(cfg.optimizer_impl, params)
         self.optimizer_impl = impl
+        if flat_mode != "stock" and impl != "fused":
+            from primus.backends.diffusion.diffusers.distributed.flat_buckets import (
+                KEY_OPTIMIZER,
+            )
+
+            raise ValueError(
+                f"{KEY_OPTIMIZER}: {flat_mode} steps the buckets with torch's fused AdamW kernel, so optimizer.impl must "
+                f"resolve to fused (got {impl!r}: {why or 'set explicitly'}); use impl: auto or fused"
+            )
         if cfg.optimizer_impl == "auto":
             self.perf_notes["optimizer.impl"] = f"auto -> {impl}: {why}"
         extra = {}
         if impl == "local_shard":
-            if self._is_ddp():
+            if self._is_ddp() or flat is not None:
                 raise ValueError(
                     "optimizer.impl local_shard updates the local shard of DTensor parameters; "
                     f"primus_diffusion_parallel.sharding {self._sharding()} has plain tensors (use auto, fused or torch)"
@@ -325,7 +352,21 @@ class DiffusersEngine:
             optimizer_cls = torch.optim.AdamW
             if impl == "fused":
                 extra["fused"] = True
-        if self._is_zero1():
+        if flat_mode != "stock":
+            from primus.backends.diffusion.diffusers.distributed.flat_optim import (
+                FlatAdamW,
+            )
+
+            self.optimizer = FlatAdamW(
+                flat,
+                params,
+                mode=flat_mode,
+                lr=cfg.lr,
+                betas=cfg.betas,
+                eps=cfg.eps,
+                weight_decay=cfg.weight_decay,
+            )
+        elif self._is_zero1():
             from torch.distributed.optim import ZeroRedundancyOptimizer
 
             dtypes = {p.dtype for p in params}
@@ -351,7 +392,20 @@ class DiffusersEngine:
             self.optimizer = optimizer_cls(
                 params, lr=cfg.lr, betas=cfg.betas, eps=cfg.eps, weight_decay=cfg.weight_decay, **extra
             )
+        if flat is not None:
+            # the shard cast and the all-gathers run after every step; FlatAdamW does them bucket by bucket itself
+            flat.attach_optimizer(self.optimizer, post_hook=flat_mode == "stock")
         self.fold_grad_clip = self._decide_fold(params)
+        if flat_mode == "fused" and cfg.max_grad_norm is not None and not self.fold_grad_clip:
+            from primus.backends.diffusion.diffusers.distributed.flat_buckets import (
+                KEY_OPTIMIZER,
+            )
+
+            raise ValueError(
+                f"{KEY_OPTIMIZER}: fused has no fp32 gradient to scale, so the gradient clip has to be folded into the "
+                "optimizer step (grad_scale); set primus_diffusion_perf.fold_grad_clip: true (the performance policy does), "
+                "or optimizer.max_grad_norm: null for a run without a clip"
+            )
         warm = max(cfg.warmup_steps, 0)
         if cfg.lr_scheduler == "linear_warmup" and warm > 0:
             fn = lambda step: min(1.0, (step + 1) / warm)  # noqa: E731
@@ -361,6 +415,27 @@ class DiffusersEngine:
             raise ValueError(f"unknown lr_scheduler {cfg.lr_scheduler!r}")
         self.lr_scheduler = torch.optim.lr_scheduler.LambdaLR(self.optimizer, fn)
         self._initialized = True
+
+    def _flat_optimizer_mode(self, flat) -> str:
+        """``primus_diffusion_parallel.flat_optimizer`` (``stock`` | ``overlap`` | ``fused``) for this engine: the two
+        others need the flat buckets (``sharding: zero1_flat`` on more than one data-parallel rank) and ``fused`` needs
+        them built without the fp32 gradient store (the same key at build)."""
+        from primus.backends.diffusion.diffusers.distributed.flat_buckets import (
+            KEY_OPTIMIZER,
+            flat_optimizer_from_options,
+        )
+
+        mode = flat_optimizer_from_options()
+        if mode != "stock" and flat is None:
+            raise ValueError(
+                f"{KEY_OPTIMIZER}: {mode} steps the zero1_flat master buckets one at a time; this run has none "
+                f"(primus_diffusion_parallel.sharding is {self._sharding()}, or there is a single data-parallel rank)"
+            )
+        if flat is not None and flat.fused_step != (mode == "fused"):
+            raise ValueError(
+                f"{KEY_OPTIMIZER}: {mode} does not match the flat buckets (built with fused_step={flat.fused_step})"
+            )
+        return mode
 
     def _decide_fold(self, params) -> bool:
         """Whether the clip folds into the optimizer step; a failed safety condition pins it off with a note."""
@@ -434,7 +509,7 @@ class DiffusersEngine:
         """A frozen copy (reference, teacher). ``module=None`` deep-copies the current policy."""
         if name in self.frozen_roles:
             raise ValueError(f"role {name!r} already exists")
-        if module is None and self._is_fsdp():
+        if module is None and (self._is_fsdp() or self._flat() is not None):
             raise NotImplementedError(
                 "add_frozen_role(None) copies the policy; pass a module when sharded (or use the LoRA-off reference)"
             )
@@ -510,6 +585,11 @@ class DiffusersEngine:
 
     # ------------------------------------------------------------------ steps
     def optimizer_zero_grad(self) -> None:
+        flat = self._flat()
+        # the gradients live in the flat buckets; the optimizer's are views of the shard gradient
+        if flat is not None:
+            flat.zero_grad()
+            return
         self.optimizer.zero_grad(set_to_none=True)
 
     def optimizer_step(self) -> float:
@@ -517,7 +597,20 @@ class DiffusersEngine:
         # clip_grad_norm_ is DTensor-aware (the norm is global over FSDP shards); an infinite max only measures
         max_norm = self.config.max_grad_norm if self.config.max_grad_norm is not None else float("inf")
         scale = None
-        if self.fold_grad_clip and self._can_fold(params):
+        flat = self._flat()
+        if flat is not None:
+            # flat buckets: finish the reduce-scatters, then the norm is a local sum of squares over this rank's fp32
+            # shard plus one scalar all-reduce (``clip_grad_norm_`` over uneven shards is not collective-safe)
+            flat.finish_grad_sync()
+            total = flat.global_grad_norm()
+            if self.fold_grad_clip and self._can_fold(params):
+                gn_t, scale = self._norm_and_scale(params, max_norm, total_norm=total)
+            else:
+                gn_t = total
+                if max_norm != float("inf"):  # the same formula and epsilon as ``clip_grads_with_norm_``
+                    coef = torch.clamp(max_norm / (total + 1e-6), max=1.0)
+                    torch._foreach_mul_([p.grad for p in params], coef)
+        elif self.fold_grad_clip and self._can_fold(params):
             gn_t, scale = self._norm_and_scale(params, max_norm)
         else:
             gn_t = torch.nn.utils.clip_grad_norm_(params, max_norm)
@@ -579,7 +672,13 @@ class DiffusersEngine:
     def _can_fold(self, params) -> bool:
         """Per step safety condition of the folded clip: every gradient is fp32 (a bf16 gradient would take the
         scale in bf16: the Megatron bf16-multiplier lesson). If not, this step clips explicitly and says so once.
+
+        ``flat_optimizer: fused`` has no fp32 gradient: its kernel reads the bf16 shard and divides it by the scale in fp32
+        (one rounding of the quotient), so the folded clip is always safe there (and the only clip it has).
         """
+        flat = self._flat()
+        if flat is not None and flat.fused_step:
+            return True
         grads = [p.grad for p in params if p.grad is not None]
         if all(g.dtype == torch.float32 for g in grads):
             return bool(grads)  # no gradient at all: the plain path (a zero norm)
@@ -604,14 +703,17 @@ class DiffusersEngine:
         rec.setdefault("pinned", {})[key] = note
 
     @staticmethod
-    def _norm_and_scale(params, max_norm: float):
+    def _norm_and_scale(params, max_norm: float, total_norm=None):
         """Global gradient norm (the call ``clip_grad_norm_`` makes, so the same value; returned already gathered
         over the shards, a replicated tensor) and the fp32 device scale ``max(1, (norm + 1e-6) / max_norm)`` the
         fused kernel divides the gradients by. Not clipping gives exactly 1.0, a division that changes no bit. The
         fused kernel writes the clipped gradient back into ``p.grad`` (the post-step state equals the explicit
         clip's)."""
-        grads = [p.grad for p in params if p.grad is not None]
-        norm = torch.nn.utils.get_total_norm(grads, 2.0, False, None)
+        if total_norm is not None:  # already global (flat buckets: the shard norm reduced over the group)
+            norm = total_norm
+        else:
+            grads = [p.grad for p in params if p.grad is not None]
+            norm = torch.nn.utils.get_total_norm(grads, 2.0, False, None)
         full = norm.full_tensor() if hasattr(norm, "full_tensor") else norm
         if max_norm == float("inf"):
             return full, None  # nothing to clip: no scale at all
@@ -736,6 +838,7 @@ class DiffusersEngine:
         from primus.backends.diffusion.diffusers.export.config import ExportConfig
         from primus.backends.diffusion.diffusers.export.exporter import export_tensors
 
+        self._wait_flat_params()
         cfg = ExportConfig.from_options()
         if lora_only is None:
             lora_only = cfg.lora_only if cfg.lora_only is not None else self._peft
@@ -785,6 +888,11 @@ class DiffusersEngine:
             )
         if grad and not model:
             raise ValueError("gradients can only be moved together with the model")
+        if self._is_flat():
+            raise NotImplementedError(
+                "moving the model or the optimizer state is not supported with sharding zero1_flat: the parameters "
+                "are views of flat device buffers"
+            )
         if model:
             self.module.to(device)
             self._param_offloaded = torch.device(device).type == "cpu" and self.config.device != "cpu"
@@ -807,10 +915,13 @@ class DiffusersEngine:
         ``diffusers.AutoModel.from_pretrained`` reads it) or as a PEFT adapter (LoRA).
 
         Floating tensors are cast to ``dtype`` (default: ``primus_diffusion_export.dtype``; unset keeps the stored
-        dtype, which is fp32 for a run with fp32 master weights) before they are written.
+        dtype, which is fp32 for a run with fp32 master weights) before they are written. Under ``sharding:
+        zero1_flat`` the stored weights are the resident bf16 ones (the fp32 masters are sharded optimizer state and
+        are not written): ``final/`` is bf16, and an fp32 ``dtype`` only upcasts them.
 
         With several ranks, every rank calls it (sharded weights are gathered collectively, and the other ranks wait
         at a barrier); only rank 0 writes ``path``."""
+        self._wait_flat_params()
         if dtype is None:
             from primus.backends.diffusion.diffusers.export.config import ExportConfig
 
@@ -826,6 +937,7 @@ class DiffusersEngine:
         multi = (
             full is not None
             or self._is_ddp()
+            or self._is_flat()  # replicated (DDP, flat) ranks hold the same weights: rank 0 writes
             or (torch.distributed.is_initialized() and torch.distributed.get_world_size() > 1)
         )
         if multi and torch.distributed.get_rank() != 0:
@@ -851,8 +963,9 @@ class DiffusersEngine:
                 {k: cast(v).contiguous().cpu() for k, v in state.items()},
                 os.path.join(path, "pytorch_lora_weights.safetensors"),
             )
-        elif full is not None or dtype is not None:
-            # not sharded but a dtype cast: cast on the host
+        elif full is not None or dtype is not None or self._fused_export():
+            # not sharded but a dtype cast: cast on the host (a model with fused parameters always takes this path:
+            # its own save_pretrained would write the fused names)
             if full is not None:  # cast in place, one tensor at a time: the host never holds both copies
                 for k in list(full):
                     full[k] = cast(full.pop(k)).cpu()
@@ -869,6 +982,10 @@ class DiffusersEngine:
                 copy_settings is not None
             ):  # settings that live outside the diffusers config (e.g. Flux QK-norm eps)
                 copy_settings(plain)
+            stock = getattr(base, "stock_state_dict", None)
+            if self._fused_export() and stock is not None:  # fused parameters -> the stock diffusers names
+                full = None  # drop the gathered dict: stock() empties `weights`, so only the split tensors remain
+                weights = stock(weights)
             plain.load_state_dict(weights, assign=True)
             plain.save_pretrained(path)
         else:
@@ -878,11 +995,36 @@ class DiffusersEngine:
         if multi:
             torch.distributed.barrier()  # rank 0 has written; the other ranks wait for it above
 
+    def _fused_export(self) -> bool:
+        """The model's live parameters are concatenations of several diffusers tensors (``export_splits()``) or
+        pieces of one (``export_merges()``): the stock names need a conversion."""
+        base = self._base_model()
+        splits, merges = getattr(base, "export_splits", None), getattr(base, "export_merges", None)
+        return bool((splits is not None and splits()) or (merges is not None and merges()))
+
     def _is_ddp(self) -> bool:
         """The model was wrapped by the DDP build hook (``sharding: ddp | zero1`` on more than one rank)."""
         from primus.backends.diffusion.diffusers.distributed.ddp import ddp_of
 
         return ddp_of(self.module) is not None
+
+    def _flat(self):
+        """The flat-bucket manager the ``zero1_flat`` build hook attached to the model, else ``None``."""
+        from primus.backends.diffusion.diffusers.distributed.flat_buckets import flat_of
+
+        return flat_of(self.module)
+
+    def _is_flat(self) -> bool:
+        """The model's parameters are bf16 views of flat buckets (``sharding: zero1_flat`` on more than one rank)."""
+        return self._flat() is not None
+
+    def _wait_flat_params(self) -> None:
+        """``zero1_flat``: the all-gathers of the last step are waited by the next forward's pre-hooks, and no forward
+        runs before ``final/`` or an export reads the weights: wait for them here (a stream wait, not a host sync).
+        """
+        flat = self._flat()
+        if flat is not None:
+            flat.prepare_export()  # also waits; the pre-quantized weight buckets refresh their bf16 weights from the masters
 
     @staticmethod
     def _sharding() -> str:
@@ -901,6 +1043,9 @@ class DiffusersEngine:
         otherwise (FSDP2 reduces every micro-batch)."""
         from primus.backends.diffusion.diffusers.distributed.ddp import no_sync_context
 
+        flat = self._flat()
+        if flat is not None:  # the bf16 buckets accumulate; the last micro-batch reduce-scatters
+            return flat.no_sync()
         return no_sync_context(self.module)
 
     def _is_fsdp(self) -> bool:
@@ -1034,8 +1179,19 @@ class DiffusersEngine:
         if torch.distributed.is_initialized():
             torch.distributed.barrier(group=group)
         future = None
+        flat = self._flat()
         if self._is_zero1():
             self._save_zero1(local_path)  # a collective (consolidate), then rank 0 writes
+        elif flat is not None:
+            # every rank writes its own shard of the masters and of the Adam state (DCP, no consolidation); the bf16
+            # weights are round(master) and are rebuilt on load
+            state = {"flat": flat.state_dict(self.optimizer)}
+            if use_async:
+                future = dcp.async_save(
+                    state, checkpoint_id=local_path, process_group=self._checkpoint_group()
+                )
+            else:
+                dcp.save(state, checkpoint_id=local_path)
         else:
             self._init_unstepped_optimizer_state()
             msd, osd = get_state_dict(
@@ -1070,8 +1226,20 @@ class DiffusersEngine:
                     "extra": extra,
                     # the resolved perf policy of the run that wrote this checkpoint (None: no policy resolved)
                     "perf_policy": self.perf_record,
+                    # the storage dtype of the parameters and the optimizer state (primus_diffusion_parallel.param_dtype)
+                    "param_dtype": self.config.param_dtype,
                     # settings outside the weights the model must be resumed with (e.g. the Wan 2.2 expert)
                     "model_runtime": dict(getattr(self._base_model(), "runtime_state", dict)()),
+                    # zero1_flat: the layout the per-rank shards were written for, and the optimizer hyperparameters
+                    # (the DCP route restores the latter through the optimizer state dict)
+                    "flat_layout": None if flat is None else flat.layout_signature(),
+                    "optimizer_groups": (
+                        None
+                        if flat is None
+                        else [
+                            {k: v for k, v in g.items() if k != "params"} for g in self.optimizer.param_groups
+                        ]
+                    ),
                 },
                 os.path.join(local_path, "trainer_state.pt"),
             )
@@ -1137,6 +1305,28 @@ class DiffusersEngine:
         )
         self.optimizer.load_state_dict(state["optim"])
 
+    def _load_flat(self, local_path: str, meta: Dict[str, Any]) -> None:
+        """``zero1_flat``: every rank reads its own shard keys into the live master / Adam tensors, then the bf16 weights
+        of all ranks are rebuilt from the masters (a collective). The layout (data-parallel size, buckets, parameters) has
+        to match the writer's."""
+        import torch.distributed.checkpoint as dcp
+
+        flat = self._flat()
+        saved = meta.get("flat_layout")
+        if saved is None:
+            raise ValueError(f"{local_path} was not written by a sharding zero1_flat run (no flat_layout)")
+        now = flat.layout_signature()
+        if saved != now:
+            raise ValueError(
+                f"{local_path} was written for a different zero1_flat layout: saved {saved}, this run {now} "
+                "(the data-parallel size, the bucket size and the model must match)"
+            )
+        state = {"flat": flat.state_dict(self.optimizer)}
+        dcp.load(state, checkpoint_id=local_path)
+        for group, saved_group in zip(self.optimizer.param_groups, meta.get("optimizer_groups") or []):
+            group.update(saved_group)  # lr, betas, weight_decay, ... as saved
+        flat.sync_params_from_masters()
+
     def _init_unstepped_optimizer_state(self) -> None:
         """Give every trainable parameter that never received a gradient an (all-zero, step 0) optimizer state.
 
@@ -1192,9 +1382,21 @@ class DiffusersEngine:
         check = getattr(self._base_model(), "check_resume_state", None)
         if check is not None:  # a checkpoint of another expert / setting fails before any state is applied
             check(meta.get("model_runtime"))
+        saved_dtype = meta.get(
+            "param_dtype", "float32"
+        )  # checkpoints from before the key always had fp32 masters
+        if saved_dtype != self.config.param_dtype:
+            raise ValueError(
+                f"{local_path} was written with primus_diffusion_parallel.param_dtype: {saved_dtype}, this run has "
+                f"{self.config.param_dtype}: loading would round the saved weights and AdamW state to the other dtype "
+                "without a message. Resume with the same param_dtype, or start a new run from the diffusers-format "
+                "weights the old run exported"
+            )
         opts = StateDictOptions(ignore_frozen_params=True, strict=False)  # frozen base weights are not saved
         if self._is_zero1():
             self._load_zero1(local_path)
+        elif self._flat() is not None:
+            self._load_flat(local_path, meta)
         else:
             msd, osd = get_state_dict(self.module, self.optimizer, options=opts)
             state = {"model": msd, "optim": osd}
@@ -1245,9 +1447,10 @@ class DiffusersEngine:
         return bool(glob.glob(os.path.join(glob.escape(local_path), "providers_dp*.pt")))
 
     def _compare_perf_policy(self, saved: Optional[Dict[str, Any]]) -> None:
-        """Resuming under another perf policy is allowed (masters and optimizer state are fp32, the impl is
-        reasserted): warn with the differing knobs and record the diff in ``perf_record["resumed_diff"]``
-        (``run_summary.json`` ``perf_policy``). A checkpoint without a record is noted as unknown."""
+        """Resuming under another perf policy is allowed (the parameters and the optimizer state keep their dtype, which
+        :meth:`load_checkpoint` checks against ``param_dtype``; the impl is reasserted): warn with the differing knobs
+        and record the diff in ``perf_record["resumed_diff"]`` (``run_summary.json`` ``perf_policy``). A checkpoint
+        without a record is noted as unknown."""
         cur = self.perf_record
         if cur is None:
             return

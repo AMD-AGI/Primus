@@ -21,6 +21,7 @@ from primus.backends.diffusion.diffusers.args import (
 from primus.backends.diffusion.diffusers.data import (  # noqa: F401  (declares its options)
     config as _data_config,
 )
+from primus.backends.diffusion.diffusers.data import lookahead
 from primus.backends.diffusion.diffusers.interface import (
     FLAG_REQUESTS,
     as_degree,
@@ -96,6 +97,11 @@ def resolve_objective_name(stage: str, data_source_name: str) -> str:
     stages = objective_stages(name)
     if stage not in stages:
         raise ValueError(f"objective {name!r} needs stage: {' or '.join(stages)} (stage is {stage!r})")
+    if name != "flux_mlperf" and options.flag("primus_diffusion_flux.noise_ahead", False):
+        raise ValueError(
+            "primus_diffusion_flux.noise_ahead is read by the flux_mlperf objective only "
+            f"(the objective is {name!r}): turn it off or use primus_diffusion_objective.name: flux_mlperf"
+        )
     if name == "flow_matching":
         return name
     if name == "dpo":
@@ -137,15 +143,16 @@ def _fmt_metric(key: str, value: Any) -> str:
 
 
 def assert_sharded(engine: Any, pmesh: Any) -> None:
-    """A multi-rank run must have an FSDP-wrapped (``sharding: zero2 | zero3``) or DDP-wrapped (``ddp | zero1``)
-    model: without it every rank trains its own unsynchronised replica while the logged loss (a data-parallel
-    mean) still looks healthy. There is no opt-out: nothing else in the engine synchronises gradients. Any engine
-    entry point other than this trainer must call it too."""
+    """A multi-rank run must have an FSDP-wrapped (``sharding: zero2 | zero3``), DDP-wrapped (``ddp | zero1``) or
+    flat-bucket (``zero1_flat``) model: without it every rank trains its own unsynchronised replica while the logged
+    loss (a data-parallel mean) still looks healthy. There is no opt-out: nothing else in the engine synchronises
+    gradients. Any engine entry point other than this trainer must call it too."""
     if pmesh is None or pmesh.mesh is None:  # one rank
         return
-    is_ddp = getattr(engine, "_is_ddp", None)
-    if is_ddp is not None and is_ddp():
-        return
+    for probe in ("_is_ddp", "_is_flat"):  # these models synchronise their own gradients
+        is_wrapped = getattr(engine, probe, None)
+        if is_wrapped is not None and is_wrapped():
+            return
     if not engine._is_fsdp():
         raise RuntimeError(
             f"world size {pmesh.dims.world_size} (dp_replicate={pmesh.dims.dp_replicate}, "
@@ -352,17 +359,22 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
 
     def _validate_sharding(self, args) -> None:
         """``primus_diffusion_parallel.sharding`` against the layout and the checkpoint mode ."""
-        from primus.backends.diffusion.diffusers.distributed import ddp
+        from primus.backends.diffusion.diffusers.distributed import ddp, sdma_all_gather
 
+        # the key pair fails here, before the model is built, not at the FSDP wrap
+        sdma_all_gather.validate_options(
+            sdma_all_gather.all_gather_backend_from_options(), sdma_all_gather.sdma_modules_from_options()
+        )
         parallelism = args.sections["parallelism"]
         if (
             getattr(self, "objective_name", None) == "dpo"
             and self._world_size() > 1
-            and ddp.sharding_from_options() in ddp.REPLICATED
+            and ddp.sharding_from_options() in (*ddp.REPLICATED, *ddp.FLAT_SHARDINGS)
         ):
             raise ValueError(
                 f"{ddp.KEY}: {ddp.sharding_from_options()} is refused with objective dpo (several forwards with "
-                "gradient before one backward do not work through the DDP wrapper); use sharding: zero2 or zero3"
+                "gradient before one backward do not work through the DDP wrapper or the flat buckets); use "
+                "sharding: zero2 or zero3"
             )
         ddp.validate_sharding(
             ddp.sharding_from_options(),
@@ -370,7 +382,14 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
             int(parallelism.get("dp_replicate", 1) or 1),
             int(parallelism.get("sp_size", 1) or 1),
             resilience_config.ResilienceConfig.from_options().async_checkpoint,
+            int((args.sections.get("training") or {}).get("gradient_accumulation_steps", 1) or 1),
         )
+        if ddp.sharding_from_options() in ddp.FLAT_SHARDINGS:
+            from primus.backends.diffusion.diffusers.distributed.flat_buckets import (
+                refuse_model_parallel,
+            )
+
+            refuse_model_parallel(parallelism)  # tp_size / pp_size / ep_size, read by name
 
     @staticmethod
     def _validate_run_options(args) -> None:
@@ -382,6 +401,9 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
                 if loaded.get(section) and not (sampling and section == "primus_diffusion_sampler"):
                     log_rank_0(f"[diffusers] warning: {section} has no consumer in this run: {why}")
                     _LOG.warning("%s has no consumer in this run: %s", section, why)
+        from primus.backends.diffusion.diffusers.distributed import fsdp as fsdp_options
+
+        fsdp_options.param_dtype_from_options()  # raises on a value other than float32 | bfloat16
         lora_on = (options.integer("primus_diffusion_lora.rank", 0) or 0) > 0
         parallelism = args.sections["parallelism"]
         ring = parallelism.get("ring_degree", 1)
@@ -406,9 +428,143 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
         from primus.backends.diffusion.diffusers.distributed import selective_ac
 
         selective_ac.keep_options()  # keep_* without activation_checkpointing (ignored by the hook) fails here
+        for axis, name, why in (
+            (
+                "tp_size",
+                "tensor",
+                "tensor parallelism shards the projection and MLP weights these keys fuse or hand to fused ops",
+            ),
+            (
+                "pp_size",
+                "pipeline",
+                "pipeline stages run only a slice of the blocks and are not tested with them",
+            ),
+        ):
+            # read by name, like sp_size: the tensor and pipeline-parallel keys exist only once those backends
+            # are merged, so on a base without them this check is inert; the refusal lifts only together with a
+            # CPU parity test of the projection keys under that axis
+            if int(parallelism.get(axis, 1) or 1) > 1:
+                for key, on in (
+                    (
+                        "primus_diffusion_flux.fused_qkv",
+                        options.flag("primus_diffusion_flux.fused_qkv", False),
+                    ),
+                    (
+                        "primus_diffusion_flux.fused_gelu",
+                        options.flag("primus_diffusion_flux.fused_gelu", False),
+                    ),
+                    (
+                        "primus_diffusion_flux.fused_adaln",
+                        options.flag("primus_diffusion_flux.fused_adaln", False),
+                    ),
+                    (
+                        "primus_diffusion_flux.fused_adaln_dual",
+                        options.flag("primus_diffusion_flux.fused_adaln_dual", False),
+                    ),
+                    (
+                        "primus_diffusion_flux.fused_qk_norm_rope",
+                        options.flag("primus_diffusion_flux.fused_qk_norm_rope", False),
+                    ),
+                    (
+                        "primus_diffusion_flux.fused_ln_modulate_bwd",
+                        options.flag("primus_diffusion_flux.fused_ln_modulate_bwd", False),
+                    ),
+                    (
+                        "primus_diffusion_flux.fused_mlp",
+                        options.flag("primus_diffusion_flux.fused_mlp", False),
+                    ),
+                    (
+                        "primus_diffusion_flux.fused_single_mlp",
+                        options.flag("primus_diffusion_flux.fused_single_mlp", False),
+                    ),
+                    (
+                        "primus_diffusion_flux.fused_gated_residual",
+                        options.flag("primus_diffusion_flux.fused_gated_residual", False),
+                    ),
+                    (
+                        "primus_diffusion_flux.fused_bias_colsum",
+                        options.flag("primus_diffusion_flux.fused_bias_colsum", False),
+                    ),
+                    (
+                        "primus_diffusion_flux.joint_single_stream",
+                        options.flag("primus_diffusion_flux.joint_single_stream", False),
+                    ),
+                    (
+                        "primus_diffusion_flux.fused_attn_out_bias",
+                        options.flag("primus_diffusion_flux.fused_attn_out_bias", False),
+                    ),
+                    (
+                        "primus_diffusion_flux.fused_linear1",
+                        options.flag("primus_diffusion_flux.fused_linear1", False),
+                    ),
+                ):
+                    if on:
+                        raise ValueError(
+                            f"{key} is not supported with {name} parallelism (parallelism.{axis} > 1) yet: {why}"
+                        )
+        if options.string("primus_diffusion_flux.fused_qk_norm_rope_tables", "") and not options.flag(
+            "primus_diffusion_flux.fused_qk_norm_rope", False
+        ):  # read by name, like the keys below; only the main key reads the table dtype, so it would be ignored
+            raise ValueError(
+                "primus_diffusion_flux.fused_qk_norm_rope_tables is set but primus_diffusion_flux.fused_qk_norm_rope "
+                "is off: the table dtype is only read with the key on (turn fused_qk_norm_rope on, or remove "
+                "fused_qk_norm_rope_tables)"
+            )
+        for fused_key in (
+            "primus_diffusion_flux.fused_qkv",
+            "primus_diffusion_flux.fused_gelu",
+            "primus_diffusion_flux.fused_adaln",
+            "primus_diffusion_flux.fused_adaln_dual",
+            "primus_diffusion_flux.fused_qk_norm_rope",
+            "primus_diffusion_flux.fused_ln_modulate_bwd",
+            "primus_diffusion_flux.fused_mlp",
+            "primus_diffusion_flux.fused_single_mlp",
+            "primus_diffusion_flux.fused_gated_residual",
+            "primus_diffusion_flux.fused_bias_colsum",
+            "primus_diffusion_flux.joint_single_stream",
+            "primus_diffusion_flux.fused_attn_out_bias",
+            "primus_diffusion_flux.fused_linear1",
+        ):
+            if not options.flag(fused_key, False):  # read by name: no Flux import for other models
+                continue
+            if lora_on:  # also refused by the build hook; this fails at setup
+                from primus.backends.diffusion.diffusers.distributed.projection_fusion import (
+                    lora_message,
+                )
+
+                if fused_key.endswith("fused_qkv"):
+                    raise ValueError(lora_message(fused_key))
+                raise ValueError(f"{fused_key} is not supported with LoRA (primus_diffusion_lora.rank > 0)")
+            if int(parallelism.get("sp_size", 1) or 1) > 1:
+                raise ValueError(
+                    f"{fused_key} is not supported with context parallelism (parallelism.sp_size > 1) yet"
+                )
+        if options.flag(
+            "primus_diffusion_flux.fused_adaln", False
+        ):  # read by name: no Flux import for other models; fused_adaln is the key with a dependency (fused_gelu)
+            from primus.backends.diffusion.diffusers.models.flux import fused_ops
+
+            fused_ops.check_keys_at_setup()
+        # the two glue keys act through the MLP ops of the keys they need: without them no build hook applies and the key
+        # would be ignored, so the combination is checked here, whenever either key is on
+        if options.flag("primus_diffusion_flux.fused_gated_residual", False) or options.flag(
+            "primus_diffusion_flux.fused_bias_colsum", False
+        ):  # read by name: no Flux import otherwise
+            from primus.backends.diffusion.diffusers.models.flux import fused_ops
+
+            fused_ops.check_glue_keys()
+        if options.flag(
+            "primus_diffusion_flux.fused_linear1", False
+        ):  # read by name: no Flux import otherwise
+            from primus.backends.diffusion.diffusers.models.flux import fused_linear1
+
+            fused_linear1.check_options()  # the keys it needs, the recipe it is wired for
         from primus.backends.diffusion.diffusers.data.synthetic import validate_for_run
 
         validate_for_run(args.sections["data"])  # the synthetic_latents shape, or a stray synthetic mapping
+        # device_lookahead together with prefetch_to_device or a device-resident source
+        lookahead.validate_options(args.sections["data"])
+        lookahead.warn_prefetch_only()  # prefetch_to_device behind the copy-engine gathers, the key off
         if args.sections["data"].get("rejected_path") and not provides_pairs(
             args.sections["data"].get("source", "unset")
         ):
@@ -438,6 +594,17 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
                     "primus_diffusion_export.lora_only: false in a LoRA run would write the untrained base weights "
                     "(the adapter is not merged); leave lora_only unset to export the adapter, or train without LoRA "
                     "for full weights"
+                )
+        if options.flag("primus_diffusion_mlperf.enable", False):
+            from primus.backends.diffusion.diffusers.distributed import (
+                fsdp as fsdp_options,
+            )
+
+            if fsdp_options.param_dtype_from_options() != "float32":
+                raise ValueError(
+                    "primus_diffusion_parallel.param_dtype: bfloat16 is not allowed in MLPerf mode: the run keeps fp32 "
+                    "master weights under bfloat16 autocast (param_dtype: float32, the default); bf16 storage runs "
+                    "without autocast"
                 )
 
     @staticmethod
@@ -513,17 +680,26 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
         device = self.device_type  # chosen with the mesh in setup()
         if device == "cuda":
             device = f"cuda:{torch.cuda.current_device()}"
+        from primus.backends.diffusion.diffusers.distributed import fsdp as fsdp_options
+
+        param_dtype = fsdp_options.param_dtype_from_options()
         model = self.registration.primus_cls.load(
             args.model["config"],
-            torch_dtype=torch.float32,  # fp32 masters
+            torch_dtype=getattr(torch, param_dtype),  # fp32 masters unless param_dtype: bfloat16
             **_load_kwargs(self.registration.primus_cls, device),
         )
         self._apply_profile_to_model(model)
         self._apply_sigma_window(model)
         cfg = EngineConfig.from_sections(sections, device=device)
         # primus_diffusion_precision.autocast_dtype: bf16 (default) computes in bf16 over fp32 master weights; fp32
-        # turns autocast off (fp32 compute)
-        cfg.autocast_dtype = Precision.from_options().torch_autocast_dtype()
+        # turns autocast off (fp32 compute). With bf16 storage there is nothing to cast (no autocast, as AutoModel)
+        cfg.autocast_dtype = Precision.from_options().torch_autocast_dtype() if param_dtype == "float32" else None
+        cfg.param_dtype = param_dtype
+        if param_dtype != "float32":
+            log_rank_0(
+                "[diffusers] param_dtype bfloat16: parameters, gradients and optimizer state are bf16 (no master weights, "
+                "no autocast); a throughput / parity setting, not for convergence runs"
+            )
         cfg.optimizer_impl = self.perf.value(
             perf_policy.K_IMPL
         )  # explicit optimizer.impl or the policy's (auto)
@@ -559,6 +735,7 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
                 "device": device,  # where the engine runs: a source that places tensors follows it
             },
         )
+        lookahead.check_source(data)  # device_lookahead needs a source that stages host batches
         ckpt = sections.get("checkpoint") or {}
         retention = resilience_config.ResilienceConfig.from_options()
         self.loop = TrainerLoop(
@@ -579,6 +756,7 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
             ),
             sync_free=self.engine.config.sync_free,
             metrics_interval=options.integer("primus_diffusion_metrics.log_interval", 1) or 1,
+            device_lookahead=lookahead.enabled(),
         )
         self.loop.run_config = {"model": dict(args.model or {}), "stage": args.stage, **sections}
         self._resume = bool(ckpt.get("resume", True))

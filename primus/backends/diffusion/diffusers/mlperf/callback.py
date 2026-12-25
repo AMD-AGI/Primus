@@ -131,6 +131,7 @@ class MLPerfCallback(BaseStepCallback):
         cfg.check_objective_options()
         # as _precisions does at train begin, but before the model is built
         mllog_utils.check_understood(options.loaded_sections())
+        self._check_reduce_dtype()
         from primus.backends.diffusion.diffusers.resilience.config import (
             ResilienceConfig,
         )
@@ -170,6 +171,26 @@ class MLPerfCallback(BaseStepCallback):
                 "MLPerf mode needs the sample counts asserted (primus_diffusion_data.mlperf_counts)"
             )
 
+    @staticmethod
+    def _check_reduce_dtype() -> None:
+        """Refuse a gradient ``reduce_dtype`` other than float32 together with ``sharding: ddp`` / ``zero1``. ``reduce_dtype``
+        is FSDP2's reduce-scatter dtype: with a replicated sharding the option does nothing here, so the disclosure would
+        say fp32 for whatever dtype the gradients are actually reduced in (a gradient-compression hook on the DDP
+        all-reduce would reduce in bfloat16 and still be disclosed as fp32). Use ``zero2`` / ``zero3`` for a bf16 reduce, or leave
+        the key unset."""
+        from primus.backends.diffusion.diffusers.distributed import ddp as ddp_options
+        from primus.backends.diffusion.diffusers.distributed import fsdp as fsdp_options
+
+        sharding = ddp_options.sharding_from_options()
+        reduce_dtype = fsdp_options.reduce_dtype_from_options()
+        if sharding in ddp_options.REPLICATED and reduce_dtype != "float32":
+            raise ValueError(
+                f"MLPerf mode: primus_diffusion_parallel.reduce_dtype={reduce_dtype} with sharding: {sharding}. "
+                "reduce_dtype is the dtype of FSDP2's gradient reduce-scatter and the replicated shardings have none, so the "
+                "precision disclosure (fp32 for the reduce) would not describe the run. Leave reduce_dtype unset, or use "
+                "sharding: zero2 / zero3"
+            )
+
     def _precisions(self, trainer: Any) -> dict:
         from primus.backends.diffusion.diffusers.attention import (
             turbo as attention_turbo,
@@ -178,15 +199,30 @@ class MLPerfCallback(BaseStepCallback):
         from primus.backends.diffusion.diffusers.quantization.precision import Precision
 
         mllog_utils.check_understood(options.loaded_sections())
+        self._check_reduce_dtype()
         param_dtype = str(next(trainer.engine.module.parameters()).dtype).replace("torch.", "")
+        fsdp = bool(trainer.engine._is_fsdp())
+        # zero1_flat: bf16 buckets, a bf16 reduce-scatter and the planes gather
+        flat = bool(trainer.engine._is_flat())
+        if flat:
+            reduce_dtype = "bfloat16"
+        else:
+            reduce_dtype = fsdp_options.reduce_dtype_from_options() if fsdp else "float32"
+        precision = Precision.from_options()
         return mllog_utils.derived_precisions(
-            Precision.from_options().linear,
+            precision.linear,
             attention_turbo.installed_backend(),
             # blocks or all: the lowest gather dtype is bf16. The bf16 gather only happens when FSDP was built: at one
             # rank the mode stays in the options but is inert (nothing is gathered), so the fp32 params are the comm dtype.
-            fsdp_options.bf16_gather_mode_from_options() != "off" and bool(trainer.engine._is_fsdp()),
+            fsdp_options.bf16_gather_mode_from_options() != "off" and fsdp,
             param_dtype,
-            Precision.from_options().mxfp6_backward,
+            precision.mxfp6_backward,
+            # the pre-quantized gather and the reduce dtype take effect under FSDP2 and under zero1_flat; inert without either
+            # (one rank). zero1_flat always reduce-scatters its bf16 buckets (it refuses any other explicit reduce_dtype), so
+            # it discloses bfloat16 with the key unset too. The reduce dtype is refused with ``ddp`` / ``zero1``
+            # (``_check_reduce_dtype``).
+            mxfp6_prequant_gather=precision.mxfp6_prequant_gather and (fsdp or flat),
+            reduce_dtype=reduce_dtype,
         )
 
     def _check_run(self, trainer: Any, cfg: MlperfConfig) -> None:

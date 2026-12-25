@@ -240,6 +240,18 @@ class PrimusDiffusionModel:
         a checkpoint that predates the hook) does not match this model. Default: accept anything."""
         return None
 
+    def export_splits(self) -> "Optional[Mapping[str, Sequence[tuple]]]":
+        """Fused parameter name -> ``[(diffusers name, row offset, rows), ...]`` for a model whose live parameters are
+        concatenations of several diffusers tensors along dim 0 (default ``None``: none). The export applies it to the
+        full tensor before ``export_map`` (which stays a 1:1 rename)."""
+        return None
+
+    def export_merges(self) -> "Optional[Mapping[str, tuple]]":
+        """Diffusers name -> ``(dim, [(live name, offset, size), ...])`` for a model whose diffusers tensors are
+        concatenations of several live parameters along ``dim`` (the reverse of :meth:`export_splits`; default ``None``:
+        none). The export gathers the live parameters and concatenates them; one part is a rename."""
+        return None
+
     def export_map(self) -> Optional[Mapping[str, str]]:
         """Primus parameter name -> diffusers name, when they differ; ``None`` when identical.
 
