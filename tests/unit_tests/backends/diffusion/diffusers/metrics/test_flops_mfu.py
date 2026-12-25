@@ -436,6 +436,26 @@ def test_run_summary_counts_the_dpo_pair_factor_like_the_throughput_figure():
     assert logged == pytest.approx(recorded * 2 / 1e12)  # the batch holds 2 samples, one GPU, dt 1 s
 
 
+def test_per_gpu_tflops_and_mfu_divide_by_the_tensor_parallel_degree_like_cp():
+    """TP peers read the same sample (dp excludes tp) and each does 1/tp of the model's FLOPs: the per-GPU figure is
+    the job's model FLOPs over the world size, so dp 2 x tp 2 on 4 GPUs reads half of dp 2 on 2 GPUs. The FLOPs
+    hook keeps the full head count (the numerator is the model's, not one rank's)."""
+    from primus.backends.diffusion.diffusers.distributed.mesh import resolve_dims
+
+    def run(world, **kw):
+        dims = resolve_dims(world, **kw)
+        cb = ThroughputCallback(peak_tflops=1.0)
+        cb.world_and_dp = staticmethod(lambda trainer: (dims.world_size, dims.dp_size))
+        return cb.compute(_Loop(tm.tiny_wan()), dt=1.0)
+
+    dp_only, with_tp, with_cp = run(2), run(4, tp=2), run(4, cp=2)
+    assert dp_only["tflops_per_gpu"] == pytest.approx(WAN_TRAIN * 2 * 2 / 2 / 1e12)  # batch 2, dp 2, world 2
+    assert with_tp["tflops_per_gpu"] == pytest.approx(dp_only["tflops_per_gpu"] / 2)
+    assert with_tp["mfu"] == pytest.approx(dp_only["mfu"] / 2)
+    assert with_tp["samples_per_s"] == dp_only["samples_per_s"]  # the TP peers share their samples
+    assert with_cp["tflops_per_gpu"] == pytest.approx(with_tp["tflops_per_gpu"])  # tp and cp divide alike
+
+
 def test_throughput_divides_by_world_size_with_data_parallel():
     cb = ThroughputCallback(peak_tflops=1.0)
     cb.world_and_dp = staticmethod(lambda trainer: (4, 2))  # 4 GPUs: dp 2 x cp 2

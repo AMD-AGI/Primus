@@ -113,6 +113,50 @@ def as_degree(value: Any) -> int:
 
 
 @dataclass(frozen=True)
+class TpHeadPlan:
+    """What head-sharded tensor parallelism needs besides the ``tp_plan()`` linears: the full head count, the
+    attention modules whose ``heads`` attribute becomes the local count (``heads / tp``) and the across-heads QK norms
+    (``nn.RMSNorm`` over ``heads * head_dim`` channels) that become :class:`TpAcrossHeadsRMSNorm`. Names are fully
+    qualified module paths."""
+
+    heads: int
+    attention: Sequence[str]
+    norms: Sequence[str] = field(default_factory=tuple)
+    #: ``False`` for processors that are TP-agnostic (Qwen-Image derives ``head_dim = inner_dim // attn.heads``, so
+    #: ``attn.heads`` must stay the full count); Wan's stock processor unflattens with ``attn.heads`` (``True``)
+    rewrite_heads: bool = True
+    #: per-head QK norms (``RMSNorm(head_dim)``, replicated weight): each TP rank sees only its heads, so the weight
+    #: gradient is a *partial* sum over ``tp`` and ``sync_tp_replicated_grads`` must SUM it (not average)
+    partial_grad_norms: Sequence[str] = field(default_factory=tuple)
+    #: ``{linear name: block sizes}`` of row-parallel linears whose input concatenates independently column-sharded
+    #: blocks (Flux single-block ``proj_out``: ``[attention | mlp]``); see ``tp_packed.py``
+    packed_rowwise: Mapping[str, Sequence[int]] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class PpPlan:
+    """How a model is cut into pipeline stages (a plain description; the splitting code is ``distributed/pp.py``).
+
+    ``blocks`` names the ``nn.ModuleList`` of repeated blocks; the stage that owns blocks ``i..j`` keeps them in a
+    ``nn.ModuleDict`` under their original index, so every parameter keeps its full-model name. ``prologue`` names the
+    submodules and parameters only the first stage keeps (embedders), ``epilogue`` the ones only the last stage keeps
+    (output norm and projection). Everything else (parameter-free modules such as rotary tables) stays on every stage.
+
+    ``forward(model, blocks, carry, shape, first, last)`` is the stage forward: the model's own non-block glue around
+    the given ``blocks``, with the arithmetic of the stock forward. ``carry`` is the tuple the previous stage returned
+    (the first stage gets ``first_args``); a non-last stage returns the tuple the next stage takes, the last stage
+    returns the prediction. ``first_args(model, latents, timestep, conditioning)`` is what ``predict`` would pass to
+    the stock forward, as the first stage's positional arguments. ``shape`` is the latent shape (a per-stage kwarg).
+    """
+
+    blocks: str
+    prologue: Sequence[str]
+    epilogue: Sequence[str]
+    forward: Any
+    first_args: Any
+
+
+@dataclass(frozen=True)
 class QuantFilters:
     """Which ``nn.Linear`` modules a quantization swap may touch, by fully qualified name.
 
@@ -209,6 +253,14 @@ class PrimusDiffusionModel:
 
     def tp_plan(self) -> Optional[Mapping[str, Any]]:
         """Tensor-parallel plan, or ``None`` (default; ``capabilities.tp`` must then be False)."""
+        return None
+
+    def tp_head_plan(self) -> Optional[TpHeadPlan]:
+        """Head-sharding metadata for a ``tp_plan()`` that shards attention (default ``None``: attention replicated)."""
+        return None
+
+    def pp_plan(self) -> "Optional[PpPlan]":
+        """Pipeline-parallel plan, or ``None`` (default; ``capabilities.pp`` must then be False)."""
         return None
 
     def quant_filters(self) -> QuantFilters:

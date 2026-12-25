@@ -54,16 +54,25 @@ def _stats(channels: int, like: torch.Tensor):
 @register_model(QwenImageTransformer2DModel, name="qwen_image")
 class PrimusQwenImageTransformer(PrimusDiffusionModel, QwenImageTransformer2DModel):
     INTERFACE_VERSION = 1
-    # cp is not offered: the diffusers CP plan splits the image and text axes evenly, which fails at the
-    # default 1328x1328 (83x83 = 6889 packed tokens) and for variable prompt lengths (padding to an even split is not implemented).
+    # cp: diffusers' stock ``_cp_plan`` splits the packed image tokens and the text tokens evenly. The default
+    # 1328x1328 (83x83 = 6889 packed tokens) does not divide, so the model refuses it with a readable error under CP
+    # (image tokens are never padded). A prompt mask is accepted under Ulysses only (text padded to the CP degree with
+    # mask zeros), and refused under ring; the adapter passes ``None`` for an all-ones
+    # mask, and under Ulysses a text length that does not divide is then padded under a mask built in
+    # ``_check_cp_inputs``.
     capabilities = Capabilities(
+        cp=True,
+        tp=True,
         fp8=True,
         lora=True,
     )
+    # TP: no setup refusal. Fixed-length (all-ones mask) text reaches attention with ``attn_mask=None`` and runs the
+    # head-sharded Turbo kernel; a real prompt mask runs torch SDPA on every peer, as without TP.
 
     def predict(self, latents, timestep, conditioning, guidance=None):
         """``latents`` packed ``[B, N, 4*C]``; ``timestep`` ``[B]`` in [0, 1]; ``conditioning`` from the adapter.
         Only the plain text-to-image configuration is supported (see :meth:`load`)."""
+        conditioning = self._check_cp_inputs(latents, conditioning)
         return self(
             hidden_states=latents,
             timestep=timestep,
@@ -72,6 +81,50 @@ class PrimusQwenImageTransformer(PrimusDiffusionModel, QwenImageTransformer2DMod
             img_shapes=conditioning["img_shapes"],
             return_dict=False,
         )[0]
+
+    def _check_cp_inputs(self, latents, conditioning):
+        """Under CP: refuse what cannot split, and return the conditioning to run with.
+
+        Ulysses (ring_degree 1) lets a prompt mask through: diffusers 0.43 all-gathers the per-rank KV mask over the
+        Ulysses group, so the joint mask is right over the gathered sequence (CPU-checked in
+        ``attention/test_cp_equivalence.py``). A masked call runs on torch SDPA whichever
+        ``primus_diffusion_attention.backend`` is set (the Turbo kernels take no mask, so the override hands such a call
+        to diffusers' native backend). Ring has no mask path and refuses it. With a mask, a text length that does not divide by the CP degree is zero-padded (mask zeros) to the next multiple, which leaves the attention result unchanged. Without a mask (the
+        adapter drops an all-ones mask) a text length that does not divide is padded the same way, under a mask built here
+        (ones over the prompt, zeros over the padding); a length that divides keeps the unmasked kernel."""
+        from primus.backends.diffusion.diffusers.attention.cp import (
+            ContextParallelUnsupported,
+            active_cp_degree,
+            active_ring_degree,
+            require_even_split,
+        )
+
+        degree = active_cp_degree(self)
+        if degree == 1:
+            return conditioning
+        mask = conditioning.get("encoder_hidden_states_mask")
+        text = conditioning["encoder_hidden_states"]
+        if mask is None and active_ring_degree(self) == 1 and text.shape[1] % degree:
+            # every prompt of the batch has the same length and it does not split: pad it, and mask the padding
+            mask = torch.ones(text.shape[:2], dtype=torch.long, device=text.device)
+        if mask is not None:
+            if active_ring_degree(self) > 1:
+                raise ContextParallelUnsupported(
+                    "Qwen-Image ring context parallelism has no masked attention path (diffusers' ring loop takes no "
+                    "mask): pass no mask (an all-ones mask is dropped by the conditioning adapter), use Ulysses only "
+                    "(ring_degree 1), or train without context parallelism"
+                )
+            pad = -text.shape[1] % degree
+            if pad:
+                text = torch.nn.functional.pad(text, (0, 0, 0, pad))
+                mask = torch.nn.functional.pad(mask, (0, pad))
+                conditioning = {
+                    **conditioning,
+                    "encoder_hidden_states": text,
+                    "encoder_hidden_states_mask": mask,
+                }
+        require_even_split(self, image_tokens=latents.shape[1], text_tokens=text.shape[1])
+        return conditioning
 
     # ---- latents ---------------------------------------------------------------------------------
     def normalize_latents(self, latents):
@@ -102,6 +155,35 @@ class PrimusQwenImageTransformer(PrimusDiffusionModel, QwenImageTransformer2DMod
     # ---- hooks -----------------------------------------------------------------------------------
     def fsdp_wrap_units(self):
         return list(self.transformer_blocks)
+
+    def tp_plan(self):
+        """the diffusers 0.43.0 ``_tp_plan`` read as data (``read_diffusers_tp_plan``): both streams' attention
+        (``to_q/k/v``, ``add_q/k/v_proj`` column-parallel, ``to_out.0`` / ``to_add_out`` row-parallel) and both FFNs.
+        AdaLN modulation (``img_mod`` / ``txt_mod``), the embedders and ``proj_out`` stay replicated. See
+        :meth:`tp_head_plan` for the per-head QK norms."""
+        from primus.backends.diffusion.diffusers.distributed.tp_packed import (
+            read_diffusers_tp_plan,
+        )
+
+        return read_diffusers_tp_plan(self)[0]
+
+    def tp_head_plan(self):
+        """Head-sharded attention. The QK norms are per head (``RMSNorm(head_dim)``, replicated weight): each rank
+        applies them to its own heads, so their weight gradients are partial sums over ``tp`` (summed by
+        ``sync_tp_replicated_grads``, not averaged). ``attn.heads`` stays the full count: the stock processor derives
+        ``head_dim = inner_dim // attn.heads`` and unflattens the local projection with it."""
+        from primus.backends.diffusion.diffusers.interface import TpHeadPlan
+
+        attention = [f"transformer_blocks.{i}.attn" for i in range(len(self.transformer_blocks))]
+        norms = [
+            f"{a}.{leaf}" for a in attention for leaf in ("norm_q", "norm_k", "norm_added_q", "norm_added_k")
+        ]
+        return TpHeadPlan(
+            heads=self.config.num_attention_heads,
+            attention=attention,
+            rewrite_heads=False,
+            partial_grad_norms=norms,
+        )
 
     def grad_free_prefixes(self):
         """Modules of the last block whose output stock diffusers drops: no gradient reaches them."""

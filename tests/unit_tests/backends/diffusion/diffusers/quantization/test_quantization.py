@@ -8,7 +8,8 @@
 """FP8 / MXFP8 / MXFP4 swap on CPU with a fake backend (no Primus-Turbo, no GPU).
 
 The Turbo linears themselves are tested in ``test_turbo_numerics.py`` (padding, compute dtype, the backward recipes against
-a fake Primus-Turbo on CPU, and the FP8 / MXFP8 / MXFP4 linears against bf16 on a gfx950 GPU).
+a fake Primus-Turbo on CPU, and the FP8 / MXFP8 / MXFP4 linears against bf16 on a gfx950 GPU). The precision gate is in
+tests/integration_tests/backends/diffusion/diffusers/quantization/.
 """
 
 import pytest

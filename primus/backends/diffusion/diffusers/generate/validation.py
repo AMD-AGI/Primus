@@ -19,7 +19,7 @@ model family and ``pipeline_path`` a stock pipeline with a VAE; the VAE is loade
 
 The sigma schedule is ``primus_diffusion_sampler`` (``shift``, ``sigma_schedule``); unlike the generation CLI there is
 no pipeline scheduler to read, so Flux wants ``sigma_schedule: linspace`` and a ``shift`` there. Not supported with
-context parallelism (refused).
+context parallelism or tensor parallelism (refused).
 """
 
 from __future__ import annotations
@@ -158,6 +158,8 @@ class ValidationSampler(BaseStepCallback):
         pm = trainer.engine._pmesh()
         if pm is not None and pm.dims.cp > 1:
             raise ValueError(f"{SECTION} is not supported with context parallelism (cp={pm.dims.cp})")
+        if pm is not None and pm.dims.tp > 1:
+            raise ValueError(f"{SECTION} is not supported with tensor parallelism (tp={pm.dims.tp})")
         self._fixed = load_conditioning(self.cfg.conditioning_path) if self.cfg.conditioning_path else None
 
     # ------------------------------------------------------------------------------------------ sampling
