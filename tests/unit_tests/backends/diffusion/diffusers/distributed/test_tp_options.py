@@ -123,6 +123,8 @@ def test_the_validation_callback_refuses_a_tp_mesh_when_it_begins():
 def test_the_trainer_reads_the_installed_attention_backend_for_the_fp8_refusal(monkeypatch):
     """With the key unset the answer follows the shipped default only when Turbo can serve it: a fp8 default is
     refused with a usable Turbo and runs torch SDPA, which TP accepts, without one."""
+    from diffusers.models import attention_dispatch as ad
+
     from primus.backends.diffusion.diffusers.attention import diffusers_backend as db
     from primus.backends.diffusion.diffusers.attention import turbo
     from primus.backends.diffusion.diffusers.trainer.trainer import DiffusersTrainer
@@ -130,6 +132,8 @@ def test_the_trainer_reads_the_installed_attention_backend_for_the_fp8_refusal(m
     trainer = DiffusersTrainer.__new__(DiffusersTrainer)
     args = SimpleNamespace(sections={"parallelism": {"tp_size": 2}})
     _load(primus_diffusion_attention={})
+    # a flash or fp8 default also asks for diffusers' flash_attn flag, which is False on an image without flash_attn
+    monkeypatch.setattr(ad, "_CAN_USE_FLASH_ATTN", True, raising=False)
     monkeypatch.setattr(turbo, "DEFAULT_BACKEND", "fp8")
     monkeypatch.setattr(db, "check_turbo_attention", lambda fp8=False: None)  # a usable Turbo
     with pytest.raises(ValueError, match="low-precision"):
@@ -145,7 +149,7 @@ def test_the_trainer_reads_the_installed_attention_backend_for_the_fp8_refusal(m
 @pytest.mark.parametrize(
     "attention",
     [
-        {},  # the default: sdpa
+        {},  # key unset: the shipped default
         {"backend": "sdpa"},
         {"backend": "sdpa", "deterministic": True},
         {"backend": "flash"},
