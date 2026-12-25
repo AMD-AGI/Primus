@@ -7,6 +7,9 @@
 from __future__ import annotations
 
 import argparse
+import json
+import os
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -15,6 +18,7 @@ PRIMUS_ROOT = Path(__file__).resolve().parents[6]
 if str(PRIMUS_ROOT) not in sys.path:
     sys.path.insert(0, str(PRIMUS_ROOT))
 
+from primus.backends.diffusion.diffusers import options, uses_diffusers_impl
 from primus.backends.diffusion.diffusion_adapter import DiffusionAdapter
 from primus.core.config.primus_config import get_module_config, load_primus_config
 from primus.core.utils.yaml_utils import nested_namespace_to_dict
@@ -216,6 +220,104 @@ def _validate_benchmark_model(
         _validate_local_or_hf_id(encoder_cfg.get("clip"), "HunyuanVideo CLIP encoder")
 
 
+HF_REQUIREMENTS = PRIMUS_ROOT / "primus" / "backends" / "diffusion" / "diffusers" / "requirements.txt"
+
+
+def _install_hf_requirements() -> None:
+    """Install the pinned diffusers/transformers for ``model.impl: diffusers`` only.
+
+    Native runs never reach this, so their environment is unchanged. ``PRIMUS_SKIP_PIP=1`` skips the install, as in
+    the AutoModel hook.
+    """
+    if os.environ.get("PRIMUS_SKIP_PIP", "").strip() == "1":
+        _log("PRIMUS_SKIP_PIP=1: not installing diffusers/requirements.txt")
+        return
+    _log(f"installing {HF_REQUIREMENTS} for model.impl: diffusers")
+    ret = subprocess.run([sys.executable, "-m", "pip", "install", "-q", "-r", str(HF_REQUIREMENTS)])
+    if ret.returncode != 0:
+        _fail(f"pip install -r {HF_REQUIREMENTS} failed with exit code {ret.returncode}")
+
+
+# Runs in a fresh process, after the install: the installed packages must satisfy requirements.txt, diffusers and
+# transformers must import together, and every ``primus_diffusion_*`` section and key of the config must be one that the
+# backend declares (the check ``DiffusersTrainer.setup()`` makes, so a typo fails here and not after the job started).
+_CHECK_SCRIPT = r"""
+import json, sys
+from importlib import metadata
+from packaging.requirements import Requirement
+
+sections = json.load(sys.stdin)
+bad = []
+for line in open(sys.argv[1]).read().splitlines():
+    line = line.split("#", 1)[0].strip()
+    if not line or line.startswith("-"):  # blank, or a pip option line (-r, --extra-index-url, ...)
+        continue
+    req = Requirement(line)
+    if req.marker is not None and not req.marker.evaluate():  # a pin that does not apply to this environment
+        continue
+    try:
+        installed = metadata.version(req.name)
+    except metadata.PackageNotFoundError:
+        if req.name in ("diffusers", "transformers"):
+            bad.append(f"{req.name}{req.specifier} (not installed)")
+        continue
+    if not req.specifier.contains(installed, prereleases=True):
+        bad.append(f"{req.name}{req.specifier} (installed {installed})")
+if bad:
+    print("installed packages do not satisfy requirements.txt: " + "; ".join(bad), file=sys.stderr)
+    sys.exit(3)
+import diffusers, transformers
+from primus.backends.diffusion.diffusers import components, models, options
+# the ``primus_diffusion_objective`` and ``primus_diffusion_perf`` sections are declared when the trainer module is
+# imported (the package imports it lazily), which ``components.load_all()`` does not reach
+import primus.backends.diffusion.diffusers.trainer.trainer  # noqa: F401
+
+options.load(sections)
+models.load_all()
+components.load_all()
+options.validate()
+print(diffusers.__version__, transformers.__version__)
+"""
+
+
+def _check_hf_imports(sections: dict[str, Any] | None = None) -> None:
+    """In a fresh process: the installed pins satisfy ``requirements.txt``, diffusers and transformers import together,
+    and the config's ``primus_diffusion_*`` sections and keys are all declared by the backend."""
+    # only non-empty entries: an empty one would put the current directory on the check process's path
+    paths = [str(PRIMUS_ROOT), *filter(None, os.environ.get("PYTHONPATH", "").split(os.pathsep))]
+    env = dict(os.environ, PYTHONPATH=os.pathsep.join(paths))
+    ret = subprocess.run(
+        [sys.executable, "-c", _CHECK_SCRIPT, str(HF_REQUIREMENTS)],
+        input=json.dumps(sections or {}, default=str),
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    if ret.returncode != 0:
+        _fail(f"the diffusers backend check failed in a fresh process: {ret.stderr.strip()[-500:]}")
+    _log(f"pins, imports and primus_diffusion options OK (diffusers/transformers {ret.stdout.strip()})")
+
+
+def _validate_diffusers_impl(selected_module: str, module_cfg: Any) -> None:
+    """Check a ``model.impl: diffusers`` config, then install the pins and check the installation.
+
+    The config structure is checked first (``convert_config`` needs neither the pinned packages nor a GPU), so a
+    structurally bad config fails fast and this hook installs nothing. The hooks run in file order, so the diffusion
+    ``00_install_requirements.sh`` (the native requirements) has already run by then, for every diffusion config. A
+    valid one reaches the pip install and then a fresh-process check of the installed versions against
+    ``requirements.txt``, the imports, and the ``primus_diffusion_*`` option names. The native model-name and weight-path checks do not apply to this path.
+    """
+    try:
+        DiffusionAdapter().convert_config(module_cfg.params)
+        sections = options.extract_sections(module_cfg.params)
+    except (ValueError, KeyError, TypeError) as exc:
+        _fail(f"invalid diffusers-path config: {type(exc).__name__}: {exc}")
+    _install_hf_requirements()
+    _check_hf_imports(sections)
+    _log(f"validated module={selected_module} impl=diffusers")
+    print("env.PREPARED=1")
+
+
 def validate_diffusion_config(config_path: Path, module_name: str | None = None) -> None:
     cfg = load_primus_config(config_path)
     selected_module = _select_module_name(cfg, module_name)
@@ -223,6 +325,14 @@ def validate_diffusion_config(config_path: Path, module_name: str | None = None)
 
     if getattr(module_cfg, "framework", None) != "diffusion":
         _log(f"module {selected_module} framework is not diffusion; skipping")
+        return
+
+    try:
+        diffusers_impl = uses_diffusers_impl(module_cfg.params)
+    except ValueError as exc:
+        _fail(str(exc))
+    if diffusers_impl:
+        _validate_diffusers_impl(selected_module, module_cfg)
         return
 
     backend_args = DiffusionAdapter().convert_config(module_cfg.params)

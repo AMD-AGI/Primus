@@ -1,0 +1,696 @@
+###############################################################################
+# Copyright (c) 2026, Advanced Micro Devices, Inc.
+#
+# See LICENSE for license information.
+###############################################################################
+
+"""Primus lifecycle wrapper (setup / init / train) around :class:`TrainerLoop` for ``impl: diffusers``."""
+
+from __future__ import annotations
+
+import inspect
+import logging
+import os
+from typing import Any
+
+from primus.backends.diffusion.diffusers import options, registry
+from primus.backends.diffusion.diffusers.args import (
+    normalize_backend_args,
+    validate_public_keys,
+)
+from primus.backends.diffusion.diffusers.data import (  # noqa: F401  (declares its options)
+    config as _data_config,
+)
+from primus.backends.diffusion.diffusers.interface import (
+    FLAG_REQUESTS,
+    as_degree,
+    as_flag,
+)
+from primus.backends.diffusion.diffusers.perf import policy as perf_policy
+from primus.backends.diffusion.diffusers.protocols import extension_points
+from primus.backends.diffusion.diffusers.resilience import config as resilience_config
+from primus.backends.diffusion.diffusers.trainer.data_source import (
+    build_data_source,
+    provides_pairs,
+)
+from primus.core.base_module import BaseModule
+from primus.core.trainer.base_trainer import BaseTrainer
+from primus.core.utils.module_utils import log_rank_0
+
+_LOG = logging.getLogger(__name__)
+
+options.declare(
+    "primus_diffusion_objective",
+    "name",
+    "profile",
+    "timestep_draw",
+    "timestep_scheme",
+    "shift",
+    "logit_mean",
+    "logit_std",
+    "weighting",
+)
+
+#: Sections the trainer loop does not read. They are validated (a typo still fails) but only matter to the code
+#: that reads them; setting one in a trainer run logs a warning once.
+_NO_TRAINER_CONSUMER = {
+    "primus_diffusion_sampler": "the sampler is built by the RL / engine API (DiffusersEngine(sampler=...), "
+    "samplers.factory.build_sampler); the trainer loop samples only for primus_diffusion_validation"
+}
+
+
+def resolve_objective_name(stage: str, data_source_name: str) -> str:
+    """The objective ``primus_diffusion_objective.name`` selects, checked against the stage, the options and the
+    data source. ``sft`` and ``pretrain`` are flow matching; ``posttrain`` must name its objective explicitly;
+    ``dpo`` needs a LoRA run (adapter-off reference) and a source that yields preference pairs."""
+    from primus.backends.diffusion.diffusers.objectives.factory import (
+        objective_names,
+        objective_stages,
+    )
+    from primus.backends.diffusion.diffusers.objectives.profiles import (
+        check_profile_name,
+    )
+
+    explicit = options.string("primus_diffusion_objective.name", "")
+    if stage == "posttrain" and not explicit:
+        raise ValueError(
+            "stage: posttrain needs an explicit primus_diffusion_objective.name "
+            f"({'|'.join(objective_names())}); use stage: sft for plain flow matching"
+        )
+    name = explicit or "flow_matching"
+    if name not in objective_names():
+        raise ValueError(
+            f"primus_diffusion_objective.name {name!r} is unknown; choose from {objective_names()}"
+        )
+    if name != "dpo" and options.loaded_sections().get("primus_diffusion_dpo"):
+        raise ValueError(
+            f"primus_diffusion_dpo is set but the objective is {name!r}: it only applies to "
+            "primus_diffusion_objective.name: dpo"
+        )
+    profile = options.string("primus_diffusion_objective.profile", "generic")
+    check_profile_name(profile)  # an old name gets its rename hint before the objective check below
+    if profile != "generic" and name != "flow_matching":
+        raise ValueError(
+            f"primus_diffusion_objective.profile {profile!r} applies to flow matching only (objective is {name!r})"
+        )
+    stages = objective_stages(name)
+    if stage not in stages:
+        raise ValueError(f"objective {name!r} needs stage: {' or '.join(stages)} (stage is {stage!r})")
+    if name == "flow_matching":
+        return name
+    if name == "dpo":
+        if not provides_pairs(data_source_name):
+            raise ValueError(
+                f"objective dpo needs preference pairs but data.source {data_source_name!r} does not provide them "
+                "(use data.source: preference_pairs with data.path and data.rejected_path)"
+            )
+        if options.string("primus_diffusion_dpo.reference", "lora_off") != "lora_off":
+            raise ValueError(
+                "the trainer supports only primus_diffusion_dpo.reference: lora_off: a frozen reference copy "
+                "doubles the model memory and engine.add_frozen_role(name) refuses sharded models; lora_off "
+                "needs no copy and is resume-safe (the base weights never change, so the reference after a "
+                "restart is the same one). A frozen reference is for engine API callers"
+            )
+        if options.string("primus_diffusion_objective.weighting", "none") != "none":
+            raise ValueError(
+                "primus_diffusion_objective.weighting applies to flow matching only; the dpo objective "
+                "would ignore it (leave it unset or none)"
+            )
+        if (options.integer("primus_diffusion_lora.rank", 0) or 0) <= 0:
+            raise ValueError("objective dpo in the trainer needs LoRA (primus_diffusion_lora.rank > 0)")
+    return name
+
+
+def _load_kwargs(model_cls: Any, device: str) -> dict:
+    """Keywords of ``model_cls.load`` beyond the config and the dtype: the run's device, for a class whose ``load``
+    takes one (Flux builds its random init on it, so a gloo run on a GPU node stays on the CPU)."""
+    return {"device": device} if "device" in inspect.signature(model_cls.load).parameters else {}
+
+
+def assert_sharded(engine: Any, pmesh: Any) -> None:
+    """A multi-rank run must have an FSDP-wrapped (``sharding: zero2 | zero3``) or DDP-wrapped (``ddp | zero1``)
+    model: without it every rank trains its own unsynchronised replica while the logged loss (a data-parallel
+    mean) still looks healthy. There is no opt-out: nothing else in the engine synchronises gradients. Any engine
+    entry point other than this trainer must call it too."""
+    if pmesh is None or pmesh.mesh is None:  # one rank
+        return
+    is_ddp = getattr(engine, "_is_ddp", None)
+    if is_ddp is not None and is_ddp():
+        return
+    if not engine._is_fsdp():
+        raise RuntimeError(
+            f"world size {pmesh.dims.world_size} (dp_replicate={pmesh.dims.dp_replicate}, "
+            f"dp_shard={pmesh.dims.dp_shard}, cp={pmesh.dims.cp}) needs an FSDP-wrapped model but the built "
+            "model is not an FSDPModule or DDP-wrapped: the distributed component's build hook did not run, so the ranks "
+            "would train unsynchronised replicas. Fix the distributed package."
+        )
+
+
+class DiffusersTrainer(BaseTrainer, BaseModule):
+    """Builds the model, engine, objective and data source from the diffusers-path args and runs the loop."""
+
+    _owns_process_group = False  # set by ``_build_parallel_mesh`` when it created the process group
+
+    def __init__(self, backend_args: Any, *args, **kwargs):
+        super().__init__(backend_args=backend_args, *args, **kwargs)
+        # train_runtime's merge_namespace turned the mapping attributes into SimpleNamespaces
+        self.backend_args = normalize_backend_args(self.backend_args)
+        self.loop = None
+        self.engine = None
+
+    # ------------------------------------------------------------------ lifecycle
+    def setup(self):
+        from primus.backends.diffusion.diffusers import components, models
+
+        models.load_all()
+        components.load_all()  # attention, quantization, ... register their hooks
+        options.validate()  # a misspelled primus_diffusion option fails here, not silently
+        args = self.backend_args
+        validate_public_keys(args.sections)  # after load_all: components have declared their public keys
+        self.objective_name = resolve_objective_name(args.stage, args.sections["data"].get("source", "unset"))
+        self.perf = self._resolve_perf_policy(
+            args
+        )  # before the option checks: it injects the compile default
+        self._validate_run_options(args)
+        self._validate_sharding(args)
+        extension_points.validate_setup(self)  # callbacks refuse their bad options here (MLPerf mode)
+        self.registration = registry.get_by_name(args.model["name"])
+        self.profile = self._resolve_profile()
+        failed = {
+            k: v
+            for k, v in models.FAILED.items()
+            if self.registration.primus_cls.__module__.startswith(f"{models.__name__}.{k}")
+        }
+        if failed:
+            raise ImportError(f"model package for {args.model['name']!r} failed to import: {failed}")
+        requests = {
+            "cp": int(args.sections["parallelism"].get("sp_size", 1) or 1),
+            "lora": (options.integer("primus_diffusion_lora.rank", 0) or 0) > 0,
+        }
+        # what the registered hooks need (precision -> fp8/mx, attention backend fp8 -> fp8); a bad value fails here
+        for key, value in extension_points.capability_requests(None).items():
+            if key in FLAG_REQUESTS:
+                requests[key] = as_flag(requests.get(key)) or as_flag(value)
+            else:
+                requests[key] = max(as_degree(requests.get(key, 0)), as_degree(value))
+        registry.validate_requests(self.registration.primus_cls, requests)
+        self.pmesh = self._build_parallel_mesh()
+
+    def _resolve_perf_policy(self, args):
+        """The perf policy's resolved defaults (``primus_diffusion_perf``): checked, made visible to the components
+        through ``options`` (``performance`` only; explicit options are never overwritten) and logged once."""
+        precision = options.string("primus_diffusion_precision.linear", "bf16").lower()
+        registration = registry.get_by_name(args.model["name"])
+        from primus.backends.diffusion.diffusers.attention import (
+            turbo as attention_turbo,
+        )
+        from primus.backends.diffusion.diffusers.distributed.ddp import (
+            FSDP_SHARDINGS,
+            sharding_from_options,
+        )
+
+        sharding = sharding_from_options()
+        facts = perf_policy.Facts(
+            fsdp=self._world_size() > 1 and sharding in FSDP_SHARDINGS,
+            sharding=sharding if self._world_size() > 1 else "zero3",
+            cp=int(args.sections["parallelism"].get("sp_size", 1) or 1),
+            quantized=precision != "bf16" or attention_turbo.installed_backend() == "fp8",
+            has_wrap_units=hasattr(registration.primus_cls, "fsdp_wrap_units"),
+            spike_skip=(lambda c: c.spike_factor > 0 and c.spike_action == "skip")(
+                resilience_config.ResilienceConfig.from_options()
+            ),
+        )
+        res = perf_policy.resolve(facts, args.sections)
+        perf_policy.apply(res)
+        if int(os.environ.get("RANK", "0")) == 0:  # once per run, not per rank
+            for line in res.log_lines():
+                log_rank_0(line)
+            for key, why in res.pinned().items():
+                _LOG.warning("perf policy: %s pinned to its conservative value: %s", key, why)
+        return res
+
+    def _world_size(self) -> int:
+        return int(getattr(self, "module_world_size", 0) or 0) or int(os.environ.get("WORLD_SIZE", "1"))
+
+    def _resolve_profile(self):
+        """The objective profile from ``primus_diffusion_objective``; a native profile needs a model that supports it."""
+        from primus.backends.diffusion.diffusers.objectives.profiles import (
+            resolve_profile,
+        )
+
+        g = "primus_diffusion_objective."
+        profile = resolve_profile(
+            options.string(g + "profile", "generic"),
+            scheme=options.string(g + "timestep_scheme", "") or None,
+            shift=options.number(g + "shift", None),
+            logit_mean=options.number(g + "logit_mean", None),
+            logit_std=options.number(g + "logit_std", None),
+            weighting=options.string(g + "weighting", "") or None,
+            timestep_draw=options.string(g + "timestep_draw", "") or None,
+        )
+        if profile.native:
+            caps = getattr(self.registration.primus_cls, "capabilities", None)
+            if not getattr(caps, "reference_objective_profiles", False):
+                raise ValueError(
+                    f"primus_diffusion_objective.profile {profile.name!r} reproduces the native Wan 2.1 T2V recipe "
+                    f"and needs a Wan 2.1 T2V model; {self.registration.primus_cls.__name__} does not support it"
+                )
+        return profile
+
+    def _apply_profile_to_model(self, model: Any) -> None:
+        """Set the profile's model timestep scale. A checkpoint with a ``primus_wan.json`` sidecar restored its own
+        scale on load; a scale that disagrees with the profile fails here instead of training on a wrong range.
+        """
+        if self.profile.native:
+            cfg = model.config
+            if cfg.in_channels != 16 or getattr(cfg, "image_dim", None) is not None:
+                raise ValueError(
+                    f"primus_diffusion_objective.profile {self.profile.name!r} is validated for Wan 2.1 T2V only "
+                    f"(16 input channels, no image conditioning); the model has in_channels={cfg.in_channels}, "
+                    f"image_dim={getattr(cfg, 'image_dim', None)}"
+                )
+        if not hasattr(model, "timestep_scale"):
+            return
+        expected = self.profile.timestep_scale
+        if expected is None:
+            expected = type(model).timestep_scale  # generic keeps the model's stock convention (sigma * 1000)
+        if model.timestep_scale not in (expected, type(model).timestep_scale):  # stock scale: a plain start
+            raise ValueError(
+                f"the checkpoint was saved with timestep_scale {model.timestep_scale} (objective profile "
+                f"{getattr(model, 'objective_profile', '?')!r}) but profile {self.profile.name!r} needs {expected}; "
+                f"{self._sidecar_hint(model)}"
+            )
+        previous = getattr(model, "sidecar_objective_profile", None)
+        previous = {"native_t2v": "wan_reference", "hf_default": "generic"}.get(previous, previous)
+        if previous not in (None, self.profile.name):
+            log_rank_0(
+                f"[diffusers] warning: the checkpoint was trained with objective profile {previous!r} but "
+                f"primus_diffusion_objective.profile is {self.profile.name!r}: the objective changes on this resume"
+            )
+        model.timestep_scale, model.objective_profile = expected, self.profile.name
+
+    def _apply_sigma_window(self, model: Any) -> None:
+        """A timestep-expert model (Wan 2.2 A14B) trains only inside its expert's noise range: the profile's sampler
+        is restricted to ``model.sigma_window()``: truncated by default, clamped when the model's ``window_mode`` is
+        ``clamp`` (AutoModel / PAM). Explicit sampler bounds are intersected with the window. Every rank reads the same model setting,
+        so every rank draws inside the same window."""
+        getter = getattr(model, "sigma_window", None)
+        window = getter() if getter is not None else None
+        if window is None:
+            return
+        import dataclasses
+
+        from primus.backends.diffusion.diffusers.objectives.timesteps import (
+            TimestepSampler,
+        )
+
+        sampler = self.profile.sampler
+        if not isinstance(sampler, TimestepSampler):
+            raise ValueError(
+                f"{type(model).__name__} trains inside the sigma window {window} but profile {self.profile.name!r} "
+                "draws from a fixed grid that has no window; use profile: generic"
+            )
+        lo, hi = max(float(window[0]), sampler.sigma_min), min(float(window[1]), sampler.sigma_max)
+        if not lo < hi:
+            raise ValueError(
+                f"the sampler's sigma range [{sampler.sigma_min}, {sampler.sigma_max}] does not overlap the "
+                f"{type(model).__name__} window {tuple(window)}: nothing to train"
+            )
+        mode = getattr(model, "window_mode", "truncate")
+        sampler = dataclasses.replace(sampler, sigma_min=lo, sigma_max=hi, truncate=mode != "clamp")
+        self.profile = dataclasses.replace(self.profile, sampler=sampler)
+        log_rank_0(
+            f"[diffusers] sigma window [{lo:.4f}, {hi:.4f}] ({type(model).__name__}, {mode} draw"
+            + (
+                ""
+                if (lo, hi) == tuple(map(float, window))
+                else f"; explicit sampler bounds intersected with {tuple(window)}"
+            )
+            + ")"
+        )
+
+    @staticmethod
+    def _sidecar_hint(model: Any) -> str:
+        if getattr(model, "objective_profile", None) == "native_amdb":
+            return "profile native_amdb was removed; this checkpoint cannot be resumed (its timestep scale 1.0 is no longer supported)"
+        return "set primus_diffusion_objective.profile to the one the checkpoint was trained with"
+
+    def _validate_sharding(self, args) -> None:
+        """``primus_diffusion_parallel.sharding`` against the layout and the checkpoint mode ."""
+        from primus.backends.diffusion.diffusers.distributed import ddp
+
+        parallelism = args.sections["parallelism"]
+        if (
+            getattr(self, "objective_name", None) == "dpo"
+            and self._world_size() > 1
+            and ddp.sharding_from_options() in ddp.REPLICATED
+        ):
+            raise ValueError(
+                f"{ddp.KEY}: {ddp.sharding_from_options()} is refused with objective dpo (several forwards with "
+                "gradient before one backward do not work through the DDP wrapper); use sharding: zero2 or zero3"
+            )
+        ddp.validate_sharding(
+            ddp.sharding_from_options(),
+            self._world_size(),
+            int(parallelism.get("dp_replicate", 1) or 1),
+            int(parallelism.get("sp_size", 1) or 1),
+            resilience_config.ResilienceConfig.from_options().async_checkpoint,
+        )
+
+    @staticmethod
+    def _validate_run_options(args) -> None:
+        """Option combinations that fail here, at setup, rather than hours in (export) or silently (ignored)."""
+        loaded = options.loaded_sections()
+        if int(os.environ.get("RANK", "0")) == 0:  # one warning per run, not one per rank
+            sampling = (options.integer("primus_diffusion_validation.every_n_steps", 0) or 0) > 0
+            for section, why in _NO_TRAINER_CONSUMER.items():
+                if loaded.get(section) and not (sampling and section == "primus_diffusion_sampler"):
+                    log_rank_0(f"[diffusers] warning: {section} has no consumer in this run: {why}")
+                    _LOG.warning("%s has no consumer in this run: %s", section, why)
+        lora_on = (options.integer("primus_diffusion_lora.rank", 0) or 0) > 0
+        parallelism = args.sections["parallelism"]
+        ring = parallelism.get("ring_degree", 1)
+        if ring is None or int(ring) < 1:
+            raise ValueError(f"parallelism.ring_degree must be >= 1 (1 = no ring attention), got {ring!r}")
+        from primus.backends.diffusion.diffusers.attention import (
+            turbo as attention_turbo,
+        )
+
+        if int(ring) > 1 and attention_turbo.installed_backend() == "fp8":
+            raise ValueError(
+                "parallelism.ring_degree > 1 is not supported with primus_diffusion_attention.backend: fp8 "
+                "(ring attention has no FP8 kernel); use Ulysses only (ring_degree: 1) or backend flash"
+            )
+        from primus.backends.diffusion.diffusers.compile.config import (
+            CompileConfig,
+            check_context_parallel,
+        )
+
+        if CompileConfig.from_options().enable:
+            check_context_parallel(int(parallelism.get("sp_size", 1) or 1))
+        from primus.backends.diffusion.diffusers.distributed import selective_ac
+
+        selective_ac.keep_options()  # keep_* without activation_checkpointing (ignored by the hook) fails here
+        from primus.backends.diffusion.diffusers.data.synthetic import validate_for_run
+
+        validate_for_run(args.sections["data"])  # the synthetic_latents shape, or a stray synthetic mapping
+        if args.sections["data"].get("rejected_path") and not provides_pairs(
+            args.sections["data"].get("source", "unset")
+        ):
+            raise ValueError(
+                "data.rejected_path is only read by a preference-pair data source (data.source: preference_pairs)"
+            )
+        final_save = DiffusersTrainer._final_save(args.sections.get("checkpoint"))
+        if not final_save and "primus_diffusion_export" in loaded:
+            raise ValueError(
+                "checkpoint.final_save: false skips the end-of-run save and export, but primus_diffusion_export "
+                "is set: remove one of them"
+            )
+        if "primus_diffusion_export" in loaded:  # present, even empty: export with the defaults
+            if not args.sections["training"].get("output_dir"):
+                raise ValueError(
+                    "primus_diffusion_export writes at the end of training and needs training.output_dir"
+                )
+            from primus.backends.diffusion.diffusers.export.config import ExportConfig
+
+            cfg = ExportConfig.from_options()  # a bad dtype fails here
+            if cfg.lora_only and not lora_on:
+                raise ValueError(
+                    "primus_diffusion_export.lora_only: true needs a LoRA run (primus_diffusion_lora.rank > 0)"
+                )
+            if lora_on and cfg.lora_only is False:
+                raise ValueError(
+                    "primus_diffusion_export.lora_only: false in a LoRA run would write the untrained base weights "
+                    "(the adapter is not merged); leave lora_only unset to export the adapter, or train without LoRA "
+                    "for full weights"
+                )
+
+    @staticmethod
+    def _select_device_type() -> str:
+        """``"cuda"`` or ``"cpu"``: the device of this run's mesh, model and data (``init`` and the data sources use this choice, not
+        ``torch.cuda.is_available()`` again). A process group that already exists decides: ``gloo`` is the CPU (also with GPUs
+        visible: a CPU-intended multi-process run on a GPU node), ``nccl`` is the GPU. With no group yet, a visible GPU is used.
+        """
+        import torch
+        import torch.distributed as dist
+
+        if dist.is_initialized() and dist.get_backend() == "gloo":
+            if torch.cuda.is_available():
+                log_rank_0(
+                    "[diffusers] the process group is gloo: running on the CPU, "
+                    f"the {torch.cuda.device_count()} visible GPU(s) are not used"
+                )
+            return "cpu"
+        return "cuda" if torch.cuda.is_available() else "cpu"
+
+    def _build_parallel_mesh(self):
+        """``(dp_replicate, dp_shard, cp)`` from ``parallelism.{dp_replicate, sp_size}`` over the launched world."""
+        import torch
+        import torch.distributed as dist
+
+        from primus.backends.diffusion.diffusers.distributed.mesh import (
+            build_mesh,
+            resolve_dims,
+        )
+        from primus.backends.diffusion.diffusers.distributed.state import (
+            set_parallel_mesh,
+        )
+
+        parallelism = self.backend_args.sections.get("parallelism") or {}
+        world = self._world_size()
+        dims = resolve_dims(
+            world,
+            dp_replicate=int(parallelism.get("dp_replicate", 1) or 1),
+            cp=int(parallelism.get("sp_size", 1) or 1),
+            cp_ring=int(parallelism.get("ring_degree", 1)),
+        )
+        self.device_type = self._select_device_type()
+        if world > 1 and not dist.is_initialized():
+            local = int(os.environ.get("LOCAL_RANK", "0"))
+            if self.device_type == "cuda":
+                torch.cuda.set_device(local)
+            timeout = resilience_config.collective_timeout()  # None: the torch default
+            kw = {"timeout": timeout} if timeout else {}
+            dist.init_process_group("nccl" if self.device_type == "cuda" else "gloo", **kw)
+            self._owns_process_group = True  # ``cleanup`` destroys a group only when this trainer created it
+        elif world > 1 and self.device_type == "cuda":
+            torch.cuda.set_device(int(os.environ.get("LOCAL_RANK", "0")))
+        pmesh = build_mesh(dims, self.device_type)
+        set_parallel_mesh(pmesh)
+        return pmesh
+
+    def init(self):
+        import torch
+
+        from primus.backends.diffusion.diffusers.engine import (
+            DiffusersEngine,
+            EngineConfig,
+        )
+        from primus.backends.diffusion.diffusers.objectives.factory import (
+            build_objective,
+        )
+        from primus.backends.diffusion.diffusers.trainer.loop import TrainerLoop
+
+        args = self.backend_args
+        sections = args.sections
+        training = sections["training"]
+        device = self.device_type  # chosen with the mesh in setup()
+        if device == "cuda":
+            device = f"cuda:{torch.cuda.current_device()}"
+        model = self.registration.primus_cls.load(
+            args.model["config"],
+            torch_dtype=torch.float32,  # fp32 masters
+            **_load_kwargs(self.registration.primus_cls, device),
+        )
+        self._apply_profile_to_model(model)
+        self._apply_sigma_window(model)
+        cfg = EngineConfig.from_sections(sections, device=device)
+        cfg.autocast_dtype = torch.bfloat16  # bf16 compute over fp32 master weights
+        cfg.optimizer_impl = self.perf.value(
+            perf_policy.K_IMPL
+        )  # explicit optimizer.impl or the policy's (auto)
+        cfg.fold_grad_clip = bool(self.perf.value(perf_policy.K_FOLD))
+        torch.manual_seed(
+            int(training.get("seed", 0))
+        )  # same on every rank: LoRA init agrees across replicas
+        self.engine = DiffusersEngine(model, cfg)
+        self.engine.initialize()
+        self._decide_sync_free()
+        self._record_engine_decisions()
+        assert_sharded(self.engine, self.pmesh)
+        objective = build_objective(
+            self.objective_name,
+            engine=self.engine,
+            sampler=self.profile.sampler,
+            weighting=self.profile.weighting,
+            noise_dtype=self.profile.noise_dtype,
+            sigma_first=self.profile.sigma_first,
+            weight_grid=self.profile.weight_grid,
+        )
+        data = build_data_source(
+            sections["data"].get("source", "unset"),
+            model=self.engine.module,
+            # every data-parallel rank reads its own slice; the ranks of a CP group read the same samples
+            config={
+                **sections["data"],
+                "dp_rank": self.pmesh.dp_rank,
+                "dp_size": self.pmesh.dp_size,
+                "training_seed": int(
+                    training.get("seed", 0)
+                ),  # sources that draw per-run randomness (dropout)
+                "device": device,  # where the engine runs: a source that places tensors follows it
+            },
+        )
+        ckpt = sections.get("checkpoint") or {}
+        retention = resilience_config.ResilienceConfig.from_options()
+        self.loop = TrainerLoop(
+            self.engine,
+            objective,
+            data,
+            steps=int(training.get("steps", 100)),
+            grad_accum=int(training.get("gradient_accumulation_steps", 1)),
+            save_steps=int(training.get("save_steps", 0) or 0),
+            output_dir=training.get("output_dir"),
+            seed=int(training.get("seed", 0)) + self.pmesh.dp_rank,  # CP ranks share noise; DP ranks differ
+            final_export=self._final_export(),
+            keep_last_n=retention.keep_last_n,
+            keep_every_n_steps=retention.keep_every_n_steps,
+            final_save=self._final_save(sections.get("checkpoint")),
+            log=lambda step, m: log_rank_0(
+                f"[diffusers] step {step} " + " ".join(f"{k}={v:.5g}" for k, v in m.items())
+            ),
+            sync_free=self.engine.config.sync_free,
+            metrics_interval=options.integer("primus_diffusion_metrics.log_interval", 1) or 1,
+        )
+        self.loop.run_config = {"model": dict(args.model or {}), "stage": args.stage, **sections}
+        self._resume = bool(ckpt.get("resume", True))
+
+    def _decide_sync_free(self) -> None:
+        """``primus_diffusion_perf.sync_free`` against what the built engine can do (the resolved ``optimizer.impl`` may
+        be ``torch`` after ``auto``). An explicit ``true`` that the engine cannot honour fails here; a policy default is
+        pinned off with the reason."""
+        eng, perf = self.engine, self.perf
+        want = bool(perf.value(perf_policy.K_SYNC))
+        if not want:
+            return
+        blockers = eng.sync_free_blockers()
+        if blockers:
+            reason = "; ".join(blockers)
+            if perf.items[perf_policy.K_SYNC].source == "explicit":
+                raise ValueError(f"{perf_policy.K_SYNC}: true is not safe here: {reason}")
+            perf.set_runtime(perf_policy.K_SYNC, reason, value=False, pin=True)
+            _LOG.warning("perf policy: %s pinned to its conservative value: %s", perf_policy.K_SYNC, reason)
+            return
+        eng.config.sync_free = True
+        if resilience_config.ResilienceConfig.from_options().straggler_interval > 0:
+            _LOG.warning(
+                "sync_free: the straggler report gathers and reads a value every straggler_interval steps; those steps "
+                "are not sync-free"
+            )
+
+    def _record_engine_decisions(self) -> None:
+        """What the engine decided at build time (``optimizer.impl: auto``, a failed fold condition) goes into the
+        resolved record that checkpoints and ``run_summary.json`` carry."""
+        eng, perf = self.engine, self.perf
+        notes = eng.perf_notes
+        impl_note = notes.get("optimizer.impl", "")
+        perf.set_runtime(
+            perf_policy.K_IMPL,
+            impl_note,
+            value=eng.optimizer_impl,
+            pin=bool(impl_note) and eng.optimizer_impl == "torch" and perf.policy == "performance",
+        )
+        if perf.value(perf_policy.K_FOLD) and not eng.fold_grad_clip:
+            perf.set_runtime(
+                perf_policy.K_FOLD, notes.get("fold_grad_clip", "not folded"), value=False, pin=True
+            )
+        eng.perf_record = perf.record()
+        if int(os.environ.get("RANK", "0")) == 0:
+            for key in (perf_policy.K_IMPL, perf_policy.K_FOLD):
+                item = perf.items[key]
+                if item.note:
+                    log_rank_0(f"[diffusers]   {key} = {item.value!r} [{item.source}]  # {item.note}")
+
+    @staticmethod
+    def _final_save(ckpt) -> bool:
+        """``checkpoint.final_save`` (default true), a real boolean."""
+        value = (ckpt or {}).get("final_save", True)
+        if not isinstance(value, bool):
+            raise ValueError(f"checkpoint.final_save must be true or false, got {value!r}")
+        return value
+
+    def _final_export(self):
+        """The end-of-training export primus_diffusion_export asks for (``None`` when the section is not set)."""
+        if "primus_diffusion_export" not in options.loaded_sections():
+            return None
+        from primus.backends.diffusion.diffusers.export.writer import write_export
+
+        def export(directory: str) -> None:
+            path = write_export(self.engine, directory)
+            if path:
+                log_rank_0(f"[diffusers] exported weights to {path}")
+
+        return export
+
+    def train(self):
+        mode = perf_policy.census_mode()
+        if mode == "off":
+            self.loop.run(resume=self._resume)
+            return
+        from primus.backends.diffusion.diffusers.sync_free import SyncCensus
+        from primus.backends.diffusion.diffusers.sync_free.census import (
+            GATE_EXCLUDED_TAGS,
+        )
+
+        with SyncCensus(mode=mode) as census:
+            self.loop.census = census
+            try:
+                self.loop.run(resume=self._resume)
+            finally:
+                self.loop.census = None
+                self._write_census(census)
+        steady = census.steady_state()
+        log_rank_0(
+            f"[diffusers] {census.summary()}; steady-state violations (after step 1): {steady}; "
+            f"gate (step 3 on, save/eval/rollback steps excluded): "
+            f"{census.steady_state(skip=2, exclude_tags=GATE_EXCLUDED_TAGS)}"
+        )
+
+    def _write_census(self, census) -> None:
+        """Every rank writes ``<output_dir>/sync_census_rank<r>.json`` at the train end, and on an exception (best effort,
+        no collective). The ``train_end`` bucket is closed here when the loop did not get that far."""
+        from primus.backends.diffusion.diffusers.sync_free.census import rank_world
+
+        out = self.loop.output_dir
+        if not out:
+            return
+        try:
+            if "train_end" not in census.per_step:
+                census.mark_train_end()
+            rank, world = rank_world()
+            census.write(out, rank=rank, world=world)
+        except Exception as exc:  # noqa: BLE001 - writing the record must not mask the run's own outcome
+            log_rank_0(f"[diffusers] could not write the sync census record: {type(exc).__name__}: {exc}")
+
+    def run(self, *args, **kwargs):
+        """BaseModule compatibility hook; TrainRuntime drives setup/init/train."""
+        self.train()
+
+    def cleanup(self, on_error: bool = False):
+        """End and abort path (called by the runtime in both cases): the process-wide parallel mesh set by
+        ``setup`` must not leak into the next trainer or test of this process. The process group is destroyed only
+        when ``_build_parallel_mesh`` created it (a group the launcher or a test made stays), best effort."""
+        from primus.backends.diffusion.diffusers.distributed.state import (
+            set_parallel_mesh,
+        )
+
+        set_parallel_mesh(None)
+        if self._owns_process_group:
+            self._owns_process_group = False
+            try:
+                import torch.distributed as dist
+
+                if dist.is_available() and dist.is_initialized():
+                    dist.destroy_process_group()
+            except Exception as exc:  # noqa: BLE001 - cleanup must not mask the run's own outcome
+                log_rank_0(f"[diffusers] distributed cleanup failed: {type(exc).__name__}: {exc}")

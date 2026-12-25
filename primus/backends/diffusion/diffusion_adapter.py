@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from primus.backends.diffusion.argument_builder import DiffusionArgBuilder
+from primus.backends.diffusion.diffusers import IMPL_DIFFUSERS, IMPL_NATIVE, get_impl
 from primus.core.backend.backend_adapter import BackendAdapter
 from primus.core.utils.module_utils import log_rank_0
 
@@ -19,6 +20,9 @@ class DiffusionAdapter(BackendAdapter):
 
     def __init__(self, framework: str = "diffusion"):
         super().__init__(framework)
+        # Set by convert_config; the runtime calls load_trainer_class(stage=...) on the same
+        # adapter instance afterwards and does not forward the model section.
+        self._impl = IMPL_NATIVE
 
     def setup_backend_path(self, backend_path=None) -> str:
         """Validate the Primus-owned in-tree diffusion package."""
@@ -42,6 +46,14 @@ class DiffusionAdapter(BackendAdapter):
         return resolved_str
 
     def convert_config(self, params: Any):
+        self._impl = get_impl(params)
+        if self._impl == IMPL_DIFFUSERS:
+            # model.impl: diffusers -> the new package; the native builder is not involved.
+            from primus.backends.diffusion.diffusers.args import DiffusersArgBuilder
+
+            builder = DiffusersArgBuilder()
+            builder.update(params)
+            return builder.finalize()
         builder = DiffusionArgBuilder()
         builder.update(params)
         diffusion_args = builder.finalize()
@@ -56,6 +68,12 @@ class DiffusionAdapter(BackendAdapter):
         return diffusion_args
 
     def load_trainer_class(self, stage: str = "pretrain"):
+        if self._impl == IMPL_DIFFUSERS:
+            if stage not in ("pretrain", "posttrain", "sft"):
+                raise ValueError(f"Invalid stage for Diffusion backend: {stage}")
+            from primus.backends.diffusion.diffusers.trainer import DiffusersTrainer
+
+            return DiffusersTrainer
         if stage in ("pretrain", "posttrain", "sft"):
             from primus.backends.diffusion.diffusion_pretrain_trainer import (
                 DiffusionPretrainTrainer,
