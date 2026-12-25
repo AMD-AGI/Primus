@@ -1,13 +1,14 @@
 # Tensor parallelism (diffusers backend)
 
-> **Status: four TP 2 configurations are supported; everything else is experimental** (see "Support levels"). TP shards the
-> attention heads and the feed-forward linears of every transformer block (Wan 2.1 / 2.2, Qwen-Image, Flux) to reduce the
-> parameter memory per GPU. The supported configurations are Wan 2.2 A14B in bf16 (two layouts), Flux at real size in fp32, and
-> Qwen-Image at real size in fp32 (verified structurally on synthetic input, not on real data). The target scope is TP 2 and 4
-> with FSDP or HSDP on Wan, Flux and Qwen-Image, with compile, sequence parallelism and MX linears as opt-ins; a row of that scope
-> moves to supported when its evidence has run and passed. CP x TP, ring x TP and MLPerf mode stay experimental. Most of the
-> coverage is on CPU; the GPU coverage is tiny random-initialised models plus real-size runs of Wan 2.2 A14B, Flux and
-> Qwen-Image (see "Evidence"). No speedup and no memory saving is claimed.
+> **Status: two TP 2 configurations are supported and two are verified in fp32; everything else is experimental** (see "Support
+> levels"). TP shards the attention heads and the feed-forward linears of every transformer block (Wan 2.1 / 2.2, Qwen-Image,
+> Flux) to reduce the parameter memory per GPU. The supported configurations are Wan 2.2 A14B in bf16 (two layouts). Flux at real
+> size and Qwen-Image at real size (verified structurally on synthetic input, not on real data) are verified in fp32, on a setup
+> no YAML launch reproduces (see "Launching the rows"). The target scope is TP 2 and 4 with FSDP or HSDP on Wan, Flux and
+> Qwen-Image, with compile, sequence parallelism and MX linears as opt-ins; a row of that scope moves to supported when its
+> evidence has run and passed. CP x TP, ring x TP and MLPerf mode stay experimental. Most of the coverage is on CPU; the GPU
+> coverage is tiny random-initialised models plus real-size runs of Wan 2.2 A14B, Flux and Qwen-Image (see "Evidence"). No
+> speedup and no memory saving is claimed.
 
 `parallelism.tp_size: N` shards the planned linears across N consecutive ranks. The TP group is the innermost axis of the
 parallel mesh `(dp_replicate, dp_shard, ring, ulysses, tp)`, with `cp = ring x ulysses`. The data-parallel size is
@@ -19,8 +20,8 @@ parallel mesh `(dp_replicate, dp_shard, ring, ulysses, tp)`, with `cp = ring x u
 |---|---|---|
 | `tp_size: 2`, FSDP `zero3`, full activation checkpointing, Wan 2.2 A14B (high-noise expert), bf16 compute over fp32 master weights, flash attention | **supported** | E1-E4, E7, E10-E12 |
 | `tp_size: 2`, HSDP `zero3` (`dp_replicate: 2` x `dp_shard` 2, 8 GPUs), compile (`primus_diffusion_compile.enable: true`) and sequence parallelism (`parallelism.tp_sequence_parallel: true`) both on, full activation checkpointing, Wan 2.2 A14B (high-noise expert), bf16 compute over fp32 master weights, flash attention | **supported** | E1-E6, E12, E21 |
-| `tp_size: 2` x FSDP2 (`zero3`) with data-parallel size 2 (4 GPUs), Flux (Flux.1-schnell, 12B), real size, fp32 | **supported**: TP 2 x FSDP2 dp 2, real size, fp32, on the step-1 gradient evidence and the optimizer path, not on training steps (see "What the supported rows do not claim") | E1, E4, E8, E12, E18-E20 |
-| `tp_size: 2` x FSDP2 (`zero3`) with data-parallel size 2 (4 GPUs), Qwen-Image, real size, fp32, fixed-length text (no attention mask) | **supported**: TP 2 x FSDP2 dp 2, real size, fp32, verified structurally on synthetic input at real size (fp32, step 1 and 4 steps), not on real data | E1, E4, E8, E12, E18 |
+| `tp_size: 2` x FSDP2 (`zero3`) with data-parallel size 2 (4 GPUs), Flux (Flux.1-schnell, 12B), real size, fp32, `sdpa` attention, full activation checkpointing | **verified in fp32**: TP 2 x FSDP2 dp 2, real size, on the step-1 gradient evidence and the optimizer path, not on training steps (see "What the supported and fp32-verified rows do not claim") | E1, E4, E8, E12, E18-E20 |
+| `tp_size: 2` x FSDP2 (`zero3`) with data-parallel size 2 (4 GPUs), Qwen-Image, real size, fp32, `sdpa` attention, full activation checkpointing, fixed-length text (no attention mask) | **verified in fp32**: TP 2 x FSDP2 dp 2, real size, verified structurally on synthetic input at real size (fp32, step 1 and 4 steps), not on real data | E1, E4, E8, E12, E18 |
 | `tp_size` 2 and 4, FSDP (`zero2` / `zero3`): Wan 2.1 and every Wan 2.2 configuration not in the rows above | experimental, no real-size run | E1-E4, E7, E8, E12 |
 | `tp_size` 2 and 4, FSDP: Flux, every configuration not in the Flux row above (TP 4, `zero2`, bf16, ...) | experimental, no real-size run | E1, E4, E8, E12 |
 | `tp_size` 2 and 4, FSDP: Qwen-Image, every configuration not in the Qwen-Image row above (TP 4, `zero2`, bf16, ...) | experimental, no real-size run | E1, E4, E8, E12 |
@@ -39,29 +40,34 @@ D**: a loss-curve comparison against the non-TP run; done for Wan 2.2 A14B in th
 configuration as run (its subsets, such as compile or sequence parallelism alone, stay experimental). A row that says "no
 real-size run" has not had step C or D. The refusals below apply to every row, the supported ones included.
 
-### Launching the supported rows
+### Launching the rows
 
-Each row is a base config in `examples/diffusion/configs/MI355X/` plus these overrides (YAML keys under `overrides:` of the
-module; `parallelism.tp_size` is the only key that turns TP on, and a launch has `tp_size x data-parallel size` GPUs):
+Each Wan row is a base config in `examples/diffusion/configs/MI355X/` plus these overrides (YAML keys under `overrides:` of the
+module; `parallelism.tp_size` is the only key that turns TP on, and a launch has `tp_size x data-parallel size` GPUs). Every
+evidence run of the Wan rows used the `conservative` performance policy, which the base config does not set, so the overrides
+include it:
 
 | Row | Base config | Overrides |
 |---|---|---|
-| Wan 2.2 A14B, `zero3` x TP 2 (4 GPUs) | `wan2.2_t2v_a14b_diffusers-pretrain.yaml` (the model YAML's default stage is `high_noise`) | `parallelism.tp_size: 2`, `primus_diffusion_parallel.sharding: zero3`; the base already sets `primus_diffusion_attention.backend: flash` and `primus_diffusion_parallel.activation_checkpointing: true` |
+| Wan 2.2 A14B, `zero3` x TP 2 (4 GPUs) | `wan2.2_t2v_a14b_diffusers-pretrain.yaml` (the model YAML's default stage is `high_noise`) | `parallelism.tp_size: 2`, `primus_diffusion_parallel.sharding: zero3`, `primus_diffusion_perf.policy: conservative` (the base sets `performance`); the base already sets `primus_diffusion_attention.backend: flash` and `primus_diffusion_parallel.activation_checkpointing: true` |
 | Wan 2.2 A14B, HSDP x TP 2 with compile and sequence parallelism (8 GPUs) | the same | the row above plus `parallelism.dp_replicate: 2`, `primus_diffusion_compile.enable: true`, `parallelism.tp_sequence_parallel: true` |
-| Flux.1-schnell, TP 2 x `zero3` (4 GPUs) | `flux.1_schnell_t2i_diffusers-pretrain-bench.yaml` | `parallelism.tp_size: 2`, `primus_diffusion_parallel.sharding: zero3` |
-| Qwen-Image, TP 2 x `zero3` (4 GPUs) | `qwen_image_diffusers-pretrain.yaml` | `parallelism.tp_size: 2`, `primus_diffusion_parallel.sharding: zero3`, fixed-length text |
 
-The Flux and Qwen-Image rows were run with autocast off (fp32 compute), set by the evidence run's launcher, which is not part of
-the tree; the trainer itself runs bf16 autocast over fp32 master weights, so a launch from the keys above computes in bf16, a
-configuration those two rows do not cover. The data path, the learning rate, the step count and the seed are the base config's
-and are not part of the row.
+The Flux and Qwen-Image rows cannot be launched from YAML in this version. They were run with autocast off (fp32 compute), set by
+the evidence run's launcher, which is not part of the tree and has no YAML key; the trainer itself runs bf16 autocast over fp32
+master weights, so a launch computes in bf16, a configuration those two rows do not cover. Besides `parallelism.tp_size: 2` and
+`primus_diffusion_parallel.sharding: zero3`, the evidence runs set `primus_diffusion_attention.backend: sdpa` (flash attention is
+bf16 and fp16 only), `primus_diffusion_parallel.activation_checkpointing: true`, `primus_diffusion_perf.policy: conservative` and
+`primus_diffusion_compile.enable: false`, and left `reduce_dtype` at its default. The example config
+`flux.1_schnell_t2i_diffusers-pretrain-bench.yaml` is a different setup (flash attention, no activation checkpointing, a bf16
+gradient reduce); the Qwen-Image run used fixed-length text. For every row, the data path, the learning rate, the step count and
+the seed are the base config's or the evidence run's and are not part of the row.
 
-### What the supported rows do not claim
+### What the supported and fp32-verified rows do not claim
 
 * **Flux and Qwen-Image.** Not claimed: that a TP run matches the non-TP run over training steps, or that it is
   convergence-equivalent; bf16, compile, sequence parallelism or MX linears at real size (tiny models only, step B); TP 4 or
   HSDP x TP at real size; a resume across layouts, from a non-TP run into a TP run (the resume tests from TP 2 to TP 1 and TP 4
-  run on tiny Wan, not on Flux or Qwen-Image). Flux is supported on its step-1 gradients and its optimizer path (E18, E19);
+  run on tiny Wan, not on Flux or Qwen-Image). Flux is verified in fp32 on its step-1 gradients and its optimizer path (E18, E19);
   its real-size 4-step check is recorded as a FAIL with an explanation (E20). Qwen-Image was run on synthetic input only, and
   its 4-step per-parameter comparison is inconclusive (E18).
 * **Wan 2.2 A14B.** The loss is nearly flat at the learning rate of the runs, so they check the loss level and its drift, not
