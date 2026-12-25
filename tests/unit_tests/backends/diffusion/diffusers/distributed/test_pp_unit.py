@@ -441,6 +441,8 @@ def test_the_trainer_reads_the_installed_attention_backend_for_the_fp8_refusal(f
     refused with a usable Turbo and runs torch SDPA, which PP accepts, without one."""
     from types import SimpleNamespace
 
+    from diffusers.models import attention_dispatch as ad
+
     from primus.backends.diffusion.diffusers.attention import diffusers_backend as db
     from primus.backends.diffusion.diffusers.attention import turbo
     from primus.backends.diffusion.diffusers.trainer.trainer import DiffusersTrainer
@@ -450,6 +452,8 @@ def test_the_trainer_reads_the_installed_attention_backend_for_the_fp8_refusal(f
     args = SimpleNamespace(
         sections={"parallelism": {"pp_size": 2}, "training": {"gradient_accumulation_steps": 2}}
     )
+    # a flash or fp8 default also asks for diffusers' flash_attn flag, which is False on an image without flash_attn
+    monkeypatch.setattr(ad, "_CAN_USE_FLASH_ATTN", True, raising=False)
     monkeypatch.setattr(turbo, "DEFAULT_BACKEND", "fp8")
     monkeypatch.setattr(db, "check_turbo_attention", lambda fp8=False: None)  # a usable Turbo
     with pytest.raises(ValueError, match="low-precision"):
