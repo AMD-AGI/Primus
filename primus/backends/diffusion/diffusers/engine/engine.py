@@ -833,8 +833,9 @@ class DiffusersEngine:
                 {k: cast(v).contiguous().cpu() for k, v in state.items()},
                 os.path.join(path, "pytorch_lora_weights.safetensors"),
             )
-        elif full is not None or dtype is not None:
-            # not sharded but a dtype cast: cast on the host
+        elif full is not None or dtype is not None or self._fused_export():
+            # not sharded but a dtype cast: cast on the host (a model with fused parameters always takes this path:
+            # its own save_pretrained would write the fused names)
             if full is not None:  # cast in place, one tensor at a time: the host never holds both copies
                 for k in list(full):
                     full[k] = cast(full.pop(k)).cpu()
@@ -851,6 +852,10 @@ class DiffusersEngine:
                 copy_settings is not None
             ):  # settings that live outside the diffusers config (e.g. Flux QK-norm eps)
                 copy_settings(plain)
+            stock = getattr(base, "stock_state_dict", None)
+            if self._fused_export() and stock is not None:  # fused parameters -> the stock diffusers names
+                full = None  # drop the gathered dict: stock() empties `weights`, so only the split tensors remain
+                weights = stock(weights)
             plain.load_state_dict(weights, assign=True)
             plain.save_pretrained(path)
         else:
@@ -859,6 +864,11 @@ class DiffusersEngine:
             _record_stock_class_name(path, self._base_model())
         if multi:
             torch.distributed.barrier()  # rank 0 has written; the other ranks wait for it above
+
+    def _fused_export(self) -> bool:
+        """The model's live parameters are concatenations of several diffusers tensors (``export_splits()``)."""
+        splits = getattr(self._base_model(), "export_splits", None)
+        return bool(splits is not None and splits())
 
     def _is_ddp(self) -> bool:
         """The model was wrapped by the DDP build hook (``sharding: ddp | zero1`` on more than one rank)."""
