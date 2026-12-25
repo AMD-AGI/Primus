@@ -61,6 +61,7 @@ def test_hook_orders_and_discovery(fresh_options):
         AC_HOOK_ORDER,
         FSDP_HOOK_ORDER,
     )
+    from primus.backends.diffusion.diffusers.distributed.tp import TP_HOOK_ORDER
     from primus.backends.diffusion.diffusers.engine.engine import LORA_ORDER
     from primus.backends.diffusion.diffusers.quantization.hook import (
         QUANTIZATION_HOOK_ORDER,
@@ -71,13 +72,14 @@ def test_hook_orders_and_discovery(fresh_options):
         QUANTIZATION_HOOK_ORDER,
         LORA_ORDER,  # applied by the engine between the <= 249 and >= 251 halves
         CP_HOOK_ORDER,
+        TP_HOOK_ORDER,  # after CP, before the AC wrapper and FSDP: FSDP2 shards parameters that are already TP DTensors
         COMPILE_PREPARE_HOOK_ORDER,
         AC_HOOK_ORDER,
         FSDP_HOOK_ORDER,
     ]
 
     chain.append(COMPILE_HOOK_ORDER)  # compile runs after FSDP wrapping
-    assert chain == [100, 200, 250, 260, 290, 300, 400, 500] and chain == sorted(chain)
+    assert chain == [100, 200, 250, 260, 270, 290, 300, 400, 500] and chain == sorted(chain)
     # the registered hooks, strictly, in a fresh interpreter (other tests in this process swap the registry's contents)
     code = (
         "from primus.backends.diffusion.diffusers import components\n"
@@ -90,8 +92,10 @@ def test_hook_orders_and_discovery(fresh_options):
         ("attention", 100),
         ("quantization", 200),
         ("context_parallel", 260),
+        ("tensor_parallel", 270),
         ("compile_prepare", 290),
         ("activation_checkpointing", 300),
+        ("pipeline_parallel", 350),
         ("fsdp", 400),
         ("ddp", 400),
         ("compile", 500),
@@ -201,8 +205,9 @@ def test_precision_section_validates_and_requests_reach_the_capability_check(fre
 
     for linear in ("fp8", "mxfp8", "mxfp4"):  # Flux declares fp8 and mx
         registry.validate_requests(PrimusFluxTransformer, requests(linear))
+    registry.validate_requests(PrimusFluxTransformer, {"cp": 2, **requests("fp8")})  # and cp
     with pytest.raises(registry.RegistryError):  # but not what it has not tested
-        registry.validate_requests(PrimusFluxTransformer, {"cp": 2, **requests("fp8")})
+        registry.validate_requests(PrimusFluxTransformer, {"ep": 2, **requests("fp8")})
     registry.validate_requests(PrimusWanTransformer, {"cp": 2, "lora": True, **requests("mxfp4")})
     registry.validate_requests(PrimusWanTransformer, requests("fp8"))
     registry.validate_requests(PrimusQwenImageTransformer, requests("fp8"))

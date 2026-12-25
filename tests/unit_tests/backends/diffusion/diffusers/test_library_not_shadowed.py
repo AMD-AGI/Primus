@@ -91,6 +91,30 @@ def test_documented_hazard_cwd_primus_backends_diffusion_shadows_the_library():
     assert pathlib.Path(out.stdout.strip()).resolve() == (PKG / "__init__.py").resolve()
 
 
+def test_integration_tree_has_the_init_chain():
+    """The integration tests are collected only when that directory is given on the command line; guard their ``__init__.py`` chain here."""
+    tree = ROOT / "tests" / "integration_tests" / "backends" / "diffusion" / "diffusers"
+    assert tree.is_dir()
+    d = tree
+    missing = []
+    while d != ROOT:
+        if not (d / "__init__.py").exists():
+            missing.append(str(d.relative_to(ROOT)))
+        d = d.parent
+        if d.name == "tests" and d.parent == ROOT:
+            if not (d / "__init__.py").exists():
+                missing.append("tests")
+            break
+    assert not missing, f"missing __init__.py (pytest would put the parent on sys.path): {missing}"
+    # every directory above a python file is a package, so a directory without .py files between two packages
+    # (``newdir/sub/test_x.py`` with no ``newdir/__init__.py``) is caught too
+    for py in tree.rglob("*.py"):
+        d = py.parent
+        while d != tree.parent:
+            assert (d / "__init__.py").exists(), d.relative_to(ROOT)
+            d = d.parent
+
+
 def test_no_module_imports_the_package_by_its_bare_name():
     """A relative import of a sibling called ``diffusers`` inside the package would shadow the library."""
     offenders = []

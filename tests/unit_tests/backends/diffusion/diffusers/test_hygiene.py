@@ -13,7 +13,9 @@ ROOT = pathlib.Path(__file__).resolve().parents[5]
 TREES = (
     "primus/backends/diffusion/diffusers",
     "tests/unit_tests/backends/diffusion/diffusers",
+    "tests/integration_tests/backends/diffusion/diffusers",
     "examples/diffusion",
+    "tools/diffusion_parity",
 )
 MIN_FILES = 150  # a wrong root finds nothing and must fail, not pass
 GLOBS = ("primus/configs/models/diffusion/*diffusers*",)

@@ -213,6 +213,10 @@ def _record_stock_class_name(path: str, model: Any) -> None:
 
 
 class DiffusersEngine:
+    #: debug callable ``(engine, stage)`` at ``optimizer_step`` ('pre_sync' / 'post_sync': before / after the TP-replica
+    #: gradient average; before the norm and the clip). Set by the gradient debugging tool (tools/diffusion/grad_probe.py).
+    grad_probe: Optional[Any] = None
+
     def __init__(
         self,
         model: PrimusDiffusionModel,
@@ -473,9 +477,9 @@ class DiffusersEngine:
         return torch.distributed.group.WORLD if torch.distributed.is_initialized() else None
 
     def is_mp_src_rank_with_outputs(self) -> bool:
-        """True on one rank per model-parallel group: the ranks of a CP group hold the same outputs."""
+        """True on one rank per model-parallel group: the ranks of a CP x TP group hold the same outputs."""
         pm = self._pmesh()
-        return pm is None or pm.rank % pm.dims.cp == 0
+        return pm is None or pm.dims.is_mp_src(pm.rank)
 
     @contextlib.contextmanager
     def train_mode(self, **kwargs: Any):
@@ -503,7 +507,29 @@ class DiffusersEngine:
     def optimizer_zero_grad(self) -> None:
         self.optimizer.zero_grad(set_to_none=True)
 
+    def sync_tp_replicated_grads(self) -> int:
+        """Combine the TP-replicated parameters' gradients over the TP group: averaged, or summed for the parameters that
+        hold a partial gradient (see ``tp.sync_tp_replicated_grads``); a
+        no-op without tensor parallelism. Called by ``optimizer_step`` before the norm and the clip."""
+        from primus.backends.diffusion.diffusers.distributed.state import (
+            get_parallel_mesh,
+        )
+        from primus.backends.diffusion.diffusers.distributed.tp import (
+            sync_tp_replicated_grads,
+        )
+
+        pmesh = get_parallel_mesh()
+        group = None if pmesh is None else pmesh.tp_group
+        if group is None:
+            return 0
+        return sync_tp_replicated_grads(self.module, group)
+
     def optimizer_step(self) -> float:
+        if self.grad_probe is not None:
+            self.grad_probe(self, "pre_sync")
+        self.sync_tp_replicated_grads()
+        if self.grad_probe is not None:
+            self.grad_probe(self, "post_sync")
         params = [p for g in self.optimizer.param_groups for p in g["params"]]
         # clip_grad_norm_ is DTensor-aware (the norm is global over FSDP shards); an infinite max only measures
         max_norm = self.config.max_grad_norm if self.config.max_grad_norm is not None else float("inf")
@@ -511,7 +537,11 @@ class DiffusersEngine:
         if self.fold_grad_clip and self._can_fold(params):
             gn_t, scale = self._norm_and_scale(params, max_norm)
         else:
-            gn_t = torch.nn.utils.clip_grad_norm_(params, max_norm)
+            groups = _mesh_groups(params)
+            if len(groups) > 1:  # parameters on different meshes (see ``_mixed_mesh_clip``)
+                gn_t = _mixed_mesh_clip(groups, max_norm)
+            else:
+                gn_t = torch.nn.utils.clip_grad_norm_(params, max_norm)
         if self.config.sync_free:
             return self._step_on_device(gn_t, scale)
         gn = gn_t
@@ -595,15 +625,24 @@ class DiffusersEngine:
         rec.setdefault("pinned", {})[key] = note
 
     @staticmethod
+    def grad_norm_sq_by_mesh(params) -> torch.Tensor:
+        """The squared global gradient norm as a plain fp32 tensor (see the module function of the same name)."""
+        return grad_norm_sq_by_mesh(params)
+
+    @staticmethod
     def _norm_and_scale(params, max_norm: float):
         """Global gradient norm (the call ``clip_grad_norm_`` makes, so the same value; returned already gathered
         over the shards, a replicated tensor) and the fp32 device scale ``max(1, (norm + 1e-6) / max_norm)`` the
         fused kernel divides the gradients by. Not clipping gives exactly 1.0, a division that changes no bit. The
         fused kernel writes the clipped gradient back into ``p.grad`` (the post-step state equals the explicit
         clip's)."""
-        grads = [p.grad for p in params if p.grad is not None]
-        norm = torch.nn.utils.get_total_norm(grads, 2.0, False, None)
-        full = norm.full_tensor() if hasattr(norm, "full_tensor") else norm
+        groups = _mesh_groups(params)
+        if len(groups) > 1:
+            full = _mixed_mesh_norm(groups)
+        else:
+            grads = [p.grad for p in params if p.grad is not None]
+            norm = torch.nn.utils.get_total_norm(grads, 2.0, False, None)
+            full = norm.full_tensor() if hasattr(norm, "full_tensor") else norm
         if max_norm == float("inf"):
             return full, None  # nothing to clip: no scale at all
         ratio = (full + 1e-6) / max_norm
@@ -1036,7 +1075,7 @@ class DiffusersEngine:
         # the loop step: without a caller-supplied step, applied updates plus skipped steps is that count
         step = self.global_step + self.skipped_steps if global_step is None else global_step
         os.makedirs(local_path, exist_ok=True)
-        if pm is not None and pm.rank % pm.dims.cp == 0:
+        if pm is not None and pm.dims.is_mp_src(pm.rank):
             # provider state (noise generator, data position) differs per data-parallel rank; the ranks of a CP
             # group share it, so one of them writes it
             torch.save(extra, os.path.join(local_path, f"providers_dp{pm.dp_rank}.pt"))
@@ -1251,6 +1290,47 @@ class DiffusersEngine:
             )
 
 
+def _mesh_groups(params) -> Dict[Any, list]:
+    """Parameters with a gradient grouped by the device mesh of the gradient (``None``: a plain tensor). One group is the
+    ordinary case (FSDP2 only, or no sharding); parameters sharded on different meshes (for example experts on
+    ``(ep_shard, ep)`` and the rest on ``dp_shard_cp``) have norms that ``torch.stack`` refuses to combine."""
+    groups: Dict[Any, list] = {}
+    for p in params:
+        if p.grad is not None:
+            groups.setdefault(getattr(p.grad, "device_mesh", None), []).append(p)
+    if None in groups and len(groups) > 1:
+        raise ValueError(
+            "gradient clipping found plain tensor gradients next to DTensor gradients: a plain gradient has no mesh, so "
+            "its norm would be rank-local while the others are global (shard every trainable parameter, or freeze the rest)"
+        )
+    return groups
+
+
+def _group_norm_sq(groups) -> torch.Tensor:
+    """The sum over the mesh groups of the squared 2-norm of the group's gradients, as a plain fp32 0-dim tensor: each
+    group's norm is gathered to a plain tensor (a DTensor norm is a ``_NormPartial``; ``full_tensor`` reduces it over
+    the group's own mesh)."""
+    sq = []
+    for group in groups.values():
+        n = torch.nn.utils.get_total_norm([p.grad for p in group], 2.0, False, None)
+        sq.append((n.full_tensor() if hasattr(n, "full_tensor") else n).float().pow(2))
+    return torch.stack(sq).sum()
+
+
+def _mixed_mesh_norm(groups) -> torch.Tensor:
+    """The global 2-norm over parameters on several meshes: the root of the sum of the groups' squared norms."""
+    return _group_norm_sq(groups).sqrt()
+
+
+def _mixed_mesh_clip(groups, max_norm: float) -> torch.Tensor:
+    """``clip_grad_norm_`` for gradients on several meshes: the global norm, then every group scaled by the same
+    coefficient ``min(1, max_norm / (norm + 1e-6))`` (the stock formula). Returns the (plain) norm."""
+    total = _mixed_mesh_norm(groups)
+    for group in groups.values():
+        torch.nn.utils.clip_grads_with_norm_(list(group), max_norm, total)
+    return total
+
+
 def _to_device(batch: Batch, device: str, dtype: Optional[torch.dtype] = None) -> Batch:
     """Move a batch to the device. A CPU tensor bound for a CUDA device goes through pinned memory with
     ``non_blocking=True`` and ``record_stream`` (a pageable copy synchronizes the compute
@@ -1269,3 +1349,10 @@ def _to_device(batch: Batch, device: str, dtype: Optional[torch.dtype] = None) -
         return v
 
     return {k: move(v) for k, v in batch.items()}
+
+
+def grad_norm_sq_by_mesh(params) -> torch.Tensor:
+    """The squared global gradient 2-norm of ``params`` as a plain fp32 0-dim tensor, correct for gradients on several
+    device meshes (tensor parallelism). It is the quantity a pipeline-parallel step all-reduces over the stage group
+    before taking the root and calling ``torch.nn.utils.clip_grads_with_norm_``."""
+    return _group_norm_sq(_mesh_groups(params))

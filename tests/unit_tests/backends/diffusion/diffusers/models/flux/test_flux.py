@@ -46,7 +46,7 @@ def test_registered_discovered_and_hooks():
     assert m.export_map() is None
     registry.validate_requests(m, {"fp8": True, "mx": True})  # the unfused block linears swap (fake Turbo)
     registry.validate_requests(m, {"lora": True})
-    for unsupported in ({"cp": 2},):  # not tested yet, so not declared
+    for unsupported in ({"ep": 2},):  # not declared (cp is: tests/flux/test_cp_flux.py)
         with pytest.raises(registry.RegistryError):
             registry.validate_requests(m, unsupported)
 
@@ -133,7 +133,7 @@ def test_quant_filters_select_418_linears_of_the_full_size_model_and_only_quanti
     assert not any("norm" in n for n in names) and "proj_out" not in names
     caps = PrimusFluxTransformer.capabilities
     assert caps.fp8 and caps.mx
-    assert caps.lora and not caps.cp  # cp stays empty until it is tested
+    assert caps.lora and caps.cp  # cp is declared and tested (tests/flux/test_cp_flux.py)
 
 
 # ---- converter -----------------------------------------------------------------------------------

@@ -651,6 +651,8 @@ def test_dpo_rejects_weighting(tmp_path, fresh_options, tiny_pairs_source):
 def test_ring_degree_checks_and_rejected_path_without_pairs(tmp_path, fresh_options, tiny_source):
     with pytest.raises(ValueError, match="ring_degree must be >= 1"):
         _trainer(_args(tmp_path, parallelism={"ring_degree": 0})).setup()
+    with pytest.raises(ValueError, match="ring_degree must be >= 1.*None"):  # a blank YAML value
+        _trainer(_args(tmp_path, parallelism={"ring_degree": None})).setup()
     with pytest.raises(ValueError, match="ring_degree > 1 is not supported with .*fp8"):
         _trainer(
             _args(

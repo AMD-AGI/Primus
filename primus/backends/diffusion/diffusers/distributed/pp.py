@@ -1,0 +1,866 @@
+###############################################################################
+# Copyright (c) 2026, Advanced Micro Devices, Inc.
+#
+# See LICENSE for license information.
+###############################################################################
+
+"""``parallelism.pp_size``: pipeline parallelism with ``torch.distributed.pipelining``, one stage per PP rank.
+
+The model is cut between its repeated blocks. A stage keeps the **same module object and the same parameter names** as
+the full model: the blocks of other stages are dropped (``blocks`` becomes an ``nn.ModuleDict`` keyed by the original
+index), the first stage keeps the embedders, the last stage the output norm and projection. Checkpoints (DCP, by name),
+export and ``engine.module`` hooks keep working. Only the stage ``forward`` is replaced, by the model's own
+``pp_plan().forward`` (for Wan: ``models/wan/model.py::wan_stage_forward``, the non-block glue around the stage's
+blocks; no block code is copied, and a test compares the composed stages with the stock forward bit for bit).
+
+Pieces (one file; ``pp_size == 1`` imports none of it):
+
+* ``PpBuildHook`` (order 350: after activation checkpointing 300, before FSDP 400) trims the model to its stage; FSDP2
+  then wraps the stage as its root, which is what ``PipelineStage`` expects.
+* ``PipelineEngine`` (the trainer builds it instead of ``DiffusersEngine``) buffers the loop's gradient-accumulation
+  micro-batches (``M = training.gradient_accumulation_steps``) and runs the schedule on the last one, so ``loop.py`` is
+  untouched. Noise, sigma and the loss are replayed, not recomputed differently: every PP rank pre-draws each
+  micro-batch's noise from the loop generator (the same draws as the one-process run), stage 0 feeds ``xt``, and the last
+  stage's loss closure replays ``objective.compute_loss`` on a fresh generator set to the saved state, with the stage
+  output as the prediction. The closure is a pure function of ``(output, index)``.
+* Static stage metadata (shapes and dtypes of the carried tensors, and of their gradients) comes from one no-grad dry run
+  of the real stages under the engine's autocast at the first step; ``stage_metadata: dynamic`` leaves it to torch.
+* The gradient norm is global: the squared local norm (``grad_norm_sq_by_mesh``) is all-reduced over the PP group.
+* ``get_per_tensor_param`` yields every stage's tensors on global rank 0 (point to point), so the unchanged
+  ``write_export`` writes one file; ``save_pretrained`` gathers the same way.
+
+Refusals (``validate_pp``, at setup, one test per pair): a model without ``Capabilities.pp``, context parallelism, tensor
+parallelism, explicit compile, quantization, LoRA, ``ddp`` / ``zero1`` sharding, the ``dpo`` objective, in-loop
+validation sampling, explicit sync-free / folded clip, ``keep_*`` selective AC, ``gradient_accumulation_steps <
+pp_size`` with ``1f1b``, ``data.source: online`` (every stage would run the encoders), ``primus_diffusion_data.drop_last:
+false`` (a short last batch changes the stage metadata). At build / run time: fewer blocks than stages, a ``split`` that
+does not sum to the block count, an RL sampler, a data source whose index lists more than one latent shape
+(``check_single_shape``, at setup on every rank), and, as a second check, a world-wide agreement before each schedule step that
+every rank saw the same latent shape (so no rank raises alone and leaves the others waiting in p2p). The stage metadata is
+fixed at the first step: the requirement is one latent shape per run.
+
+Memory note (arithmetic only, not measured on a GPU): with ``reshard_after_forward: false`` a stage stays gathered, and
+because gradient sync waits for the last micro-batch FSDP2 also holds the **unsharded fp32 accumulated gradients** of the
+whole stage from the first backward to the end-of-step reduce (``bf16_all_gather`` halves only the gathered parameters).
+On top of the sharded state (parameters, AdamW moments, gradient shards) come the AC-saved block inputs of the
+micro-batches in flight (1F1B: ``pp - stage`` of them; GPipe: all ``M``), one-block recompute and buffers. Activation
+checkpointing is therefore expected to be needed for the 14B model under PP; prefer 1F1B over GPipe. Per-GPU memory is
+higher than FSDP over the same GPUs and pipeline parallelism is not expected to win step time on one node (pipeline
+bubble ``(p-1)/(m+p-1)``).
+"""
+
+from __future__ import annotations
+
+import contextlib
+import logging
+import os
+from dataclasses import dataclass
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
+
+import torch
+
+from primus.backends.diffusion.diffusers import options
+from primus.backends.diffusion.diffusers.distributed.state import get_parallel_mesh
+from primus.backends.diffusion.diffusers.engine.engine import (
+    DiffusersEngine,
+    _mesh_groups,
+    _record_stock_class_name,
+    _to_device,
+)
+
+_LOG = logging.getLogger(__name__)
+
+PP_HOOK_ORDER = 350
+PP_LAYOUT_KEY = (
+    "pp_layout"  #: key of the layout record in the checkpoint's ``extra`` state (``trainer_state.pt``)
+)
+SECTION = "primus_diffusion_pp"
+options.declare(
+    SECTION,
+    "schedule",  # "1f1b" (default) | "gpipe"
+    "split",  # blocks per stage, e.g. [15, 15]; unset: as even as possible, the remainder on the middle stages
+    "stage_metadata",  # "static" (default: shapes from a no-grad dry run) | "dynamic" (torch infers them at the first step)
+)
+
+SCHEDULES = ("1f1b", "gpipe")
+STAGE_METADATA = ("static", "dynamic")
+
+
+def pp_degree(parallelism) -> int:
+    value = parallelism.get("pp_size", 1)
+    if value is None:
+        return 1
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(
+            f"parallelism.pp_size must be an integer >= 1 (1 = no pipeline parallelism), got {value!r}"
+        )
+    if value < 1:
+        raise ValueError(f"parallelism.pp_size must be >= 1 (1 = no pipeline parallelism), got {value!r}")
+    return value
+
+
+@dataclass(frozen=True)
+class PpConfig:
+    schedule: str = "1f1b"
+    split: Optional[Tuple[int, ...]] = None
+    stage_metadata: str = "static"
+
+    @classmethod
+    def from_options(cls) -> "PpConfig":
+        schedule = options.string(f"{SECTION}.schedule", "1f1b").lower()
+        if schedule not in SCHEDULES:
+            raise ValueError(f"{SECTION}.schedule must be one of {SCHEDULES}, got {schedule!r}")
+        meta = options.string(f"{SECTION}.stage_metadata", "static").lower()
+        if meta not in STAGE_METADATA:
+            raise ValueError(f"{SECTION}.stage_metadata must be one of {STAGE_METADATA}, got {meta!r}")
+        raw = options.get(f"{SECTION}.split")
+        split = None
+        if raw is not None and raw != "" and raw != []:
+            items = raw.split(",") if isinstance(raw, str) else list(raw)
+            try:
+                split = tuple(int(str(i).strip()) for i in items)
+            except ValueError as exc:
+                raise ValueError(f"{SECTION}.split must be a list of block counts, got {raw!r}") from exc
+            if any(i < 1 for i in split):
+                raise ValueError(f"{SECTION}.split entries must be >= 1, got {list(split)}")
+        return cls(schedule, split, meta)
+
+
+# --------------------------------------------------------------------------------------------- refusals
+
+
+def validate_pp(
+    pp: int,
+    sharding: str,
+    cp: int,
+    tp: int,
+    lora: bool,
+    quantized: bool,
+    grad_accum: int,
+    objective: str = "flow_matching",
+    data_source: str = "",
+) -> None:
+    """The refusals of the module docstring, at setup. Does nothing for ``pp == 1``. (The capability check is the
+    registry's: ``Capabilities.pp``.)"""
+    if pp <= 1:
+        return
+    where = f"parallelism.pp_size: {pp}"
+    cfg = PpConfig.from_options()
+    if cp > 1:
+        raise ValueError(
+            f"{where} is refused with context parallelism (parallelism.sp_size {cp}): diffusers' CP plan hooks the "
+            "stock forward by module name and keyword, which a stage forward does not have (PP x CP is a follow-up)"
+        )
+    if tp > 1:
+        raise ValueError(
+            f"{where} is refused with tensor parallelism (parallelism.tp_size {tp}): not validated (PP x TP is a "
+            "follow-up once a 4-process test passes)"
+        )
+    if sharding in ("ddp", "zero1"):
+        raise ValueError(
+            f"{where} is refused with primus_diffusion_parallel.sharding: {sharding}: every pipeline stage is an "
+            "FSDP2 root (use zero2 / zero3)"
+        )
+    if quantized:
+        raise ValueError(
+            f"{where} is refused with a low-precision linear or attention backend (primus_diffusion_precision / "
+            "primus_diffusion_attention.backend: fp8): not validated under a stage forward"
+        )
+    if lora:
+        raise ValueError(f"{where} is refused with LoRA (primus_diffusion_lora.rank > 0): not validated")
+    if objective == "dpo":
+        raise ValueError(f"{where} is refused with the dpo objective (several forwards before one backward)")
+    from primus.backends.diffusion.diffusers.compile.config import SECTION as COMPILE
+    from primus.backends.diffusion.diffusers.compile.config import CompileConfig
+
+    if CompileConfig.from_options().enable:
+        raise ValueError(
+            f"{where} is refused with {COMPILE}.enable: true: per-block compile was gated on the stock forward "
+            "only (leave compile off; the performance default is pinned off with PP)"
+        )
+    if (options.integer("primus_diffusion_validation.every_n_steps", 0) or 0) > 0:
+        raise ValueError(
+            f"{where} is refused with in-loop validation sampling (primus_diffusion_validation.every_n_steps): "
+            "sampling runs the whole model on one rank"
+        )
+    from primus.backends.diffusion.diffusers.distributed import selective_ac
+
+    keep_attention, keep_ffn_up = selective_ac.keep_options()
+    if keep_attention or keep_ffn_up:
+        raise ValueError(
+            f"{where} is refused with keep_self_attention_outputs / keep_ffn_up_outputs: the selective-AC rule counts "
+            "GEMMs by block depth and is not validated under a stage forward (plain AC and "
+            "activation_checkpointing_skip_last_blocks, counted over all blocks, are allowed)"
+        )
+    if data_source == "online":
+        raise ValueError(
+            f"{where} is refused with data.source: online: every pipeline stage would load the batch and run the "
+            "VAE and text encoder (pp times the work, resident on every stage); encode the data first and use a "
+            "latents source"
+        )
+    from primus.backends.diffusion.diffusers.data.config import DataConfig
+
+    if not DataConfig.from_options().drop_last:
+        raise ValueError(
+            f"{where} is refused with primus_diffusion_data.drop_last: false: a short last batch changes the shape "
+            "the stage metadata was fixed on, and a rank that raises alone leaves its pipeline peers waiting"
+        )
+    if grad_accum < 1:
+        raise ValueError(f"{where}: training.gradient_accumulation_steps must be >= 1")
+    if cfg.schedule == "1f1b" and grad_accum < pp:
+        raise ValueError(
+            f"{where} with schedule 1f1b needs training.gradient_accumulation_steps >= pp_size (the micro-batches of "
+            f"the accumulation are the pipeline micro-batches): got {grad_accum}; raise "
+            f"gradient_accumulation_steps or set {SECTION}.schedule: gpipe"
+        )
+
+
+def check_single_shape(source: Any) -> None:
+    """Refuse, at setup and on every rank alike, a data source whose index lists more than one latent shape: the stage
+    metadata is fixed at the first step. Sources without a shape table (synthetic, callables) are covered by the
+    world-wide agreement in ``PipelineEngine``."""
+    table = getattr(getattr(source, "index", None), "table", None)
+    shapes = sorted({tuple(s) for s in table}) if table else []
+    if len(shapes) > 1:
+        raise ValueError(
+            f"parallelism.pp_size > 1 needs exactly one latent shape per run (the stage metadata is fixed at the "
+            f"first step), but the data index lists {len(shapes)}: {shapes[:4]}{' ...' if len(shapes) > 4 else ''}; "
+            "use a dataset (or a directory subset) with a single height x width x frames"
+        )
+
+
+# --------------------------------------------------------------------------------------------- stage layout
+
+
+def split_blocks(n_blocks: int, pp: int, split: Optional[Sequence[int]] = None) -> List[List[int]]:
+    """Contiguous block indices of each stage. Default: as even as possible; the remainder goes to the middle stages
+    first (stage 0 also carries the embedders, the last stage the output projection), then to stage 0, then the last.
+    """
+    if n_blocks < pp:
+        raise ValueError(
+            f"the model has {n_blocks} blocks, fewer than pp_size {pp}: every stage needs a block"
+        )
+    if split is not None:
+        if len(split) != pp or sum(split) != n_blocks or any(s < 1 for s in split):
+            raise ValueError(
+                f"{SECTION}.split {list(split)} must give pp_size ({pp}) counts >= 1 summing to the block count "
+                f"({n_blocks})"
+            )
+        sizes = list(split)
+    else:
+        base, rem = divmod(n_blocks, pp)
+        sizes = [base] * pp
+        for stage in list(range(1, pp - 1)) + [0, pp - 1]:
+            if rem == 0:
+                break
+            sizes[stage] += 1
+            rem -= 1
+    out, start = [], 0
+    for size in sizes:
+        out.append(list(range(start, start + size)))
+        start += size
+    return out
+
+
+def trim_to_stage(model: Any, pp_rank: int, pp: int, split: Optional[Sequence[int]] = None) -> Any:
+    """Drop what stage ``pp_rank`` does not own and install the stage forward. Same module object, same names."""
+    plan = model.pp_plan() if hasattr(model, "pp_plan") else None
+    if plan is None:
+        raise ValueError(
+            f"{type(model).__name__} has no pp_plan(): it cannot run with parallelism.pp_size > 1"
+        )
+    if getattr(model, "pp_stage", None) is not None:
+        raise ValueError("the model is already a pipeline stage")
+    blocks = getattr(model, plan.blocks, None)
+    if not isinstance(blocks, torch.nn.ModuleList):
+        raise ValueError(f"pp_plan().blocks {plan.blocks!r} must name an nn.ModuleList of the model")
+    missing = [n for n in list(plan.prologue) + list(plan.epilogue) if not hasattr(model, n)]
+    if missing:
+        raise ValueError(f"pp_plan() names {missing}, which {type(model).__name__} does not have")
+    layout = split_blocks(len(blocks), pp, split)
+    first, last = pp_rank == 0, pp_rank == pp - 1
+    # the whole-model FLOPs for the throughput metrics: the trimmed stage counts only its own layers, so count on a meta copy of the full model
+    full_flops = None
+    if hasattr(type(model), "from_config") and hasattr(model, "config"):
+        with torch.device("meta"):
+            full_flops = type(model).from_config(model.config).flops_per_sample
+    kept = {str(i): blocks[i] for i in layout[pp_rank]}
+    setattr(model, plan.blocks, torch.nn.ModuleDict(kept))
+    for name in plan.prologue if not first else ():
+        delattr(model, name)
+    for name in plan.epilogue if not last else ():
+        delattr(model, name)
+
+    def stage_forward(*carry, shape):
+        stage_blocks = list(getattr(model, plan.blocks).values())
+        return plan.forward(model, stage_blocks, carry, shape, first, last)
+
+    model.forward = stage_forward
+    model.pp_stage = (pp_rank, pp)
+    model.pp_layout = layout
+    if full_flops is not None:
+        model.flops_per_sample = full_flops
+    return model
+
+
+class PpBuildHook:
+    name = "pipeline_parallel"
+    order = PP_HOOK_ORDER
+
+    def applies(self, model: Any, config: Any) -> bool:
+        pm = get_parallel_mesh()
+        return pm is not None and pm.dims.pp > 1
+
+    def apply(self, model: Any, config: Any) -> Any:
+        pm = get_parallel_mesh()
+        cfg = PpConfig.from_options()
+        return trim_to_stage(model, pm.pp_rank, pm.dims.pp, cfg.split)
+
+
+# --------------------------------------------------------------------------------------------- the engine
+
+
+class _ReplayModel:
+    """Stands in for the model in ``objective.compute_loss`` on the last stage: ``predict`` returns the pipeline output.
+
+    The replay is only valid when the objective calls ``predict`` exactly once, on the pre-drawn ``xt``: ``check``
+    (called after ``compute_loss``) refuses anything else instead of returning a silently wrong loss."""
+
+    def __init__(self, output: torch.Tensor, xt: Optional[torch.Tensor] = None):
+        self.output = output
+        self.xt = xt
+        self.calls = 0
+
+    def predict(self, latents, timestep, conditioning, guidance=None):
+        self.calls += 1
+        if self.xt is not None and (latents.shape != self.xt.shape or not torch.equal(latents, self.xt)):
+            raise RuntimeError(
+                "pipeline replay: the objective called predict() on latents that are not the pre-drawn xt the "
+                "first stage was fed; the replayed loss would belong to another input"
+            )
+        return self.output
+
+    def check(self) -> None:
+        if self.calls != 1:
+            raise RuntimeError(
+                f"pipeline replay: the objective called predict() {self.calls} times; exactly one forward per "
+                "micro-batch is supported (the stage output is replayed once)"
+            )
+
+
+@dataclass
+class _Micro:
+    batch: Dict[str, Any]
+    state: torch.Tensor  #: the loop generator's state before this micro-batch's noise draw
+    xt: torch.Tensor
+    sigma: torch.Tensor
+    loss_scale: float
+
+
+def _meta_of(t: torch.Tensor) -> Tuple[Tuple[int, ...], torch.dtype]:
+    return tuple(t.shape), t.dtype
+
+
+class PipelineEngine(DiffusersEngine):
+    """``DiffusersEngine`` for one pipeline stage per rank. See the module docstring."""
+
+    #: each stage's optimizer has its own parameter list: DCP keys the param-group entries by parameter name, not by group index
+    _flatten_optim_state = True
+
+    def __init__(self, model, config=None, extension_points=None, sampler=None):
+        if sampler is not None:
+            raise ValueError(
+                "pipeline parallelism is refused with an RL sampler (it needs whole-model forwards)"
+            )
+        super().__init__(model, config, extension_points, sampler)
+        self.pp_config = PpConfig.from_options()
+        self._objective: Any = None
+        self._generator: Optional[torch.Generator] = None
+        self._microbatches = 0
+        self._buffer: List[_Micro] = []
+        self._micros: List[_Micro] = (
+            []
+        )  #: the micro-batches of the schedule step in flight (read by the loss closure)
+        self._factor = 1.0
+        self._mb_metrics: Dict[int, Dict[str, Any]] = {}
+        self._schedule = None
+        self._signature = None
+        self._shape_error: Optional[str] = (
+            None  #: a latent-shape mismatch seen on this rank, raised collectively
+        )
+        self._unscaled: Dict[int, torch.Tensor] = {}  #: each micro-batch's loss as the objective returned it
+        self.loss_calls = (
+            0  #: loss-closure calls of the latest step (tests: dynamic metadata adds one at the first)
+        )
+
+    # ------------------------------------------------------------------ wiring
+    def bind_pipeline(self, objective: Any, generator: torch.Generator, microbatches: int) -> None:
+        """The objective, the loop's noise generator and ``M`` (the gradient-accumulation micro-batches). The trainer
+        calls this once the loop exists."""
+        if not hasattr(objective, "noise_batch"):
+            raise ValueError(
+                f"{type(objective).__name__} has no noise_batch(): pipeline parallelism replays the noise on the "
+                "last stage and needs a flow-matching objective"
+            )
+        if microbatches < 1:
+            raise ValueError("microbatches must be >= 1")
+        self._objective, self._generator, self._microbatches = objective, generator, int(microbatches)
+
+    def initialize(self) -> None:
+        pm = self._pmesh()
+        if pm is None or pm.dims.pp < 2:
+            raise RuntimeError("PipelineEngine needs a parallel mesh with pp_size > 1")
+        super().initialize()  # runs the build hooks, among them the PP hook that trims the model to this stage
+        if getattr(self.module, "pp_stage", None) is None:
+            raise RuntimeError("the PP build hook did not run (distributed.register must be imported)")
+        self.fold_grad_clip = False  # the global clip below is explicit
+
+    def sync_free_blockers(self) -> list:
+        return ["pipeline parallelism: the loss lives on the last stage and the step is not sync-free"] + (
+            super().sync_free_blockers()
+        )
+
+    # ------------------------------------------------------------------ small rank facts
+    def _pp(self):
+        pm = self._pmesh()
+        ranks = torch.distributed.get_process_group_ranks(pm.pp_group)
+        return pm, ranks
+
+    def no_sync(self):
+        return contextlib.nullcontext()  # the schedule handles the FSDP reduce itself
+
+    def is_mp_src_rank_with_outputs(self) -> bool:
+        pm = self._pmesh()
+        return pm is None or pm.dims.is_loss_holder(pm.rank)
+
+    @contextlib.contextmanager
+    def _flat_optim_state(self) -> Iterator[None]:
+        """Run the base save / load with the optimizer state keyed by parameter name.
+
+        The base engine keys the param-group entries by group index (``optim.param_groups.0.betas``), one key on every
+        rank. Under PP each stage owns a different parameter list under that same key, so DCP keeps one rank's entries
+        and a stage loses its hyperparameters (``KeyError: 'betas'``). Flattening keys them by parameter name. ``engine.py``
+        stays untouched: the option is forced on the ``get_state_dict`` / ``set_state_dict`` the base methods import at
+        call time. A checkpoint written this way resumes under the same pipeline layout (a PP to PP1 topology change is
+        not supported: the other layout keys its groups by index).
+        """
+        import dataclasses
+
+        import torch.distributed.checkpoint.state_dict as sd
+
+        orig_get, orig_set = sd.get_state_dict, sd.set_state_dict
+
+        def _flat(opts):
+            return dataclasses.replace(opts or sd.StateDictOptions(), flatten_optimizer_state_dict=True)
+
+        def get_state_dict(model, optimizers, *, submodules=None, options=None):
+            return orig_get(model, optimizers, submodules=submodules, options=_flat(options))
+
+        def set_state_dict(model, optimizers, *, model_state_dict, optim_state_dict, options=None):
+            return orig_set(
+                model,
+                optimizers,
+                model_state_dict=model_state_dict,
+                optim_state_dict=optim_state_dict,
+                options=_flat(options),
+            )
+
+        sd.get_state_dict, sd.set_state_dict = get_state_dict, set_state_dict
+        try:
+            yield
+        finally:
+            sd.get_state_dict, sd.set_state_dict = orig_get, orig_set
+
+    def pp_layout_record(self) -> Dict[str, Any]:
+        """The pipeline layout a checkpoint written now belongs to (stored in ``trainer_state.pt``)."""
+        pm = self._pmesh()
+        return {
+            "pp": pm.dims.pp,
+            "split": [list(ids) for ids in getattr(self._base_model(), "pp_layout", [])],
+            "schedule": self.pp_config.schedule,
+            "stage_size": pm.dims.stage_size,
+        }
+
+    def save_checkpoint(self, *args: Any, **kwargs: Any) -> None:
+        kwargs["extra_state"] = {**(kwargs.get("extra_state") or {}), PP_LAYOUT_KEY: self.pp_layout_record()}
+        with self._flat_optim_state():
+            return super().save_checkpoint(*args, **kwargs)
+
+    def load_checkpoint(self, local_path: str, *args: Any, **kwargs: Any) -> Dict[str, Any]:
+        self._check_checkpoint_layout(local_path)
+        with self._flat_optim_state():
+            return super().load_checkpoint(local_path, *args, **kwargs)
+
+    def _check_checkpoint_layout(self, local_path: str) -> None:
+        """A PP checkpoint resumes under the same layout only (stage-local names; the optimizer groups are per stage):
+        refuse another pipeline size, block split or schedule-independent layout with a readable message, before DCP
+        fails on a key."""
+        meta_path = os.path.join(local_path, "trainer_state.pt")
+        if not os.path.exists(meta_path):
+            return  # the base load reports the incomplete checkpoint
+        saved = (torch.load(meta_path, weights_only=False).get("extra") or {}).get(PP_LAYOUT_KEY)
+        now = self.pp_layout_record()
+        if saved is None:
+            raise ValueError(
+                f"{local_path} was not written by a pipeline run (no {PP_LAYOUT_KEY!r} record), but this run has "
+                f"parallelism.pp_size {now['pp']}: a checkpoint resumes only under the layout that wrote it "
+                "(topology change is not supported)"
+            )
+        diff = {k: (saved.get(k), now[k]) for k in ("pp", "split", "stage_size") if saved.get(k) != now[k]}
+        if diff:
+            raise ValueError(
+                f"{local_path} was written with another pipeline layout and cannot be resumed here: "
+                + "; ".join(f"{k}: checkpoint {a} vs this run {b}" for k, (a, b) in diff.items())
+                + " (a PP checkpoint resumes only under the same pp_size, block split and data-parallel size)"
+            )
+
+    def optimizer_zero_grad(self) -> None:
+        self._buffer.clear()  # a step that starts, ends early (data exhausted) or is dropped leaves no half accumulation
+        self._shape_error = None
+        super().optimizer_zero_grad()
+
+    # ------------------------------------------------------------------ the step
+    def forward_backward_batch(self, batch, loss_function=None, forward_only=False, loss_scale=1.0):
+        """Buffers the micro-batch; the ``M``-th call runs the pipeline schedule over all of them. The first ``M - 1``
+        calls return a zero loss, the last returns the sum of the micro-batch losses (the loop divides by ``M``).
+        """
+        if forward_only:
+            raise NotImplementedError("pipeline parallelism has no forward-only pass")
+        if self._objective is None:
+            raise RuntimeError(
+                "PipelineEngine.bind_pipeline(objective, generator, microbatches) was not called"
+            )
+        batch = _to_device(batch, self.config.device, self._dtype())
+        state = self._generator.get_state()
+        # the pre-draw: every PP rank advances the loop generator exactly as the one-process run does
+        xt, sigma, _ = self._objective.noise_batch(batch, self._generator)
+        micro = _Micro(batch, state, xt, sigma, loss_scale)
+        self._check_signature(micro)
+        self._buffer.append(micro)
+        if len(self._buffer) < self._microbatches:
+            return {"loss": 0.0, "metrics": {}}
+        micros, self._buffer = self._buffer, []
+        self._agree_on_shapes()
+        return self._run_schedule(micros)
+
+    def _first_args(self, micro: _Micro) -> tuple:
+        plan = self.module.pp_plan()
+        return plan.first_args(self.module, micro.xt, micro.sigma, micro.batch["conditioning"])
+
+    def _check_signature(self, micro: _Micro) -> None:
+        args = self._first_args(micro)
+        sig = tuple(_meta_of(a) for a in args)
+        if self._signature is None:
+            self._signature = sig
+        elif sig != self._signature and self._shape_error is None:
+            # not raised here: the other data-parallel indices would go on into the schedule and wait for this rank
+            self._shape_error = (
+                "pipeline parallelism needs one latent shape per run (the stage metadata is fixed at the first step): a micro-batch "
+                f"has {sig}, the first had {self._signature}; use a dataset with a single latent shape "
+                "(data.bucketing: none does not help: it only stops the grouping)"
+            )
+
+    def _agree_on_shapes(self) -> None:
+        """Before the schedule runs: every rank of the world learns whether any rank saw another latent shape, and all
+        raise together (a rank-local raise would leave the other ranks waiting in p2p or a collective until the timeout).
+        """
+        flag = torch.tensor([1.0 if self._shape_error is not None else 0.0], device=self.config.device)
+        torch.distributed.all_reduce(flag, op=torch.distributed.ReduceOp.MAX)
+        if float(flag) > 0:
+            message = self._shape_error or (
+                "pipeline parallelism needs one latent shape per run: another rank saw a micro-batch with a different latent shape"
+            )
+            self._shape_error = None
+            self._buffer.clear()
+            raise ValueError(message)
+
+    def _loss_closure(self, output: torch.Tensor, index) -> torch.Tensor:
+        """The last stage's loss: a pure function of ``(output, index)``. ``index`` is the target the schedule hands over
+        (an index tensor), so extra or repeated calls (dynamic metadata inference) cannot shift anything."""
+        self.loss_calls += 1
+        i = int(index)
+        micro = self._micros[i]
+        gen = torch.Generator(device=self._generator.device)
+        gen.set_state(micro.state)
+        replay = _ReplayModel(output, micro.xt)
+        res = self._objective.compute_loss(replay, micro.batch, generator=gen)
+        replay.check()
+        self._mb_metrics[i] = res.metrics
+        self._unscaled[i] = (
+            res.loss.detach()
+        )  # reported as the objective returned it, whatever ``_factor`` is
+        return res.loss * self._factor if self._factor != 1.0 else res.loss
+
+    def _run_schedule(self, micros: List[_Micro]) -> Dict[str, Any]:
+        pm, ranks = self._pp()
+        M = len(micros)
+        first, last = pm.is_first_stage, pm.is_last_stage
+        self._micros, self._mb_metrics, self.loss_calls, self._unscaled = micros, {}, 0, {}
+        self._factor = micros[-1].loss_scale * M
+        if abs(self._factor - 1.0) < 1e-12:
+            self._factor = 1.0
+        try:
+            if self._schedule is None:
+                self._schedule = self._build_schedule(micros[0], pm, ranks)
+            shape = tuple(micros[0].xt.shape)
+            arg_mbs = [self._first_args(m) for m in micros] if first else [()] * M
+            kwarg_mbs = [{"shape": shape} for _ in micros]
+            target_mbs = [torch.tensor(i) for i in range(M)]
+            losses: List[torch.Tensor] = []
+            with self._autocast():
+                self._schedule.step(
+                    arg_mbs=arg_mbs, kwarg_mbs=kwarg_mbs, target_mbs=target_mbs, losses=losses
+                )
+            payload = None
+            if last:
+                payload = {
+                    "losses": [
+                        float(self._unscaled[i]) for i in range(M)
+                    ],  # unscaled (see ``_loss_closure``)
+                    "metrics": {k: float(v) for k, v in self._mb_metrics.get(M - 1, {}).items()},
+                }
+            box = [payload]
+            torch.distributed.broadcast_object_list(box, src=ranks[-1], group=pm.pp_group)
+            payload = box[0]
+        finally:
+            self._micros = []
+        return {"loss": self._dp_sum(payload["losses"]), "metrics": payload["metrics"]}
+
+    def _dp_sum(self, losses: List[float]) -> float:
+        """The sum over micro-batches of each micro-batch's data-parallel mean loss (the loop divides by ``M``)."""
+        pm = self._pmesh()
+        v = torch.tensor(losses, dtype=torch.float32, device=self.config.device)
+        if pm.dp_size > 1:
+            torch.distributed.all_reduce(v, group=pm.dp_group)
+            v = v / pm.dp_size
+        return float(sum(v.tolist()))
+
+    # ------------------------------------------------------------------ stage metadata and the schedule
+    def _build_schedule(self, micro: _Micro, pm, ranks):
+        from torch.distributed.pipelining import (
+            PipelineStage,
+            Schedule1F1B,
+            ScheduleGPipe,
+        )
+
+        require_fsdp_root(self.module)
+        device = torch.device(self.config.device)
+        kw: Dict[str, Any] = {}
+        if self.pp_config.stage_metadata == "static":
+            kw = self._static_metadata(micro, pm, ranks, device)
+        stage = PipelineStage(self.module, pm.pp_rank, pm.dims.pp, device, group=pm.pp_group, **kw)
+        cls = {"gpipe": ScheduleGPipe, "1f1b": Schedule1F1B}[self.pp_config.schedule]
+        return cls(stage, self._microbatches, loss_fn=self._loss_closure, scale_grads=True)
+
+    def _static_metadata(self, micro: _Micro, pm, ranks, device) -> Dict[str, Any]:
+        """``input_args`` / ``output_args`` / ``input_grads`` / ``output_grads`` of this stage, from one no-grad dry run of
+        the real stages under the engine's autocast: stage 0 runs on the first micro-batch and sends its output tuple
+        (shapes and dtypes first, then the tensors) to stage 1, and so on. Torch 2.14 takes the gradient metadata of a
+        static stage from the user, and a non-first stage's carried inputs must be declared grad-requiring.
+        """
+        dist = torch.distributed
+        k, n = pm.pp_rank, pm.dims.pp
+        shape = tuple(micro.xt.shape)
+        with torch.no_grad(), self._autocast():
+            if k == 0:
+                carry = self._first_args(micro)
+            else:
+                (metas,) = _recv_objects(ranks[k - 1], pm.pp_group)
+                carry = tuple(torch.empty(s, dtype=d, device=device) for s, d in metas)
+                for t in carry:
+                    dist.recv(t, src=ranks[k - 1], group=pm.pp_group)
+            out = self.module(*carry, shape=shape)
+            if k < n - 1:
+                outs = tuple(out)
+                _send_objects([[_meta_of(t) for t in outs]], ranks[k + 1], pm.pp_group)
+                for t in outs:
+                    dist.send(t.contiguous(), dst=ranks[k + 1], group=pm.pp_group)
+        _reshard(self.module)
+        like = lambda t, grad=False: torch.empty(  # noqa: E731
+            t.shape, dtype=t.dtype, device=device
+        ).requires_grad_(grad)
+        kw: Dict[str, Any] = {
+            "input_args": tuple(like(t, grad=k > 0) for t in carry),
+            "output_args": tuple(like(t) for t in out) if k < n - 1 else like(out),
+        }
+        if k > 0:
+            kw["input_grads"] = tuple(like(t) for t in carry)
+        if k < n - 1:
+            kw["output_grads"] = tuple(like(t) for t in out)
+        return kw
+
+    # ------------------------------------------------------------------ gradient norm and the update
+    def optimizer_step(self) -> float:
+        """The step with a **global** gradient norm: each stage's squared local norm is summed over the PP group."""
+        pm = self._pmesh()
+        params = [p for g in self.optimizer.param_groups for p in g["params"]]
+        max_norm = self.config.max_grad_norm if self.config.max_grad_norm is not None else float("inf")
+        groups = _mesh_groups(params)
+        sq = (
+            self.grad_norm_sq_by_mesh(params)
+            if groups
+            else torch.zeros((), dtype=torch.float32, device=self.config.device)
+        )
+        torch.distributed.all_reduce(sq, group=pm.pp_group)
+        total = sq.sqrt()
+        for group in groups.values():
+            torch.nn.utils.clip_grads_with_norm_(list(group), max_norm, total)
+        gn = float(total)
+        self._skipped = not (gn == gn and gn != float("inf"))
+        if self._skipped and not self.config.skip_nonfinite_grad:
+            self.optimizer.zero_grad(set_to_none=True)
+            raise FloatingPointError(
+                f"non-finite gradient norm ({gn}) at step {self.global_step}: this run does not skip such steps"
+            )
+        if self._skipped:  # every rank sees the same global norm, so every stage drops the step together
+            self.optimizer.zero_grad(set_to_none=True)
+            self.skipped_steps += 1
+        else:
+            self.optimizer.step()
+            self.global_step += 1
+        return gn
+
+    # ------------------------------------------------------------------ not covered
+    def infer_batch(self, batch, loss_function=None, reduce_loss=True):
+        raise NotImplementedError(
+            "pipeline parallelism has no whole-model inference (no validation sampling)"
+        )
+
+    def compute_log_probs(self, trajectory, conditioning, **kwargs):
+        raise NotImplementedError("pipeline parallelism does not support RL (compute_log_probs)")
+
+    def sample(self, noise, conditioning, **kwargs):
+        raise NotImplementedError("pipeline parallelism does not support sampling")
+
+    def sample_with(self, sampler, noise, conditioning, predict=None, **kwargs):
+        raise NotImplementedError("pipeline parallelism does not support sampling")
+
+    def add_frozen_role(self, name, module=None):
+        raise NotImplementedError("pipeline parallelism does not support frozen roles")
+
+    # ------------------------------------------------------------------ export
+    def get_per_tensor_param(
+        self,
+        lora_only=None,
+        dtype=None,
+        to_cpu=None,
+        rank0_only=None,
+        base_sync_done=True,
+        layered_summon=False,
+        **kwargs,
+    ):
+        """Every stage's tensors, one at a time, on global rank 0 only: stage 0 gathers inside its FSDP group, the other
+        stages gather inside theirs and the stage's first rank sends each tensor point to point to rank 0. A collective
+        within each stage: every rank must iterate the generator. RL weight sync (``rank0_only=False``) is refused.
+        """
+        from primus.backends.diffusion.diffusers.export.config import ExportConfig
+
+        cfg = ExportConfig.from_options()
+        dtype = dtype if dtype is not None else cfg.torch_dtype()
+        to_cpu = cfg.to_cpu if to_cpu is None else to_cpu
+        rank0_only = cfg.rank0_only if rank0_only is None else rank0_only
+        if not rank0_only:
+            raise NotImplementedError(
+                "pipeline parallelism yields the exported tensors on global rank 0 only (rank0_only=True); weight "
+                "sync to every rank (RL) is not supported"
+            )
+        if lora_only:
+            raise NotImplementedError("pipeline parallelism does not support LoRA")
+        return self._stage_tensors(dtype, to_cpu), None
+
+    def _stage_tensors(self, dtype, to_cpu) -> Iterator[Tuple[str, torch.Tensor]]:
+        from primus.backends.diffusion.diffusers.export.exporter import export_tensors
+
+        dist = torch.distributed
+        pm, ranks = self._pp()
+        mine = pm.pp_rank
+        rank = dist.get_rank()
+        leader = pm.dims.stage_size * mine  # the first rank of this stage (replica 0, shard 0)
+        for stage in range(pm.dims.pp):
+            stage_leader = pm.dims.stage_size * stage
+            if stage == mine and stage == 0:
+                yield from export_tensors(self.module, dtype=dtype, to_cpu=to_cpu, rank0_only=True)
+            elif stage == mine:
+                # gathered inside this stage; the stage leader hands each tensor to rank 0
+                for name, tensor in export_tensors(self.module, dtype=dtype, to_cpu=False, rank0_only=False):
+                    if rank == leader:
+                        _send_objects([(name, _meta_of(tensor))], 0, None)
+                        dist.send(tensor.contiguous(), dst=0)
+                if rank == leader:
+                    _send_objects([None], 0, None)
+            elif rank == 0:
+                while True:
+                    (item,) = _recv_objects(stage_leader, None)
+                    if item is None:
+                        break
+                    name, (shp, dt) = item
+                    buf = torch.empty(shp, dtype=dt, device=self.config.device)
+                    dist.recv(buf, src=stage_leader)
+                    yield name, (buf.cpu() if to_cpu else buf)
+
+    def save_pretrained(self, path: str, dtype=None) -> None:
+        """Diffusers-format weights of the whole model, written by rank 0 from the gathered stages. Every rank calls it
+        (the stage gathers are collectives); ``config.json`` names the stock diffusers class."""
+        if dtype is None:
+            from primus.backends.diffusion.diffusers.export.config import ExportConfig
+
+            dtype = ExportConfig.from_options().torch_dtype()
+        dist = torch.distributed
+        weights = dict(self._stage_tensors(dtype, True))
+        error = None
+        if dist.get_rank() == 0:
+            try:
+                os.makedirs(path, exist_ok=True)
+                base = self._base_model()
+                with torch.device("meta"):
+                    plain = type(base).from_config(base.config)
+                copy_settings = getattr(base, "copy_runtime_settings", None)
+                if copy_settings is not None:
+                    copy_settings(plain)
+                plain.load_state_dict(weights, assign=True)
+                plain.save_pretrained(path)
+                # config.json names the stock diffusers class, as in the engine's save
+                _record_stock_class_name(path, base)
+            except BaseException as exc:  # noqa: BLE001 - re-raised after the barrier
+                error = exc
+        del weights
+        dist.barrier()
+        if error is not None:
+            raise error
+
+
+# --------------------------------------------------------------------------------------------- p2p helpers
+
+
+def _send_objects(objs: list, dst: int, group) -> None:
+    torch.distributed.send_object_list(objs, dst=dst, group=group)
+
+
+def _recv_objects(src: int, group) -> list:
+    box = [None]
+    torch.distributed.recv_object_list(box, src=src, group=group)
+    return box
+
+
+def require_fsdp_root(module: torch.nn.Module) -> None:
+    """The stage module must be the FSDP2 root: torch's ``PipelineStage`` only then defers the gradient reduce to the end
+    of the step. Otherwise FSDP's own hooks reduce after every micro-batch (still correct, M times the traffic), and
+    nothing would notice."""
+    from torch.distributed.fsdp import FSDPModule
+
+    if not isinstance(module, FSDPModule):
+        raise RuntimeError(
+            f"pipeline stage module {type(module).__name__} is not an FSDPModule: the pipeline schedule needs the "
+            "stage to be the FSDP2 root (primus_diffusion_parallel.sharding zero2/zero3); a wrapper around it would "
+            "make FSDP reduce every micro-batch"
+        )
+
+
+def _reshard(module: torch.nn.Module) -> None:
+    """After a no-grad dry run forward: put every FSDP unit back to its sharded state (as torch does after its own
+    metadata inference)."""
+    from torch.distributed.fsdp import FSDPModule
+
+    for m in module.modules():
+        if isinstance(m, FSDPModule):
+            m.reshard()
