@@ -1,0 +1,23 @@
+# FLUX.1-schnell on the diffusers path (model.impl: diffusers), random init as in the MLPerf Flux recipe.
+# Train it with `primus_diffusion_objective.name: flux_mlperf` on Flux-layout data (`data.source: flux_precomputed`, or
+# `synthetic_latents` with `pooled_dim`). Other combinations stop at the first batch: `flow_matching` refuses that data
+# (its `latents` are posterior means), `dpo` has no Flux data source (the Flux adapter reads `t5_encodings`,
+# `clip_encodings` and `mean`), and a dev model (`variant: dev`, or a FLUX.1-dev checkpoint, i.e. `guidance_embeds: true`)
+# needs a `guidance` value that no data source or objective supplies.
+# variant: schnell (no guidance embedder). init: torchtitan follows the native TorchTitan init (the same rules and draw order).
+# qk_norm_eps: null is the native nn.RMSNorm(eps=None) behaviour: aten uses the fp32 compute epsilon (2**-23) also for
+# bf16 inputs, not finfo(bf16).eps; remove the key to keep the stock diffusers 1e-6.
+# To fine-tune stock weights instead, use a copy of this file without the keys `init`, `variant` and `qk_norm_eps`, and set
+# load_from_pretrained_path (a diffusers-format directory or hub id). The keys have to be removed: `load` refuses `init`
+# and `variant` whenever they are present, even as null, an override cannot delete a key, and `qk_norm_eps: null` would
+# change a stock checkpoint's QK-norm epsilon from 1e-6 to about 1.19e-7. Put the copy in primus/configs/models/diffusion/
+# and name it in `model:`: a config's `model:` file name is looked up in that directory, and a path that leaves
+# primus/configs/ is refused.
+model:
+  name: flux
+  impl: diffusers
+  config:
+    variant: schnell
+    init: torchtitan
+    qk_norm_eps: null
+    load_from_pretrained_path: null
