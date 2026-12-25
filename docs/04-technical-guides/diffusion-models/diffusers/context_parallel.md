@@ -66,9 +66,10 @@ Model-specific notes:
     kernel. Ulysses only: with a ring degree above 1 the call is not served by Primus-Turbo (Nucleus-Image refuses a ring anyway). Under `fp8`
     it also needs both global lengths (local length times the Ulysses degree) to be multiples of 64, which 32,760 image tokens are not, so
     `fp8` falls back there (next item).
-  - Otherwise (a Primus-Turbo whose usp attention takes equal lengths) the call is **not** served by Primus-Turbo: it falls back to diffusers'
-    own kernel (one warning per rank, reason "keys of length ... meet queries of length ...") through the same Ulysses class, with the backward
-    replaced on diffusers 0.43.x so that the key and value gradients use their own length. The same holds for the `sdpa` backend.
+  - Otherwise (a Primus-Turbo whose usp attention takes equal lengths) the call is **not** served by Primus-Turbo: it falls back to torch SDPA
+    (diffusers' native backend; one warning per rank, reason "keys of length ... meet queries of length ...") through the same Ulysses class,
+    with the backward replaced on diffusers 0.43.x so that the key and value gradients use their own length. The same holds for the `sdpa`
+    backend.
   - Pipeline stages carry the text at its full length; each block splits it again.
 - Qwen-Image: a prompt mask is supported under Ulysses only (the ring loop has no mask path, so ring refuses a mask). Text that
   does not divide by the CP degree is zero-padded to the next multiple under a mask, which leaves the attention result
