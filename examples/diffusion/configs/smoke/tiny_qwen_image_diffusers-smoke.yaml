@@ -1,0 +1,66 @@
+# End-to-end smoke of the diffusers path on a TINY random-init qwen_image transformer (a few thousand parameters), 1 GPU,
+# 20 steps on a fixed synthetic batch: the loss must fall and a run resumed from step 10 must reproduce steps 11-20.
+# TINY_MODEL_DIR is a diffusers-format directory of the tiny model, written by the test helper
+# tests/integration_tests/backends/diffusion/diffusers/e2e/smoke_support.py (``python -m <module> <kind> <dir>``);
+# the GPU test (e2e/test_smoke_gpu.py) builds it and runs this file's overrides through DiffusersTrainer.
+work_group: ${PRIMUS_TEAM:local}
+user_name: ${PRIMUS_USER:local}
+exp_name: ${PRIMUS_EXP_NAME:tiny_qwen_image_diffusers-smoke}
+workspace: ${PRIMUS_WORKSPACE:./output}
+
+platform:
+  config: platform_local.yaml
+
+modules:
+  pre_trainer:
+    framework: diffusion
+    config: pre_trainer.yaml
+
+    model: qwen_image_diffusers.yaml
+    overrides:
+      model:
+        name: qwen_image
+        impl: diffusers
+        config:
+          load_from_pretrained_path: ${TINY_MODEL_DIR:./output/smoke/tiny_qwen_image}
+
+      training:
+        steps: ${MAX_STEPS:20}
+        gradient_accumulation_steps: 1
+        output_dir: ${OUTPUT_DIR:./output/smoke/tiny_qwen_image-run}
+        save_steps: 10
+        seed: 10007
+
+      checkpoint:
+        final_save: false
+
+      data:
+        source: synthetic_latents
+
+      primus_diffusion_data:
+        batch_size: 2
+        seed: 0
+        synthetic:
+          latent_c: 4
+          latent_t: 1
+          latent_h: 8
+          latent_w: 8
+          text_len: 6
+          text_dim: 24
+
+      optimizer:
+        lr: 1.0e-3
+        weight_decay: 0.0
+
+      lr_scheduler:
+        type: constant
+
+      parallelism:
+        sp_size: 1
+
+      # Pin torch SDPA: the smoke and the golden values do not follow the attention default.
+      primus_diffusion_attention:
+        backend: sdpa
+
+      primus_diffusion_objective:
+        timestep_scheme: uniform
