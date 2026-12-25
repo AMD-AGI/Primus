@@ -141,6 +141,12 @@ class ModelConfig:
     moe_use_legacy_grouped_gemm: bool = False
     use_turbo_deepep: bool = False  # DeepEP enables async A2A with compute overlap
     turbo_sync_free_moe_stage: int = 0  # 0=off, 1=fused router, 2=+DeepEP+grouped, 3=+fused act
+    # Primus-Turbo MegaMoE: the EP dispatch / combine run inside the expert GEMM kernels
+    use_turbo_mega_moe: bool = False
+    # MegaMoE for experts normalized before the routing weight (Muse Spark's post_expert_norm):
+    # "serial" runs the down GEMM, the norm and the combine one after another (true = "serial");
+    # "fold" keeps them fused, the norm applied in the combine's fold of whole rows
+    mega_moe_post_norm: object = None
 
     # Fused vocab-parallel cross-entropy (the logits are still materialised by the output layer)
     cross_entropy_loss_fusion: bool = False
