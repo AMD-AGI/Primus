@@ -386,7 +386,10 @@ def test_policy_pins_bf16_gather_for_the_fp32_router_at_ep_size_1(fresh_options)
     assert res.items[pol.K_BF16].value == "off" and res.items[pol.K_BF16].source == "pinned"
     # expert choice at ep_size 1 is a timed run of the MoE compile default: compile is on from the policy
     assert res.items[pol.K_COMPILE].value is True and res.items[pol.K_COMPILE].source == "policy"
-    assert res.items[pol.K_FOLD].value is True and res.items[pol.K_SYNC].value is True
+    # the folded clip is on; the policy default keeps sync-free off while compile is on (an explicit true wins)
+    assert res.items[pol.K_FOLD].value is True
+    assert res.items[pol.K_SYNC].value is False and res.items[pol.K_SYNC].source == "pinned"
+    assert "per-block compile is on" in res.items[pol.K_SYNC].note
 
 
 def test_policy_keeps_bf16_gather_with_the_model_router(fresh_options):
