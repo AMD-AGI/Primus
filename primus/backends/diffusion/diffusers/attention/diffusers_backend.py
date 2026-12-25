@@ -43,17 +43,15 @@ TARGET_BACKENDS: Tuple[Tuple[str, bool], ...] = (("FLASH", True), ("AITER", Fals
 
 _warned: Set[str] = set()
 _announced: Set[str] = set()
-#: Messages that were due while dynamo traced a call, by once-only key: ``(level, message, args)``. A tracing call
-#: cannot log (see :func:`_tracing`), and when every attention call runs inside a compiled block no eager call
-#: follows, so they are logged by :func:`log_traced_messages` (the step callback does it after each step).
-_traced: dict = {}
 
 
 def _tracing() -> bool:
-    """True while dynamo traces the call (an attention processor runs inside a compiled block): a ``logging.Logger``
-    method is not traceable (``Unsupported`` under ``fullgraph=True``), so the once-only messages are recorded in
-    ``_traced`` there and, not being marked as seen, are logged by the first eager call or by
-    :func:`log_traced_messages`."""
+    """True while dynamo traces the call (an attention processor runs inside a compiled block). A traced call must not
+    log, record a message or mark one as seen: a ``logging.Logger`` method is not traceable (``Unsupported`` under
+    ``fullgraph=True``), and dynamo guards on every module-level container a traced call reads or writes. A message
+    recorded in one would add a compiled entry each time its contents differ between two calls (a step callback that
+    empties it does that every step), and a ``fullgraph=True`` run dies at the recompile limit. The once-only messages
+    are therefore skipped there and, not being marked as seen, are logged by the first eager call."""
     import torch
 
     return torch.compiler.is_compiling()
@@ -61,11 +59,9 @@ def _tracing() -> bool:
 
 def _once(seen: Set[str], level: int, key: str, msg: str, args: tuple) -> None:
     if _tracing():
-        _traced.setdefault(key, (level, msg, args))
         return
     if key not in seen:
         seen.add(key)
-        _traced.pop(key, None)
         logger.log(level, msg, *args)
 
 
@@ -77,18 +73,10 @@ def _info_once(key: str, msg: str, *args) -> None:
     _once(_announced, logging.INFO, key, msg, args)
 
 
-def log_traced_messages() -> int:
-    """Log the once-only messages that were due while dynamo traced (call after a compiled step); returns how many
-    were logged. A message already logged by an eager call is dropped."""
-    logged = 0
-    for key, (level, msg, args) in list(_traced.items()):
-        del _traced[key]
-        seen = _warned if level == logging.WARNING else _announced
-        if key not in seen:
-            seen.add(key)
-            logger.log(level, msg, *args)
-            logged += 1
-    return logged
+def first_call_announced() -> bool:
+    """Whether an eager attention call has logged its ``first call served`` message in this process. A run whose
+    attention calls all run inside compiled blocks never does (see :func:`_tracing`)."""
+    return bool(_announced)
 
 
 def unsupported_reason(
