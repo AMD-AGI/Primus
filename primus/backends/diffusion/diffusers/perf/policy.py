@@ -326,10 +326,10 @@ def _explicit(path: str, public: Optional[Dict[str, Any]] = None) -> Any:
 def resolve(facts: Facts, public_sections: Optional[Dict[str, Any]] = None) -> ResolvedPerf:
     """The effective value of every knob for the loaded options and ``facts``. Pure: nothing is injected here
     (:func:`apply` does that), so tests can compare the tables."""
-    from primus.backends.diffusion.diffusers.distributed.ddp import FLAT_SHARDINGS
     from primus.backends.diffusion.diffusers.distributed import (  # noqa: F401  (declares primus_diffusion_moe)
         ep as _ep,
     )
+    from primus.backends.diffusion.diffusers.distributed.ddp import FLAT_SHARDINGS
     from primus.backends.diffusion.diffusers.distributed.fsdp import (
         bf16_gather_mode,
         no_reshard_units_from_options,

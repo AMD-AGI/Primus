@@ -53,6 +53,8 @@ def parse_compile_options(raw: Any) -> Tuple[Tuple[str, Any], ...]:
             )
         pairs.append((key.strip(), value))
     return tuple(pairs)
+
+
 #: the modes that capture CUDA graphs (inductor's ``triton.cudagraphs``)
 CUDAGRAPH_MODES = ("reduce-overhead", "max-autotune")
 #: the ``backend`` value that captures CUDA graphs (dynamo's cudagraph trees), the same hazard through another key

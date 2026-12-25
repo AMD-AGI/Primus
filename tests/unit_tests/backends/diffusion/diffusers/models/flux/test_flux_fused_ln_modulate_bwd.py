@@ -419,9 +419,13 @@ def test_trainer_refusal_table_names_the_key():
     rows = {row.key: row for row in trainer.wan_key_refusals()}
     key, sibling = "primus_diffusion_flux.fused_ln_modulate_bwd", "primus_diffusion_flux.fused_adaln_dual"
     assert key in rows and sibling in rows
-    assert (rows[key].axes, rows[key].lora) == (rows[sibling].axes, rows[sibling].lora) == (
-        ("sp_size", "tp_size", "pp_size"),
-        True,
+    assert (
+        (rows[key].axes, rows[key].lora)
+        == (rows[sibling].axes, rows[sibling].lora)
+        == (
+            ("sp_size", "tp_size", "pp_size"),
+            True,
+        )
     )
 
 

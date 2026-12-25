@@ -301,7 +301,9 @@ def test_a_token_choice_export_under_the_meta_build_is_refused_when_strict_and_b
     _load(primus_diffusion_moe=TC)
     model = _tc_model()
     model.save_pretrained(tmp_path)
-    with pytest.raises(ValueError, match="build: meta does not support a token-choice export.*use build: auto or full"):
+    with pytest.raises(
+        ValueError, match="build: meta does not support a token-choice export.*use build: auto or full"
+    ):
         _loaded(tmp_path, meta="meta")
     want = model.state_dict()
     got = _loaded(tmp_path, meta=True)  # auto
