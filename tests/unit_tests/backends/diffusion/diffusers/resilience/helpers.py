@@ -60,3 +60,17 @@ def build_loop(steps, out=None, save_steps=0, ext=None, make=None, seed=7, engin
 
 def params(engine):
     return {n: p.detach().clone() for n, p in engine.module.named_parameters()}
+
+
+def sharded_ext():
+    """A fresh ``ExtensionPoints`` carrying the globally registered model-build hooks.
+
+    FSDP is applied by the model-build hook that ``distributed/register.py`` puts on the global
+    ``extension_points``; a bare ``ExtensionPoints()`` builds an unsharded engine. Multi-rank workers use this.
+    """
+    from primus.backends.diffusion.diffusers.protocols import extension_points
+
+    ext = ExtensionPoints()
+    for hook in extension_points.model_build_hooks:
+        ext.add_model_build_hook(hook)
+    return ext
