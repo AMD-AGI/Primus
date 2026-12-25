@@ -50,6 +50,21 @@ CASES = {
     "pp2_dp2_dynamic": dict(world=4, pp=2, dp_shard=2, M=2, schedule="gpipe", metadata="dynamic"),
     # an uneven explicit split of 6 blocks over 4 stages (the shipped 30-block pp4 config is 7/8/8/7)
     "pp4_uneven": dict(world=4, pp=4, M=4, schedule="1f1b", layers=6, split=[2, 1, 1, 2]),
+    # less work on the first and last stage: 8 blocks over 3 stages with first_stage_blocks / last_stage_blocks = 2 (2/4/2);
+    # the per-micro-batch losses of step 0 are bitwise the one-process run's, the gradients agree to 1e-6
+    "pp3_first_last2": dict(
+        world=3,
+        pp=3,
+        M=4,
+        schedule="1f1b",
+        layers=8,
+        first=2,
+        last=2,
+        balance="cost",
+        expect=[2, 4, 2],
+        micro_losses=True,
+        grad_rtol=1e-6,
+    ),
 }
 
 
@@ -151,6 +166,9 @@ def _load_options(spec, pp):
     pp_opts = {"schedule": spec.get("schedule", "1f1b"), "stage_metadata": spec.get("metadata", "static")}
     if spec.get("split"):
         pp_opts["split"] = list(spec["split"])
+    for key, opt in (("first", "first_stage_blocks"), ("last", "last_stage_blocks"), ("balance", "balance")):
+        if spec.get(key) is not None:
+            pp_opts[opt] = spec[key]
     if pp > 1:
         sections["primus_diffusion_pp"] = pp_opts
     options.load(sections)
@@ -230,10 +248,10 @@ def _reference(dp, M, steps=STEPS, max_norm=CLIP, layers=LAYERS):
     eng.initialize()
     obj = FlowMatchingObjective()
     gens = [torch.Generator().manual_seed(SEED + d) for d in range(dp)]
-    ref = dict(losses=[], norms=[], metrics=[], grads0=None)
+    ref = dict(losses=[], norms=[], metrics=[], grads0=None, micro=[])
     for step in range(steps):
         eng.optimizer_zero_grad()
-        mean, metrics = 0.0, {}
+        mean, metrics, micro = 0.0, {}, []
         for d in range(dp):
             for j in range(M):
                 out = eng.forward_backward_batch(
@@ -242,12 +260,14 @@ def _reference(dp, M, steps=STEPS, max_norm=CLIP, layers=LAYERS):
                     loss_scale=1.0 / (dp * M),
                 )
                 mean += out["loss"] / (dp * M)
+                micro.append(float(out["loss"]))
                 metrics[d] = out["metrics"]  # the last micro-batch's, as the loop keeps them
         if step == 0:
             ref["grads0"] = {n: p.grad.detach().clone() for n, p in eng.module.named_parameters()}
         ref["norms"].append(eng.optimizer_step())
         eng.lr_scheduler_step()
         ref["losses"].append(mean)
+        ref["micro"].append(micro)
         ref["metrics"].append(metrics)
     ref["params"] = {n: p.detach().clone() for n, p in eng.module.named_parameters()}
     ref["gen_states"] = [g.get_state() for g in gens]
@@ -289,6 +309,8 @@ def _one_pp_step(eng, pm, M, step, grads_at, obj, gen):
         total += out["loss"] / M
         metrics.update(out["metrics"])
     rec = dict(loss=total, metrics=metrics, returned=returned, loss_calls=eng.loss_calls)
+    if pm.is_last_stage:  # each micro-batch's loss as the objective returned it (the closure's record)
+        rec["micro"] = [float(eng._unscaled[i]) for i in range(M)]
     if step == grads_at:
         rec["grads"] = {
             _name(n): _full(p.grad) for n, p in eng.module.named_parameters() if p.grad is not None
@@ -364,9 +386,10 @@ def _equivalence(rank, world, result_dir, spec):
 
     eng = _engine(pm, pp, spec)
     assert isinstance(eng._base_model(), FSDPModule) and eng.module.pp_stage == (pm.pp_rank, pp)
-    if spec.get("split"):  # the stage plan: this stage holds exactly its contiguous slice of the blocks
-        starts = [sum(spec["split"][:i]) for i in range(pp)]
-        want = list(range(starts[pm.pp_rank], starts[pm.pp_rank] + spec["split"][pm.pp_rank]))
+    plan = spec.get("split") or spec.get("expect")
+    if plan:  # the stage plan: this stage holds exactly its contiguous slice of the blocks
+        starts = [sum(plan[:i]) for i in range(pp)]
+        want = list(range(starts[pm.pp_rank], starts[pm.pp_rank] + plan[pm.pp_rank]))
         assert sorted(int(k) for k in eng.module.blocks) == want, (pm.pp_rank, list(eng.module.blocks), want)
     recs, gen = _train_pp(eng, pm, M)
 
@@ -394,11 +417,19 @@ def _equivalence(rank, world, result_dir, spec):
             "loss"
         ] > 0
         assert all(o["metrics"] == {} for o in rec["returned"][:-1])
+    if spec.get("micro_losses") and pm.is_last_stage:
+        # step 0 runs on the initial weights: the pipeline's per-micro-batch losses are the single process's, bit for bit
+        assert recs[0]["micro"] == ref["micro"][0], (recs[0]["micro"], ref["micro"][0])
+        for step in range(
+            1, len(recs)
+        ):  # later steps follow the optimizer update, which may differ in the last ulp
+            for got, want in zip(recs[step]["micro"], ref["micro"][step]):
+                assert abs(got - want) <= RTOL * abs(want) + 1e-12, (step, got, want)
     # every parameter's gradient of step 0 (incl. condition_embedder.*, patch_embedding.*, scale_shift_table)
     grads = recs[0]["grads"]
     assert set(grads) == {_name(n) for n, _ in eng.module.named_parameters()}, set(grads)
     for n, g in grads.items():
-        _close(g, ref["grads0"][n], ("grad", n))
+        _close(g, ref["grads0"][n], ("grad", n), rtol=spec.get("grad_rtol", RTOL))
     owned = list(grads)
     allowned = [None] * world
     dist.all_gather_object(allowned, owned)
