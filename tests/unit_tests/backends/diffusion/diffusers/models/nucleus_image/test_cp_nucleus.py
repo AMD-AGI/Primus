@@ -413,6 +413,22 @@ def test_equal_kv_models_need_no_patch_and_are_not_refused_on_another_diffusers(
     assert len(calls) == 1 and restore_ulysses_backward.backward is before
 
 
+@pytest.mark.parametrize("unequal", [False, True])
+def test_the_ulysses_backward_is_replaced_only_for_a_model_with_unequal_kv(
+    monkeypatch, restore_ulysses_backward, unequal
+):
+    """On diffusers 0.43 every CP run reaches diffusers' Ulysses class; only a model whose keys differ in length from its queries
+    gets the replacement backward, the equal-length models (Flux, Qwen-Image, Wan) keep diffusers' own."""
+    monkeypatch.setattr(cpmod, "diffusers_version", lambda: "0.43.0")
+    model = _tiny(meta=True)
+    model.cp_unequal_kv = unequal
+    monkeypatch.setattr(model, "enable_parallelism", lambda **kw: None, raising=False)
+    monkeypatch.setattr(cpmod, "_parallel_root_mesh", lambda u, r: None)
+    before = restore_ulysses_backward.backward
+    cpmod.enable_context_parallel(model, 2, 1)
+    assert (restore_ulysses_backward.backward is before) is (not unequal)
+
+
 def test_the_model_base_declares_the_degree_check_as_a_no_op():
     from primus.backends.diffusion.diffusers.interface import PrimusDiffusionModel
 
