@@ -179,6 +179,10 @@ class EngineConfig:
     #: dtype. Use with fp32 parameters for bf16 training with fp32 master weights; a bf16 model with a
     #: small LR would otherwise not learn (updates below the bf16 resolution round away).
     autocast_dtype: Optional[torch.dtype] = None
+    #: ``primus_diffusion_parallel.param_dtype`` of the run (``"float32"`` | ``"bfloat16"``), set by the trainer: the dtype
+    #: the parameters, gradients and optimizer state are stored in. Written to ``trainer_state.pt``; a resume under another
+    #: value is refused, because loading would round the saved weights and AdamW moments (or widen them) silently.
+    param_dtype: str = "float32"
     #: a non-finite gradient norm drops the step (no update, LR not advanced); False raises instead (MLPerf mode)
     skip_nonfinite_grad: bool = True
     #: the sync-free step (``primus_diffusion_perf.sync_free``): the loss, the gradient norm and the finite check stay on
@@ -503,7 +507,15 @@ class DiffusersEngine:
         )
         self._peft = True
         self._peft_cfg = peft_cfg
-        return get_peft_model(model, peft_cfg)
+        # PEFT keeps the adapters of a bf16 base in fp32 unless told not to (``autocast_adapter_dtype``), which would
+        # leave the trainable parameters, their gradients and AdamW state in fp32 under ``param_dtype: bfloat16``
+        bf16 = self.config.param_dtype == "bfloat16"
+        peft_model = get_peft_model(model, peft_cfg, autocast_adapter_dtype=not bf16)
+        if bf16:  # adapters of a module the model keeps in fp32 follow the run's dtype too
+            for p in peft_model.parameters():
+                if p.requires_grad and p.dtype is not torch.bfloat16:
+                    p.data = p.data.to(torch.bfloat16)
+        return peft_model
 
     def add_frozen_role(self, name: str, module: Optional[torch.nn.Module] = None) -> torch.nn.Module:
         """A frozen copy (reference, teacher). ``module=None`` deep-copies the current policy."""
@@ -1166,6 +1178,8 @@ class DiffusersEngine:
                     "extra": extra,
                     # the resolved perf policy of the run that wrote this checkpoint (None: no policy resolved)
                     "perf_policy": self.perf_record,
+                    # the storage dtype of the parameters and the optimizer state (primus_diffusion_parallel.param_dtype)
+                    "param_dtype": self.config.param_dtype,
                     # settings outside the weights the model must be resumed with (e.g. the Wan 2.2 expert)
                     "model_runtime": dict(getattr(self._base_model(), "runtime_state", dict)()),
                 },
@@ -1291,6 +1305,16 @@ class DiffusersEngine:
         check = getattr(self._base_model(), "check_resume_state", None)
         if check is not None:  # a checkpoint of another expert / setting fails before any state is applied
             check(meta.get("model_runtime"))
+        saved_dtype = meta.get(
+            "param_dtype", "float32"
+        )  # checkpoints from before the key always had fp32 masters
+        if saved_dtype != self.config.param_dtype:
+            raise ValueError(
+                f"{local_path} was written with primus_diffusion_parallel.param_dtype: {saved_dtype}, this run has "
+                f"{self.config.param_dtype}: loading would round the saved weights and AdamW state to the other dtype "
+                "without a message. Resume with the same param_dtype, or start a new run from the diffusers-format "
+                "weights the old run exported"
+            )
         opts = StateDictOptions(ignore_frozen_params=True, strict=False)  # frozen base weights are not saved
         if self._is_zero1():
             self._load_zero1(local_path)
@@ -1344,9 +1368,10 @@ class DiffusersEngine:
         return bool(glob.glob(os.path.join(glob.escape(local_path), "providers_dp*.pt")))
 
     def _compare_perf_policy(self, saved: Optional[Dict[str, Any]]) -> None:
-        """Resuming under another perf policy is allowed (masters and optimizer state are fp32, the impl is
-        reasserted): warn with the differing knobs and record the diff in ``perf_record["resumed_diff"]``
-        (``run_summary.json`` ``perf_policy``). A checkpoint without a record is noted as unknown."""
+        """Resuming under another perf policy is allowed (the parameters and the optimizer state keep their dtype, which
+        :meth:`load_checkpoint` checks against ``param_dtype``; the impl is reasserted): warn with the differing knobs
+        and record the diff in ``perf_record["resumed_diff"]`` (``run_summary.json`` ``perf_policy``). A checkpoint
+        without a record is noted as unknown."""
         cur = self.perf_record
         if cur is None:
             return
