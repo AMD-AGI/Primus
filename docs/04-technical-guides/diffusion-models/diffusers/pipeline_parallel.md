@@ -216,7 +216,8 @@ nearest values that work.
 Two chunks refuse, at setup and with a message that says so: `schedule: gpipe`, `stage_metadata: dynamic`, the layout keys
 (`split`, `first_stage_blocks`, `last_stage_blocks`, `balance: cost`, `prologue_cost`, `epilogue_cost`: the layout is the even
 split of the blocks over the `2 x pp_size` stages), hybrid sharding (`dp_replicate > 1`), anything that writes a checkpoint or an
-export (`save_steps`, a final save, `primus_diffusion_export`), the recording keys (`record_pipeline`, `record_actions`,
+export (`save_steps`, a final save, `primus_diffusion_export`), resuming from a checkpoint (`checkpoint.resume` on while
+`training.output_dir` holds a complete `step_N`: set `checkpoint.resume: false` or use an empty directory), the recording keys (`record_pipeline`, `record_actions`,
 `record_warmup_steps`: the interleaved schedule does not attach the recorder yet) and an explicit
 `primus_diffusion_parallel.no_reshard_units` (its indices would apply to each chunk's own units, not to the model's; the perf
 policy's default is kept). A zero-bubble (ZBV) schedule is not a `schedule` value.
@@ -228,7 +229,9 @@ one-chunk engine on the same seeded model and data, tiny Wan and tiny Nucleus wi
 expert-choice router, FSDP2 zero3 shard 2, `pp_size` 2 and 4, activation checkpointing on and off, `M` 8 and the smallest `M`
 each takes: the step-0 loss and every gradient shard are bitwise equal; the clip norm and the parameters after three AdamW steps
 agree to within the regrouping of the squared-norm sum; with no clip every loss and parameter is bitwise equal; the executed
-action list of every rank equals the list torch lowered. No GPU run of this setting is recorded here.
+action list of every rank equals the list torch lowered. `vpp_worker.py --device cuda` runs the same cases on NCCL / RCCL (`pp_size` 2 and
+4 with a shard group of 2 need 4 and 8 GPUs; `--cases gpu-smoke` runs the Wan cases that fit the visible GPUs): the point-to-point order of two
+chunks that exchange with the same neighbour rank is what gloo cannot show. No GPU run of this setting is recorded here.
 
 ## Refusals (at setup)
 
@@ -249,6 +252,7 @@ PP. A PP checkpoint resumes only under the same `pp_size`, block split and data-
 | Mesh layout and group membership of the `pp` axis, each refusal above, the MLPerf refusal | tested on CPU |
 | NCCL / RCCL runs of the worker cases of the GPU smoke on the tiny Wan model (`pp_worker.py --device cuda`: PP 2 and 4, also with data parallel and HSDP, activation checkpointing, dynamic stage metadata, checkpoint save and resume, export, a non-finite gradient, a mismatched micro-batch shape, the FSDP-root guard) and of `pp4_uneven`, on 2 and 4 GPUs | run on GPU (tiny model) |
 | The other worker cases (`--cases all` beyond the GPU smoke) and Wan 2.2 A14B | not run on a GPU at this revision |
+| NCCL / RCCL runs of the two-chunk worker cases (`vpp_worker.py --device cuda`, the Wan cases at `pp_size` 2 and 4) | meant for GPU; not run at this revision |
 | Slice runner with replayed neighbours against a real PP4 x V2 pipeline (interleaved and ZBV; tiny Wan and token-choice Nucleus MoE): action order, parameter gradients, losses and gate statistics bitwise equal on every virtual rank | tested on CPU (gloo) |
 | The trainer's slice run (`primus_diffusion_pp.virtual`, pp 2 x shard 2 real pipeline, tiny Wan and token-choice Nucleus MoE at EP 1 and 2, with and without activation checkpointing): gradient shards, losses, token-choice statistics, bias and every parameter after the optimizer step bitwise equal to the real rank's at every step of a 3-step run (each step replays the real step with its number); per-action records of both | tested on CPU (gloo) |
 | Real Wan sizes, memory, step time, convergence, the example configs in this guide | GPU validation pending |
