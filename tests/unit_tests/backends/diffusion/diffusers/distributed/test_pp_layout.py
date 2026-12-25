@@ -433,6 +433,17 @@ def test_layout_report_lines():
     assert "M" in layout_report([[0, 1], [2, 3]], stats, schedule="gpipe")[1]
 
 
+@pytest.mark.parametrize("schedule", ["zbv", "dualpipev"])
+def test_layout_report_does_not_print_the_1f1b_bound_for_the_v_schedules(schedule):
+    stats = PpStats(PpCosts((1.0, 1.0, 1.0, 1.0), prologue=2.0, epilogue=0.0), (10,) * 4, 5, 3)
+    lines = layout_report([[0, 1], [2, 3]], stats, shard=8, schedule=schedule)
+    assert "micro-batches in flight n/a" in lines[1] and "micro-batches in flight n/a" in lines[2]
+    assert "<=" not in lines[1] + lines[2]
+    assert (
+        "micro-batches in flight <=2" in layout_report([[0, 1], [2, 3]], stats, shard=8, schedule="1f1b")[1]
+    )
+
+
 def _with_experts(model, rows=4, dim=64):
     """Give every block a 3-D parameter on a module the FLOP counter does not count (an expert weight run by bmm)."""
     for blk in model.blocks:
