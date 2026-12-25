@@ -110,13 +110,15 @@ splits the image tokens where block 0 is called, every block splits the text, `p
 * **Gradients** are partial sums over the sequence shards, as in a CP run: FSDP2 reduces them over `dp_shard x cp` and divides by the
   data-parallel size. The token-choice expert loads are summed over the stage's `dp x cp` group.
 * **Refused at the first step, on every rank together**: a text mask, an image or text length that does not divide by `sp_size` (the
-  refusals `predict` makes), and the ring degree above 1 (at setup).
+  refusals `predict` makes). **Refused at setup**: the ring degree above 1, and `primus_diffusion_pp.stage_metadata: dynamic` with
+  `primus_diffusion_moe.router: token_choice` (the CPU tests of PP x CP run the static metadata only).
 * **Recording and slice.** The replay recording of a real run is per CP rank (each rank holds a different shard): put `{cp_rank}` in
   `record_pipeline`, in `record_actions` and in the replay path (a path shared by the CP ranks is refused; a recording without a
   context-parallel size counts as size 1). A slice with `sp_size` equal to `virtual.cp` runs the
   stage under the same hooks; a recording taken at another CP size is refused.
 * **Not validated with** full activation checkpointing (the Nucleus-Image video preset turns it on), with
-  `primus_diffusion_pp.stage_metadata: dynamic`, or with a data-parallel size above 1: the CPU tests of PP x CP run `stage_metadata: static`,
+  `primus_diffusion_pp.stage_metadata: dynamic` (accepted with the expert-choice router, refused with the token-choice router, see above),
+  or with a data-parallel size above 1: the CPU tests of PP x CP run `stage_metadata: static`,
   no activation checkpointing and a world of pp x cp (data-parallel size 1).
 * Every other model with `pp` keeps the refusal of PP x CP.
 
