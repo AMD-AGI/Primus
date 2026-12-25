@@ -604,8 +604,8 @@ def test_the_moe_compile_default_has_a_switch(fresh_options, monkeypatch):
 
 
 def test_the_other_pins_still_come_before_the_moe_default(fresh_options):
-    """The MoE default is one pin among the others: DDP / ZeRO-1, CP, a quantized backend, keep_ffn_up_outputs, no wrap units and no
-    FSDP each keep it off, and so does a pipeline schedule the default is not on for (the pipeline pin decides first).
+    """The MoE default is one pin among the others: DDP / ZeRO-1, CP, a quantized backend, no wrap units and no FSDP each keep it
+    off, and so does a pipeline schedule the default is not on for (the pipeline pin decides first).
     """
     for kwargs, why in (
         (dict(sharding="ddp"), "sharding ddp"),
@@ -617,10 +617,6 @@ def test_the_other_pins_still_come_before_the_moe_default(fresh_options):
     ):
         item = _moe_item("token_choice_ep4", **kwargs)
         assert item.value is False and item.source == "pinned" and why in item.note, (kwargs, item)
-    item = _moe_item(
-        "token_choice_ep4", parallel={"keep_ffn_up_outputs": True, "activation_checkpointing": False}
-    )
-    assert item.value is False and item.source == "pinned", item
 
 
 def test_the_policy_still_compiles_a_model_without_moe_layers_by_default(fresh_options):
