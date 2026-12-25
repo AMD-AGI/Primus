@@ -22,9 +22,10 @@ tensor of the forward through it. It does not free the cast copy early, though: 
 which shares the storage of ``w``) until the task is dropped after the W step, so with fp32 gathers, where ``w`` is a bf16 cast of the
 local experts, that copy is held from the input backward to the W step (under ``bf16_all_gather`` the cast is a no-op: there is no copy).
 Freeing it earlier needs a task that does not keep ``params`` after the push (a change in Primus-Turbo, not here). The executor feeds each
-result to its edge with one ``torch.autograd.backward`` per micro-batch, so the chain the immediate path runs (the cast back to the parameter's dtype,
-``from_local`` with the parameter's placement, the parameter's own gradient accumulator and its post-accumulate hooks) runs once per
-parameter and micro-batch, with the same values. Primus-Turbo needs no change and keeps its guard: a weight whose path runs a collective
+result to its edge with one ``torch.autograd.backward`` per task (a weight has one task per micro-batch), so the chain the immediate path runs
+(the cast back to the parameter's dtype, ``from_local`` with the parameter's placement, the parameter's own gradient accumulator and its
+post-accumulate hooks) runs once per parameter and micro-batch, with the same values. A task is released as soon as its gradient is fed,
+before the next task computes (the ``W`` step holds one task's operands and one gradient, not the whole micro-batch's). Primus-Turbo needs no change and keeps its guard: a weight whose path runs a collective
 is never deferred behind its back.
 
 The V schedules refuse resharded chunks, so the unsharded parameters the gradients are accumulated into are stable until the stage's
@@ -98,37 +99,37 @@ class DeferredWgradStore:
         return lambda: self.run(entries)
 
     def run(self, entries: List[Tuple[Any, Any]]) -> None:
-        """Compute every task's weight gradient (in push order, each task's own wrapper call) and feed them, in one
-        ``torch.autograd.backward``, to the weights' gradient edges: the engine runs each parameter's accumulator once and sums, in its
-        input buffer, what two tasks of one weight would feed. Every task is released at the end, also when one of them fails; a failed
-        run counts its tasks as discarded, not as run.
+        """Run the tasks in push order, one after the other: compute a task's weight gradient (the task's own wrapper call), feed it with
+        one ``torch.autograd.backward`` to its weight's gradient edge, and release the task (its saved operands) before the next one
+        computes, so the ``W`` step holds one task's operands and one gradient at a time, as the immediate path does. A weight has one
+        task per micro-batch, so each parameter's gradient is the same sum the immediate path accumulates, bitwise. Every task is
+        released also when one of them fails (the ones after it are released, not computed); the tasks fed before the failure count as
+        run and the others as discarded.
         """
         if not entries:
             return
-        ok = False
+        ran = released = 0
         try:
-            edges, grads = [], []
             for task, edge in entries:
-                if edge is None:  # a weight that needs no gradient
-                    continue
-                result = task.compute()
-                if len(result) != 1:
-                    raise RuntimeError(
-                        f"deferred weight gradient of {self.label}: a task returned {len(result)} gradients for one weight"
-                    )
-                edges.append(edge)
-                grads.append(result[0])
-            if edges:
-                torch.autograd.backward(edges, grads)
-            ok = True
+                released += 1  # counted before the release: a release that raises is not repeated below
+                try:
+                    if edge is not None:  # a weight that needs no gradient: nothing to compute
+                        result = task.compute()
+                        if len(result) != 1:
+                            raise RuntimeError(
+                                f"deferred weight gradient of {self.label}: a task returned {len(result)} gradients for one weight"
+                            )
+                        torch.autograd.backward([edge], [result[0]])
+                        del result
+                    ran += 1
+                finally:
+                    task.release()
         finally:
             with self._lock:
                 self._outstanding[:] = [lst for lst in self._outstanding if lst is not entries]
-                if ok:
-                    self.ran += len(entries)
-                else:
-                    self.discarded += len(entries)
-            for task, _ in entries:
+                self.ran += ran
+                self.discarded += len(entries) - ran
+            for task, _ in entries[released:]:
                 task.release()
 
     def assert_all_run(self, where: str, kind: Optional[str] = None) -> None:

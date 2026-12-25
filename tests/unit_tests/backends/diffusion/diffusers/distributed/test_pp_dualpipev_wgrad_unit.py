@@ -291,6 +291,69 @@ def test_a_task_that_fails_releases_the_whole_batch_and_feeds_nothing():
     )  # nothing is left waiting; the failure itself is what fails the step
 
 
+def test_each_task_is_fed_and_released_before_the_next_one_computes():
+    """The ``W`` step holds one task's operands and one gradient at a time: a task is computed, fed to its weight and released, then the
+    next one computes (the immediate path consumes each layer's weight gradient before the earlier layer's backward).
+    """
+    log = []
+
+    class Logged(_Task):
+        def __init__(self, name):
+            super().__init__(name)
+            self.name = name
+
+        def compute(self):
+            log.append(("compute", self.name, [w.grad is not None for w in weights]))
+            return (torch.ones(1),)
+
+        def release(self):
+            log.append(("release", self.name))
+            super().release()
+
+    weights = [torch.zeros(1, requires_grad=True) for _ in range(3)]
+    store = ws.DeferredWgradStore("s")
+    tasks = [Logged(f"t{i}") for i in range(3)]
+    for task, w in zip(tasks, weights):
+        store.push(task, _edge(w))
+    store.run(store.take())
+    assert [e[:2] for e in log] == [
+        ("compute", "t0"),
+        ("release", "t0"),
+        ("compute", "t1"),
+        ("release", "t1"),
+        ("compute", "t2"),
+        ("release", "t2"),
+    ]
+    # when a task computes, the weights of the tasks before it already have their gradient and the ones after it do not
+    assert [e[2] for e in log if e[0] == "compute"] == [
+        [False] * 3,
+        [True, False, False],
+        [True, True, False],
+    ]
+    assert all(torch.equal(w.grad, torch.ones(1)) for w in weights)
+    assert store.ran == 3 and store.discarded == 0
+
+
+def test_a_task_that_fails_late_keeps_the_gradients_fed_before_it_and_releases_the_rest():
+    class Boom(_Task):
+        def compute(self):
+            raise RuntimeError("boom")
+
+    store = ws.DeferredWgradStore("s")
+    first, second = torch.zeros(1, requires_grad=True), torch.zeros(1, requires_grad=True)
+    tasks = [_Task(), Boom(), _Task()]
+    for task, w in zip(tasks, (first, second, second)):
+        store.push(task, _edge(w))
+    with pytest.raises(RuntimeError, match="boom"):
+        store.run(store.take())
+    assert all(task.released for task in tasks)
+    assert (
+        first.grad is not None and second.grad is None
+    )  # the fed gradient stays, nothing after the failure is computed
+    assert store.ran == 1 and store.discarded == 2
+    store.assert_all_run("after the failure")
+
+
 def test_a_weight_that_needs_no_gradient_has_its_task_released_and_not_computed():
     class _NoCompute(_Task):
         def compute(self):
