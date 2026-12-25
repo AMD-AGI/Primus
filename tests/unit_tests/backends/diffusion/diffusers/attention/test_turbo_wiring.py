@@ -30,13 +30,6 @@ from tests.unit_tests.backends.diffusion.diffusers.fixtures import (  # noqa: E4
 )
 
 
-@pytest.fixture(autouse=True)
-def _fresh_traced_messages():
-    """The once-only messages recorded while tracing are process-wide (the hook state is reset by conftest.py)."""
-    db._traced.clear()
-    yield
-
-
 @pytest.fixture
 def fake_turbo(monkeypatch):
     """An importable ``primus_turbo.pytorch.ops`` with flash attention kernels (plain SDPA math), so the probe passes
@@ -632,15 +625,45 @@ def test_hook_logs_the_static_reasons_once_at_build_time(clean_options, monkeypa
     assert [r for r in caplog.records if "float32" in r.getMessage() and "autocast" in r.getMessage()]
 
 
-def test_the_traced_message_callback_logs_what_tracing_recorded(monkeypatch, caplog):
-    monkeypatch.setattr(db, "_warned", set())
-    db._traced["k"] = (logging.WARNING, "[t] traced %s", ("reason",))
-    with caplog.at_level(logging.WARNING, logger=db.logger.name):
-        turbo.TracedMessageCallback().on_step_end(None, 1, {})
-        turbo.TracedMessageCallback().on_step_end(None, 2, {})
-    assert [r.getMessage() for r in caplog.records] == ["[t] traced reason"]
+def test_the_notice_callback_says_once_that_turbo_is_installed_and_nothing_announced_itself(
+    monkeypatch, caplog
+):
+    monkeypatch.setattr(db, "_announced", set())
+    monkeypatch.setattr(turbo, "_installed", "flash")
+    callback = turbo.CompiledAttentionNoticeCallback()
+    with caplog.at_level(logging.INFO, logger=turbo.logger.name):
+        callback.on_step_end(None, 1, {})
+        callback.on_step_end(None, 2, {})
+    messages = [r.getMessage() for r in caplog.records]
+    assert len(messages) == 1
+    assert "backend 'flash' is installed" in messages[0] and "compiled blocks" in messages[0]
+
+
+@pytest.mark.parametrize(
+    "installed, announced",
+    [
+        ("flash", {"hf-turbo-flash:FLASH:plain"}),
+        ("fp8", {"hf-turbo-fp8:FLASH:plain"}),
+        ("sdpa", set()),
+        (None, set()),
+    ],
+)
+def test_the_notice_callback_is_silent_when_a_call_announced_itself_or_turbo_is_not_installed(
+    monkeypatch, caplog, installed, announced
+):
+    monkeypatch.setattr(db, "_announced", set(announced))
+    monkeypatch.setattr(turbo, "_installed", installed)
+    with caplog.at_level(logging.INFO, logger=turbo.logger.name):
+        turbo.CompiledAttentionNoticeCallback().on_step_end(None, 1, {})
+    assert not caplog.records
+
+
+def test_the_notice_callback_is_registered_once():
     from primus.backends.diffusion.diffusers import components
     from primus.backends.diffusion.diffusers.protocols import extension_points
 
     components.load_all()
-    assert sum(isinstance(c, turbo.TracedMessageCallback) for c in extension_points.step_callbacks) == 1
+    assert (
+        sum(isinstance(c, turbo.CompiledAttentionNoticeCallback) for c in extension_points.step_callbacks)
+        == 1
+    )
