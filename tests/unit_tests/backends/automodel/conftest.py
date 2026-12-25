@@ -114,9 +114,12 @@ def flux_fused_patches(monkeypatch):
 
     single, dual = transformer_flux.FluxSingleTransformerBlock, transformer_flux.FluxTransformerBlock
     attention = transformer_flux.FluxAttention
-    for attr in ("_default_processor_cls", "_available_processors"):
+    for attr in ("_default_processor_cls", "_available_processors", "__init__"):
         monkeypatch.setattr(attention, attr, getattr(attention, attr))
     monkeypatch.setattr(PrimusFluxAttnProcessor, "dit_qk_norm_rope", None)
+    monkeypatch.setattr(PrimusFluxAttnProcessor, "qkv_bias_in_op", False)
+    monkeypatch.setattr(PrimusFluxAttnProcessor, "rope_bf16_tables", False)
+    monkeypatch.setattr(qk_norm_rope, "_bf16_cache", None)
     monkeypatch.setattr(mlp_gelu, "_single_forward", None)
     for cls in (FeedForward, single, dual, transformer_flux.FluxTransformer2DModel):
         monkeypatch.setattr(cls, "forward", cls.forward)
