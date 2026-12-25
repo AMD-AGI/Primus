@@ -315,6 +315,51 @@ def test_the_trainer_passes_the_checkpoint_and_hybrid_asks_to_the_refusal(fresh_
         trainer._validate_pp(args())
 
 
+def test_resuming_from_a_checkpoint_is_refused_at_setup_with_two_chunks(fresh_options):
+    with pytest.raises(
+        ValueError, match=r"not supported yet with resuming from a checkpoint \(out/step_4 is complete"
+    ):
+        _validate(resume_from="out/step_4")
+    _validate(resume_from=None)
+    options.load({"primus_diffusion_pp": {"virtual_stages": 1, "schedule": "1f1b"}})
+    validate_pp(2, "zero3", 1, 1, False, False, 8, resume_from="out/step_4")  # the one-chunk engine resumes
+
+
+def test_the_trainer_refuses_a_resume_from_a_complete_checkpoint_of_the_output_dir(fresh_options, tmp_path):
+    from primus.backends.diffusion.diffusers.trainer.trainer import DiffusersTrainer
+
+    options.load(
+        {"primus_diffusion_pp": {"virtual_stages": 2}, "primus_diffusion_parallel": {"sharding": "zero3"}}
+    )
+    trainer = DiffusersTrainer.__new__(DiffusersTrainer)
+
+    def args(resume=None):
+        checkpoint = {"final_save": False, **({} if resume is None else {"resume": resume})}
+        return SimpleNamespace(
+            sections={
+                "parallelism": {"pp_size": 2},
+                "training": {"gradient_accumulation_steps": 8, "output_dir": str(tmp_path)},
+                "data": {"source": "synthetic_latents"},
+                "checkpoint": checkpoint,
+            }
+        )
+
+    trainer._validate_pp(args())  # an empty output directory
+    (tmp_path / "step_3").mkdir()  # written but not complete: the loop does not resume from it
+    trainer._validate_pp(args())
+    (tmp_path / "step_2").mkdir()
+    (tmp_path / "step_2" / "COMPLETE").touch()
+    with pytest.raises(ValueError, match=r"resuming from a checkpoint \(.*step_2 is complete"):
+        trainer._validate_pp(args())
+    with pytest.raises(ValueError, match="resuming from a checkpoint"):
+        trainer._validate_pp(args(resume=True))
+    trainer._validate_pp(args(resume=False))
+    options.load(
+        {"primus_diffusion_pp": {"schedule": "1f1b"}, "primus_diffusion_parallel": {"sharding": "zero3"}}
+    )
+    trainer._validate_pp(args())  # one chunk per rank resumes
+
+
 def test_the_engine_class_follows_virtual_stages(fresh_options):
     assert engine_class(PpConfig()) is PipelineEngine
     assert engine_class(PpConfig(virtual_stages=2)) is VirtualPipelineEngine
