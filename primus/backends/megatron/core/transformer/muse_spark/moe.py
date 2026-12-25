@@ -249,7 +249,9 @@ def _flydsl_swiglu_bwd(x):
             from primus.core.utils.gpu_arch import is_gfx1250
 
             if is_gfx1250():
-                from primus_turbo.flydsl.activation import muse_swiglu_bwd_kernel as kernels
+                from primus_turbo.flydsl.activation import (
+                    muse_swiglu_bwd_kernel as kernels,
+                )
         except ImportError:
             kernels = None
         _FLYDSL_SWIGLU.append(kernels)
