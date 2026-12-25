@@ -360,6 +360,20 @@ def test_the_trainer_refuses_a_resume_from_a_complete_checkpoint_of_the_output_d
     trainer._validate_pp(args())  # one chunk per rank resumes
 
 
+def test_the_vpp_worker_has_a_device_argument_and_a_gpu_smoke_of_real_wan_cases(monkeypatch, capsys):
+    from tests.unit_tests.backends.diffusion.diffusers.distributed import vpp_worker
+
+    assert set(vpp_worker.GPU_SMOKE) <= set(vpp_worker.CASES)
+    assert all(vpp_worker.CASES[c]["model"] == "wan" for c in vpp_worker.GPU_SMOKE)
+    with pytest.raises(SystemExit):  # an unknown case is an argument error
+        vpp_worker.main(["--device", "cpu", "no_such_case"])
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 0)
+    assert vpp_worker.main(["--device", "cuda", "--cases", "wan_pp2,wan_pp4"]) == 0  # no GPU: skipped, named
+    out = capsys.readouterr().out
+    assert "SKIP wan_pp2: needs 4 GPUs, 0 visible" in out and "SKIP wan_pp4: needs 8 GPUs, 0 visible" in out
+    assert "failed=[]" in out
+
+
 def test_the_engine_class_follows_virtual_stages(fresh_options):
     assert engine_class(PpConfig()) is PipelineEngine
     assert engine_class(PpConfig(virtual_stages=2)) is VirtualPipelineEngine
