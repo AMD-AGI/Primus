@@ -192,12 +192,16 @@ def test_fp32_compat_accepts_sdpa_and_explicit_off_and_bf16_ignores_the_rest(fre
 
 def test_the_attention_default_is_read_from_the_installed_backend(fresh_options, monkeypatch):
     # key unset: the shipped default counts when Primus-Turbo can serve it, and an sdpa run refuses nothing
+    from diffusers.models import attention_dispatch as ad
+
     from primus.backends.diffusion.diffusers.attention import diffusers_backend as db
     from primus.backends.diffusion.diffusers.attention import turbo as attention_turbo
 
     def refuse(fp8=False):
         raise ImportError("no Primus-Turbo")
 
+    # a flash default asks for diffusers' flash_attn flag, which is False on an image without flash_attn
+    monkeypatch.setattr(ad, "_CAN_USE_FLASH_ATTN", True, raising=False)
     attention_turbo.reset_installed()
     fresh_options.load({SECTION: {"autocast_dtype": "fp32"}})
     monkeypatch.setattr(attention_turbo, "DEFAULT_BACKEND", "sdpa")
