@@ -21,7 +21,8 @@ knob                                   ``performance``
 ``optimizer.impl``                     ``auto``: ``local_shard`` under FSDP2, else ``fused``
 ``perf.fold_grad_clip``                ``true``: the clip coefficient is the fused step's ``grad_scale``
 ``compile.enable``                     ``true`` for CP = 1 and FSDP (``COMPILE_DEFAULT_ON``); pinned off
-                                       under ``parallel.sharding`` ``ddp`` / ``zero1`` (an explicit ``true`` is refused),
+                                       under ``parallel.sharding`` ``ddp`` / ``zero1`` (an explicit ``true`` is refused), with
+                                       ``primus_diffusion_varlen.enable`` (an explicit ``true`` is refused),
                                        or when a quantized linear / fp8 attention is active unless every active mode has compile evidence (``COMPILE_EVIDENCE_MODES``: ``mxfp6`` only;
                                        explicit ``true`` still honoured)
 ``perf.sync_free``                     ``true`` (``SYNC_FREE_DEFAULT_ON``): the loop keeps the
@@ -134,6 +135,7 @@ class Facts:
     sharding: str = (
         "zero3"  #: ``primus_diffusion_parallel.sharding`` on a multi-rank run (zero3, zero2, zero1, ddp, zero1_flat)
     )
+    varlen: bool = False  #: ``primus_diffusion_varlen.enable``: packed variable-length batches
 
     @property
     def compile_evidence(self) -> bool:
@@ -352,6 +354,11 @@ def resolve(facts: Facts, public_sections: Optional[Dict[str, Any]] = None) -> R
         reason = None
         if facts.cp > 1:
             reason = f"parallelism.sp_size {facts.cp} > 1: compile is refused with context parallelism"
+        elif facts.varlen:
+            reason = (
+                "primus_diffusion_varlen.enable: the per-forward varlen state and the host-built cu_seqlens are not "
+                "traceable (an explicit primus_diffusion_compile.enable: true is refused at setup)"
+            )
         elif facts.sharding in ("ddp", "zero1"):
             reason = (
                 f"sharding {facts.sharding}: compile is not validated with DDP (no compile evidence; "

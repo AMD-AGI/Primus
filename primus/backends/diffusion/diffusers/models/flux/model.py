@@ -104,6 +104,7 @@ class PrimusFluxTransformer(PrimusDiffusionModel, FluxTransformer2DModel):
         fp8=True,
         mx=True,
         lora=True,
+        varlen=False,  # processor level only: no data source carries a T5 mask (see varlen.md)
     )
 
     # ---- forward ---------------------------------------------------------------------------------

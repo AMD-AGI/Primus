@@ -156,6 +156,8 @@ subtrees:
                 title: Diffusers path model breadth
               - file: 04-technical-guides/diffusion-models/diffusers/kept-turbo-ops.md
                 title: Diffusers path kept Turbo ops in selective AC
+              - file: 04-technical-guides/diffusion-models/diffusers/varlen.md
+                title: Diffusers path packed variable-length batches
       - file: 04-technical-guides/recommendation/README.md
         title: Recommendation models
         subtrees:
