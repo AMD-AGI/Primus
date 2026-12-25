@@ -96,7 +96,8 @@ on stage 0; the rank that holds the loss is on the last stage, and every rank re
 
 ## Context parallelism
 
-A model that declares `pp_cp` in [the support matrix](support_matrix.md) (Nucleus-Image MoE, token-choice, Ulysses only) runs
+A model that declares `pp_cp` in [the support matrix](support_matrix.md) (Nucleus-Image MoE with the token-choice router, Ulysses only;
+the expert-choice router is refused with CP at any `ep_size`) runs
 `parallelism.pp_size > 1` together with `parallelism.sp_size > 1`. The mesh above already has both axes; the stage needs nothing of its own:
 the context-parallel plan hooks module *instances* (the block, `pos_embed`, `proj_out`) when the model is built, before the stage is cut, so
 a stage keeps the hooks of the blocks it keeps, and the stage forward calls them by keyword like the stock forward does. The first stage
