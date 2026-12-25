@@ -97,6 +97,32 @@ run without PP builds exactly the mesh of the other parallelism guides. `pp` is 
 `world = pp x dp_replicate x dp_shard x cp x tp`. The ranks that write provider state (data position, noise generator) are
 on stage 0; the rank that holds the loss is on the last stage, and every rank reports the same loss and metrics.
 
+## Context parallelism
+
+A model that declares `pp_cp` in [the support matrix](support_matrix.md) (Nucleus-Image MoE with the token-choice router, Ulysses only;
+the expert-choice router is refused with CP at any `ep_size`) runs
+`parallelism.pp_size > 1` together with `parallelism.sp_size > 1`. The mesh above already has both axes; the stage needs nothing of its own:
+the context-parallel plan hooks module *instances* (the block, `pos_embed`, `proj_out`) when the model is built, before the stage is cut, so
+a stage keeps the hooks of the blocks it keeps, and the stage forward calls them by keyword like the stock forward does. The first stage
+splits the image tokens where block 0 is called, every block splits the text, `pos_embed` splits the rotary table, and the last stage's
+`proj_out` gathers the prediction, so the loss sees the full sequence on every CP rank, as without PP.
+
+* **The carry** between two stages is the CP-local one: image `S/cp`, the text at its **full** length (each block splits it again), `temb`
+  unsplit; its shapes are `nucleus_cp_carry_meta`. Every CP rank sends and receives its own shard to and from the same CP rank of the next
+  and the previous stage (the PP group is one rank per stage at the same position inside the stage).
+* **Gradients** are partial sums over the sequence shards, as in a CP run: FSDP2 reduces them over `dp_shard x cp` and divides by the
+  data-parallel size. The token-choice expert loads are summed over the stage's `dp x cp` group.
+* **Refused at the first step, on every rank together**: a text mask, an image or text length that does not divide by `sp_size` (the
+  refusals `predict` makes), and the ring degree above 1 (at setup).
+* **Recording and slice.** The replay recording of a real run is per CP rank (each rank holds a different shard): put `{cp_rank}` in
+  `record_pipeline`, in `record_actions` and in the replay path (a path shared by the CP ranks is refused; a recording without a
+  context-parallel size counts as size 1). A slice with `sp_size` equal to `virtual.cp` runs the
+  stage under the same hooks; a recording taken at another CP size is refused.
+* **Not validated with** full activation checkpointing (the Nucleus-Image video preset turns it on), with
+  `primus_diffusion_pp.stage_metadata: dynamic`, or with a data-parallel size above 1: the CPU tests of PP x CP run `stage_metadata: static`,
+  no activation checkpointing and a world of pp x cp (data-parallel size 1).
+* Every other model with `pp` keeps the refusal of PP x CP.
+
 ## What a stage is
 
 A stage is the model itself with the blocks of other stages removed (`blocks` becomes an `nn.ModuleDict` keyed by the original
@@ -167,14 +193,15 @@ The trainer runs it for one configuration (see "The trainer's slice run" below);
           microbatches: 8
           neighbours: synthetic  # synthetic | replay ({mode: replay, path: file}) | traffic (real-size point-to-point between the two ranks of a pair)
           timing: free           # free | replay (idle gaps from the schedule simulator before each receive)
-          cp: 1                  # context-parallel degree: the carry is the CP-local shape
+          cp: 1                  # context-parallel degree (equal to parallelism.sp_size): the carry is the CP-local shape
           dp_replicas: 1         # R > 1: all-reduce the replicate buffers of hybrid sharding at the end of each step (nothing held between steps)
 ```
 
 `synthetic` hands the stage a seeded carry of the exact shape and a seeded gradient and drops what it sends; `replay` uses the
 tensors a `PipelineRecorder` took from a real run of the same layout. The rank that owns the last stage computes the real loss; the
 MoE aux loss and the token-choice statistics are the real modules' and stay stage-local. The carry between stages must have one
-shape and dtype signature (CP-local with `cp > 1`). The per-action times leave out the receive.
+shape and dtype signature (CP-local with `cp > 1`: with the model's context-parallel plan applied, the signature is read from stage 0's own
+output). The per-action times leave out the receive.
 
 The runner and the recorder call and patch members of torch's private `torch.distributed.pipelining` (`PipelineStage` and its
 `_prepare_forward_infra`, `_prepare_backward_infra`, `_retrieve_recv_activations` and `_retrieve_recv_grads`, the schedules' `_Action`,
@@ -279,8 +306,9 @@ reads the samples and draws the noise rank `(k, s)` of the real run does. What i
 does not own the last stage logs `loss=nan` (no loss, not zero), and the global gradient norm is the recorded one of the step
 (`neighbours: replay`) or the stage's local norm (`neighbours: synthetic`, said once in the log).
 
-Supported: `V: 1`, `schedule: 1f1b`, `neighbours: replay`, or `synthetic` or `traffic` for rank 0, `timing: free` or `replay`, `cp: 1`, no tensor parallelism, no
-hybrid sharding (`dp_replicas` emulates it), activation checkpointing off or full (`activation_checkpointing_skip_last_blocks` is refused), expert parallelism off or token-choice, and no checkpoint or
+Supported: `V: 1`, `schedule: 1f1b`, `neighbours: replay`, or `synthetic` or `traffic` for rank 0, `timing: free` or `replay`, `cp: 1` or, for a model that declares
+`pp_cp`, `cp` equal to `parallelism.sp_size` (see "Context parallelism" above; the recording paths then need `{cp_rank}`), no tensor
+parallelism, no hybrid sharding (`dp_replicas` emulates it), activation checkpointing off or full (`activation_checkpointing_skip_last_blocks` is refused), expert parallelism off or token-choice, and no checkpoint or
 export (`training.save_steps` unset, no `training.output_dir` with `checkpoint.final_save`). `microbatches` must equal
 `training.gradient_accumulation_steps`. Everything else is refused at setup with a message that names the key and says "not supported yet".
 
@@ -564,7 +592,7 @@ measured for it. What the comparison covers is in the Evidence table (one node, 
 
 ## Refusals (at setup)
 
-A model without the `pp` capability, context parallelism, tensor parallelism, `sharding: ddp` or `zero1`, quantized linears or the
+A model without the `pp` capability, context parallelism (a model that declares `pp_cp` is the exception: see "Context parallelism"), tensor parallelism, `sharding: ddp` or `zero1`, quantized linears or the
 fp8 attention backend, LoRA, the `dpo` objective, explicit `primus_diffusion_compile.enable: true` with `schedule: zbv` and no `defer_wgrad: true`, the slice run or a CUDA-graph `primus_diffusion_compile.mode` or `backend: cudagraphs`, or `stage_metadata: dynamic` (the other compile runs are allowed: see "What a stage is"), in-loop validation sampling,
 explicit sync-free or folded clipping, `keep_*` selective activation checkpointing,
 `data.source: online`, `primus_diffusion_data.drop_last: false`, `1f1b` with fewer micro-batches than stages, an impossible layout (see above), and what `virtual_stages: 2` and the `zbv` / `dualpipev` schedules do not take (see "Two chunks per rank" and "Zero-bubble V and DualPipeV"). The loop needs

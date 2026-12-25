@@ -40,7 +40,8 @@ on each stage's blocks, and these schedules run one full backward per micro-batc
 ``backend: cudagraphs``, with ``stage_metadata: dynamic`` (torch would compile the blocks inside the metadata exchange), with
 ``schedule: zbv`` without ``defer_wgrad`` and in the slice run.
 
-Refusals (``validate_pp``, at setup, one test per pair): a model without ``Capabilities.pp``, context parallelism, tensor
+Refusals (``validate_pp``, at setup, one test per pair): a model without ``Capabilities.pp``, context parallelism (unless the model
+declares ``Capabilities.pp_cp``: its stage entry runs under the CP plan's hooks and the carry between stages is CP-local), tensor
 parallelism, the compile refusals above, quantization, LoRA, ``ddp`` / ``zero1`` sharding, the ``dpo`` objective, in-loop
 validation sampling, explicit sync-free / folded clip, ``keep_*`` selective AC, ``gradient_accumulation_steps <
 pp_size`` with ``1f1b``, ``data.source: online`` (every stage would run the encoders), ``primus_diffusion_data.drop_last:
@@ -366,9 +367,11 @@ def validate_pp(
     ep: int = 1,
     checkpoints: bool = False,
     resume_from: Optional[str] = None,
+    pp_cp: bool = False,
 ) -> None:
     """The refusals of the module docstring, at setup. Does nothing for ``pp == 1`` without a slice. (The capability check is the
-    registry's: ``Capabilities.pp``.) ``primus_diffusion_pp.virtual`` (the slice run) has its own, :func:`slice_engine.validate_slice`.
+    registry's: ``Capabilities.pp``; ``pp_cp`` is the model's ``Capabilities.pp_cp``, the one thing that lets ``cp > 1`` through.)
+    ``primus_diffusion_pp.virtual`` (the slice run) has its own, :func:`slice_engine.validate_slice`.
     ``resume_from``: the complete checkpoint the run would resume from, if any (two chunks per rank cannot resume).
     """
     if options.explicit(f"{SECTION}.virtual"):
@@ -389,6 +392,7 @@ def validate_pp(
             dp_replicate,
             ep,
             checkpoints,
+            pp_cp,
         )
         return
     if pp <= 1:
@@ -450,10 +454,11 @@ def validate_pp(
             f"{SECTION}.defer_wgrad: true needs {SECTION}.schedule: zbv or dualpipev (the schedules with a stage backward that "
             f"computes the weight gradient apart from the input gradient), got schedule {cfg.schedule}"
         )
-    if cp > 1:
+    if cp > 1 and not pp_cp:
         raise ValueError(
             f"{where} is refused with context parallelism (parallelism.sp_size {cp}): diffusers' CP plan hooks the "
-            "stock forward by module name and keyword, which a stage forward does not have (PP x CP is a follow-up)"
+            "stock forward by module name and keyword, which this model's stage forward has not been checked against "
+            "(a model that declares Capabilities.pp_cp has; PP x CP is not supported for the others yet)"
         )
     if tp > 1:
         raise ValueError(
@@ -809,7 +814,13 @@ class PipelineEngine(DiffusersEngine):
         self._schedule = None
         self._signature = None
         self._shape_error: Optional[str] = (
-            None  #: a latent-shape mismatch seen on this rank, raised collectively
+            None  #: a latent-shape mismatch or a refused input seen on this rank, raised collectively
+        )
+        self._shape_error_is_input = (
+            False  #: the error is the model's input refusal, not a latent-shape mismatch
+        )
+        self._input_exc: Optional[BaseException] = (
+            None  #: the exception ``check_inputs`` raised here when it is not a ``ValueError`` (re-raised on this rank)
         )
         self._unscaled: Dict[int, torch.Tensor] = {}  #: each micro-batch's loss as the objective returned it
         self.loss_calls = (
@@ -977,6 +988,8 @@ class PipelineEngine(DiffusersEngine):
     def optimizer_zero_grad(self) -> None:
         self._buffer.clear()  # a step that starts, ends early (data exhausted) or is dropped leaves no half accumulation
         self._shape_error = None
+        self._shape_error_is_input = False
+        self._input_exc = None
         super().optimizer_zero_grad()
 
     # ------------------------------------------------------------------ the step
@@ -1027,19 +1040,49 @@ class PipelineEngine(DiffusersEngine):
                 f"has {sig}, the first had {self._signature}; use a dataset with a single latent shape "
                 "(data.bucketing: none does not help: it only stops the grouping)"
             )
+        check = getattr(self.module.pp_plan(), "check_inputs", None)
+        if check is not None and self._shape_error is None:
+            try:  # deferred like the shape: a rank-local raise would leave the pipeline peers waiting in p2p
+                check(self.module, micro.xt, micro.sigma, micro.batch["conditioning"])
+            except Exception as exc:
+                # any failure is agreed on, not only the ValueError the check is meant to raise
+                self._shape_error = str(exc) or type(exc).__name__
+                self._shape_error_is_input = True
+                self._input_exc = None if isinstance(exc, ValueError) else exc
 
     def _agree_on_shapes(self) -> None:
-        """Before the schedule runs: every rank of the world learns whether any rank saw another latent shape, and all
-        raise together (a rank-local raise would leave the other ranks waiting in p2p or a collective until the timeout).
+        """Before the schedule runs: every rank of the world learns whether any rank saw another latent shape or an input the
+        stage entry refuses, and all raise together (a rank-local raise would leave the other ranks waiting in p2p or a
+        collective until the timeout). The rank that saw it raises its own message; a latent-shape mismatch raises the same
+        latent-shape message on every other rank (the check is the same on all of them), an input refusal a message
+        that says the refusal is on another rank.
         """
-        flag = torch.tensor([1.0 if self._shape_error is not None else 0.0], device=self.config.device)
-        torch.distributed.all_reduce(flag, op=torch.distributed.ReduceOp.MAX)
-        if float(flag) > 0:
-            message = self._shape_error or (
-                "pipeline parallelism needs one latent shape per run: another rank saw a micro-batch with a different latent shape"
-            )
+        mine = self._shape_error is not None
+        flags = torch.tensor(
+            [
+                1.0 if mine and not self._shape_error_is_input else 0.0,
+                1.0 if mine and self._shape_error_is_input else 0.0,
+            ],
+            device=self.config.device,
+        )
+        torch.distributed.all_reduce(flags, op=torch.distributed.ReduceOp.MAX)
+        if float(flags.max()) > 0:
+            if self._shape_error is not None:
+                message = self._shape_error
+            elif float(flags[0]) > 0:
+                message = "pipeline parallelism needs one latent shape per run: another rank saw a micro-batch with a different latent shape"
+            else:
+                message = (
+                    "pipeline parallelism: another rank saw a micro-batch the stage entry refuses under the parallel layout "
+                    "or fails on; its message is on that rank"
+                )
+            exc = self._input_exc if mine else None
             self._shape_error = None
+            self._shape_error_is_input = False
+            self._input_exc = None
             self._buffer.clear()
+            if exc is not None:
+                raise exc  # the rank whose check failed with another exception than ValueError keeps that exception
             raise ValueError(message)
 
     def _loss_closure(self, output: torch.Tensor, index) -> torch.Tensor:
