@@ -399,7 +399,7 @@ class MLPerfCallback(BaseStepCallback):
         if _rank() == 0:
             self._block_stop(step)
             self.log.event(c.EVAL_START, metadata={c.SAMPLES_COUNT: self._samples(step)})
-        with trainer.busy():  # a long validation is not a stalled step
+        with trainer.busy(), trainer.eval_scope():  # a long validation is not a stalled step; it leaves no scale state behind
             loss = evaluation.evaluate(
                 trainer.engine,
                 trainer.objective,

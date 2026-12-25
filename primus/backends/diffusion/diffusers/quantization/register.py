@@ -63,6 +63,8 @@ class PrecisionStateProvider:
         if p.mxfp6_fprop_weight != precision.Precision.mxfp6_fprop_weight:
             # recorded only off its default, so the state of a default (A6W6) run is the one it always was
             state["mxfp6_fprop_weight"] = p.mxfp6_fprop_weight
+        if p.fprop_switch_scaling != precision.Precision.fprop_switch_scaling:
+            state["fprop_switch_scaling"] = p.fprop_switch_scaling
         return state
 
     def load_state_dict(self, state):
@@ -74,8 +76,13 @@ class PrecisionStateProvider:
         state.setdefault("mxfp6_backend", precision.Precision.mxfp6_backend)
         # a checkpoint saved before mxfp6_fprop_weight existed (or by an A6W6 run) ran the MXFP6 forward weight
         state.setdefault("mxfp6_fprop_weight", precision.Precision.mxfp6_fprop_weight)
+        # one saved before fprop_switch_scaling existed (or with the delayed default) switched with delayed scales
+        state.setdefault("fprop_switch_scaling", precision.Precision.fprop_switch_scaling)
+        # the weights of the live model were just replaced (a resume, a rollback): a delayed FP8 scale of an A6W4 linear is the old weight's
+        _schedule.reset_states()
         now = self.state_dict()
         now.setdefault("mxfp6_fprop_weight", precision.Precision.mxfp6_fprop_weight)
+        now.setdefault("fprop_switch_scaling", precision.Precision.fprop_switch_scaling)
         now.pop("fprop_switched")
         # the backend moves no bits (Turbo asserts native == hybrid bitwise), so a change is not a numerics change
         state.pop("mxfp6_backend", None)
