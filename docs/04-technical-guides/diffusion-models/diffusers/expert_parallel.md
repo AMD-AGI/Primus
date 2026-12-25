@@ -85,10 +85,10 @@ all-to-all, one `.tolist()` per MoE layer and variable-split all-to-alls. It wor
   Run it with `pytest tests/unit_tests/backends/diffusion/diffusers/distributed -q`.
 * The worker cases also run on GPU with a `--device cuda` worker argument (fp32, TF32 off), and
   `tools/diffusion_parity/grouped_mm_probe.py` checks Turbo `grouped_gemm` against the loop. The worker cases (EP2, EP4,
-  EP8, EP x CP, resume under another placement) and the `grouped_gemm` check tool pass on a GPU, as do 20-step trainer smokes on tiny models at EP2, EP4 and EP8 (checked
-  before the last small code fixes, not re-checked after them). Not run on a GPU: `grouped_mm` inside
-  the EP trainer or the workers (the workers refuse it on a GPU), the `ep_band_gate.py` band at trainer level, real model
-  sizes, multi-node, step time and convergence.
+  EP8, EP x CP, resume under another placement), the `grouped_gemm` check tool and 20-step trainer smokes on tiny models at EP2,
+  EP4 and EP8 passed on a GPU, on an earlier revision of this branch; they were not repeated on this base. Not run on a GPU:
+  `grouped_mm` inside the EP trainer or the workers (the workers refuse it on a GPU), the `ep_band_gate.py` band at trainer
+  level, real model sizes, multi-node, step time and convergence.
 * In bf16, EP versus EP1 is not bit-identical (all-to-all reduction order, `scatter_add_` atomics, top-k ties). Judge a trainer
   run with `tools/diffusion_parity/ep_band_gate.py`, which compares per-step grad-norm and loss differences against the
   run-to-run band of two identical EP1 runs instead of a fixed first-step tolerance.
