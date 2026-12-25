@@ -208,7 +208,12 @@ def test_the_kept_op_does_not_run_again_in_the_recompute(
     keep.load_state_dict(reference.state_dict())
     helpers.apply_full_layer_checkpointing_to_layers(full, list(full.blocks))
     ac.apply_keeping_self_attention(
-        helpers, keep, ("blocks",), log_prefix="[test]", extra_ops=ffn_down_fused.KEPT_OPS
+        helpers,
+        keep,
+        ("blocks",),
+        log_prefix="[test]",
+        extra_ops=ffn_down_fused.KEPT_OPS,
+        reuse_safe_ops=ffn_down_fused.REUSE_SAFE_OPS,
     )
     if compiled:
         torch._dynamo.reset()

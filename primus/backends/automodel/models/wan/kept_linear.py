@@ -36,7 +36,14 @@ import torch.nn.functional as F
 
 logger = logging.getLogger(__name__)
 
-KEPT_LINEAR_OPS = ("primus_automodel.kept_linear.default",)
+KEPT_LINEAR_OPS = ("primus_automodel::kept_linear.default",)
+# Kept ops that are safe from Inductor's buffer reuse in a compiled Wan block (see ``apply_keeping_self_attention``),
+# one ``namespace::name`` per op. The linear adds its bias inside the op, and in a Wan block its output feeds ops
+# whose backward saves it: the FFN activation, and for the fused QKV the QK RMSNorm and the attention. Checked on GPU
+# on Wan blocks with Inductor's reuse on, narrow and at a Wan model's width, including that the output leaves the
+# compiled forward (``test_keep_policy_inductor_reuse.py``); a kept op routed in other blocks, or one not listed here,
+# compiles its blocks with the reuse off.
+REUSE_SAFE_OPS = ("primus_automodel::kept_linear",)
 
 
 def _linear(x: torch.Tensor, weight: torch.Tensor, bias: Optional[torch.Tensor]) -> torch.Tensor:
