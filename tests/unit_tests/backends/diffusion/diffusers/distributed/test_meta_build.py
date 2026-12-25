@@ -771,10 +771,14 @@ def test_a_holder_with_reset_buffers_is_not_rebuilt_from_constructor_defaults(mo
 def test_the_wan_rope_is_rebuilt_from_its_stock_default_theta_without_a_warning(monkeypatch):
     import inspect
 
+    from diffusers import WanTransformer3DModel
     from diffusers.models.transformers.transformer_wan import WanRotaryPosEmbed
 
     # the exemption in _STOCK_DEFAULTS is only right while the default stays what the stock transformer passes implicitly
     assert inspect.signature(WanRotaryPosEmbed.__init__).parameters["theta"].default == 10000.0
+    # a diffusers release that gives the transformer a theta-like argument would pass a non-default theta to the rope,
+    # which a table rebuilt from the default cannot see: this check fails then
+    assert not any("theta" in name for name in inspect.signature(WanTransformer3DModel.__init__).parameters)
     assert mb._STOCK_DEFAULTS["WanRotaryPosEmbed"] == ("theta",) and not hasattr(
         _reference("wan").rope, "theta"
     )
