@@ -115,6 +115,8 @@ splits the image tokens where block 0 is called, every block splits the text, `p
   `record_pipeline`, in `record_actions` and in the replay path (a path shared by the CP ranks is refused; a recording without a
   context-parallel size counts as size 1). A slice with `sp_size` equal to `virtual.cp` runs the
   stage under the same hooks; a recording taken at another CP size is refused.
+* **Not validated with** full activation checkpointing (the Nucleus-Image video preset turns it on) or with
+  `primus_diffusion_pp.stage_metadata: dynamic`: the CPU tests of PP x CP run `stage_metadata: static` and no activation checkpointing.
 * Every other model with `pp` keeps the refusal of PP x CP.
 
 ## What a stage is
