@@ -439,10 +439,10 @@ The in-tree routes (`primus_diffusion_data.online.route: wan | flux`) are in `da
 pipeline directory (`model`) or from per-component paths. Its module docstring is the reference for the options, for what is
 the same as AutoModel's preprocessing and what differs on purpose (the Wan VAE encodes the posterior mean, as AutoModel
 does; `primus_diffusion_data.online.sample: true` samples it instead, which is not the same data as an AutoModel cache of
-the same clips, and the key is refused on the `flux` route; no VAE tiling or slicing; the first `frames`
-frames of a clip, not an even spread; FLUX caches `mean` / `logvar`), for the defaults (FLUX `t5_max_length` is the
-tokenizer's 512, the MLPerf Flux data use 256; Wan `text_max_length` is 226) and for multi-rank runs (give `model` as a
-local directory, not a Hub id). Every rank loads its own copy of the encoders.
+the same clips, and `sample: true` is refused on the `flux` route, whose objective samples `mean` / `logvar` each step; no VAE
+tiling or slicing; the first `frames` frames of a clip, not an even spread; FLUX caches `mean` / `logvar`), for the
+defaults (FLUX `t5_max_length` is the tokenizer's 512, the MLPerf Flux data use 256; Wan `text_max_length` is 226) and for
+multi-rank runs (give `model` as a local directory, not a Hub id). Every rank loads its own copy of the encoders.
 
 ## Samplers, DPO and weight export
 
