@@ -281,6 +281,7 @@ def _flux_preset_params(example):
     [
         "flux.1_schnell_t2i_diffusers-synthetic-pretrain.yaml",
         "flux.1_schnell_t2i_diffusers-pretrain-bench.yaml",
+        "flux.1_schnell_t2i_diffusers-automodel-parity-256px-pretrain.yaml",
     ],
 )
 def test_flux_preset_seeds_torchtitan_init_from_training_seed(example, clean_options, tmp_path, monkeypatch):
