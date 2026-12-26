@@ -1,0 +1,278 @@
+###############################################################################
+# Copyright (c) 2026, Advanced Micro Devices, Inc. All rights reserved.
+#
+# See LICENSE for license information.
+###############################################################################
+
+"""Triton forwards of the Muse Spark norm regions on gfx1250 (``muse_spark_compile_norms``).
+
+The compiled regions of ``compiled_norms.py`` run each norm forward as an Inductor reduction kernel. These kernels
+compute the same formulas in one pass over each row (the row held in registers: one read of every input row, one
+write of the output row):
+
+* :func:`centered_norm_fwd`: ``round(x * r * gain)``, ``r = rsqrt(mean(x**2) + eps)``, ``gain = centered_gain(w)``
+  (``centered_norm_math``);
+* :func:`gated_residual_fwd`: ``round(alpha * residual + beta * round(norm(u)))``, ``u = branch`` or ``round(branch *
+  post_gain)`` (``gated_residual_math``); the gate coefficients are computed once per program;
+* :func:`o_norm_gate`: ``round(round(norm(x per head)) * sigmoid(gate))`` (``o_norm_gate_math``) with its backward,
+  as an autograd Function.
+
+The rows are walked by a persistent grid (a few programs per CU), each program loading its next row while it reduces
+the current one. Each row is reduced by one program in a fixed order: deterministic, and independent of the grid.
+
+Roundings: those of the eager formulas (HF's): a ``round`` above is a cast to the input dtype. Inductor keeps some of
+those intermediates in fp32 (the post-norm output of the gated residual, the head norm before the output gate), so
+the outputs differ from the compiled regions in the last bit for ~1 % (gated residual) and ~25 % (o_norm_gate) of the
+elements, and from the eager formulas only by the fp32 reduction order. The backward of the o_norm gate rounds the
+gradients of the two bf16 tensors (the head norm, the gate) as autograd does.
+
+Used on gfx1250 for bf16 rows of a power-of-two width (``muse_spark_norm_wgrad_accum``'s autograd Functions for the
+first two, ``MuseSparkSelfAttention`` for the o_norm gate); ``PRIMUS_MUSE_NORM_FWD_KERNELS=0`` keeps the compiled
+regions.
+"""
+
+import os
+
+import torch
+import triton
+import triton.language as tl
+
+__all__ = ["takes", "takes_o_norm_gate", "centered_norm_fwd", "gated_residual_fwd", "o_norm_gate"]
+
+_MAX_WIDTH = 16384
+
+
+def _enabled() -> bool:
+    if os.environ.get("PRIMUS_MUSE_NORM_FWD_KERNELS", "1") == "0":
+        return False
+    from primus.core.utils.gpu_arch import is_gfx1250
+
+    return is_gfx1250()
+
+
+def takes(x: torch.Tensor) -> bool:
+    """Whether :func:`centered_norm_fwd` / :func:`gated_residual_fwd` run rows of ``x``: bf16 on a gfx1250, a
+    power-of-two width up to 16384, a 32-bit index space."""
+    if not (x.is_cuda and x.dtype == torch.bfloat16 and x.dim() >= 1 and x.numel() > 0):
+        return False
+    h = x.shape[-1]
+    return 256 <= h <= _MAX_WIDTH and h & (h - 1) == 0 and (x.numel() // h + 8192) * h < 2**31 and _enabled()
+
+
+def takes_o_norm_gate(x: torch.Tensor, gate: torch.Tensor, head_dim: int) -> bool:
+    """Whether :func:`o_norm_gate` runs ``x`` / ``gate``: bf16 on a gfx1250, the gate of ``x``'s size, a power-of-two
+    head dim from 16 to 256."""
+    return (
+        x.is_cuda
+        and x.dtype == torch.bfloat16
+        and gate.dtype == torch.bfloat16
+        and gate.numel() == x.numel() > 0
+        and 16 <= head_dim <= 256
+        and head_dim & (head_dim - 1) == 0
+        and x.shape[-1] % head_dim == 0
+        and x.numel() < 2**31
+        and _enabled()
+    )
+
+
+_CUS = {}
+
+
+def _num_cus(device) -> int:
+    n = _CUS.get(device)
+    if n is None:
+        n = _CUS[device] = torch.cuda.get_device_properties(device).multi_processor_count
+    return n
+
+
+@triton.jit
+def _centered_fwd_kernel(X, GAIN, Y, n_rows, eps, H: tl.constexpr):
+    cols = tl.arange(0, H)
+    gain = tl.load(GAIN + cols)
+    pid, nprog = tl.program_id(0), tl.num_programs(0)
+    x_next = tl.load(X + pid * H + cols)
+    for row in range(pid, n_rows, nprog):
+        x = x_next.to(tl.float32)
+        nxt = row + nprog
+        x_next = tl.load(X + nxt * H + cols, mask=(cols < H) & (nxt < n_rows), other=0.0)
+        r = tl.rsqrt(tl.sum(x * x, axis=0) / H + eps)
+        tl.store(Y + row * H + cols, (x * r * gain).to(Y.dtype.element_ty))
+
+
+@triton.jit
+def _gated_residual_row(
+    b, res, alpha, beta, pg, eps, H: tl.constexpr, HAS_POST: tl.constexpr, OUT: tl.constexpr
+):
+    u = b.to(tl.float32)
+    if HAS_POST:
+        u = (u * pg).to(OUT).to(tl.float32)
+    r = tl.rsqrt(tl.sum(u * u, axis=0) / H + eps)
+    post = (u * r).to(OUT).to(tl.float32)
+    return (alpha * res.to(tl.float32) + beta * post).to(OUT)
+
+
+@triton.jit
+def _gated_residual_fwd_kernel(
+    B,
+    RES,
+    GATE,
+    PGAIN,
+    Y,
+    n_rows,
+    temperature,
+    eps,
+    H: tl.constexpr,
+    HAS_POST: tl.constexpr,
+    STAGES: tl.constexpr,
+):
+    cols = tl.arange(0, H)
+    w = tl.load(GATE + cols) / temperature
+    beta = tl.sigmoid(w)
+    alpha = tl.sqrt(tl.maximum(tl.sigmoid(-w) * (1.0 + beta), 1e-3))
+    pg = tl.load(PGAIN + cols)
+    pid, nprog = tl.program_id(0), tl.num_programs(0)
+    if STAGES == 0:
+        # the next row's loads issued by hand before this row's reduction
+        b_next = tl.load(B + pid * H + cols)
+        r_next = tl.load(RES + pid * H + cols)
+        for row in range(pid, n_rows, nprog):
+            b, res = b_next, r_next
+            nxt = row + nprog
+            m = (cols < H) & (nxt < n_rows)
+            b_next = tl.load(B + nxt * H + cols, mask=m, other=0.0)
+            r_next = tl.load(RES + nxt * H + cols, mask=m, other=0.0)
+            y = _gated_residual_row(b, res, alpha, beta, pg, eps, H, HAS_POST, Y.dtype.element_ty)
+            tl.store(Y + row * H + cols, y)
+    else:
+        # Triton's loop pipeliner
+        for row in tl.range(pid, n_rows, nprog, num_stages=STAGES):
+            b = tl.load(B + row * H + cols)
+            res = tl.load(RES + row * H + cols)
+            y = _gated_residual_row(b, res, alpha, beta, pg, eps, H, HAS_POST, Y.dtype.element_ty)
+            tl.store(Y + row * H + cols, y)
+
+
+# (programs per CU, warps[, loop pipeline stages]) by width, measured on gfx1250 at 4096 rows; for the gated residual
+# also by post norm (weightless / input-scaled): stages 0 = the next row prefetched by hand
+_CENTERED_CFG = {4096: (8, 4), 8192: (4, 4)}
+_GATED_CFG = {(8192, False): (2, 16, 3), (8192, True): (2, 16, 0)}
+
+
+def _rows(x):
+    h = x.shape[-1]
+    return x.reshape(-1, h).contiguous(), h
+
+
+def centered_norm_fwd(x: torch.Tensor, gain: torch.Tensor, eps: float) -> torch.Tensor:
+    """``centered_norm_math(x, gain, eps)`` (``gain``: the centered gain, fp32). The caller checks :func:`takes`."""
+    x2, h = _rows(x)
+    n = x2.shape[0]
+    per_cu, warps = _CENTERED_CFG.get(h, (4, 4))
+    y = torch.empty_like(x2)
+    grid = (min(n, per_cu * _num_cus(x.device)),)
+    _centered_fwd_kernel[grid](x2, gain.float().contiguous(), y, n, float(eps), H=h, num_warps=warps)
+    return y.view(x.shape)
+
+
+def gated_residual_fwd(branch, residual, gate, post_gain, temperature: float, eps: float) -> torch.Tensor:
+    """``gated_residual_math(branch, residual, gate, post_gain, temperature, eps)`` (``post_gain``: the post norm's
+    centered gain, fp32, or None for a weightless post norm). The caller checks :func:`takes` and the shapes.
+    """
+    b2, h = _rows(branch)
+    r2 = residual.reshape(-1, h).contiguous()
+    n = b2.shape[0]
+    has_post = post_gain is not None
+    per_cu, warps, stages = _GATED_CFG.get((h, has_post), (2, 16 if h >= 8192 else 8, 0))
+    y = torch.empty_like(r2)
+    gate32 = gate.float().contiguous()
+    pg = post_gain.float().contiguous() if has_post else gate32
+    grid = (min(n, per_cu * _num_cus(branch.device)),)
+    _gated_residual_fwd_kernel[grid](
+        b2,
+        r2,
+        gate32,
+        pg,
+        y,
+        n,
+        float(temperature),
+        float(eps),
+        H=h,
+        HAS_POST=has_post,
+        STAGES=stages,
+        num_warps=warps,
+    )
+    return y.view(residual.shape)
+
+
+@triton.jit
+def _o_norm_gate_fwd_kernel(X, G, Y, eps, HD: tl.constexpr, HEADS: tl.constexpr):
+    rows = tl.program_id(0) * HEADS + tl.arange(0, HEADS)
+    off = rows[:, None] * HD + tl.arange(0, HD)[None, :]
+    x = tl.load(X + off).to(tl.float32)
+    r = tl.rsqrt(tl.sum(x * x, axis=1) / HD + eps)
+    y = (x * r[:, None]).to(Y.dtype.element_ty).to(tl.float32)
+    s = tl.sigmoid(tl.load(G + off).to(tl.float32))
+    tl.store(Y + off, (y * s).to(Y.dtype.element_ty))
+
+
+@triton.jit
+def _o_norm_gate_bwd_kernel(X, G, GO, DX, DG, eps, HD: tl.constexpr, HEADS: tl.constexpr):
+    rows = tl.program_id(0) * HEADS + tl.arange(0, HEADS)
+    off = rows[:, None] * HD + tl.arange(0, HD)[None, :]
+    x = tl.load(X + off).to(tl.float32)
+    r = tl.rsqrt(tl.sum(x * x, axis=1) / HD + eps)[:, None]
+    n = x * r
+    y = n.to(DX.dtype.element_ty).to(tl.float32)
+    s = tl.sigmoid(tl.load(G + off).to(tl.float32))
+    go = tl.load(GO + off).to(tl.float32)
+    # autograd rounds the gradients of the bf16 tensors: the gate and the head norm output
+    tl.store(DG + off, (go * y * ((1.0 - s) * s)).to(DG.dtype.element_ty))
+    dy = (go * s).to(DX.dtype.element_ty).to(tl.float32)
+    m = tl.sum(dy * n, axis=1)[:, None] / HD
+    tl.store(DX + off, (r * (dy - n * m)).to(DX.dtype.element_ty))
+
+
+def _heads_per_program(n_heads: int, head_dim: int) -> int:
+    hp = max(1, 8192 // head_dim)  # one 8192-element tile per program
+    while n_heads % hp:
+        hp //= 2
+    return hp
+
+
+class _ONormGate(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, gate, head_dim, eps):
+        x2, g2 = x.contiguous(), gate.contiguous()
+        n_heads = x2.numel() // head_dim
+        hp = _heads_per_program(n_heads, head_dim)
+        y = torch.empty_like(x2)
+        _o_norm_gate_fwd_kernel[(n_heads // hp,)](
+            x2, g2, y, float(eps), HD=head_dim, HEADS=hp, num_warps=8 if hp * head_dim >= 8192 else 4
+        )
+        ctx.save_for_backward(x2, g2)
+        ctx.head_dim, ctx.eps, ctx.hp, ctx.gate_shape = head_dim, eps, hp, gate.shape
+        return y.view(x.shape)
+
+    @staticmethod
+    def backward(ctx, go):
+        x2, g2 = ctx.saved_tensors
+        hp = ctx.hp
+        dx, dg = torch.empty_like(x2), torch.empty_like(g2)
+        _o_norm_gate_bwd_kernel[(x2.numel() // ctx.head_dim // hp,)](
+            x2,
+            g2,
+            go.contiguous(),
+            dx,
+            dg,
+            float(ctx.eps),
+            HD=ctx.head_dim,
+            HEADS=hp,
+            num_warps=8 if hp * ctx.head_dim >= 8192 else 4,
+        )
+        return dx.view(go.shape), dg.view(ctx.gate_shape), None, None
+
+
+def o_norm_gate(x: torch.Tensor, gate: torch.Tensor, head_dim: int, eps: float) -> torch.Tensor:
+    """``o_norm_gate_math(x, gate, head_dim, eps)`` with its backward (one Triton kernel each). The caller checks
+    :func:`takes_o_norm_gate`."""
+    return _ONormGate.apply(x, gate, head_dim, eps)

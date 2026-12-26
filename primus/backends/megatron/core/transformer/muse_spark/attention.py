@@ -56,6 +56,18 @@ def _turbo_shape_error(qkv, freqs, split):
         return f"Primus-Turbo has no fused_qkv_rmsnorm_rope with a gate block ({exc})"
 
 
+def _o_norm_gate_kernels(x, gate, head_dim):
+    """Primus's Triton o_norm gate (``norm_fwd_kernels``: forward and backward kernels) when it takes ``x`` / ``gate``
+    (gfx1250, bf16), else None (the compiled region runs)."""
+    try:
+        from primus.backends.megatron.core.transformer.muse_spark import (
+            norm_fwd_kernels as kernels,
+        )
+    except ImportError:
+        return None
+    return kernels if kernels.takes_o_norm_gate(x, gate, head_dim) else None
+
+
 class MuseSparkQKNorm(MuseSparkRMSNorm):
     """Weightless per-head RMSNorm for the q / k heads: ``MuseSparkRMSNorm(with_scale=False)``.
 
@@ -177,6 +189,9 @@ class MuseSparkSelfAttention(SelfAttention):
         # x: [sq, b, np * hn] (or [t, 1, np * hn] for thd); normalize each head.
         hn = self.hidden_size_per_attention_head
         if self.o_norm_compile and x.is_cuda:
+            kernels = _o_norm_gate_kernels(x, gate, hn)
+            if kernels is not None:
+                return kernels.o_norm_gate(x, gate, hn, self.o_norm_eps)
             return compiled(o_norm_gate_math)(x, gate, hn, self.o_norm_eps)
         shape = x.shape
         # fp32 per-head norm, rounded to x.dtype; the fused kernel on GPU (weightless_rms)

@@ -22,6 +22,8 @@ that Megatron would add), in:
   that has them, the backward runs as Primus-Turbo's FlyDSL kernels of the same math instead
   (``primus_turbo.flydsl.normalization.muse_norm_bwd_kernel``: one pass over the rows, their
   weight-gradient partials reduced and added by a second launch); other shapes stay compiled.
+  Their forwards run, on gfx1250, as Primus's Triton kernels of the same formulas (``norm_fwd_kernels.py``: one pass
+  over each row) where those take the rows, else as the compiled forward.
 
 The parameter then gets an uninitialized gradient with ``grad_added_to_main_grad`` set, which
 Megatron's hook drops unread (it still fires, so the bucket bookkeeping and
@@ -50,6 +52,22 @@ from primus.backends.megatron.core.transformer.muse_spark.compiled_norms import 
 __all__ = ["accum_target", "hand_over", "centered_norm_accum", "gated_residual_accum"]
 
 _FLYDSL_BWD = []
+_FWD_KERNELS = []
+
+
+def _fwd_kernels(x):
+    """Primus's Triton forwards of these regions (``norm_fwd_kernels``) when they take ``x`` (gfx1250, bf16, a
+    power-of-two width), else None (the compiled forward runs)."""
+    if not _FWD_KERNELS:
+        try:
+            from primus.backends.megatron.core.transformer.muse_spark import (
+                norm_fwd_kernels as kernels,
+            )
+        except ImportError:
+            kernels = None
+        _FWD_KERNELS.append(kernels)
+    kernels = _FWD_KERNELS[0]
+    return kernels if kernels is not None and kernels.takes(x) else None
 
 
 def _flydsl_bwd(x):
@@ -107,14 +125,17 @@ def hand_over(param):
 
 
 class _CenteredNormAccum(torch.autograd.Function):
-    """``compiled(centered_norm_math)`` forward; the written-out backward, compiled, adds dw into
-    the weight's ``main_grad``."""
+    """``compiled(centered_norm_math)`` forward (Primus's Triton forward on gfx1250); the written-out backward,
+    compiled (Primus-Turbo's FlyDSL backward on gfx1250), adds dw into the weight's ``main_grad``."""
 
     @staticmethod
     def forward(ctx, x, weight, eps):
         gain = centered_gain(weight)  # HF's gain, rounded in the weight's dtype outside the compiled region
         ctx.save_for_backward(x, weight, gain)
         ctx.eps = eps
+        kernels = _fwd_kernels(x)
+        if kernels is not None:
+            return kernels.centered_norm_fwd(x, gain, eps)
         return compiled(centered_norm_math)(x, gain, eps)
 
     @staticmethod
@@ -131,14 +152,23 @@ class _CenteredNormAccum(torch.autograd.Function):
 
 
 class _GatedResidualAccum(torch.autograd.Function):
-    """``compiled(gated_residual_math)`` forward; the written-out backward, compiled, adds the gate's
-    and the post-norm weight's gradients into their ``main_grad``."""
+    """``compiled(gated_residual_math)`` forward (Primus's Triton forward on gfx1250); the written-out backward,
+    compiled (Primus-Turbo's FlyDSL backward on gfx1250), adds the gate's and the post-norm weight's gradients into
+    their ``main_grad``."""
 
     @staticmethod
     def forward(ctx, branch, residual, gate, post_weight, temperature, eps):
         post_gain = None if post_weight is None else centered_gain(post_weight)
         ctx.save_for_backward(branch, residual, gate, post_weight, post_gain)
         ctx.temperature, ctx.eps = temperature, eps
+        kernels = _fwd_kernels(branch)
+        if (
+            kernels is not None
+            and residual.shape == branch.shape
+            and residual.dtype == branch.dtype
+            and gate.shape == branch.shape[-1:]
+        ):
+            return kernels.gated_residual_fwd(branch, residual, gate, post_gain, temperature, eps)
         return compiled(gated_residual_math)(branch, residual, gate, post_gain, temperature, eps)
 
     @staticmethod
