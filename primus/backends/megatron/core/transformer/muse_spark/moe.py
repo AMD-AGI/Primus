@@ -576,6 +576,10 @@ def _turbo_latent_linear_cls():
     return PrimusTurboLinear
 
 
+# Primus-Turbo's fused_mega_moe_dispatch_prologue, looked up at the first Mega MoE forward (None: not there)
+_mega_dispatch_prologue = False
+
+
 class MuseSparkMoELayer(MoELayer):
     """MoELayer with Muse Spark latent norms."""
 
@@ -648,6 +652,15 @@ class MuseSparkMoELayer(MoELayer):
     def forward(self, hidden_states, intermediate_tensors=None, padding_mask=None):
         if not self.mega_moe:
             return super().forward(hidden_states, intermediate_tensors, padding_mask)
+        global _mega_dispatch_prologue
+        if _mega_dispatch_prologue is False:
+            try:
+                from primus_turbo.pytorch.ops.moe.fused_mega_moe import (
+                    fused_mega_moe_dispatch_prologue,
+                )
+            except ImportError:  # a Primus-Turbo without it: stage1 runs the prologue itself
+                fused_mega_moe_dispatch_prologue = None
+            _mega_dispatch_prologue = fused_mega_moe_dispatch_prologue
         if intermediate_tensors is not None or padding_mask is not None:
             raise NotImplementedError(
                 "muse_spark_mega_moe takes neither intermediate tensors nor a padding mask"
@@ -664,9 +677,6 @@ class MuseSparkMoELayer(MoELayer):
 
         shape = hidden_states.shape
         probs, routing_map = self.route(hidden_states)
-        x, _ = self.fc1_latent_proj(hidden_states)
-        x = self.pre_expert_norm(x)
-        x = x.reshape(-1, x.shape[-1])
         probs = probs.reshape(-1, probs.shape[-1])
         # the routed experts of each token (exactly topk per row) and their probs
         topk_idx = (
@@ -674,14 +684,27 @@ class MuseSparkMoELayer(MoELayer):
         )
         topk_weights = probs.gather(1, topk_idx).float()
         fc1, fc2, norm = self.experts.linear_fc1, self.experts.linear_fc2, self.post_expert_norm
+        # The dispatch prologue needs the routing only: launched before the latent projection and norm, its host
+        # step (the wait for the pool row count) leaves them queued on the GPU. Same outputs either way.
+        prologue = None
+        if _mega_dispatch_prologue is not None:
+            prologue = _mega_dispatch_prologue(
+                topk_idx.shape[0], fc1.weights.shape[-1], topk_idx, topk_weights, fc1.weights, self.ep_group
+            )
+        x, _ = self.fc1_latent_proj(hidden_states)
+        x = self.pre_expert_norm(x)
+        x = x.reshape(-1, x.shape[-1])
         # the expert wgrads go into main_grad (fp32 too) as the Turbo grouped GEMM experts' do
         pattern = _fuse_wgrad_accum_pattern(self.config, fc1.weights, grouped=True)
         accum = {"fuse_wgrad_accum_pattern": pattern, "wgrad_accum_fp32": True} if pattern else {}
         # DDP's parameter all-gather (overlap_param_gather) waits in these modules' forward pre-hooks
         x = _run_forward_pre_hooks(fc1, x)
+        if prologue is not None:
+            accum["prologue"] = prologue
         l1_out, dispatch_weights, handle = fused_mega_moe_stage1(
             x, topk_idx, topk_weights, fc1.weights, self.ep_group, **accum
         )
+        accum.pop("prologue", None)
         _run_forward_pre_hooks(fc2, l1_out)
         _run_forward_pre_hooks(norm, l1_out)
         y = fused_mega_moe_stage2(
