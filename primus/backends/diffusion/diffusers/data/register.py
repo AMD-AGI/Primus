@@ -29,8 +29,8 @@ def _path(config: Mapping[str, Any]) -> str:
     return str(path)
 
 
-def _adapter(model: Any, cfg: DataConfig):
-    return resolve_adapter(model, cfg.adapter, cfg.normalize_latents)
+def _adapter(model: Any, cfg: DataConfig, synthetic: bool = False):
+    return resolve_adapter(model, cfg.adapter, cfg.normalize_latents, synthetic)
 
 
 def build_latents(model: Any = None, config: Optional[Mapping[str, Any]] = None) -> LatentsSource:
@@ -53,7 +53,7 @@ def build_synthetic_latents(model: Any = None, config: Optional[Mapping[str, Any
         cfg,
         dp_rank,
         dp_size,
-        adapter=_adapter(model, cfg),
+        adapter=_adapter(model, cfg, synthetic=True),
         device=(config or {}).get("device"),
     )
 

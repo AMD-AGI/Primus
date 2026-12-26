@@ -11,6 +11,7 @@ native diffusion backend is untouched and remains the default; the package is
 | [support_matrix.md](support_matrix.md) | which model declares which capability (generated from the registry) |
 | [model_api.md](model_api.md) | adding a model from another package (entry point) and declaring its capabilities |
 | [dependencies.md](dependencies.md) | pinned versions, how they are installed, who owns what |
+| [model_breadth.md](model_breadth.md) | FLUX.2 / Klein and Mochi-1 adapters: conventions, limits, what ran |
 | [context_parallel.md](context_parallel.md) | Ulysses / ring context parallelism: modes, YAML keys, constraints, supported models |
 | [tensor_parallel.md](tensor_parallel.md) | tensor parallelism (EXPERIMENTAL): models, plans, composition, refusals, evidence |
 | [pipeline_parallel.md](pipeline_parallel.md) | pipeline parallelism (EXPERIMENTAL, GPU validation pending): mesh axis, stages, refusals, evidence |
