@@ -91,6 +91,15 @@ early_expert_param_gather: false
 # Run this many PP0 decoder layers of microbatch 2 before the first gradient exchange.
 # Requires two non-interleaved stages and activation memory for the additional prefix.
 pipeline_forward_prefix_layers: 0
+# PP1 combined 1F1B (overlap_moe_expert_parallel_comm): run micro-batch 1's first k layers interleaved with
+# micro-batch 0's forward (layer l of mb0, then of mb1); the pair (F1,B0) resumes mb1 at layer k. 0 keeps the default schedule.
+# Costs k layers of mb1's activations from the head on. Same loss and gradients, bitwise.
+combined_1f1b_head_prefix_layers: 0
+# PP1 combined 1F1B: hold the expert wgrads (mlp backward_dw) of the next-to-last micro-batch's last-run layers and
+# run them in the last micro-batch's unpaired backward, one per layer after its combine backward. true = all
+# layers, an integer = that many of the last-run layers. Needs turbo_fused_grouped_gemm_delay_wgrad or
+# delay_wgrad_compute. Same loss and gradients, bitwise.
+combined_1f1b_tail_defer_wgrad: false
 # Gather the expert weights in the 8-bit form the expert kernels read: each rank quantizes its own
 # shard after the optimizer step with the expert data-parallel group's absolute maximum, and the
 # all-gather moves uint8 instead of BFloat16 (half the bytes). For finite weights the weight cache is
@@ -129,6 +138,12 @@ expert_fp8_gather_release_u8: false
 expert_grad_reduce_fp8: false
 expert_grad_reduce_fp8_format: e4m3 # e4m3 (OCP e4m3fn, max 448) or e5m2 (max 57344)
 expert_grad_reduce_fp8_block: 1024  # elements per FP32 scale: a power of two, at least 16
+# Apply a bucket's gradient scaling (a power of two, e.g. 1/data-parallel size) inside the quantize
+# kernel instead of a separate multiply of the whole bucket; exact (an FP32 multiply by a power of two),
+# so the reduced shard is the same except where the bucket's own BFloat16 multiply would underflow into
+# subnormals. The rest of the bucket is left unscaled (only the shard is read after the reduce). A scaling
+# that is not a power of two is still a separate multiply.
+expert_grad_reduce_fp8_fold_scale: false
 
 # MoE comm & comp Overlap
 patch_moe_overlap: false

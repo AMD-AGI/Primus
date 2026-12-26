@@ -325,6 +325,14 @@ def validate_args_on_rocm(args):
         )
 
         validate_output_wgrad_deferral(args)
+    if getattr(args, "combined_1f1b_head_prefix_layers", 0) or getattr(
+        args, "combined_1f1b_tail_defer_wgrad", False
+    ):
+        from primus.backends.megatron.patches.parallelism.combined_1f1b_edges_patches import (
+            validate_combined_1f1b_edges,
+        )
+
+        validate_combined_1f1b_edges(args)
     if getattr(args, "turbo_fused_grouped_gemm_delay_wgrad", False):
         from primus.backends.megatron.patches.moe_patches.deferred_expert_wgrad_patches import (
             validate_turbo_fused_grouped_gemm_delay_wgrad,

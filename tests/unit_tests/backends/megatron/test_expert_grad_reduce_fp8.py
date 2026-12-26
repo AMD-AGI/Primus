@@ -60,7 +60,7 @@ def _grads(world, numel, seed):
     return out
 
 
-def _worker(rank, world, port, numel, fmt, block, average, queue):
+def _worker(rank, world, port, numel, fmt, block, average, queue, factor=1.0, prescale=False):
     torch.set_num_threads(1)  # eight workers on one host: no thread oversubscription
     os.environ["MASTER_ADDR"] = "127.0.0.1"
     os.environ["MASTER_PORT"] = str(port)
@@ -69,20 +69,31 @@ def _worker(rank, world, port, numel, fmt, block, average, queue):
         grad = _grads(world, numel, seed=7)[rank].clone()
         chunk = numel // world
         shard = grad[rank * chunk : (rank + 1) * chunk]
+        if prescale:  # Megatron's separate multiply of the bucket, then no factor in the quantize
+            grad *= factor
+            factor = 1.0
         impl.reduce_scatter_fp8(
-            shard, grad, dist.group.WORLD, average=average, dtype=impl.FORMATS[fmt], block=block
+            shard,
+            grad,
+            dist.group.WORLD,
+            average=average,
+            dtype=impl.FORMATS[fmt],
+            block=block,
+            factor=factor,
         ).wait()
         queue.put((rank, shard.float().numpy()))  # plain bytes: no shared-memory handle to outlive the worker
     finally:
         dist.destroy_process_group()
 
 
-def _run(world, numel, fmt, block, average):
+def _run(world, numel, fmt, block, average, factor=1.0, prescale=False):
     ctx = mp.get_context("spawn")
     queue = ctx.Queue()
     port = _free_port()
     procs = [
-        ctx.Process(target=_worker, args=(r, world, port, numel, fmt, block, average, queue))
+        ctx.Process(
+            target=_worker, args=(r, world, port, numel, fmt, block, average, queue, factor, prescale)
+        )
         for r in range(world)
     ]
     for p in procs:
@@ -133,6 +144,17 @@ def test_fp8_reduce_scatter_equals_bf16_within_fp8_rounding(world, fmt, block, a
     rel = (got - bf16).norm() / bf16.norm()
     assert rel < {"e4m3": 0.05, "e5m2": 0.1}[fmt], rel
     assert torch.all(got[: numel // 16] == 0)  # zero on every rank stays exactly zero
+
+
+@pytest.mark.parametrize(
+    "block", [1024, 96]
+)  # the CPU reference path, two block sizes (the GPU kernel: _gpu.py)
+def test_folded_scaling_is_bitwise_the_separate_multiply(block):
+    """expert_grad_reduce_fp8_fold_scale: a power-of-two scaling applied in the quantize gives the bytes of
+    Megatron's multiply of the bucket followed by the unscaled quantize."""
+    folded = _run(4, 4 * 5000, "e4m3", block, False, factor=0.125)
+    separate = _run(4, 4 * 5000, "e4m3", block, False, factor=0.125, prescale=True)
+    assert torch.equal(folded.view(torch.int32), separate.view(torch.int32))
 
 
 def test_quantize_roundtrip_and_nonfinite():
@@ -243,7 +265,7 @@ def test_start_grad_sync_routes_only_expert_groups(monkeypatch, megatron_shard_b
     monkeypatch.setattr(
         impl,
         "reduce_scatter_fp8",
-        lambda shard, grad, group, average: calls.append(("fp8", average)) or impl._Handle(None),
+        lambda shard, grad, group, average, factor=None: calls.append(("fp8", average)) or impl._Handle(None),
     )
     wrapped = impl.make_start_grad_sync(original)
 
@@ -269,6 +291,25 @@ def test_start_grad_sync_routes_only_expert_groups(monkeypatch, megatron_shard_b
     other = _bucket_group(expert=True)
     wrapped(other)
     assert calls[-1] == ("native", False)
+
+    # expert_grad_reduce_fp8_fold_scale: the power-of-two scaling goes to the quantize, the bucket is not touched
+    factors = []
+    monkeypatch.setattr(
+        impl,
+        "reduce_scatter_fp8",
+        lambda shard, grad, group, average, factor=None: factors.append(factor) or impl._Handle(None),
+    )
+    monkeypatch.setattr(impl.STATE, "enabled", True)
+    monkeypatch.setattr(impl.STATE, "fold_scale", True)
+    folded = _bucket_group(expert=True)
+    wrapped(folded)
+    assert factors == [0.5] and torch.equal(folded.buckets[0].grad_data.float(), torch.arange(8.0))
+    folded = _bucket_group(expert=True)  # a fresh group: one reduce outstanding per group
+    folded.buckets[0].gradient_scaling_factor = 0.3  # not a power of two: multiplied as before
+    wrapped(folded)
+    assert factors[-1] == 1.0 and torch.allclose(
+        folded.buckets[0].grad_data.float(), torch.arange(8.0) * 0.3, rtol=1e-2
+    )
 
 
 @pytest.mark.parametrize(
@@ -380,6 +421,10 @@ def test_accepts_good_and_off(patches):
         (dict(expert_grad_reduce_fp8_block=0), "expert_grad_reduce_fp8_block must be"),
         (dict(expert_grad_reduce_fp8_block=8), "expert_grad_reduce_fp8_block must be"),
         (dict(expert_grad_reduce_fp8_block=1000), "expert_grad_reduce_fp8_block must be"),
+        (dict(expert_grad_reduce_fp8_fold_scale="1"), "expert_grad_reduce_fp8_fold_scale must be"),
+        (dict(cuda_graph_impl="local", cuda_graph_modules=["attn", "moe"]), "CUDA graphs"),
+        (dict(cuda_graph_impl="transformer_engine", cuda_graph_modules=["attn"]), "CUDA graphs"),
+        (dict(external_cuda_graph=True), "CUDA graphs"),
     ],
 )
 def test_refusals(patches, change, message):
@@ -433,6 +478,9 @@ def test_patch_installs_wrapper_once_and_turns_off(patches, monkeypatch):
     assert wrapped._primus_expert_grad_reduce_fp8 and wrapped.__wrapped__ is native
     assert real_impl.STATE.enabled and real_impl.STATE.block == 128
     assert real_impl.STATE.dtype == torch.float8_e5m2 and not real_impl.STATE.all_buckets
+    assert not real_impl.STATE.fold_scale
+    patches._install(SimpleNamespace(**vars(args), expert_grad_reduce_fp8_fold_scale=True))
+    assert real_impl.STATE.fold_scale
     patches._install(args)  # a second training: not wrapped twice
     assert group_cls.start_grad_sync is wrapped
     # ... also when a later patch (rccl_sdma, grad_buffer_ownership, ...) wrapped it on top.

@@ -132,6 +132,21 @@ def test_fused_kernels_match_reference(fmt, block):
         assert rel < {"e4m3": 0.05, "e5m2": 0.1}[fmt], rel
 
 
+@pytest.mark.parametrize("block", [1024, 128])
+def test_fused_quantize_folds_a_power_of_two_scaling(block):
+    """expert_grad_reduce_fp8_fold_scale on the GPU kernel: the factor applied in the quantize gives the bytes of
+    the bucket multiplied first (FP32 here, so the multiply is exact either way)."""
+    world, chunk = 8, 3 * 4096 + 260
+    g = _grads(1, world * chunk)[0].float()
+    record = impl.record_bytes(chunk, block)
+    folded = torch.empty((world, record), dtype=torch.uint8, device="cuda")
+    separate = torch.empty_like(folded)
+    impl.quantize_fused(g, folded, world, chunk, torch.float8_e4m3fn, block, 0.125)
+    impl.quantize_fused(g * 0.125, separate, world, chunk, torch.float8_e4m3fn, block)
+    assert torch.equal(folded, separate)
+    assert impl.fold_exact(0.125) and not impl.fold_exact(2.0**-150) and not impl.fold_exact(0.3)
+
+
 def test_fused_nonfinite_block_is_nan():
     chunk, block = 2048, 1024
     g = torch.ones(chunk, dtype=torch.bfloat16, device="cuda")

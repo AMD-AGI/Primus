@@ -184,6 +184,7 @@ number of tokens per expert on the host, and a host synchronization is not allow
 | same | TE `[attn, moe_router, moe_preprocess]` | **Fails** in the first iteration: `assert topk_idx is not None` in Primus-Turbo's DeepEP dispatcher |
 | same | TE whole layer | **Fails** at capture: `DeepEP error: CPU recv timeout` |
 | same | `local` `[attn]` | **Fails** in the first iteration: `DeepEP error: CPU recv timeout` |
+| GPT-OSS-120B, Turbo DeepEP with the combined-1F1B MoE overlap (`overlap_moe_expert_parallel_comm: true`), PP 1, 64 MI355X (`examples/megatron/configs/MI355X/gpt_oss_120B-FP8-tensorwise-64gpu-tuned-deep.yaml`) | `local` `[attn]` | **Works**: on the combined-1F1B path the schedule runs each layer's attention as its own callable, so only attention is captured and the DeepEP dispatch and combine run eagerly; 100-iteration trainings with the loss within the reference's seed-to-seed spread |
 | DeepSeek-V2-Lite, drop-and-pad (`moe_token_dispatcher_type: alltoall`, `moe_expert_capacity_factor: 1.0`, `moe_pad_expert_input_to_capacity: true`), **TE grouped GEMM** (`use_turbo_grouped_gemm: false`), micro-batch 2, seq 4096 | TE whole layer / TE `[attn, moe]` / `local` / `full_iteration` | **All work**: 367.3 ms without graphs → 340.4 (−7%) / 341.1 (−7%) / 338.0 (−8%) / **322.5 ms (−12%)** |
 | same, but with Primus-Turbo grouped GEMM (the config default) | TE whole layer, TE `[attn, moe]`, `local` | **Fails** at capture: `Cannot copy between CPU and CUDA tensors during CUDA graph capture unless the CPU tensor is pinned` (the Turbo grouped-GEMM module copies the host-side `m_splits` to the GPU) |
 | same | `full_iteration` | **Fails** at capture: `capturing stream has unjoined work` (`hipErrorStreamCaptureUnjoined`) |
@@ -192,7 +193,8 @@ number of tokens per expert on the host, and a host synchronization is not allow
 In short:
 
 - With **Turbo DeepEP** (the default in the MI355X MoE configs), capture **attention only** with
-  `transformer_engine`. On the same shape this was also the fastest MoE setup measured: 284.7 ms,
+  `transformer_engine`; with the combined-1F1B MoE overlap (`overlap_moe_expert_parallel_comm`), `local`
+  `[attn]` works as well. On the same shape this was also the fastest MoE setup measured: 284.7 ms,
   against 322.5 ms for drop-and-pad with a full-iteration graph.
 - **Drop-and-pad** MoE can be captured completely, but only with TE's grouped GEMM
   (`use_turbo_grouped_gemm: false`) and with `use_turbo_fused_act_with_probs: false` (Turbo's fused
@@ -221,6 +223,7 @@ In short:
 | Feature | Behavior with graphs | Source |
 |---|---|---|
 | Pipeline forward-prefix prefetch (`pipeline_forward_prefix_layers`), early expert param gather (`early_expert_param_gather`) | **Error**: "Pipeline prefetches require eager, non-interleaved Megatron DDP training." | `primus/backends/megatron/patches/parallelism/forward_prefix_patches.py` |
+| FP8 expert gradient reduce-scatter (`expert_grad_reduce_fp8`), deferred expert wgrad (`turbo_fused_grouped_gemm_delay_wgrad`), combined-1F1B head and tail (`combined_1f1b_head_prefix_layers`, `combined_1f1b_tail_defer_wgrad`) | **Error** unless `cuda_graph_impl` is `none`, or `local` with `cuda_graph_modules: [attn]` (their side streams, held DDP hooks and reordered passes run eagerly). | `primus/core/utils/cuda_graph_scope.py` |
 | Turbo grad-buffer ownership | Not applied (ownership recording is not replayed by graphs). | `patches/turbo/grad_buffer_ownership_patches.py` |
 | Router grad merge | Not applied when `cuda_graph_impl` is not `none`, except on the combined-1F1B layer callables (`overlap_moe_expert_parallel_comm`) with `cuda_graph_impl: local` and `cuda_graph_modules: [attn]`, where the router and the MoE layer run outside the graph. | `core/extensions/router_grad_merge.py` |
 | Streamed `zero_grad_buffer` (installed by the delayed-FP8-scaling patches) | With `transformer_engine`, does not reset `param.grad_added_to_main_grad`. | `patches/delayed_fp8_scaling_patches.py` |
@@ -276,7 +279,7 @@ Megatron's argument table shows `cuda_graph_impl`, but (see 2.3) not always the 
 |---|---|---|
 | `cuda_graph_scope and cuda_graph_modules cannot be set together.` | `cuda_graph_modules` set while Primus's default `cuda_graph_scope: full` is still set. | Add `cuda_graph_scope: null`. |
 | `--no-check-for-nan-in-loss-and-grad should be set with --cuda-graph-impl=full_iteration` | NaN check is on. | `check_for_nan_in_loss_and_grad: false`. |
-| `DeepEP error: CPU recv timeout` | Graph capture around DeepEP dispatch (whole MoE layer, or `local`). | Capture `[attn]` only, with `transformer_engine`. |
+| `DeepEP error: CPU recv timeout` | Graph capture around DeepEP dispatch (whole MoE layer, or `local` without the combined-1F1B overlap). | Capture `[attn]` only, with `transformer_engine` (or `local` with `overlap_moe_expert_parallel_comm`). |
 | `assert topk_idx is not None` (Primus-Turbo token dispatcher) | `moe_router` / `moe_preprocess` captured with Turbo DeepEP. | Leave `moe_router` and `moe_preprocess` out. |
 | `hipErrorStreamCaptureUnsupported` / `operation not permitted when stream is capturing` | A host sync (`.item()`, D2H copy) inside the captured region, e.g. MegaMoE dispatch. | Do not capture that module. |
 | `Cannot copy between CPU and CUDA tensors during CUDA graph capture unless the CPU tensor is pinned` | A module copies a host tensor to the GPU inside the graph, e.g. Primus-Turbo grouped GEMM with the `alltoall` dispatcher. | `use_turbo_grouped_gemm: false`, or leave the MoE MLP out of the graph. |

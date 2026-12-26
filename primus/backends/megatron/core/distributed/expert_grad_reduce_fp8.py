@@ -10,7 +10,9 @@ For an expert bucket of ``G * C`` elements over an expert data-parallel group of
 ``r`` ends with ``shard[r] = sum_j chunk_r(g_j)`` (divided by ``G`` with ``average_in_collective``),
 as with Megatron's reduce-scatter, but the wire carries FP8:
 
-1. each rank quantizes every destination chunk of its (already scaled) gradient to FP8, with one
+1. each rank quantizes every destination chunk of its gradient (already scaled, or scaled inside the
+   quantize with ``expert_grad_reduce_fp8_fold_scale``, which then leaves the rest of the bucket unscaled:
+   only this rank's shard is read after the reduce) to FP8, with one
    FP32 scale per block of ``block`` elements (``block=0``: one per chunk), the scale mapping the
    block's absolute maximum to the format's maximum;
 2. one all-to-all over the group moves, per destination, the chunk's FP8 bytes followed by its
@@ -59,9 +61,17 @@ class _State:
         self.reset()
 
     def reset(
-        self, enabled: bool = False, fmt: str = "e4m3", block: int = 1024, all_buckets: bool = False
+        self,
+        enabled: bool = False,
+        fmt: str = "e4m3",
+        block: int = 1024,
+        all_buckets: bool = False,
+        fold_scale: bool = False,
     ) -> None:
         self.enabled = enabled
+        # expert_grad_reduce_fp8_fold_scale: apply the bucket's power-of-two gradient scaling inside the
+        # quantize kernel instead of a separate multiply of the whole bucket on the compute stream
+        self.fold_scale = fold_scale
         self.all_buckets = all_buckets  # tests only: every bucket group, dense ones too
         self.dtype = FORMATS[fmt]
         self.block = block
@@ -157,7 +167,7 @@ def _kernels():
 
         @triton.jit
         def quantize_kernel(
-            x_ptr, q_ptr, s_ptr, chunk, record, soff, nblocks, fmax, scale_max, BLOCK: tl.constexpr
+            x_ptr, q_ptr, s_ptr, chunk, record, soff, nblocks, fmax, scale_max, factor, BLOCK: tl.constexpr
         ):
             # One program per (destination j, block b): x[j*chunk + b*BLOCK ...] -> q[j*record + b*BLOCK ...],
             # its dequantize multiplier at s[(j*record + soff) / 4 + b].
@@ -167,6 +177,9 @@ def _kernels():
             offs = b * BLOCK + tl.arange(0, BLOCK)
             mask = offs < chunk
             x = tl.load(x_ptr + j.to(tl.int64) * chunk + offs, mask=mask, other=0.0).to(tl.float32)
+            # The bucket's gradient scaling factor (a power of two), applied here instead of a
+            # separate multiply of the whole bucket: the same products, bit for bit.
+            x = x * factor
             amax = tl.max(tl.abs(x), axis=0)
             # tl.max/minimum need not propagate NaN: flag a non-finite block explicitly.
             nonfinite = tl.max(((x != x) | (tl.abs(x) == float("inf"))).to(tl.int32), axis=0)
@@ -207,12 +220,22 @@ def _kernels():
     return _KERNELS
 
 
+def fold_exact(factor: float) -> bool:
+    """Whether ``factor`` can go into the quantize: a positive power of two in FP32's normal range, so the
+    kernel's FP32 multiply is exact (the bucket's own BFloat16 multiply differs only where it would underflow
+    into BFloat16 subnormals, far below any FP8 block scale's resolution)."""
+    mantissa, exponent = math.frexp(float(factor))
+    return mantissa == 0.5 and -125 <= exponent <= 128
+
+
 def fused(block: int) -> bool:
     """Whether the GPU path uses the fused kernels (a power-of-two block); else the reference."""
     return block >= 16 and block & (block - 1) == 0
 
 
-def quantize_fused(grad: torch.Tensor, send: torch.Tensor, size: int, chunk: int, dtype, block: int) -> None:
+def quantize_fused(
+    grad: torch.Tensor, send: torch.Tensor, size: int, chunk: int, dtype, block: int, factor: float = 1.0
+) -> None:
     quantize_kernel, _ = _kernels()
     nblocks = num_scales(chunk, block)
     quantize_kernel[(size * nblocks,)](
@@ -225,6 +248,7 @@ def quantize_fused(grad: torch.Tensor, send: torch.Tensor, size: int, chunk: int
         nblocks,
         torch.finfo(dtype).max,
         _SCALE_MAX,
+        factor,
         BLOCK=block,
         num_warps=4,
     )
@@ -266,6 +290,7 @@ def reduce_scatter_fp8(
     average: bool,
     dtype=None,
     block: Optional[int] = None,
+    factor: float = 1.0,
 ) -> _Handle:
     """Reduce-scatter ``grad`` into ``shard`` (this rank's chunk of ``grad``) over ``group``, through FP8.
 
@@ -284,8 +309,9 @@ def reduce_scatter_fp8(
     def quantize_unfused(send):
         """The PyTorch reference, destination by destination (the CPU path and odd blocks)."""
         for j in range(size):
+            part = grad[j * chunk : (j + 1) * chunk]
             quantize_into(
-                grad[j * chunk : (j + 1) * chunk],
+                part * factor if factor != 1.0 else part,
                 send[j, :chunk].view(dtype),
                 send[j, soff:].view(torch.float32),
                 dtype,
@@ -326,7 +352,7 @@ def reduce_scatter_fp8(
         send = slot[0][: size * record].view(size, record)
         recv = slot[1][: size * record].view(size, record)
         if fused(block):
-            quantize_fused(grad, send, size, chunk, dtype, block)
+            quantize_fused(grad, send, size, chunk, dtype, block, factor)
         else:
             quantize_unfused(send)
         work = torch.distributed.all_to_all_single(recv, send, group=group, async_op=True)
@@ -419,8 +445,14 @@ def make_start_grad_sync(original):
         handles = []
         with torch.no_grad():
             for idx, bucket in enumerate(self.buckets):
+                factor = 1.0
                 if bucket.gradient_scaling_factor != 1.0:
-                    bucket.grad_data *= bucket.gradient_scaling_factor
+                    if STATE.fold_scale and fold_exact(bucket.gradient_scaling_factor):
+                        # Folded into the quantize: only this rank's shard is read afterwards,
+                        # and the sum writes it.
+                        factor = float(bucket.gradient_scaling_factor)
+                    else:
+                        bucket.grad_data *= bucket.gradient_scaling_factor
                 if self.cached_grad_buffer_shard_list[idx] is None:
                     self.cached_grad_buffer_shard_list[idx] = shard_buffer(
                         bucket.grad_data, self.intra_distributed_optimizer_instance_size
@@ -434,6 +466,7 @@ def make_start_grad_sync(original):
                         bucket.grad_data,
                         self.intra_distributed_optimizer_instance_group,
                         average=self.ddp_config.average_in_collective,
+                        factor=factor,
                     )
                 )
         if STATE.dispatches == 0:

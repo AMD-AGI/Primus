@@ -70,6 +70,9 @@ def validate_expert_grad_reduce_fp8(args):
     fmt = getattr(args, "expert_grad_reduce_fp8_format", "e4m3")
     if fmt not in _FORMATS:
         raise ValueError(f"expert_grad_reduce_fp8_format must be one of {_FORMATS}, not {fmt!r}.")
+    fold = getattr(args, "expert_grad_reduce_fp8_fold_scale", False)
+    if not isinstance(fold, bool):
+        raise ValueError(f"expert_grad_reduce_fp8_fold_scale must be true or false, not {fold!r}.")
     block = getattr(args, "expert_grad_reduce_fp8_block", 1024)
     # The fused GPU kernels take a power of two of at least 16; any other block would run the
     # PyTorch reference loop on the GPU, slowly and with host synchronizations.
@@ -118,7 +121,8 @@ def _install(ctx: PatchContext):
     fmt = getattr(args, "expert_grad_reduce_fp8_format", "e4m3")
     block = getattr(args, "expert_grad_reduce_fp8_block", 1024)
     all_buckets = bool(getattr(args, "expert_grad_reduce_fp8_all_buckets", False))
-    impl.STATE.reset(enabled=True, fmt=fmt, block=block, all_buckets=all_buckets)
+    fold_scale = bool(getattr(args, "expert_grad_reduce_fp8_fold_scale", False))
+    impl.STATE.reset(enabled=True, fmt=fmt, block=block, all_buckets=all_buckets, fold_scale=fold_scale)
     group_cls = pgb._ParamAndGradBucketGroup
     # A class-level marker: the wrappers installed after this one (priority above 55) hide this
     # one's mark on the method, and a later training of the process must not wrap it again.
@@ -126,6 +130,6 @@ def _install(ctx: PatchContext):
         group_cls.start_grad_sync = impl.make_start_grad_sync(group_cls.start_grad_sync)
         group_cls._primus_expert_grad_reduce_fp8_patched = True
     log_rank_0(
-        f"Enabled expert FP8 gradient reduce-scatter: format={fmt}, block={block}"
+        f"Enabled expert FP8 gradient reduce-scatter: format={fmt}, block={block}, fold_scale={fold_scale}"
         + (", ALL bucket groups (tests only)" if all_buckets else "")
     )
