@@ -20,6 +20,10 @@ workspace: ${PRIMUS_WORKSPACE:./output}
 #   - use_turbo_deepep with turbo_deepep_num_cu 64: Primus-Turbo DeepEP (its gfx1250 FlyDSL
 #     backend, as in kimi_k3.1_pro_4L-BF16-pretrain.yaml) instead of the alltoall dispatcher
 #     (64 CUs measured slightly faster than 32).
+#   - turbo_deepep_worst_case_recv: DeepEP's receive buffers sized for every token of the
+#     4 ranks, so no dispatch waits on the host for its received token count (the host sync
+#     drained the GPU queue before every forward dispatch). Bit-identical, -1% step time; with
+#     Primus-Turbo's thread-parallel notify_dispatch (AMD-AGI/Primus-Turbo#897), -2.3% together.
 #   - deferred_cross_entropy and ddp_num_buckets 24.
 #     overlap_moe_expert_parallel_comm stays off: measured at two micro-batches per GPU (GBS 8),
 #     where only the middle phase overlaps, it was no faster at MBS 1 and slower at MBS 2.
@@ -219,6 +223,8 @@ modules:
       # sets moe_token_dispatcher_type to flex with the Primus-Turbo DeepEP dispatcher
       use_turbo_deepep: true
       turbo_deepep_num_cu: 64
+      # DeepEP receive buffers sized for the worst case: no host sync per dispatch (see the header)
+      turbo_deepep_worst_case_recv: true
       moe_token_dispatcher_type: alltoall
       moe_permute_fusion: true
 

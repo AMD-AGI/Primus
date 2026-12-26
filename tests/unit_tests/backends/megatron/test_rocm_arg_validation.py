@@ -12,7 +12,9 @@ from primus.backends.megatron.patches.args import rocm_arg_validation
 from primus.backends.megatron.patches.args.rocm_arg_validation import (
     ALLOC_CONF_ENVS,
     validate_cross_entropy_exclusivity,
+    validate_eval_micro_batch_size,
     validate_turbo_attention_backend,
+    validate_turbo_deepep_worst_case_recv,
     validate_turbo_fp8_permute,
     validate_turbo_grouped_gemm_with_muon,
     validate_turbo_grouped_gemm_without_padding,
@@ -249,3 +251,38 @@ def test_expandable_segments_false_still_warns(captured_warnings, monkeypatch):
 def test_no_turbo_grouped_gemm_does_not_warn(captured_warnings, args):
     warn_turbo_grouped_gemm_without_expandable_segments(args)
     assert captured_warnings == []
+
+
+def _worst_case_recv_args(**overrides):
+    values = {
+        "turbo_deepep_worst_case_recv": True,
+        "enable_primus_turbo": True,
+        "use_turbo_deepep": True,
+        "use_turbo_grouped_gemm": True,
+    }
+    values.update(overrides)
+    return SimpleNamespace(**values)
+
+
+def test_turbo_deepep_worst_case_recv_accepts_supported_config():
+    validate_turbo_deepep_worst_case_recv(_worst_case_recv_args())
+
+
+def test_turbo_deepep_worst_case_recv_disabled_is_noop():
+    validate_turbo_deepep_worst_case_recv(SimpleNamespace())
+    validate_turbo_deepep_worst_case_recv(SimpleNamespace(turbo_deepep_worst_case_recv=False))
+
+
+@pytest.mark.parametrize("missing", ["enable_primus_turbo", "use_turbo_deepep", "use_turbo_grouped_gemm"])
+def test_turbo_deepep_worst_case_recv_rejects_missing_turbo_path(missing):
+    with pytest.raises(ValueError, match=f"requires {missing}=True"):
+        validate_turbo_deepep_worst_case_recv(_worst_case_recv_args(**{missing: False}))
+
+
+def test_turbo_deepep_worst_case_recv_rejects_other_eval_micro_batch_size():
+    args = SimpleNamespace(micro_batch_size=1, eval_micro_batch_size=2, turbo_deepep_worst_case_recv=True)
+    with pytest.raises(ValueError, match="turbo_deepep_worst_case_recv=True"):
+        validate_eval_micro_batch_size(args)
+    validate_eval_micro_batch_size(
+        SimpleNamespace(micro_batch_size=1, eval_micro_batch_size=1, turbo_deepep_worst_case_recv=True)
+    )

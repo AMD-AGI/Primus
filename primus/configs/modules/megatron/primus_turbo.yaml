@@ -137,6 +137,10 @@ moe_use_fused_router_with_aux_score: false
 use_turbo_deepep: false
 turbo_deepep_num_cu: 32
 turbo_deepep_use_comm_stream: false
+# DeepEP receive buffers sized for every token of every EP rank, so the dispatch does not read the
+# received token count on the host (the worst-case buffers of turbo_sync_free_moe_stage 2, without the
+# fused router every stage turns on). Bit-identical; needs use_turbo_grouped_gemm.
+turbo_deepep_worst_case_recv: false
 
 # ===== Sync-Free MoE =====
 turbo_sync_free_moe_stage: 0
