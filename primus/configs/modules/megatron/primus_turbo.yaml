@@ -123,6 +123,10 @@ turbo_fp8_permute: false
 # micro-batch per step. That costs one more quantization of both copies per micro-batch and layer and saves the
 # resident copies. Same scaling recipe, same wgrad accumulation. Only the FP8 grouped experts read it.
 turbo_grouped_gemm_cache_quantized_weights: true
+# With turbo_fp8_permute at turbo_sync_free_moe_stage 2: cast to FP8 in the permute's load, forward and
+# combine-backward, instead of writing an FP8 copy of the received tokens that the permute reads back.
+# Bit-identical (same scale, same elementwise cast). Off keeps the cast-then-permute chain.
+turbo_fused_permute_cast: false
 # let Turbo grouped GEMMs consume non-aligned expert token counts directly,
 # without TE Fp8Padding/Fp8Unpadding
 turbo_grouped_gemm_without_padding: false
