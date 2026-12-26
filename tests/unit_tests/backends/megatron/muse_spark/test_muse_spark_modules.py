@@ -517,6 +517,37 @@ def _check_unfused_router_passes(params):
     rc.patch_muse_spark_no_fused_router(_ctx())  # no module_config: backend_args only
 
 
+@pytest.mark.parametrize(
+    "params, backend",
+    [
+        ({}, dict(muse_spark_mega_moe=True, overlap_moe_expert_parallel_comm=True)),
+        (dict(muse_spark_mega_moe="true"), dict(overlap_moe_expert_parallel_comm=True)),
+        (dict(overlap_moe_expert_parallel_comm=True, muse_spark_mega_moe=True), {}),
+    ],
+)
+def test_mega_moe_with_a2a_overlap_is_rejected(params, backend):
+    ctx = _ctx(**backend)
+    ctx.extra["module_config"] = SimpleNamespace(params=SimpleNamespace(**params))
+    with pytest.raises(ValueError, match="overlap_moe_expert_parallel_comm"):
+        rc.patch_muse_spark_mega_moe_no_a2a_overlap.__wrapped__(ctx)
+
+
+@pytest.mark.parametrize(
+    "backend",
+    [
+        dict(muse_spark_mega_moe=True, overlap_moe_expert_parallel_comm=False),
+        dict(muse_spark_mega_moe=False, overlap_moe_expert_parallel_comm=True),
+        dict(muse_spark_mega_moe="false", overlap_moe_expert_parallel_comm=True),
+        {},
+    ],
+)
+def test_mega_moe_or_a2a_overlap_alone_passes(backend):
+    ctx = _ctx(**backend)
+    ctx.extra["module_config"] = SimpleNamespace(params=SimpleNamespace())
+    rc.patch_muse_spark_mega_moe_no_a2a_overlap(ctx)
+    rc.patch_muse_spark_mega_moe_no_a2a_overlap(_ctx(**backend))
+
+
 def test_backend_args_helper_is_public_in_model_types():
     from primus.backends.megatron.core.models.muse_spark import model_types
     from primus.backends.megatron.patches.args import (
