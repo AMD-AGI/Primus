@@ -9,7 +9,8 @@ the backward kernels (``norm_wgrad_accum.py``, ``post_expert_norm.py``, ``compil
 CPU: the written-out backward math of the compiled regions against autograd of their forward math, the
 ``main_grad`` eligibility rules and the switch. GPU: the Triton ``post_expert_norm`` backward and the compiled
 regions with the switch on against the same calls with it off (input gradients, the weight gradient as it would
-land in ``main_grad``, determinism, the fallback without a ``main_grad``).
+land in ``main_grad``, determinism, the fallback without a ``main_grad``); on gfx1250 their forward is Primus's Triton
+forward (``norm_fwd_kernels.py``), checked against the eager formula.
 """
 
 from types import SimpleNamespace
@@ -213,6 +214,19 @@ def test_post_expert_norm_without_main_grad_keeps_the_plain_gradient():
 # ---- GPU: the compiled regions ----
 
 
+def _assert_forward(out, compiled_out, eager_out, x):
+    """The accumulating Function's forward: the compiled region's own output, or, where Primus's Triton forward takes
+    ``x`` (gfx1250), the eager formula's output up to the fp32 reduction order (one bf16 ulp on a few elements).
+    """
+    if nwa._fwd_kernels(x) is None:
+        assert torch.equal(out, compiled_out)  # the same compiled forward
+        return
+    diff = (out.detach().double() - eager_out.double()).abs()
+    ulp = torch.finfo(torch.bfloat16).eps * eager_out.double().abs().clamp_min(1e-30)
+    assert float((diff > ulp).double().mean()) < 1e-3
+    assert float(diff.max()) <= float(2 * torch.finfo(torch.bfloat16).eps * eager_out.double().abs().max())
+
+
 @needs_gpu
 def test_centered_norm_accum_against_the_compiled_region():
     gen = torch.Generator(device="cuda").manual_seed(7)
@@ -224,12 +238,13 @@ def test_centered_norm_accum_against_the_compiled_region():
     dx_ref, dw_ref = torch.autograd.grad(out_ref, (x, w), g)
     with torch.no_grad():  # the forward as the autograd.Function runs it: no grad
         out_fwd = cn.compiled(cn.centered_norm_math)(x, centered_gain(w), 1e-5)
+        out_eager = cn.centered_norm_math(x, centered_gain(w), 1e-5)
     runs = []
     for _ in range(2):
         w.main_grad.zero_()
         w.grad_added_to_main_grad = False
         out = nwa.centered_norm_accum(x, w, 1e-5)
-        assert torch.equal(out, out_fwd)  # the same compiled forward
+        _assert_forward(out, out_fwd, out_eager, x)
         out.backward(g)
         assert w.grad_added_to_main_grad is True
         runs.append((x.grad.clone(), w.main_grad.clone()))
@@ -262,13 +277,16 @@ def test_gated_residual_accum_against_the_compiled_region(with_post_weight):
         out_fwd = cn.compiled(cn.gated_residual_math)(
             branch, residual, gate, None if post is None else centered_gain(post), temperature, 1e-6
         )
+        out_eager = cn.gated_residual_math(
+            branch, residual, gate, None if post is None else centered_gain(post), temperature, 1e-6
+        )
     runs = []
     for _ in range(2):
         for p in params:
             p.main_grad.zero_()
             p.grad_added_to_main_grad = False
         out = nwa.gated_residual_accum(branch, residual, gate, post, temperature, 1e-6)
-        assert torch.equal(out, out_fwd)
+        _assert_forward(out, out_fwd, out_eager, branch)
         d_branch, d_residual = torch.autograd.grad(out, (branch, residual), g)
         assert all(p.grad_added_to_main_grad is True for p in params)
         runs.append([d_branch, d_residual] + [p.main_grad.clone() for p in params])

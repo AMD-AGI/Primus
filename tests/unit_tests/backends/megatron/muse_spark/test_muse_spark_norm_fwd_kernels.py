@@ -1,0 +1,143 @@
+###############################################################################
+# Copyright (c) 2026, Advanced Micro Devices, Inc. All rights reserved.
+#
+# See LICENSE for license information.
+###############################################################################
+"""Primus's Triton forwards of the Muse Spark norm regions (``norm_fwd_kernels.py``) against the eager formulas of
+``compiled_norms.py`` and an fp64 reference with the same roundings: the error must not exceed the eager formula's
+(in bf16 ulps of the reference; of the terms' magnitude for the gated residual sum, which cancels), and repeated calls
+must be bitwise identical. The kernels run on any GPU with Triton; Primus uses them on gfx1250 only.
+"""
+
+import pytest
+import torch
+
+from primus.backends.megatron.core.transformer.muse_spark import compiled_norms as cn
+
+needs_gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+
+
+def _kernels():
+    pytest.importorskip("triton")
+    from primus.backends.megatron.core.transformer.muse_spark import norm_fwd_kernels
+
+    return norm_fwd_kernels
+
+
+def _r16(t):
+    return t.to(torch.bfloat16).double()
+
+
+def _ulps(out, ref, mag=None):
+    mag = ref.abs() if mag is None else mag
+    ulp = torch.exp2(torch.floor(torch.log2(mag.clamp_min(1e-30))) - 7)
+    e = (out.double() - ref).abs() / ulp
+    return float(e.max()), float(e.mean())
+
+
+def _not_worse(got, eager, ref, mag=None):
+    g_max, g_mean = _ulps(got, ref, mag)
+    e_max, e_mean = _ulps(eager, ref, mag)
+    assert g_mean <= e_mean * 1.02 + 1e-3, (g_mean, e_mean)
+    assert g_max <= e_max + 0.1, (g_max, e_max)
+
+
+@needs_gpu
+@pytest.mark.parametrize("shape", [(4, 300, 1024), (256, 8192), (100, 4096), (1, 2048)])
+def test_centered_norm_fwd(shape):
+    k = _kernels()
+    gen = torch.Generator(device="cuda").manual_seed(1)
+    x = (torch.randn(*shape, device="cuda", generator=gen) * 2).bfloat16()
+    w = (torch.randn(shape[-1], device="cuda", generator=gen) * 0.1).bfloat16()
+    gain = (1.0 + w).float()
+    got = k.centered_norm_fwd(x, gain, 1e-5)
+    assert got.shape == x.shape and got.dtype == x.dtype
+    assert torch.equal(got, k.centered_norm_fwd(x, gain, 1e-5))
+    x64 = x.double()
+    ref = x64 * torch.rsqrt(x64.pow(2).mean(-1, keepdim=True) + 1e-5) * gain.double()
+    _not_worse(got, cn.centered_norm_math(x, gain, 1e-5), ref)
+
+
+@needs_gpu
+@pytest.mark.parametrize("rows, h", [(600, 1024), (256, 8192), (3, 8192), (1, 4096)])
+@pytest.mark.parametrize("with_post", [False, True])
+@pytest.mark.parametrize("gate_init", [-0.9, 3.0])  # 3.0: the alpha clamp at 1e-3 is active in most columns
+def test_gated_residual_fwd(rows, h, with_post, gate_init):
+    k = _kernels()
+    gen = torch.Generator(device="cuda").manual_seed(2)
+    branch = (torch.randn(rows, h, device="cuda", generator=gen) * 3).bfloat16()
+    residual = (torch.randn(rows, h, device="cuda", generator=gen) * 10).bfloat16()
+    gate = gate_init + 0.3 * torch.randn(h, device="cuda", generator=gen)  # fp32, as the module keeps it
+    pg = (
+        (1.0 + (torch.randn(h, device="cuda", generator=gen) * 0.1).bfloat16()).float() if with_post else None
+    )
+    got = k.gated_residual_fwd(branch, residual, gate, pg, 0.3, 1e-8)
+    assert got.shape == residual.shape and got.dtype == residual.dtype
+    assert torch.equal(got, k.gated_residual_fwd(branch, residual, gate, pg, 0.3, 1e-8))
+    u = branch.double() if pg is None else _r16(branch.double() * pg.double())
+    post = _r16(u * torch.rsqrt(u.pow(2).mean(-1, keepdim=True) + 1e-8))
+    wt = gate.double() / 0.3
+    beta = torch.sigmoid(wt)
+    alpha = torch.sqrt(torch.clamp(torch.sigmoid(-wt) * (1.0 + beta), min=1e-3))
+    a, b = alpha * residual.double(), beta * post
+    _not_worse(got, cn.gated_residual_math(branch, residual, gate, pg, 0.3, 1e-8), a + b, a.abs() + b.abs())
+
+
+@needs_gpu
+@pytest.mark.parametrize("tokens, heads, head_dim", [(512, 128, 64), (300, 16, 128), (64, 8, 64)])
+def test_o_norm_gate_forward_and_backward(tokens, heads, head_dim):
+    k = _kernels()
+    gen = torch.Generator(device="cuda").manual_seed(3)
+    x = (torch.randn(tokens, 1, heads * head_dim, device="cuda", generator=gen) * 2).bfloat16()
+    gate = (torch.randn(tokens, 1, heads, head_dim, device="cuda", generator=gen) * 2).bfloat16()
+    go = torch.randn(tokens, 1, heads * head_dim, device="cuda", generator=gen).bfloat16()
+
+    def run(fn):
+        xx, gg = x.clone().requires_grad_(), gate.clone().requires_grad_()
+        out = fn(xx, gg, head_dim, 1e-5)
+        out.backward(go)
+        return out.detach(), xx.grad, gg.grad
+
+    got = run(k.o_norm_gate)
+    assert all(torch.equal(a, b) for a, b in zip(got, run(k.o_norm_gate)))
+    eager = run(cn.o_norm_gate_math)
+    assert got[2].shape == gate.shape
+    # fp64 reference with the eager roundings (the head norm output and the two bf16 gradients rounded)
+    xs = x.double().view(tokens, 1, heads, head_dim)
+    r = torch.rsqrt(xs.pow(2).mean(-1, keepdim=True) + 1e-5)
+    n = xs * r
+    y = _r16(n)
+    s = torch.sigmoid(gate.double())
+    g = go.double().view(xs.shape)
+    dy = _r16(g * s)
+    m = (dy * n).mean(-1, keepdim=True)
+    dx = r * (dy - n * m)
+    dg = g * y * (1 - s) * s
+    _not_worse(got[0], eager[0], (y * s).view(x.shape))
+    _not_worse(got[1], eager[1], dx.view(x.shape), (r * (dy.abs() + (n * m).abs())).view(x.shape))
+    _not_worse(got[2], eager[2], dg)
+
+
+@needs_gpu
+def test_takes(monkeypatch):
+    k = _kernels()
+    monkeypatch.setattr(k, "_enabled", lambda: True)
+    x = torch.empty(16, 8192, device="cuda", dtype=torch.bfloat16)
+    assert k.takes(x)
+    assert not k.takes(x.float())
+    assert not k.takes(torch.empty(16, 3000, device="cuda", dtype=torch.bfloat16))  # not a power of two
+    assert not k.takes(
+        torch.empty(16, 32768, device="cuda", dtype=torch.bfloat16)
+    )  # wider than a row in registers
+    g = torch.empty(16, 128, 64, device="cuda", dtype=torch.bfloat16)
+    assert k.takes_o_norm_gate(x, g, 64)
+    assert not k.takes_o_norm_gate(x, g, 48)
+    assert not k.takes_o_norm_gate(x, g.float(), 64)
+    monkeypatch.setattr(k, "_enabled", lambda: False)
+    assert not k.takes(x) and not k.takes_o_norm_gate(x, g, 64)
+
+
+def test_the_switch_turns_the_kernels_off(monkeypatch):
+    k = _kernels()
+    monkeypatch.setenv("PRIMUS_MUSE_NORM_FWD_KERNELS", "0")
+    assert not k._enabled()
