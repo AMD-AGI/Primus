@@ -640,6 +640,12 @@ class MuseSparkMoELayer(MoELayer):
             raise ValueError("muse_spark_mega_moe computes the experts' SiLU-SwiGLU only")
         if config.activation_func_clamp_value is not None or config.glu_linear_offset:
             raise ValueError("muse_spark_mega_moe computes the plain SiLU-SwiGLU (no clamp, no glu offset)")
+        if getattr(config, "overlap_moe_expert_parallel_comm", False):
+            # the a2a overlap's schedule plan runs the layer stage by stage, never this forward
+            raise ValueError(
+                "muse_spark_mega_moe does not run with overlap_moe_expert_parallel_comm: the a2a overlap "
+                "calls the MoE layer's stages, not the forward the Mega MoE replaces"
+            )
         log_rank_0(
             f"Muse Spark MoE: Primus-Turbo Mega MoE (EP {ep_size}, post-norm stage2) in place of "
             f"{type(self.token_dispatcher).__name__} + {type(self.experts).__name__}"
