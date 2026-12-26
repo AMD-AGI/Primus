@@ -42,7 +42,9 @@ carry ``{cp_rank}``. The same criteria hold per rank ``(k, c)``; the recordings 
 The ``p2*`` cases (three steps on both sides) add the per-action records: only the steps after the warm-up, every step the same action
 sequence as the real stage's, the memory fields present (``null`` on the CPU), and the stages of the slice keep no state of the
 previous step. ``p2_missing``: a slice run longer than the recording is refused at the first step without one. ``syn`` (rank 0,
-synthetic neighbours): the slice runs and clips with its local norm.
+synthetic neighbours): the slice runs and clips with its local norm. ``traffic`` (rank 0, ``neighbours: traffic``): the same, and the
+pair of the slice's world moved the real rank's tensors at every step. ``p2_dp2*`` (``dp_replicas`` 2 and 4): the replicate buffers are
+all-reduced at every step through a scratch that is not kept (nothing resident), and every value is still bitwise the real pipeline's.
 """
 
 import json
@@ -87,6 +89,12 @@ CASES = {
     "p2_ac_r1": dict(model="wan", reshard=True, ac=True, steps=3),
     "p2_nuc_ep2": dict(model="nucleus", ep=2, reshard=False, steps=3),
     "p2_nuc_ep2_ac": dict(model="nucleus", ep=2, reshard=True, ac=True, steps=3),
+    # timing: replay (step 1 is the warm-up, step 2 measures the costs, step 3 waits the simulator's gaps): the same bits as the real pipeline
+    "p2_timing": dict(model="wan", reshard=False, steps=3, timing="replay"),
+    "p2_timing_nuc_ep2": dict(model="nucleus", ep=2, reshard=True, steps=3, timing="replay"),
+    # dp_replicas: the end-of-step replicate all-reduce next to the replayed step: the same bits as the real pipeline
+    "p2_dp2": dict(model="wan", reshard=False, steps=3, dp_replicas=2),
+    "p2_dp2_nuc_ep2": dict(model="nucleus", ep=2, reshard=True, steps=3, dp_replicas=4),
     # a slice run longer than the recording: refused at the step that has none
     "p2_missing": dict(
         model="wan",
@@ -100,6 +108,8 @@ CASES = {
     "default": dict(model="wan", reshard=False, real_only=True, no_records=True),
     # synthetic neighbours (rank 0 only)
     "syn": dict(model="wan", reshard=False, synthetic=True, steps=2, slice_ranks=(0,)),
+    # neighbours: traffic (rank 0 only, as synthetic): the pair of the slice's world exchanges the pipeline's messages for real
+    "traffic": dict(model="wan", reshard=False, synthetic=True, traffic=True, steps=2, slice_ranks=(0,)),
 }
 
 
@@ -191,7 +201,7 @@ def _args(spec, root, phase, k=None):
             parallelism["sp_size"] = spec["cp"]
     else:
         neighbours = (
-            "synthetic"
+            ("traffic" if spec.get("traffic") else "synthetic")
             if spec.get("synthetic")
             else {
                 "mode": "replay",
@@ -206,7 +216,8 @@ def _args(spec, root, phase, k=None):
                 schedule="1f1b",
                 microbatches=M,
                 neighbours=neighbours,
-                timing="free",
+                timing=spec.get("timing", "free"),
+                dp_replicas=spec.get("dp_replicas", 1),
                 **({"cp": spec["cp"]} if spec["cp"] > 1 else {}),
             ),
             record_actions=os.path.join(root, f"slice_actions_pp{{pp_rank}}_dp{{dp_rank}}{cp_tok}.jsonl"),
@@ -413,6 +424,23 @@ def _install(engine, store, sliced, loop):
         return gn
 
     engine.optimizer_step = wrapped
+    if sliced:
+        # every step's SliceResult (the runner is made at the first step): the idle gaps of ``timing: replay`` and the like
+        store["results"] = []
+        build = engine._build_runner
+
+        def building(recording):
+            runner = build(recording)
+            step = runner.step
+
+            def stepping(*args, **kwargs):
+                store["results"].append(step(*args, **kwargs))
+                return store["results"][-1]
+
+            runner.step = stepping
+            return runner
+
+        engine._build_runner = building
 
 
 def _after(engine, t, store, sliced):
@@ -701,6 +729,26 @@ def _compare_records(engine, store, real_header, real_steps, spec, problems):
     for key in ("pp", "pp_rank", "dp_rank", "schedule", "microbatches", "warmup_steps"):
         if header[key] != real_header[key]:
             problems.append(f"header {key}: slice {header[key]} vs real {real_header[key]}")
+    # timing: replay really ran: step 1 (the warm-up) and step 2 (the costs) ran without gaps; every later step waited a gap before a
+    # receive, and each wait lasted at least the time the simulator asked for
+    if spec.get("timing") == "replay":
+        results = store["results"]
+        if engine._runner.replay is None or engine._runner.replay.warmup_steps != 1:
+            problems.append("timing: replay: the runner was not given the real run's warm-up")
+        if [r.replayed for r in results] != [False, False] + [True] * (spec["steps"] - 2):
+            problems.append(f"timing: replay: steps replayed {[r.replayed for r in results]}")
+        for i, r in enumerate(results, start=1):
+            if not r.replayed and r.gaps:
+                problems.append(f"step {i}: gaps recorded before the costs were measured")
+            if r.replayed and not r.gaps:
+                problems.append(f"step {i}: timing: replay waited no idle gap")
+            for action, want, got in r.gaps:
+                if not want > 0 or got + 1e-4 < want:
+                    problems.append(
+                        f"step {i}: {action}: asked for a wait of {want} s, the wait took {got} s"
+                    )
+        if not engine._gap_note_logged:
+            problems.append("no step of the run replayed the gaps")
     for key in ("cp", "cp_rank"):  # present under context parallelism only
         if header.get(key) != real_header.get(key) or (spec["cp"] > 1 and key not in header):
             problems.append(f"header {key}: slice {header.get(key)} vs real {real_header.get(key)}")
@@ -751,6 +799,34 @@ def _slice(rank, world, root, spec, k):
             assert t.loop.step == spec["steps"]
         _after(engine, t, store, True)
         owns_last = k == 1
+        if spec.get("dp_replicas", 1) > 1:
+            replicate = engine._runner._replicate
+            reports = [r.replicate for r in store["results"]]
+            if (
+                replicate is None
+                or replicate.replicas != spec["dp_replicas"]
+                or len(reports) != spec["steps"]
+            ):
+                problems.append(
+                    "dp_replicas: the runner does not all-reduce the replicate buffers at every step"
+                )
+            elif not all(
+                r["groups"] > 0 and r["bytes"] > 0 and r["replicas"] == spec["dp_replicas"] for r in reports
+            ):
+                problems.append(f"dp_replicas: vacuous or wrong replicate records {reports}")
+            elif any(r["resident_bytes"] != 0 or r["scratch_bytes"] <= 0 for r in reports):
+                problems.append(f"dp_replicas: the all-reduce holds memory between steps: {reports}")
+            elif len(
+                {(r["groups"], r["ops"], r["bytes"], r["scratch_bytes"]) for r in reports}
+            ) != 1 or replicate.moved != {
+                "ops": sum(r["ops"] for r in reports),
+                "bytes": sum(r["bytes"] for r in reports),
+            }:
+                problems.append(
+                    f"dp_replicas: the steps all-reduced different payloads {reports}, moved {replicate.moved}"
+                )
+            if not engine._replicate_note_logged:
+                problems.append("dp_replicas: the first step was not said in the log")
         if spec.get("synthetic"):
             if not engine._norm_note_logged:
                 problems.append("the synthetic slice did not say that it clips with the local norm")
@@ -761,6 +837,15 @@ def _slice(rank, world, root, spec, k):
                     problems.append(f"step {i}: synthetic neighbours: the clip did not use the local norm")
             if len(store["losses"]) != spec["steps"] or not all(v != v for v in store["losses"]):
                 problems.append(f"a slice of rank 0 logged a loss: {store['losses']}")
+            if spec.get("traffic"):
+                # the pair moved the real rank's messages at every step: M activations forward, M gradients back, a tensor per carry slot
+                nb = engine._runner.neighbours
+                slots = len(engine._runner._carry_meta)
+                want = spec["steps"] * M * slots
+                if [nb.moved["send"][0], nb.moved["recv"][0]] != [want, want]:
+                    problems.append(f"traffic: the rank moved {nb.moved}, want {want} tensors each way")
+                if nb.moved["send"][1] != nb.moved["recv"][1] or nb.moved["send"][1] == 0:
+                    problems.append(f"traffic: unequal or no bytes {nb.moved}")
             return dict(problems=problems)
         ref = torch.load(os.path.join(root, f"ref_pp{k}_dp{s}{_tag(spec, c)}.pt"), weights_only=False)
         _compare(store, ref, k, owns_last, spec, problems, steps_run)

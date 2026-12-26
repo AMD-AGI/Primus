@@ -22,9 +22,22 @@ and the gradient-norm all-reduce over it (``replay``: the recorded global norm o
 (``record_pipeline`` there, ``{step}`` in both paths), so every step it has a recording for equals the real stage's; a step without a
 recording is an error.
 
-Supported (everything else is refused at setup with a message): ``V: 1``, ``schedule: 1f1b``, ``neighbours: replay`` or ``synthetic``
-(``synthetic`` only for the rank that owns stage 0), ``timing: free``, no tensor parallelism, no hybrid sharding, ``dp_replicas:
-1``, activation checkpointing off or full, expert parallelism off or token-choice, context parallelism for a model that declares
+``timing: replay`` adds the idle gaps of the real pipeline before the stage's receives (:mod:`slice_runner`): the first
+``record_warmup_steps`` steps (default 1, the real run's own warm-up) run without gaps and are not measured, the next step runs without
+gaps and measures the per-action costs, and the steps after it wait the simulator's gap before each receive. The gaps change no value.
+
+``neighbours: traffic`` is ``synthetic`` plus the real point-to-point traffic of the pipeline's messages between the ranks of a pair
+(ranks ``2j`` and ``2j + 1`` of the slice's world, a communicator of its own): the same bytes, dtypes and counts the real rank sends and
+receives, and the same values as ``synthetic``.
+
+``dp_replicas: R`` (R > 1) stands for the other replicas of hybrid sharding: at the end of every step the slice all-reduces what FSDP2's
+replicate all-reduce works on (the padded gradient shard of every parameter group, in the reduce dtype) over the stage's world, one group
+after the other through a scratch tensor that it frees at once, so it holds nothing between steps (real HSDP all-reduces the gradients in
+place); no gradient changes (:class:`slice_runner.ReplicateBuffers`).
+
+Supported (everything else is refused at setup with a message): ``V: 1``, ``schedule: 1f1b``, ``neighbours: replay``, ``synthetic`` or
+``traffic`` (``synthetic`` and ``traffic`` only for the rank that owns stage 0; ``traffic`` needs an even world), ``timing: free`` or ``replay``, no tensor parallelism, no hybrid sharding
+(``parallelism.dp_replicate``; ``dp_replicas`` is its emulation), activation checkpointing off or full, expert parallelism off or token-choice, context parallelism for a model that declares
 ``Capabilities.pp_cp`` (``virtual.cp`` equal to ``parallelism.sp_size``: the slice runs on the CP ranks the stage has in the real run, its
 stage forward runs under the CP plan's hooks, and a replayed recording is per CP rank: ``{cp_rank}`` in the path).
 """
@@ -61,6 +74,7 @@ from primus.backends.diffusion.diffusers.distributed.pp import (
 from primus.backends.diffusion.diffusers.distributed.slice_runner import (
     VIRTUAL_KEY,
     Recording,
+    ReplayTiming,
     SliceConfig,
     SliceRunner,
     chunk_named_parameters,
@@ -118,8 +132,6 @@ def validate_slice(
         refuse(f"V: {cfg.V} (more than one chunk per rank)")
     if cfg.schedule != "1f1b":
         refuse(f"schedule: {cfg.schedule} (the trainer runs the 1f1b schedule)")
-    if cfg.neighbours == "traffic":
-        refuse("neighbours: traffic")
     if cfg.neighbours == "replay":
         if cfg.replay_path is None:
             raise ValueError(
@@ -130,12 +142,10 @@ def validate_slice(
                 f"{where}.neighbours.path {cfg.replay_path!r} needs {{step}}: the slice replays the recording of the real run's "
                 "own step at every step (the real run's record_pipeline path has it too)"
             )
-    if cfg.neighbours == "synthetic" and cfg.rank != 0:
+    if cfg.neighbours in ("synthetic", "traffic") and cfg.rank != 0:
         refuse(
-            f"neighbours: synthetic for rank {cfg.rank} (it needs the carry shapes of a recording; use neighbours: replay)"
+            f"neighbours: {cfg.neighbours} for rank {cfg.rank} (it needs the carry shapes of a recording; use neighbours: replay)"
         )
-    if cfg.timing != "free":
-        refuse(f"timing: {cfg.timing}")
     if cfg.cp != 1 or cp > 1:
         if not pp_cp:
             refuse(f"context parallelism (virtual cp {cfg.cp}, parallelism.sp_size {cp})")
@@ -148,8 +158,6 @@ def validate_slice(
         refuse(f"tensor parallelism (parallelism.tp_size {tp})")
     if dp_replicate > 1:
         refuse(f"hybrid sharding (parallelism.dp_replicate {dp_replicate})")
-    if cfg.dp_replicas != 1:
-        refuse(f"dp_replicas: {cfg.dp_replicas}")
     if checkpoints:
         refuse("a checkpoint or export (training.save_steps, training.output_dir with checkpoint.final_save)")
     checkpointed = options.flag("primus_diffusion_parallel.activation_checkpointing", False)
@@ -247,6 +255,22 @@ class SliceShardBuildHook:
 # --------------------------------------------------------------------------------------------- the engine
 
 
+def _pair_group():
+    """The process group of this rank's pair: ranks ``2j`` and ``2j + 1`` of the world (collective: every rank makes every pair's group)."""
+    import torch.distributed as dist
+
+    world = dist.get_world_size()
+    if world % 2:
+        raise ValueError(
+            f"{SECTION}.{VIRTUAL_KEY}.neighbours: traffic pairs the ranks of the slice's world (2j with 2j + 1), which needs an "
+            f"even number of ranks, got {world}"
+        )
+    mine = None
+    for first in range(0, world, 2):
+        group = dist.new_group([first, first + 1])
+        if dist.get_rank() in (first, first + 1):
+            mine = group
+    return mine
 def _cp_size(pm: Any) -> int:
     """The context-parallel degree of the parallel mesh ``pm`` (1 without CP)."""
     return int(getattr(getattr(pm, "dims", None), "cp", 1) or 1)
@@ -268,6 +292,11 @@ class SliceEngine(PipelineEngine):
     """``PipelineEngine`` for a slice run: the loop, the loss closure, the first-stage and per-micro-batch inputs, the autocast, the aux
     scale and the optimizer step are the pipeline engine's; the schedule is :class:`slice_runner.SliceRunner` over the stage's chunks, with
     no pipeline communication. See the module docstring."""
+
+    _gap_note_logged = False  #: ``timing: replay``: the first replayed step has been said in the log
+    _replicate_note_logged = (
+        False  #: ``dp_replicas > 1``: the first step's all-reduce has been said in the log
+    )
 
     def __init__(self, model, config=None, extension_points=None, sampler=None):
         super().__init__(model, config, extension_points, sampler)
@@ -401,6 +430,14 @@ class SliceEngine(PipelineEngine):
     # ------------------------------------------------------------------ the step
     def _build_runner(self, recording: Optional[Recording]) -> SliceRunner:
         cfg = self.slice_config
+        replay = None
+        if cfg.timing == "replay":
+            from primus.backends.diffusion.diffusers.distributed.action_record import (
+                RecordConfig,
+            )
+
+            # the costs are measured after the real run's own warm-up: step 1 of a GPU run carries lazy initialisation and first launches
+            replay = ReplayTiming(warmup_steps=RecordConfig.from_options().warmup_steps)
         return SliceRunner(
             cfg,
             self.module,
@@ -409,6 +446,8 @@ class SliceEngine(PipelineEngine):
             group=_one_rank_group(),
             recording=recording,
             chunks=getattr(self.module, CHUNKS_ATTR),
+            replay=replay,
+            traffic_group=_pair_group() if cfg.neighbours == "traffic" else None,
         )
 
     def _run_schedule(self, micros) -> Dict[str, Any]:
@@ -437,6 +476,20 @@ class SliceEngine(PipelineEngine):
             kwarg_mbs = [{"shape": shape, **self._stage_extra(m)} for m in micros]
             with self._autocast():
                 result = self._runner.step(arg_mbs, kwarg_mbs)
+            if cfg.timing == "replay" and result.replayed and not self._gap_note_logged:
+                self._gap_note_logged = True
+                _log_rank_0(
+                    f"slice run (timing: replay): {len(result.gaps)} idle gaps of {sum(g for _, g, _ in result.gaps):.4f} s in total "
+                    "before this stage's receives, from the simulator and the action costs of the step after the warm-up"
+                )
+            if cfg.dp_replicas > 1 and not self._replicate_note_logged:
+                self._replicate_note_logged = True
+                rep = result.replicate
+                _log_rank_0(
+                    f"slice run (dp_replicas: {cfg.dp_replicas}): the end of every step all-reduces {rep['groups']} replicate buffers of "
+                    f"{rep['bytes']} bytes in total over this stage's world, through a scratch of {rep['scratch_bytes']} bytes that is freed "
+                    "after each step (nothing is held between steps; no gradient changes)"
+                )
             if self._records is not None:
                 self._records.end_schedule(result.times)
             if not self.owns_last_stage:
@@ -463,7 +516,7 @@ class SliceEngine(PipelineEngine):
         if not self._norm_note_logged:
             self._norm_note_logged = True
             _log_rank_0(
-                "slice run (neighbours: synthetic): the gradient clip uses this stage's local gradient norm; the real pipeline's "
-                "global norm is not available (neighbours: replay clips with the recorded one)"
+                f"slice run (neighbours: {self.slice_config.neighbours}): the gradient clip uses this stage's local gradient norm; the "
+                "real pipeline's global norm is not available (neighbours: replay clips with the recorded one)"
             )
         return sq

@@ -77,6 +77,12 @@ def test_the_supported_combinations_pass_setup(extra):
     _validate(ep=2)
     _load({"neighbours": "synthetic", "rank": 0})
     _validate()
+    _load({"timing": "replay"})
+    _validate()
+    _load({"neighbours": "traffic", "rank": 0})
+    _validate()
+    _load({"dp_replicas": 4})
+    _validate()
 
 
 # ------------------------------------------------------------------------------------------------ what is refused, one test each
@@ -88,18 +94,16 @@ def test_the_supported_combinations_pass_setup(extra):
         ({"V": 2, "schedule": "interleaved"}, {}, r"virtual: V: 2 .* is not supported yet"),
         ({"schedule": "interleaved"}, {}, r"schedule: interleaved .* is not supported yet"),
         ({"schedule": "zbv", "V": 2}, {}, r"V: 2 .* is not supported yet"),
-        ({"neighbours": "traffic"}, {}, r"neighbours: traffic is not supported yet"),
+        ({"neighbours": "traffic", "rank": 1}, {}, r"neighbours: traffic for rank 1 .* is not supported yet"),
         (
             {"neighbours": "synthetic", "rank": 1},
             {},
             r"neighbours: synthetic for rank 1 .* is not supported yet",
         ),
-        ({"timing": "replay"}, {}, r"timing: replay is not supported yet"),
         ({"cp": 2}, {}, r"context parallelism .* is not supported yet"),
         ({}, {"cp": 2}, r"context parallelism .* is not supported yet"),
         ({}, {"tp": 2}, r"tensor parallelism .* is not supported yet"),
         ({}, {"dp_replicate": 2}, r"hybrid sharding .* is not supported yet"),
-        ({"dp_replicas": 2}, {}, r"dp_replicas: 2 is not supported yet"),
         ({}, {"checkpoints": True}, r"a checkpoint or export .* is not supported yet"),
     ],
 )
@@ -302,6 +306,30 @@ def test_the_hooks_are_registered_in_the_engines_order():
         < order["expert_parallel_fsdp"]
         < order["pipeline_slice_fsdp"]
     )
+
+
+# ------------------------------------------------------------------------------------------------ the warm-up of timing: replay
+
+
+@pytest.mark.parametrize(
+    "timing,record_warmup,want", [("replay", None, 1), ("replay", 0, 0), ("replay", 3, 3), ("free", 3, None)]
+)
+def test_the_engine_measures_the_costs_of_timing_replay_after_the_real_runs_warm_up(
+    monkeypatch, timing, record_warmup, want
+):
+    """Step 1 of a GPU run carries lazy initialisation and first launches, and the real run's records skip ``record_warmup_steps`` steps
+    (default 1): the slice's cost table skips the same steps."""
+    _load({"timing": timing}, pp={} if record_warmup is None else {"record_warmup_steps": record_warmup})
+    made = {}
+    monkeypatch.setattr(se, "SliceRunner", lambda cfg, module, **kw: made.update(kw))
+    monkeypatch.setattr(se, "_one_rank_group", lambda: None)
+    engine = se.SliceEngine.__new__(se.SliceEngine)
+    engine.slice_config = sr.SliceConfig.from_mapping(dict(VIRTUAL, timing=timing))
+    engine.module = types.SimpleNamespace(**{se.CHUNKS_ATTR: []})
+    engine.config = types.SimpleNamespace(device="cpu")
+    engine._loss_closure = None
+    engine._build_runner(None)
+    assert made["replay"] == (None if want is None else sr.ReplayTiming(warmup_steps=want))
 
 
 # ------------------------------------------------------------------------------------------------ the engine's norm

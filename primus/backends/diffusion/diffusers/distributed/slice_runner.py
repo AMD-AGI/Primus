@@ -21,10 +21,10 @@ YAML (``primus_diffusion_pp.virtual``, no environment variables)::
         rank: 1                  # the virtual rank this process plays
         schedule: interleaved    # interleaved (chunk c is stage c * pp + rank) | zbv (V placement, V == 2) | 1f1b (V == 1)
         microbatches: 8
-        neighbours: synthetic    # synthetic | replay | traffic; replay may be {mode: replay, path: <file>}
-        timing: free             # free | replay
+        neighbours: synthetic    # synthetic | replay | traffic (synthetic + real p2p between a pair); replay may be {mode: replay, path: <file>}
+        timing: free             # free | replay (the idle gaps of the real pipeline before each receive)
         cp: 1                    # context-parallel degree of the emulated pipeline (the carry between stages is CP-local)
-        dp_replicas: 1           # only 1 is supported: the replica emulation is not built yet
+        dp_replicas: 1           # R > 1: the end-of-step replicate all-reduce of hybrid sharding at R, through a scratch (FSDP2 chunks)
 
 * **Build.** :func:`pp.build_virtual_stage` keeps only the chunks of virtual rank ``k`` of a meta-built model (the prologue
   only if ``k`` owns stage 0, the epilogue only if it owns the last stage); the seeded init gives every parameter the value it has
@@ -49,8 +49,10 @@ YAML (``primus_diffusion_pp.virtual``, no environment variables)::
   run before the optimizer exists) passes them as ``chunks=``.
 * **Neighbours.** ``synthetic``: a seeded carry of the exact shape and dtype for every RECV_F and a seeded gradient for every
   RECV_B (the per-micro-batch side inputs are the ``kwarg_mbs`` the caller passes, as for a real stage). ``replay``: the tensors a
-  :class:`PipelineRecorder` took from a real run of the same layout. ``traffic`` (real p2p between GPU pairs) is not supported yet
-  and raises ``NotImplementedError``.
+  :class:`PipelineRecorder` took from a real run of the same layout. ``traffic``: ``synthetic`` plus the real point-to-point traffic of the
+  pipeline between the two ranks of a pair of the slice's world (:class:`TrafficNeighbours`, ``traffic_group=``): every send and receive
+  the real rank makes is made, with the same dtypes, shapes and count, on a communicator of the pair's own; the stage computes on the
+  synthetic carry, so the values equal ``synthetic``'s.
 * **Loss and aux.** The rank that owns the last stage computes the real loss (the caller's ``loss_fn(output, index)``, the
   closure the engine uses); every other rank seeds its backward from the received gradient. The MoE aux loss and the
   token-choice routing statistics come from the real modules and stay stage-local.
@@ -68,8 +70,27 @@ YAML (``primus_diffusion_pp.virtual``, no environment variables)::
   the ``UNSHARD`` and ``REDUCE_GRAD`` records are the **issue** cost (the all-gather or reduce-scatter is enqueued on its stream, not
   finished); how long the communication is exposed is in ``UNSHARD_WAIT`` and ``WAIT_REDUCE_GRAD``. With ``reshard_after_forward``
   true, and for ``1f1b`` (its list has no ``UNSHARD`` / ``RESHARD``: FSDP's own hooks gather and release), the gathers run inside
-  the F and B records, which then include their exposed all-gather time. ``replay`` (idle gaps from a simulator) raises
-  ``NotImplementedError`` (not supported yet).
+  the F and B records, which then include their exposed all-gather time. ``replay``: the idle gap of the real pipeline is waited before
+  every action that receives (:func:`simulate_schedule` gives it from torch's action lists of all ranks and the cost of every action; the
+  runner's first steps after ``warmup_steps`` measure the costs, :class:`ReplayTiming` gives them). The gap is before the receive and outside the action's
+  record; on a CUDA device it is a busy wait on the current stream (:class:`DeviceWaiter`, torch's sleep op calibrated once per run: the
+  real stage spins in its receive, so a host sleep would not idle the stream), on the CPU a host sleep (:class:`HostWaiter`). It changes
+  no value.
+* **Data-parallel replicas.** ``dp_replicas: R`` with R > 1 stands for the other R - 1 replicas of hybrid sharding (HSDP), which one
+  slice does not have: FSDP2 reduce-scatters the gradient of every parameter group over the shard group and then all-reduces the
+  scattered gradient over the replicate group, **in place** on the reduce-scatter output (the group's padded shard, ``padded_sharded_param_size``
+  of the parameters that got a gradient, in the reduce dtype). That output backs the sharded ``.grad`` (each ``.grad`` is a view of it when
+  the reduce dtype is the gradient's dtype), so HSDP holds no buffer beyond the gradients: at the same shard size a real HSDP rank holds
+  what the slice holds at ``dp_replicas: 1``. At the end of every step the slice therefore makes **no resident buffer**: it all-reduces one
+  buffer per such parameter group over ``replicate_group`` (default: the default group, the slice's world), one after the other through one
+  scratch tensor of the largest group's bytes that is allocated inside the call and freed at its end (:class:`ReplicateBuffers`), so the same
+  number of operations and bytes cross the links and the memory after the step equals the one of ``dp_replicas: 1``. The gradients are
+  untouched and equal ``dp_replicas: 1`` bit for bit. The payload does not depend on R (a ring over R ranks moves ``2 (R - 1) / R`` of it per
+  rank; the emulation's ring is over the slice's world: the projection adds that difference). Two cases are refused, because the slice would
+  report less than a real rank holds or counts: a group whose reduce dtype is not its gradient's dtype (real HSDP keeps the reduce-dtype output
+  until the backward ends; ``reduce_dtype: bfloat16`` with float32 master parameters), and a chunk that ran a backward, has trainable
+  parameters and got no gradient in any of its groups (its replicate all-reduce would be left out of the counts). The chunks must be FSDP2
+  roots.
 
 Requirements: the carry between stages has one shape and dtype signature (every boundary of a block stack that keeps the hidden
 shape does; checked at the first forward of every stage). With ``cp > 1`` it is the **CP-local** signature. Two ways to get it:
@@ -92,7 +113,17 @@ import inspect
 import logging
 import time
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import (
+    Any,
+    Callable,
+    Collection,
+    Dict,
+    List,
+    Mapping,
+    Optional,
+    Sequence,
+    Tuple,
+)
 
 import torch
 from torch import nn
@@ -491,6 +522,284 @@ def order_from_actions(
         seen.add(key)
         out.append(key)
     return out
+
+
+# --------------------------------------------------------------------------------------------- the schedule simulator
+
+
+#: ``(kind, stage)`` -> seconds of one micro-batch's action (``F``, ``I``, ``W`` or ``B``)
+Costs = Mapping[Tuple[str, int], float]
+
+
+@dataclass(frozen=True)
+class SimAction:
+    """One simulated action: when it starts and ends, and how long the rank idled before it (``gap``: since the rank's previous action
+    ended, or since the step began for its first action)."""
+
+    action: Action
+    start: float
+    end: float
+    gap: float
+
+
+@dataclass
+class Simulation:
+    """The result of :func:`simulate_schedule`: per rank the simulated compute actions in the order the rank runs them."""
+
+    schedule: str
+    pp: int
+    V: int
+    microbatches: int
+    ranks: Dict[int, List[SimAction]]
+    makespan: float
+
+    def busy(self, rank: int) -> float:
+        return sum(a.end - a.start for a in self.ranks[rank])
+
+    def idle(self, rank: int) -> float:
+        """The time the rank is not computing between the step's start and its end (the slowest rank's last action)."""
+        return self.makespan - self.busy(rank)
+
+    def idle_fraction(self, rank: int) -> float:
+        return self.idle(rank) / self.makespan if self.makespan > 0 else 0.0
+
+    def gaps(self, rank: int) -> Dict[Action, float]:
+        """The idle time before each action of the rank that waits for a neighbour (only those; the others start at once)."""
+        return {a.action: a.gap for a in self.ranks[rank] if a.gap > 0.0}
+
+
+def receives(action: Action, n_stages: int, stage_rank: Mapping[int, int]) -> bool:
+    """Whether the action's input comes from another rank: the forward of a stage whose previous stage is on another rank, the
+    backward (``I`` or ``B``) of a stage whose next stage is. ``W`` and the FSDP actions receive nothing."""
+    kind, s, _ = action
+    if kind == "F":
+        return s > 0 and stage_rank[s - 1] != stage_rank[s]
+    if kind in ("I", "B"):
+        return s < n_stages - 1 and stage_rank[s + 1] != stage_rank[s]
+    return False
+
+
+def stage_ranks(pp: int, V: int, schedule: str) -> Dict[int, int]:
+    """Stage index -> pipeline rank for the schedule's placement."""
+    placement = SCHEDULES[schedule]
+    return {s: r for r in range(pp) for s in virtual_stage_ids(pp, V, r, placement)}
+
+
+def _comm_lists(schedule: str, pp: int, V: int, microbatches: int) -> Dict[int, list]:
+    """Torch's per-rank action lists of ``(pp, V, M)`` with the pipeline's sends and receives, as its runtime lowers them
+    (``_add_send_recv``, ``_add_wait_send``): the compute actions of :func:`torch_pipeline_order` with ``SEND_F`` / ``SEND_B`` after
+    the compute that makes them, ``RECV_F`` / ``RECV_B`` before the compute that needs them and ``WAIT_SEND_F`` / ``WAIT_SEND_B``.
+    """
+    from torch.distributed.pipelining.schedules import (
+        _add_send_recv,
+        _add_wait_send,
+        _ComputationType,
+    )
+
+    rank_of = stage_ranks(pp, V, schedule)
+    _bare_schedule(schedule, pp, V, microbatches)  # the refusals of the schedule (M against pp)
+    try:
+        if schedule == "1f1b":
+            keep = (_ComputationType.FORWARD, _ComputationType.FULL_BACKWARD)
+            compute = {
+                r: [a for a in _one_f_one_b_actions(pp, microbatches, r) if a.computation_type in keep]
+                for r in range(pp)
+            }
+        else:
+            obj = _bare_schedule(schedule, pp, V, microbatches)
+            compute = {
+                r: [a for a in obj._calculate_single_rank_operations(r) if a is not None] for r in range(pp)
+            }
+        return _add_wait_send(_add_send_recv(compute, lambda s: rank_of[s], pp * V))
+    except (AttributeError, ImportError) as exc:  # a torch without these lowering passes
+        raise NotImplementedError(
+            f"torch {torch.__version__} does not provide the lowered {schedule} action list the simulator reads: {exc}"
+        ) from exc
+
+
+def simulate_schedule(
+    schedule: str,
+    pp: int,
+    V: int,
+    microbatches: int,
+    costs: Optional[Callable[[str, int], float]] = None,
+    p2p: float = 0.0,
+    jitter: float = 0.0,
+    seed: int = 0,
+    lockstep: bool = False,
+) -> Simulation:
+    """Run torch's per-rank action lists of ``(pp, V, M)`` against each other, each action with its cost. A rank runs its actions one at
+    a time in list order; an action starts when the rank is free and its input exists.
+
+    Default (the one ``timing: replay`` uses): a send takes no rank time and the data is there ``p2p`` seconds after the sending
+    compute ended (the receive is not a blocking step: the real stage posts it ahead and waits for it only where the data is used); a
+    stage whose previous (next) stage is on the same rank takes the local hand-over at once (the V turn). The only idle time is before a
+    compute action that receives (:func:`receives`): the forward of a stage whose previous stage is on another rank, the ``I`` or
+    ``B`` of a stage whose next stage is. ``costs(kind, stage)`` is the time of one action (``F``, ``I``, ``W``, ``B``). ``jitter`` > 0
+    multiplies each action's cost by ``exp(N(0, jitter))`` drawn from a generator seeded by ``(seed, action)``: the same inputs give the
+    same simulation on any host.
+
+    ``lockstep=True`` is torch's own simulator's model (``_simulate_comms_compute``): every action of the lowered list, the sends,
+    receives and send waits included, is one unit step, a receive waits for the matching send to have started and a send wait for the
+    matching receive to have started; ``costs`` and ``p2p`` are not read. The start step of every action then equals the step torch's
+    simulator puts it at (tested), which is what ties this engine to torch's.
+
+    Raises ``ValueError`` on a deadlock (an action whose input never comes).
+    """
+    from torch.distributed.pipelining.schedules import _ComputationType as CT
+
+    if jitter < 0.0:
+        raise ValueError(f"jitter must be >= 0, got {jitter}")
+    if costs is None and not lockstep:
+        raise ValueError("simulate_schedule needs costs (or lockstep=True)")
+    n = pp * V
+    rank_of = stage_ranks(pp, V, schedule)
+    comm_types = (CT.RECV_F, CT.RECV_B, CT.WAIT_SEND_F, CT.WAIT_SEND_B)
+    lists = {
+        r: [a for a in acts if lockstep or a.computation_type not in comm_types]
+        for r, acts in _comm_lists(schedule, pp, V, microbatches).items()
+    }
+    kind_of = {
+        CT.FORWARD: "F",
+        CT.BACKWARD_INPUT: "I",
+        CT.BACKWARD_WEIGHT: "W",
+        CT.FULL_BACKWARD: "B",
+    }
+
+    def duration(a: Any) -> float:
+        kind = kind_of.get(a.computation_type)
+        if lockstep:
+            return 1.0
+        if kind is None:  # a send: no rank time
+            return 0.0
+        d = float(costs(kind, a.stage_index))
+        if d < 0.0:
+            raise ValueError(f"the cost of {kind} of stage {a.stage_index} is negative ({d})")
+        if jitter > 0.0:
+            gen = torch.Generator().manual_seed(
+                name_seed(int(seed), f"jitter:{kind}:{a.stage_index}:{a.microbatch_index}")
+            )
+            d *= float(torch.exp(jitter * torch.randn(1, generator=gen, dtype=torch.float64)))
+        return d
+
+    start: Dict[Tuple[Any, int, int], float] = {}
+    end: Dict[Tuple[Any, int, int], float] = {}
+
+    def key(t: Any, s: int, mb: int) -> Tuple[Any, int, int]:
+        return (t, s, mb)
+
+    def backward_done(s: int, mb: int) -> Optional[Tuple[Any, int, int]]:
+        for t in (CT.BACKWARD_INPUT, CT.FULL_BACKWARD):
+            if key(t, s, mb) in end:
+                return key(t, s, mb)
+        return None
+
+    def ready_time(r: int, a: Any) -> Optional[float]:
+        """When the input of ``a`` is there; ``None`` while a producer has not run yet."""
+        t, s, mb = a.computation_type, a.stage_index, a.microbatch_index
+        deps: List[Tuple[Tuple[Any, int, int], bool, float]] = (
+            []
+        )  # (producer, its start (else end) counts, latency)
+        if t == CT.FORWARD and s > 0:
+            if rank_of[s - 1] == r:
+                deps.append((key(CT.FORWARD, s - 1, mb), False, 0.0))
+            elif lockstep:
+                deps.append((key(CT.RECV_F, s, mb), False, 0.0))
+            else:
+                deps.append((key(CT.SEND_F, s - 1, mb), False, p2p))
+        elif t in (CT.BACKWARD_INPUT, CT.FULL_BACKWARD) and s < n - 1:
+            if rank_of[s + 1] == r:
+                nxt = backward_done(s + 1, mb)
+                if nxt is None:
+                    return None
+                deps.append((nxt, False, 0.0))
+            elif lockstep:
+                deps.append((key(CT.RECV_B, s, mb), False, 0.0))
+            else:
+                deps.append((key(CT.SEND_B, s + 1, mb), False, p2p))
+        elif t == CT.SEND_F:
+            deps.append((key(CT.FORWARD, s, mb), False, 0.0))
+        elif t == CT.SEND_B:
+            own = backward_done(s, mb)
+            if own is None:
+                return None
+            deps.append((own, False, 0.0))
+        elif t == CT.RECV_F:
+            deps.append((key(CT.SEND_F, s - 1, mb), True, 0.0))
+        elif t == CT.RECV_B:
+            deps.append((key(CT.SEND_B, s + 1, mb), True, 0.0))
+        elif t == CT.WAIT_SEND_F:
+            deps += [(key(CT.SEND_F, s, mb), False, 0.0), (key(CT.RECV_F, s + 1, mb), True, 0.0)]
+        elif t == CT.WAIT_SEND_B:
+            deps += [(key(CT.SEND_B, s, mb), False, 0.0), (key(CT.RECV_B, s - 1, mb), True, 0.0)]
+        elif t not in (CT.BACKWARD_WEIGHT, CT.FORWARD, CT.BACKWARD_INPUT, CT.FULL_BACKWARD):
+            raise ValueError(f"the simulator does not handle the action {a}")
+        out = 0.0
+        for producer, use_start, latency in deps:
+            table = start if use_start else end
+            if producer not in table:
+                return None
+            out = max(out, table[producer] + latency)
+        return out
+
+    pos = {r: 0 for r in range(pp)}
+    free = {r: 0.0 for r in range(pp)}
+    out_actions: Dict[int, List[SimAction]] = {r: [] for r in range(pp)}
+    remaining = sum(len(v) for v in lists.values())
+    while remaining:
+        progressed = False
+        for r in range(pp):
+            while pos[r] < len(lists[r]):
+                a = lists[r][pos[r]]
+                ready = ready_time(r, a)
+                if ready is None:
+                    break
+                begin = max(free[r], ready)
+                finish = begin + duration(a)
+                k = key(a.computation_type, a.stage_index, a.microbatch_index)
+                start[k], end[k] = begin, finish
+                kind = kind_of.get(a.computation_type, a.computation_type.value)
+                compute = a.computation_type in kind_of
+                if compute or lockstep:
+                    if (
+                        not lockstep
+                        and begin > free[r]
+                        and not receives((kind, a.stage_index, None), n, rank_of)
+                    ):
+                        raise AssertionError(
+                            f"{a} waits {begin - free[r]} s on rank {r} but receives nothing"
+                        )
+                    out_actions[r].append(
+                        SimAction((kind, a.stage_index, a.microbatch_index), begin, finish, begin - free[r])
+                    )
+                free[r] = finish
+                pos[r] += 1
+                remaining -= 1
+                progressed = True
+        if not progressed:
+            stuck = {r: lists[r][pos[r]] for r in range(pp) if pos[r] < len(lists[r])}
+            raise ValueError(f"the schedule does not progress: next actions {stuck}")
+    return Simulation(schedule, pp, V, microbatches, out_actions, max(free.values()))
+
+
+def cost_table(times: Sequence[Tuple[Action, float]], n_stages: int) -> Dict[Tuple[str, int], float]:
+    """The cost of one micro-batch's ``F``, ``I``, ``W`` and ``B`` per stage from a step's ``(action, seconds)`` records (a
+    ``SliceResult.times`` of a ``timing: free`` step): the median over the micro-batches. A kind of a stage the records do not hold
+    (another rank's stage) gets the mean of the stages that have it: the slice measures one rank, and without a measurement of the
+    others it assumes they cost the same on average. Pass the measured costs of every stage as ``costs=`` to say otherwise.
+    """
+    import statistics
+
+    by_key: Dict[Tuple[str, int], List[float]] = {}
+    for (kind, s, _), sec in times:
+        if kind in COMPUTE_ACTIONS:
+            by_key.setdefault((kind, s), []).append(float(sec))
+    table = {k: statistics.median(v) for k, v in by_key.items()}
+    for kind in {k for k, _ in table}:
+        mean = sum(v for (k, _), v in table.items() if k == kind) / sum(1 for k, _ in table if k == kind)
+        for s in range(n_stages):
+            table.setdefault((kind, s), mean)
+    return table
 
 
 # --------------------------------------------------------------------------------------------- chunks
@@ -948,14 +1257,123 @@ class ReplayNeighbours(Neighbours):
         return self._get(self.recording.backward, "backward", stage, mb)
 
 
-class TrafficNeighbours(Neighbours):
-    """Synthetic neighbours plus real p2p of the same bytes between GPU pairs. Not supported yet."""
+class TrafficNeighbours(SyntheticNeighbours):
+    """:class:`SyntheticNeighbours` plus the real point-to-point traffic of the pipeline between the two ranks of a pair of the slice's
+    world (``neighbours: traffic``). What the stage computes on is the synthetic carry (values and shapes exactly as ``synthetic``:
+    the traffic carries no numerics); next to it every send and receive the real pipeline's rank makes is made for real, with the same
+    tensors' dtype, shape and count, on ``group`` (a communicator of its own, the pair's): the real pipeline sends the stage's output
+    (activations forward, the input gradients backward, a missing gradient is not sent) and receives into buffers of the carry's
+    signature.
 
-    def __init__(self, *args: Any, **kwargs: Any):
-        raise NotImplementedError(
-            "neighbours: traffic (a real isend / irecv of the schedule's bytes between GPU pairs on a separate "
-            "communicator) is not supported yet; use synthetic or replay"
-        )
+    The pair is symmetric: both ranks run the same stage and the same schedule, so they reach the same send and receive points together.
+    The rank with pair rank 0 plays the real pipeline's rank (it sends at the send points and receives at the receive points); pair rank 1
+    plays the neighbour's side of each message (it receives what the other sends and sends what the other receives). Every message has
+    a sender and a receiver at the same point of both schedules, in the same order, so the two ranks' operation sequences complement
+    each other and cannot deadlock. A rank sends at the points where the real one sends and receives where it receives (or the
+    reverse), so a rank moves as many bytes as the real rank does; its received data is scratch and is dropped.
+
+    A receive is done in :meth:`recv_forward` / :meth:`recv_backward` (before the action's timer starts, as the carry's own receive is);
+    a send is queued by :meth:`send_forward` / :meth:`send_backward` and posted by :meth:`post_sends`, which the runner calls after the
+    action's record is closed (the real pipeline's sends are separate actions, outside the stage's forward and backward). :meth:`finish`
+    waits for every send at the end of the step. ``log`` is the step's ``(direction, kind, stage, micro-batch) -> ((dtype, shape), ...)``
+    of the messages of the real role, the same key and value :class:`PipelineRecorder` writes in ``p2p`` for a real pipeline.
+
+    The receive of the made-up carry is the synthetic one (a CPU draw and a blocking copy): while that stays, traffic is for checking the
+    traffic and not for timing a stage on a GPU.
+    """
+
+    def __init__(self, carry_meta, seed: int = 0, device: Any = "cpu", group: Any = None):
+        super().__init__(carry_meta, seed, device)
+        import torch.distributed as dist
+
+        if group is None:
+            raise ValueError("neighbours: traffic needs the pair's process group (two ranks)")
+        if dist.get_world_size(group) != 2:
+            raise ValueError(
+                f"neighbours: traffic runs between the two ranks of a pair, its process group has {dist.get_world_size(group)}"
+            )
+        self.group = group
+        me = dist.get_rank(group)
+        self.mirror = me == 1  #: plays the neighbour's side of every message
+        self.peer = dist.get_global_rank(group, 1 - me)
+        self._tagged = dist.get_backend(group) == "gloo"  # NCCL / RCCL match by order and ignore the tag
+        self.log: Dict[Tuple[str, str, int, int], Tuple[Tuple[torch.dtype, Tuple[int, ...]], ...]] = {}
+        #: operations and bytes this rank moved since it was made: ``{"send": [ops, bytes], "recv": [ops, bytes]}``
+        self.moved: Dict[str, List[int]] = {"send": [0, 0], "recv": [0, 0]}
+        self._outbox: List[Tuple[str, int, int, Sequence[Optional[torch.Tensor]]]] = []
+        self._pending: List[Any] = []
+        self._index = 0
+
+    def _message(self, direction: str, kind: str, stage: int, mb: int, tensors) -> None:
+        """One message of the real role (``direction`` ``send`` or ``recv``): this rank sends it when its role is the sender's."""
+        import torch.distributed as dist
+
+        tensors = [t for t in tensors if t is not None]
+        self.log[(direction, kind, stage, mb)] = tuple((t.dtype, tuple(t.shape)) for t in tensors)
+        sending = (direction == "send") != self.mirror
+        waits = []
+        for t in tensors:
+            tag = self._index if self._tagged else 0
+            self._index += 1
+            nbytes = t.numel() * t.element_size()
+            if sending:
+                self._pending.append(
+                    dist.isend(t.detach().contiguous(), self.peer, group=self.group, tag=tag)
+                )
+                self.moved["send"][0] += 1
+                self.moved["send"][1] += nbytes
+            else:
+                scratch = torch.empty_like(t.detach())
+                waits.append((dist.irecv(scratch, self.peer, group=self.group, tag=tag), scratch))
+                self.moved["recv"][0] += 1
+                self.moved["recv"][1] += nbytes
+        for work, _ in waits:
+            work.wait()  # the data is there before the action that uses the receive (a stream wait on a GPU)
+
+    def recv_forward(self, stage: int, mb: int) -> Carry:
+        carry = super().recv_forward(stage, mb)
+        self._message("recv", "F", stage, mb, carry)
+        return carry
+
+    def recv_backward(self, stage: int, mb: int) -> Carry:
+        carry = super().recv_backward(stage, mb)
+        self._message("recv", "B", stage, mb, carry)
+        return carry
+
+    def send_forward(self, stage: int, mb: int, outputs: Carry) -> None:
+        self._outbox.append(("F", stage, mb, outputs))
+
+    def send_backward(self, stage: int, mb: int, grads: Sequence[Optional[torch.Tensor]]) -> None:
+        self._outbox.append(("B", stage, mb, grads))
+
+    def post_sends(self) -> None:
+        """Post the sends the action that has just ended queued."""
+        outbox, self._outbox = self._outbox, []
+        for kind, stage, mb, tensors in outbox:
+            self._message("send", kind, stage, mb, tensors)
+
+    def finish(self) -> Dict[Tuple[str, str, int, int], Tuple[Tuple[torch.dtype, Tuple[int, ...]], ...]]:
+        """Wait for every send of the step; return the step's message log and start a new one."""
+        self.post_sends()
+        for work in self._pending:
+            work.wait()
+        self._pending, self._index = [], 0
+        log, self.log = self.log, {}
+        return log
+
+
+def p2p_bytes(log) -> Dict[str, List[int]]:
+    """``{"send": [messages' tensors, bytes], "recv": [...]}`` of a message log (:attr:`TrafficNeighbours.log`,
+    :attr:`PipelineRecorder.p2p`, :attr:`SliceResult.p2p`)."""
+    out = {"send": [0, 0], "recv": [0, 0]}
+    for (direction, _, _, _), sig in log.items():
+        for dtype, shape in sig:
+            n = 1
+            for d in shape:
+                n *= d
+            out[direction][0] += 1
+            out[direction][1] += n * torch.empty((), dtype=dtype).element_size()
+    return out
 
 
 # --------------------------------------------------------------------------------------------- recorder
@@ -971,6 +1389,10 @@ class PipelineRecorder:
         require_torch_pipelining()
         self.rec = Recording(pp, V, rank, schedule, microbatches)
         self.trace: List[Action] = []
+        #: the point-to-point messages the stage made, ``(direction, kind, stage, micro-batch) -> ((dtype, shape), ...)``: ``direction``
+        #: ``send`` or ``recv``, ``kind`` ``F`` (activations) or ``B`` (gradients), one entry per tensor of the message (a step's
+        #: entries replace the previous step's); what ``neighbours: traffic`` is compared to (:attr:`TrafficNeighbours.log`)
+        self.p2p: Dict[Tuple[str, str, int, int], Tuple[Tuple[torch.dtype, Tuple[int, ...]], ...]] = {}
         #: while False the wrappers keep the trace but copy no tensor (a trainer records the steps after its warm-up)
         self.active = True
 
@@ -1027,6 +1449,29 @@ class PipelineRecorder:
             trace.append(("WAIT_REDUCE_GRAD", idx, None))
             return wait(grad_scale_factor)
 
+        # the stage's point-to-point operations (only the cross-rank messages reach them): what the stage sends and receives per action
+        p2p = self.p2p
+
+        def log_ops(direction, kind, fn):
+            def ops_of(chunk_id, *args, **kwargs):
+                ops = fn(chunk_id, *args, **kwargs)
+                if ops:
+                    p2p[(direction, kind, idx, int(chunk_id))] = tuple(
+                        (op.tensor.dtype, tuple(op.tensor.shape)) for op in ops
+                    )
+                return ops
+
+            return ops_of
+
+        for name, direction, kind in (
+            ("get_fwd_recv_ops", "recv", "F"),
+            ("get_fwd_send_ops", "send", "F"),
+            ("get_bwd_recv_ops", "recv", "B"),
+            ("get_bwd_send_ops", "send", "B"),
+        ):
+            if hasattr(st, name):
+                setattr(st, name, log_ops(direction, kind, getattr(st, name)))
+
         st.forward_one_chunk = forward_one_chunk
         st.backward_one_chunk = backward_one_chunk
         st.backward_weight_one_chunk = backward_weight_one_chunk
@@ -1078,6 +1523,256 @@ class ActionTimer:
         return [(a, t1 - t0) for a, t0, t1 in self._done]
 
 
+class HostWaiter:
+    """The idle gap on the CPU: a host sleep. ``sleep`` and ``clock`` are replaceable (a fake clock in tests)."""
+
+    def __init__(
+        self, sleep: Callable[[float], None] = time.sleep, clock: Callable[[], float] = time.perf_counter
+    ):
+        self.sleep, self.clock = sleep, clock
+
+    def prepare(self) -> None:
+        return None
+
+    def wait(self, seconds: float) -> None:
+        if seconds > 0.0:
+            self.sleep(seconds)
+
+
+class DeviceWaiter:
+    """The idle gap on a CUDA device: a busy wait on the current stream, so the GPU is idle for the gap as it is in the real pipeline
+    while the real stage spins in the receive. The host does not sleep (it would only delay the issue of the next action, not idle the
+    stream), no kernel of ours is involved and the stream is not blocked on an event: the wait is torch's own sleep op
+    (``torch.cuda._sleep(cycles)``, a spin of the given number of device clock cycles), calibrated once per run to cycles per second
+    with CUDA events (:meth:`prepare`). ``sleep_op`` and ``event`` are replaceable (fakes in tests).
+
+    :meth:`measure` enqueues a wait and returns the time the stream spent on it, for a GPU screen to check the calibration against the
+    gap it asked for (the runner's own record of every gap is in ``SliceResult.gaps``).
+    """
+
+    def __init__(
+        self, device: Any = "cuda", sleep_op: Optional[Callable[[int], None]] = None, event: Any = None
+    ):
+        self.device = torch.device(device)
+        self._sleep_op = sleep_op if sleep_op is not None else torch.cuda._sleep
+        self._event = event if event is not None else (lambda: torch.cuda.Event(enable_timing=True))
+        self.cycles_per_second: Optional[float] = None
+
+    def _time(self, cycles: int) -> float:
+        start, stop = self._event(), self._event()
+        start.record()
+        self._sleep_op(int(cycles))
+        stop.record()
+        stop.synchronize()
+        return start.elapsed_time(stop) / 1000.0
+
+    def prepare(self, target: float = 0.02, repeats: int = 3) -> float:
+        """Calibrate (once): grow the spin until it takes ``target`` seconds, then the median cycles per second of ``repeats`` runs."""
+        if self.cycles_per_second is not None:
+            return self.cycles_per_second
+        import statistics
+
+        cycles = 1_000_000
+        self._time(cycles)  # the first launch pays for the module load
+        for _ in range(12):
+            took = self._time(cycles)
+            if took >= target:
+                break
+            cycles = int(cycles * max(2.0, 1.2 * target / max(took, 1e-6)))
+        rate = statistics.median(cycles / max(self._time(cycles), 1e-9) for _ in range(repeats))
+        if not rate > 0.0:
+            raise RuntimeError(f"the device sleep calibration gave {rate} cycles per second")
+        self.cycles_per_second = rate
+        return rate
+
+    def wait(self, seconds: float) -> None:
+        if seconds <= 0.0:
+            return
+        if self.cycles_per_second is None:
+            self.prepare()
+        self._sleep_op(int(round(seconds * self.cycles_per_second)))
+
+    def measure(self, seconds: float) -> float:
+        """Enqueue a wait of ``seconds`` and return the time (s) the stream spent on it (one synchronisation)."""
+        start, stop = self._event(), self._event()
+        start.record()
+        self.wait(seconds)
+        stop.record()
+        stop.synchronize()
+        return start.elapsed_time(stop) / 1000.0
+
+
+@dataclass(frozen=True)
+class ReplayTiming:
+    """What ``timing: replay`` simulates the pipeline with (:func:`simulate_schedule`). ``costs``: the time of one micro-batch's ``F``, ``I``,
+    ``W`` or ``B`` of every stage, as a mapping ``(kind, stage) -> seconds`` or a callable ``(kind, stage) -> seconds``; ``None`` measures
+    them in the ``calibration_steps`` steps that follow the first ``warmup_steps`` (all of them run without gaps): :func:`cost_table` of the
+    pooled records of the calibration steps, a stage the rank does not run costing what the rank's chunks cost on average. The warm-up
+    steps are not measured: on a GPU the first step carries lazy initialisation, first launches and tuning, which the real run's records
+    skip as well (``record_warmup_steps``; the trainer passes that value). ``p2p``: the seconds a message takes between two ranks.
+    ``jitter`` and ``seed``: a seeded spread of the action costs (0: none)."""
+
+    costs: Any = None
+    p2p: float = 0.0
+    jitter: float = 0.0
+    seed: int = 0
+    calibration_steps: int = 1
+    warmup_steps: int = 0
+
+
+def _fsdp_param_groups(module: Any) -> List[Any]:
+    """The FSDP2 parameter groups of the unit ``module`` (``fully_shard`` makes one per unit and mesh; torch versions keep them as a
+    list or as one attribute)."""
+    state = module._get_fsdp_state()
+    groups = getattr(state, "_fsdp_param_groups", None)
+    if groups is None:
+        one = getattr(state, "_fsdp_param_group", None)
+        groups = [] if one is None else [one]
+    return [g for g in groups if g is not None]
+
+
+def _reduce_dtype_of(group: Any, fp: Any) -> torch.dtype:
+    """The dtype FSDP2 reduces ``group``'s gradient in: the policy's own (``group._reduce_dtype``); with none, the dtype the gradient has
+    after the backward, which is the gather's compute dtype (``param_dtype``) or else the parameter's own dtype (``orig_dtype``).
+    """
+    return getattr(group, "_reduce_dtype", None) or fp.param_dtype or fp.orig_dtype
+
+
+def _group_entry(label: str, group: Any) -> Optional[Tuple[str, int, torch.dtype]]:
+    """``(label, elements, dtype)`` of the replicate all-reduce of one FSDP2 parameter group, or ``None`` when none of its parameters got a
+    gradient (such a group does not reduce). Refuses a group that reduces in another dtype than its gradient has.
+    """
+    params = [fp for fp in group.fsdp_params if fp.sharded_param.grad is not None]
+    if not params:
+        return None
+    dtype = _reduce_dtype_of(group, params[0])
+    grad_dtype = params[0].sharded_param.grad.dtype
+    if dtype != grad_dtype:
+        raise ValueError(
+            f"dp_replicas > 1: the FSDP2 parameter group {label} reduces in {dtype} but its gradient is {grad_dtype}. A real hybrid-sharded "
+            f"rank then keeps the {dtype} output of the reduce-scatter until the end of the backward, next to the gradient (a gradient of the "
+            "reduce dtype is a view of that output and holds nothing extra), and the slice holds no such buffer, so it would report less memory "
+            "than a real rank. Use primus_diffusion_parallel.reduce_dtype: float32 with float32 parameters, or dp_replicas: 1"
+        )
+    return label, sum(fp.padded_sharded_param_size.numel() for fp in params), dtype
+
+
+def _refuse_chunk_without_gradient(
+    chunk: Any, entries: int, backward_stages: Optional[Collection[int]]
+) -> None:
+    """A chunk that has trainable parameters and ran a backward in the step but has no parameter group with a gradient would leave its
+    replicate all-reduce out of the payload: refused, with the stage in the message."""
+    if backward_stages is None or entries or chunk.stage not in backward_stages:
+        return
+    if any(p.requires_grad for p in chunk.parameters()):
+        raise ValueError(
+            f"dp_replicas > 1: stage {chunk.stage} has trainable parameters and ran a backward in this step, but none of its FSDP2 parameter "
+            "groups got a gradient (the step lost the gradients of this stage; for example the zero-bubble V schedule drops the weight "
+            "gradients of a unit that resharded after its forward), so the replicate all-reduce of this stage would be left out of the counts"
+        )
+
+
+def replicate_payload(
+    chunks: Sequence[nn.Module], backward_stages: Optional[Collection[int]] = None
+) -> List[Tuple[str, int, torch.dtype]]:
+    """``(label, elements, dtype)`` of the all-reduce the replicate group of hybrid sharding runs, one per FSDP2 parameter group of the
+    chunks that has a parameter with a gradient: the group's gradient after the reduce-scatter, i.e. the padded shard of each such parameter
+    (``FSDPParam.padded_sharded_param_size``) in the group's reduce dtype (:func:`_reduce_dtype_of`). Call it after the step's gradient
+    reduction (the sharded parameters' ``.grad`` are what FSDP2 reduced; a parameter without one is not reduced). Every chunk must be an
+    FSDP2 root. ``backward_stages``: the stages that ran a backward in the step; a chunk of those with trainable parameters and no group with
+    a gradient is refused (``None``: the step has not run, no such check)."""
+    from torch.distributed.fsdp import FSDPModule
+
+    out: List[Tuple[str, int, torch.dtype]] = []
+    seen = set()
+    for chunk in chunks:
+        if not isinstance(chunk, FSDPModule):
+            raise ValueError(
+                "dp_replicas > 1 emulates the all-reduce of hybrid sharding over the gradient shards of FSDP2: every chunk must be an "
+                "FSDP2 root (pass fsdp= or sharded chunks=)"
+            )
+        found = 0
+        for name, module in chunk.named_modules():
+            if not isinstance(module, FSDPModule):
+                continue
+            for group in _fsdp_param_groups(module):
+                if id(group) in seen:
+                    continue
+                seen.add(id(group))
+                entry = _group_entry(f"stage{getattr(chunk, 'stage', '?')}.{name or 'root'}", group)
+                if entry is not None:
+                    out.append(entry)
+                    found += 1
+        _refuse_chunk_without_gradient(chunk, found, backward_stages)
+    return out
+
+
+class ReplicateBuffers:
+    """The data-parallel replicas of ``dp_replicas: R`` (see the module docstring). :meth:`reduce` takes a payload (:func:`replicate_payload`)
+    and all-reduces one buffer per entry over ``group``, one after the other (each waited before the next), through **one scratch tensor** of
+    the largest entry's bytes that it allocates (zero-filled) and frees inside the call. Nothing is held between steps: a real hybrid-sharded
+    rank all-reduces the reduce-scatter output in place, and that output is the gradient, so it holds no extra buffer. ``moved`` counts the
+    all-reduce operations and payload bytes issued since the object was made."""
+
+    def __init__(
+        self,
+        replicas: int,
+        group: Any = None,
+        device: Any = "cpu",
+        clock: Callable[[], float] = time.perf_counter,
+        event: Any = None,
+    ):
+        import torch.distributed as dist
+
+        if replicas < 2:
+            raise ValueError(f"ReplicateBuffers stands for dp_replicas >= 2, got {replicas}")
+        if not (dist.is_available() and dist.is_initialized()):
+            raise ValueError(
+                "dp_replicas > 1 runs an all-reduce over the slice's data-parallel group: initialise torch.distributed first"
+            )
+        self.replicas = replicas
+        self.group = group if group is not None else dist.group.WORLD
+        self.device = torch.device(device)
+        self._clock, self._event = clock, event
+        self.moved: Dict[str, int] = {"ops": 0, "bytes": 0}
+
+    def reduce(self, payload: Sequence[Tuple[str, int, torch.dtype]]) -> Dict[str, Any]:
+        """All-reduce the buffers of ``payload``. Returns ``replicas``, ``groups`` (the buffers, one all-reduce each), ``ops`` and ``bytes``
+        (payload of this call), ``scratch_bytes`` (the transient peak: the scratch, freed before the call returns), ``resident_bytes`` (what
+        the call leaves allocated: 0 by construction, and on a CUDA device the allocator's own count of it) and ``seconds`` (``perf_counter``
+        on the CPU, CUDA events on a device)."""
+        import torch.distributed as dist
+
+        entries = [(n, d) for _, n, d in payload if n > 0]
+        scratch_bytes = max((n * d.itemsize for n, d in entries), default=0)
+        cuda = self.device.type == "cuda"
+        before = torch.cuda.memory_allocated(self.device) if cuda else None
+        timer = ActionTimer(self.device, self._clock, self._event)
+        action: Action = ("DP_ALL_REDUCE", -1, None)
+        moved = 0
+        scratch = torch.zeros(scratch_bytes, dtype=torch.uint8, device=self.device)
+        timer.start()
+        for n, d in entries:
+            buffer = scratch[: n * d.itemsize].view(d)
+            dist.all_reduce(buffer, group=self.group, async_op=True).wait()
+            moved += n * d.itemsize
+            del buffer
+        timer.stop(action)
+        del scratch
+        self.moved["ops"] += len(entries)
+        self.moved["bytes"] += moved
+        resident = torch.cuda.memory_allocated(self.device) - before if cuda else 0
+        return dict(
+            replicas=self.replicas,
+            groups=len(entries),
+            ops=len(entries),
+            bytes=moved,
+            scratch_bytes=scratch_bytes,
+            resident_bytes=resident,
+            seconds=timer.seconds()[0][1],
+        )
+
+
 @dataclass
 class SliceResult:
     #: micro-batch -> loss as ``loss_fn`` returned it (detached); only on the last-stage owner
@@ -1087,6 +1782,18 @@ class SliceResult:
     times: List[Tuple[Action, float]]
     #: every action in the order it ran (compute and FSDP)
     actions: List[Action] = field(default_factory=list)
+    #: ``timing: replay``: ``(action, seconds asked for, seconds the wait took)`` for each idle gap inserted before a receive (empty for
+    #: ``timing: free`` and for the warm-up and calibration steps of ``timing: replay``, which run without gaps)
+    gaps: List[Tuple[Action, float, float]] = field(default_factory=list)
+    #: whether the step ran with the idle gaps of the simulator
+    replayed: bool = False
+    #: ``neighbours: traffic``: the step's messages, ``(direction, kind, stage, micro-batch) -> ((dtype, shape), ...)`` (the key and value
+    #: of :attr:`PipelineRecorder.p2p`); empty for the other neighbours
+    p2p: Dict[Tuple[str, str, int, int], Tuple[Tuple[torch.dtype, Tuple[int, ...]], ...]] = field(
+        default_factory=dict
+    )
+    #: ``dp_replicas > 1``: what the end-of-step all-reduce did (:meth:`ReplicateBuffers.reduce`); empty for ``dp_replicas: 1``
+    replicate: Dict[str, Any] = field(default_factory=dict)
 
 
 class SliceRunner:
@@ -1098,7 +1805,10 @@ class SliceRunner:
     ``neighbours: replay`` (else loaded from ``cfg.replay_path``). ``fsdp`` (``{"pmesh": <parallel mesh>, **apply_fsdp options}``)
     makes each chunk an FSDP2 root over ``pmesh.fsdp_mesh`` (:func:`shard_chunks`); ``model`` itself must not be FSDP2-wrapped.
     ``chunks`` (instead of ``fsdp``) are the chunks of ``model`` the caller has already made and sharded, with the same policy the
-    real stage gets (the trainer's build hooks): the mesh checks of ``fsdp=`` are then the caller's.
+    real stage gets (the trainer's build hooks): the mesh checks of ``fsdp=`` are then the caller's. ``replay`` (:class:`ReplayTiming`) and
+    ``waiter`` (:class:`HostWaiter` / :class:`DeviceWaiter`, chosen by the device when not given) are for ``timing: replay``.
+    ``traffic_group`` (a process group of the two ranks of a pair) is for ``neighbours: traffic``. ``replicate_group`` (default: the default
+    group) is the group the all-reduce of ``dp_replicas > 1`` runs over.
     """
 
     def __init__(
@@ -1114,20 +1824,24 @@ class SliceRunner:
         cp_split_dims: Any = None,
         fsdp: Optional[Mapping[str, Any]] = None,
         chunks: Optional[Sequence[StageChunk]] = None,
+        replay: Optional[ReplayTiming] = None,
+        waiter: Any = None,
+        traffic_group: Any = None,
+        replicate_group: Any = None,
     ):
         require_torch_pipelining()
-        if cfg.timing != "free":
-            raise NotImplementedError(
-                f"{SECTION}.{VIRTUAL_KEY}.timing: {cfg.timing} (idle gaps from the schedule simulator) is not "
-                "supported yet; use timing: free"
+        if cfg.timing != "replay" and (replay is not None or waiter is not None):
+            raise ValueError("replay= and waiter= are for timing: replay")
+        if cfg.neighbours == "traffic" and traffic_group is None:
+            raise ValueError(
+                "neighbours: traffic needs traffic_group=, the process group of the two ranks of the pair that exchange the "
+                "pipeline's messages (a communicator of its own)"
             )
-        if cfg.neighbours == "traffic":
-            TrafficNeighbours()
-        if cfg.dp_replicas > 1:
-            raise NotImplementedError(
-                f"{SECTION}.{VIRTUAL_KEY}.dp_replicas: {cfg.dp_replicas} (the replicate buffers and the end-of-step all-reduce) "
-                "is not supported yet; use dp_replicas: 1, otherwise the data-parallel memory and traffic would be silently left out"
-            )
+        if cfg.neighbours != "traffic" and traffic_group is not None:
+            raise ValueError("traffic_group= is for neighbours: traffic")
+        self.traffic_group = traffic_group
+        if cfg.dp_replicas == 1 and replicate_group is not None:
+            raise ValueError("replicate_group= is for dp_replicas > 1")
         from primus.backends.diffusion.diffusers.attention.cp import active_cp_degree
 
         applied = active_cp_degree(
@@ -1174,6 +1888,19 @@ class SliceRunner:
         self.order = compute_actions(self.actions)
         #: the schedule places UNSHARD / RESHARD itself (not ``1f1b``, where FSDP's own hooks gather and release)
         self._explicit_unshard = cfg.schedule != "1f1b"
+        self.replay: Optional[ReplayTiming] = None
+        self.simulation: Optional[Simulation] = (
+            None  #: the simulator's run behind the gaps of ``timing: replay``
+        )
+        self._plan: Optional[Dict[Action, float]] = (
+            None  #: the idle gap before each receiving action (None: still measuring the costs)
+        )
+        self._calibration: List[Tuple[Action, float]] = []
+        #: steps of ``ReplayTiming.warmup_steps`` that have run (their records are dropped)
+        self._warmed_steps = 0
+        self._calibrated_steps = 0
+        if cfg.timing == "replay":
+            self._init_replay(replay if replay is not None else ReplayTiming(), waiter)
         self._recording = recording
         if cfg.neighbours == "replay" and recording is None:
             if cfg.replay_path is None:
@@ -1201,6 +1928,11 @@ class SliceRunner:
             chunk.bind_parameters()
         self.chunks = {c.stage: c for c in chunks}
         _refuse_split_backward_with_resharding(chunks, self.actions)
+        #: the end-of-step replicate all-reduce of ``dp_replicas > 1`` (None for ``dp_replicas: 1``)
+        self._replicate: Optional[ReplicateBuffers] = None
+        if cfg.dp_replicas > 1:
+            replicate_payload(self.chunks.values())  # refuses a chunk that is not an FSDP2 root, at set-up
+            self._replicate = ReplicateBuffers(cfg.dp_replicas, replicate_group, self.device)
         self._carry_meta = None if carry_meta is None else tuple(carry_meta)
         self.cp_split_dims = (
             cp_split_dims if cp_split_dims is None or callable(cp_split_dims) else tuple(cp_split_dims)
@@ -1221,6 +1953,70 @@ class SliceRunner:
                 f"the recording is of (pp {r.pp}, V {r.V}, rank {r.rank}, {r.schedule}, M {r.microbatches}), "
                 f"the slice is (pp {cfg.pp}, V {cfg.V}, rank {cfg.rank}, {cfg.schedule}, M {cfg.microbatches})"
             )
+
+    # ------------------------------------------------------------------ timing: replay
+    def _init_replay(self, replay: ReplayTiming, waiter: Any) -> None:
+        if replay.p2p < 0.0 or replay.jitter < 0.0:
+            raise ValueError(
+                f"ReplayTiming p2p and jitter must be >= 0, got {replay.p2p} and {replay.jitter}"
+            )
+        if replay.calibration_steps < 1:
+            raise ValueError(f"ReplayTiming calibration_steps must be >= 1, got {replay.calibration_steps}")
+        if replay.warmup_steps < 0:
+            raise ValueError(f"ReplayTiming warmup_steps must be >= 0, got {replay.warmup_steps}")
+        self.replay = replay
+        self._waiter = (
+            waiter
+            if waiter is not None
+            else (DeviceWaiter(self.device) if self.device.type == "cuda" else HostWaiter())
+        )
+        if replay.costs is not None:
+            self._build_plan(replay.costs)
+
+    def _build_plan(self, costs: Any) -> None:
+        """The simulator's run for the costs and the idle gap it puts before each receiving action of this rank."""
+        cfg, replay = self.cfg, self.replay
+        if callable(costs):
+            cost = costs
+        else:
+            table = dict(costs)
+
+            def cost(kind: str, stage: int) -> float:
+                try:
+                    return float(table[(kind, stage)])
+                except KeyError:
+                    raise ValueError(
+                        f"timing: replay has no cost for the action {kind} of stage {stage}: the costs need every (kind, stage) "
+                        f"of the schedule ({sorted({k for k, _, _ in torch_pipeline_order(cfg.schedule, cfg.pp, cfg.V, cfg.microbatches, 0)})} "
+                        f"for each of the {cfg.n_stages} stages)"
+                    ) from None
+
+        self.simulation = simulate_schedule(
+            cfg.schedule,
+            cfg.pp,
+            cfg.V,
+            cfg.microbatches,
+            cost,
+            p2p=replay.p2p,
+            jitter=replay.jitter,
+            seed=replay.seed,
+        )
+        self._plan = self.simulation.gaps(cfg.rank)
+
+    def _after_step_replay(self, times: List[Tuple[Action, float]]) -> None:
+        """A step of ``timing: replay`` that has no costs yet is dropped while it is one of the first ``warmup_steps``, and otherwise adds its
+        records to the calibration; after ``calibration_steps`` calibration steps the costs are the medians and the gaps start with the
+        next step."""
+        if self._plan is not None:
+            return
+        if self._warmed_steps < self.replay.warmup_steps:
+            self._warmed_steps += 1
+            return
+        self._calibration.extend(times)
+        self._calibrated_steps += 1
+        if self._calibrated_steps >= self.replay.calibration_steps:
+            self._build_plan(cost_table(self._calibration, self.cfg.n_stages))
+            self._calibration = []
 
     def use_recording(self, recording: Recording) -> None:
         """Replay ``recording`` from the next step on (``neighbours: replay``; a trainer takes the recording of each step of the real
@@ -1263,6 +2059,8 @@ class SliceRunner:
             self.neighbours = SyntheticNeighbours(meta, self.seed, self.device)
         elif cfg.neighbours == "replay":
             self.neighbours = ReplayNeighbours(self._recording, self.device)
+        elif cfg.neighbours == "traffic":
+            self.neighbours = TrafficNeighbours(meta, self.seed, self.device, self.traffic_group)
         out_meta = None
         if owns_last:
             # the prediction's shape: one no-grad forward of the last chunk on a made-up carry (values do not matter)
@@ -1347,6 +2145,8 @@ class SliceRunner:
             raise ValueError("this rank owns the last stage: pass loss_fn")
         if not self.stages:
             self._setup(arg_mbs, kwarg_mbs)
+            if self.replay is not None:
+                self._waiter.prepare()  # a device's sleep calibration, once, before any timed step
         for stage in self.stages.values():
             stage.clear_runtime_states()  # torch's schedule does this at the start of every step: no state of the last one stays
         n = cfg.n_stages
@@ -1357,6 +2157,11 @@ class SliceRunner:
         trace: List[Action] = []
         executed: List[Action] = []
         timer = ActionTimer(self.device)
+        traffic = cfg.neighbours == "traffic"
+        # ``timing: replay``: the idle gap before each receiving action (None while the costs are measured: that step runs without gaps)
+        gaps = self._plan
+        gap_timer = None if gaps is None else ActionTimer(self.device, **self._gap_clock())
+        asked: List[Tuple[Action, float]] = []
         # the state torch's schedule runtime keeps for FSDP2 stages
         unshard_ops: Dict[int, List[Any]] = {}
         unsharded: set = set()
@@ -1412,6 +2217,12 @@ class SliceRunner:
                 raise NotImplementedError(f"the slice runner does not run the action {action}")
             # the receive (made-up draw and host-to-device copy, or the replayed carry) is not part of the action's time; a replayed carry on a
             # CUDA device is an asynchronous copy from pinned memory, so the host goes on to issue the action without waiting for the stream
+            if gaps is not None and action in gaps:
+                # the real stage waits in its receive for the neighbour: the stream is idle for the gap (a host sleep on the CPU)
+                gap_timer.start()
+                self._waiter.wait(gaps[action])
+                gap_timer.stop(action)
+                asked.append((action, gaps[action]))
             received = None
             if kind == "F" and not first and s - 1 not in self.stages:
                 received = nb.recv_forward(s, mb)
@@ -1469,11 +2280,37 @@ class SliceRunner:
                 counter[s] = counter.get(s, 0) + 1
                 stage.backward_weight_one_chunk(mb, last_backward=counter[s] == M)
             timer.stop(action)
+            if traffic:
+                nb.post_sends()  # the real pipeline's sends are actions of their own, outside the stage's call and its record
             trace.append(action)
             executed.append(action)
         if unshard_ops:
             raise AssertionError(f"unused unshard operations of stages {sorted(unshard_ops)}")
+        p2p = nb.finish() if traffic else {}  # every send of the step has been received by the pair
         self._reshard_all()  # at rest: every FSDP2 unit sharded (a no-op when the schedule already released it)
         for chunk in self.chunks.values():
             chunk.bind_parameters()
-        return SliceResult(losses, trace, timer.seconds(), executed)
+        replicate = {}
+        if self._replicate is not None:
+            backward_stages = {sid for kind, sid, _ in trace if kind in ("B", "I", "W")}
+            replicate = self._replicate.reduce(replicate_payload(self.chunks.values(), backward_stages))
+        times = timer.seconds()
+        if self.replay is None:
+            return SliceResult(losses, trace, times, executed, p2p=p2p, replicate=replicate)
+        measured = gap_timer.seconds() if gap_timer is not None else []
+        self._after_step_replay(times)
+        return SliceResult(
+            losses,
+            trace,
+            times,
+            executed,
+            [(a, want, got) for (a, want), (_, got) in zip(asked, measured)],
+            gap_timer is not None,
+            p2p,
+            replicate,
+        )
+
+    def _gap_clock(self) -> Dict[str, Any]:
+        """The clock the gap records use: the waiter's own on the CPU (a fake one in tests), CUDA events on a device."""
+        clock = getattr(self._waiter, "clock", None)
+        return {"clock": clock} if clock is not None and self.device.type != "cuda" else {}

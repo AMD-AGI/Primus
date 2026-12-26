@@ -11,6 +11,7 @@ action lists for the layouts the slice plays, the synthetic neighbours, the reco
 import re
 import socket
 import types
+import weakref
 
 import pytest
 
@@ -80,10 +81,173 @@ def test_the_required_keys_are_named():
         sr.SliceConfig.from_mapping("synthetic")
 
 
-def test_dp_replicas_is_validated_by_the_section_and_refused_by_the_runner():
-    assert _cfg(dp_replicas=4).dp_replicas == 4
-    with pytest.raises(NotImplementedError, match="dp_replicas: 4"):
-        sr.SliceRunner(_cfg(dp_replicas=4), torch.nn.Module())
+def test_dp_replicas_is_a_validated_key_and_the_replicate_group_is_only_for_more_than_one():
+    assert _cfg().dp_replicas == 1 and _cfg(dp_replicas=4).dp_replicas == 4
+    with pytest.raises(ValueError, match="replicate_group= is for dp_replicas > 1"):
+        sr.SliceRunner(_cfg(), torch.nn.Module(), replicate_group=object())
+
+
+def test_the_replicate_buffers_need_an_fsdp2_chunk_and_a_process_group():
+    with pytest.raises(ValueError, match="every chunk must be an FSDP2 root"):
+        sr.replicate_payload([torch.nn.Linear(2, 2)])
+    with pytest.raises(ValueError, match="dp_replicas >= 2"):
+        sr.ReplicateBuffers(1)
+    with pytest.raises(ValueError, match="initialise torch.distributed"):
+        sr.ReplicateBuffers(2)
+
+
+def _fake_group(reduce_dtype, param_dtype, orig_dtype, grad_dtype, numels=(6, 2), grad=True):
+    """An FSDP2 parameter group as ``replicate_payload`` reads it: the policy's reduce dtype, each parameter's gather and own dtype, its
+    padded shard size and its sharded gradient."""
+    params = [
+        types.SimpleNamespace(
+            param_dtype=param_dtype,
+            orig_dtype=orig_dtype,
+            padded_sharded_param_size=torch.Size([n]),
+            sharded_param=types.SimpleNamespace(grad=torch.zeros(n, dtype=grad_dtype) if grad else None),
+        )
+        for n in numels
+    ]
+    return types.SimpleNamespace(_reduce_dtype=reduce_dtype, fsdp_params=params)
+
+
+@pytest.mark.parametrize(
+    "reduce,param,orig,grad,want",
+    [
+        (
+            torch.float32,
+            None,
+            torch.float32,
+            torch.float32,
+            torch.float32,
+        ),  # the default: float32 masters, float32 reduce
+        (
+            torch.float32,
+            torch.bfloat16,
+            torch.float32,
+            torch.float32,
+            torch.float32,
+        ),  # bf16 gather, float32 reduce
+        (None, None, torch.bfloat16, torch.bfloat16, torch.bfloat16),  # no policy: the parameter's own dtype
+        (
+            None,
+            torch.bfloat16,
+            torch.float32,
+            torch.bfloat16,
+            torch.bfloat16,
+        ),  # no reduce dtype: the gather's (compute) dtype, not the masters'
+    ],
+)
+def test_the_replicate_buffer_dtype_is_the_reduce_dtype_then_the_gather_dtype_then_the_parameters_own(
+    reduce, param, orig, grad, want
+):
+    entry = sr._group_entry("stage0.root", _fake_group(reduce, param, orig, grad))
+    assert entry == ("stage0.root", 8, want)
+
+
+@pytest.mark.parametrize(
+    "reduce,param,orig,grad",
+    [
+        (torch.bfloat16, None, torch.float32, torch.float32),  # reduce_dtype: bfloat16 with float32 masters
+        (
+            None,
+            torch.bfloat16,
+            torch.float32,
+            torch.float32,
+        ),  # reduces in the gather's dtype, the gradient is float32
+        (torch.float32, None, torch.bfloat16, torch.bfloat16),
+    ],
+)
+def test_a_group_that_reduces_in_another_dtype_than_its_gradient_is_refused(reduce, param, orig, grad):
+    """Real HSDP then holds the reduce-dtype output until the backward ends, which the slice does not hold: refused, not under-reported."""
+    with pytest.raises(
+        ValueError, match=r"reduces in torch\.\w+ but its gradient is torch\.\w+.*holds no such buffer"
+    ):
+        sr._group_entry("stage1.blocks.0", _fake_group(reduce, param, orig, grad))
+
+
+def test_a_group_without_a_gradient_has_no_replicate_buffer():
+    assert (
+        sr._group_entry(
+            "stage0.root", _fake_group(torch.float32, None, torch.float32, torch.float32, grad=False)
+        )
+        is None
+    )
+
+
+def _fake_chunk(stage, trainable=True):
+    return types.SimpleNamespace(
+        stage=stage, parameters=lambda: iter([torch.nn.Parameter(torch.zeros(1), trainable)])
+    )
+
+
+def test_a_chunk_that_ran_a_backward_and_got_no_gradient_is_refused_with_its_stage():
+    with pytest.raises(
+        ValueError,
+        match=r"stage 3 has trainable parameters and ran a backward in this step, but none of its FSDP2",
+    ):
+        sr._refuse_chunk_without_gradient(_fake_chunk(3), 0, {0, 3})
+    # not refused: a gradient arrived, the stage ran no backward (or the step has not run), or it has nothing to train
+    sr._refuse_chunk_without_gradient(_fake_chunk(3), 2, {0, 3})
+    sr._refuse_chunk_without_gradient(_fake_chunk(3), 0, {0})
+    sr._refuse_chunk_without_gradient(_fake_chunk(3), 0, None)
+    sr._refuse_chunk_without_gradient(_fake_chunk(3, trainable=False), 0, {3})
+
+
+def _live_bytes():
+    """The bytes of the distinct CPU storages that live tensors hold (the CPU has no allocator count like ``torch.cuda.memory_allocated``)."""
+    import gc
+
+    gc.collect()
+    storages = {}
+    for obj in gc.get_objects():
+        if issubclass(type(obj), torch.Tensor) and not obj.is_meta:
+            try:
+                storage = obj.untyped_storage()
+                if storage.nbytes():
+                    storages[storage.data_ptr()] = storage.nbytes()
+            except Exception:  # a wrapper subclass has no storage of its own; a freed one is invalid
+                continue
+    return sum(storages.values())
+
+
+def test_the_replicate_all_reduce_works_through_one_scratch_that_is_freed_and_holds_nothing(
+    world_of_one, monkeypatch
+):
+    calls, views = [], []
+    original = dist.all_reduce
+
+    def spy(tensor, *args, **kwargs):
+        calls.append((tensor.numel(), tensor.dtype, tensor.untyped_storage().data_ptr()))
+        views.append(weakref.ref(tensor))
+        return original(tensor, *args, **kwargs)
+
+    monkeypatch.setattr(dist, "all_reduce", spy)
+    buffers = sr.ReplicateBuffers(4)
+    payload = [
+        ("a", 10, torch.float32),
+        ("b", 3, torch.bfloat16),
+        ("empty", 0, torch.float32),
+        ("c", 7, torch.float32),
+    ]
+    live = _live_bytes()
+    out = buffers.reduce(payload)
+    assert [(n, d) for n, d, _ in calls] == [
+        (10, torch.float32),
+        (3, torch.bfloat16),
+        (7, torch.float32),
+    ]  # one all-reduce per buffer
+    assert len({ptr for _, _, ptr in calls}) == 1  # all through the same scratch
+    assert (out["replicas"], out["groups"], out["ops"], out["bytes"]) == (4, 3, 3, 40 + 6 + 28)
+    assert (out["scratch_bytes"], out["resident_bytes"]) == (
+        40,
+        0,
+    )  # the largest buffer, and nothing left allocated
+    assert buffers.moved == {"ops": 3, "bytes": 74}
+    assert all(ref() is None for ref in views)  # the views are gone
+    assert _live_bytes() == live  # and the scratch: no tensor of the call is alive
+    assert not [v for v in vars(buffers).values() if isinstance(v, (torch.Tensor, list))]
+    assert buffers.reduce([])["bytes"] == 0 and buffers.moved["bytes"] == 74
 
 
 def test_cp_is_a_validated_key_with_default_one():
@@ -95,20 +259,13 @@ def test_cp_is_a_validated_key_with_default_one():
 # ------------------------------------------------------------------------------------------------ stubs that refuse
 
 
-def test_traffic_neighbours_are_not_supported_yet():
-    with pytest.raises(NotImplementedError, match="not supported yet"):
-        sr.TrafficNeighbours()
-
-
-def test_timing_replay_refuses_for_now():
-    cfg = _cfg(timing="replay")
-    with pytest.raises(NotImplementedError, match="timing: replay"):
-        sr.SliceRunner(cfg, torch.nn.Module())
-
-
-def test_neighbours_traffic_refuses_at_the_runner():
-    with pytest.raises(NotImplementedError, match="not supported yet"):
+def test_neighbours_traffic_needs_the_pairs_group_and_only_traffic_takes_one():
+    with pytest.raises(ValueError, match="needs traffic_group="):
         sr.SliceRunner(_cfg(neighbours="traffic"), torch.nn.Module())
+    with pytest.raises(ValueError, match="is for neighbours: traffic"):
+        sr.SliceRunner(_cfg(), torch.nn.Module(), traffic_group=object())
+    with pytest.raises(ValueError, match="needs the pair's process group"):
+        sr.TrafficNeighbours([((2, 3), torch.float32)])
 
 
 # ------------------------------------------------------------------------------------------------ torch's pipelining members
