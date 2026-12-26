@@ -33,10 +33,32 @@ Inside an already running container, add `PRIMUS_LAUNCHER=direct`. The log is wr
 The three paths share everything else in the yaml: Turbo FlyDSL grouped GEMM experts with the wgrads added into
 the fp32 `main_grad`, the expert gradient scaling inside the fused Adam (`PRIMUS_FUSED_ADAM_EXPERT_GRAD_SCALE`),
 `ddp_average_in_collective`, compiled norms and Turbo FlyDSL sliding-window attention. As on the 1-GPU proxies, the
-expert wgrads of two micro-batches run as one GEMM whose first write in a step stores the fp32 `main_grad`
-(`PRIMUS_TURBO_GRAD_OWNERSHIP`, `PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT`, `PRIMUS_TURBO_WGRAD_ACCUM_MERGE`), and the
-other parameters' gradients go into `main_grad` two micro-batches at a time (`grad_accum_group`,
+expert wgrads of four micro-batches run as one GEMM whose first write in a step stores the fp32 `main_grad`
+(`PRIMUS_TURBO_GRAD_OWNERSHIP`, `PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT`, `PRIMUS_TURBO_WGRAD_ACCUM_MERGE: 4`), and
+the other parameters' gradients go into `main_grad` four micro-batches at a time (`grad_accum_group: 4`,
 `grad_accum_first_write`).
+
+At EP 4 = DP 4 the experts' data-parallel group is a single rank, so their gradient reduce-scatter and parameter
+all-gather are identities and are skipped (`ddp_skip_single_rank_grad_reduce`). RCCL communicators are created at
+their first collective (`nccl_lazy_init`): the single-rank groups never create one, which frees the device memory
+the four-micro-batch merges and the MXFP8 recipe need.
+
+On gfx1250 the backward of the centered RMSNorm, the gated residual and the experts' SwiGLU run as Primus-Turbo FlyDSL
+kernels (`primus_turbo.flydsl.normalization.muse_norm_bwd_kernel`, `primus_turbo.flydsl.activation.muse_swiglu_bwd_kernel`)
+when the installed Primus-Turbo has them, else the compiled backward runs. The compiled norms use Inductor's
+coordinate-descent tuning.
+
+### Primus-Turbo
+
+The proxies need a Primus-Turbo with:
+
+- `fused_mega_moe_stage2(post_norm_weight=...)` for `MOE=megamoe` (AMD-AGI/Primus-Turbo#819);
+- the merged Mega MoE expert wgrads for `PRIMUS_TURBO_WGRAD_ACCUM_MERGE` with `MOE=megamoe` (AMD-AGI/Primus-Turbo#895);
+- the FlyDSL norm and SwiGLU backward kernels (AMD-AGI/Primus-Turbo#896); optional, without them the compiled
+  backward runs, slower.
+
+To build one before the run, set `REBUILD_PRIMUS_TURBO=1 GPU_ARCHS=gfx1250 PRIMUS_TURBO_REF=<commit>` (see
+`runner/helpers/hooks/00_rebuild_primus_turbo.sh`).
 
 With `megamoe`, the dispatch and the combine move their rows to the peer GPUs with TDM
 (`PRIMUS_TURBO_MEGA_DISPATCH_TDM`, `PRIMUS_TURBO_MEGA_COMBINE_TDM`), and the post-norm stage2 runs its GEMMs and
