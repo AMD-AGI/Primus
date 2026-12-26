@@ -56,8 +56,8 @@ counter cannot see (expert weights run by bmm / grouped_mm) unless the model pro
 are refused without `pp_size > 1` (`schedule` and `stage_metadata` are ignored without PP); `split` together with `first_stage_blocks` / `last_stage_blocks` / `balance` /
 `prologue_cost` / `epilogue_cost`, and `prologue_cost` / `epilogue_cost` without `balance: cost`, fail at setup; a split of the
 wrong length or sum, a stage with no block and `first_stage_blocks` + `last_stage_blocks` leaving a stage empty fail once the
-block count is known. `stage_metadata: dynamic` is refused with `primus_diffusion_moe.router: token_choice`
-(see [expert_parallel.md](expert_parallel.md)).
+block count is known. `stage_metadata: dynamic` with `primus_diffusion_moe.router: token_choice` is refused unless torch provides
+`PipelineStage.register_forward_context` (see [expert_parallel.md](expert_parallel.md)).
 
 `examples/diffusion/configs/MI355X/pp/wan2.1_t2v_14b_diffusers-pp4_dp2_m8-lightends.yaml` is the example above (8/12/12/8
 blocks of Wan 14B; Wan's blocks are all alike, so `balance: cost` would give the same layout). At setup rank 0 logs one
