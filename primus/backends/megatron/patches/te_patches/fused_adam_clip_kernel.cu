@@ -125,10 +125,12 @@ __global__ __launch_bounds__(kBlockSize) void fused_adam_clip_kernel(
   // Lane-contiguous layout: a thread's kPacks packs of 4 elements are blockDim.x * 4 elements apart, so each
   // load / store instruction of a wave covers one contiguous range.
   for (int base = threadIdx.x * 4; base < n_this; base += blockDim.x * 4 * kPacks) {
-    float g[kPacks][4] = {};
-    float p[kPacks][4] = {};
-    float m[kPacks][4] = {};
-    float v[kPacks][4] = {};
+    // One flat update loop over all packs (pack s in elements 4s..4s+3): with it the compiler makes the
+    // fused-multiply-add choices that keep the result bit-identical to TE's multi_tensor_adam.
+    float g[kPacks * 4] = {};
+    float p[kPacks * 4] = {};
+    float m[kPacks * 4] = {};
+    float v[kPacks * 4] = {};
     bool vectorized[kPacks];
 #pragma unroll
     for (int s = 0; s < kPacks; ++s) {
@@ -136,49 +138,46 @@ __global__ __launch_bounds__(kBlockSize) void fused_adam_clip_kernel(
       vectorized[s] = aligned && i + 4 <= n_this;
       if (vectorized[s]) {
         const float4 p0 = load_f4(param + i);
-        p[s][0] = p0.x; p[s][1] = p0.y; p[s][2] = p0.z; p[s][3] = p0.w;
+        p[s * 4 + 0] = p0.x; p[s * 4 + 1] = p0.y; p[s * 4 + 2] = p0.z; p[s * 4 + 3] = p0.w;
         if constexpr (std::is_same_v<GradT, float>) {
           const float4 g0 = load_f4(grad + i);
-          g[s][0] = g0.x; g[s][1] = g0.y; g[s][2] = g0.z; g[s][3] = g0.w;
+          g[s * 4 + 0] = g0.x; g[s * 4 + 1] = g0.y; g[s * 4 + 2] = g0.z; g[s * 4 + 3] = g0.w;
         } else {
-          unpack_bf16x4(load_u2(grad + i), g[s]);
+          unpack_bf16x4(load_u2(grad + i), g + s * 4);
         }
         if constexpr (std::is_same_v<MomentT, float>) {
           const float4 m0 = load_f4(exp_avg + i);
           const float4 v0 = load_f4(exp_avg_sq + i);
-          m[s][0] = m0.x; m[s][1] = m0.y; m[s][2] = m0.z; m[s][3] = m0.w;
-          v[s][0] = v0.x; v[s][1] = v0.y; v[s][2] = v0.z; v[s][3] = v0.w;
+          m[s * 4 + 0] = m0.x; m[s * 4 + 1] = m0.y; m[s * 4 + 2] = m0.z; m[s * 4 + 3] = m0.w;
+          v[s * 4 + 0] = v0.x; v[s * 4 + 1] = v0.y; v[s * 4 + 2] = v0.z; v[s * 4 + 3] = v0.w;
         } else {
-          unpack_bf16x4(load_u2(exp_avg + i), m[s]);
-          unpack_bf16x4(load_u2(exp_avg_sq + i), v[s]);
+          unpack_bf16x4(load_u2(exp_avg + i), m + s * 4);
+          unpack_bf16x4(load_u2(exp_avg_sq + i), v + s * 4);
         }
       } else {
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
           if (i + j < n_this) {
-            g[s][j] = grad[i + j];
-            p[s][j] = param[i + j];
-            m[s][j] = exp_avg[i + j];
-            v[s][j] = exp_avg_sq[i + j];
+            g[s * 4 + j] = grad[i + j];
+            p[s * 4 + j] = param[i + j];
+            m[s * 4 + j] = exp_avg[i + j];
+            v[s * 4 + j] = exp_avg_sq[i + j];
           }
         }
       }
     }
 
 #pragma unroll
-    for (int s = 0; s < kPacks; ++s) {
-#pragma unroll
-      for (int j = 0; j < 4; ++j) {
-        g[s][j] *= grad_scale;
-        if constexpr (!AdamW) g[s][j] += decay * p[s][j];
-        m[s][j] = beta1 * m[s][j] + (1.0f - beta1) * g[s][j];
-        v[s][j] = beta2 * v[s][j] + (1.0f - beta2) * g[s][j] * g[s][j];
-        const float denom = sqrtf(v[s][j] * beta2_corr_inv) + epsilon;
-        if constexpr (AdamW) {
-          p[s][j] = p[s][j] - step_size * (m[s][j] / denom) - lr * decay * p[s][j];
-        } else {
-          p[s][j] -= step_size * (m[s][j] / denom);
-        }
+    for (int j = 0; j < kPacks * 4; ++j) {
+      g[j] *= grad_scale;
+      if constexpr (!AdamW) g[j] += decay * p[j];
+      m[j] = beta1 * m[j] + (1.0f - beta1) * g[j];
+      v[j] = beta2 * v[j] + (1.0f - beta2) * g[j] * g[j];
+      const float denom = sqrtf(v[j] * beta2_corr_inv) + epsilon;
+      if constexpr (AdamW) {
+        p[j] = p[j] - step_size * (m[j] / denom) - lr * decay * p[j];
+      } else {
+        p[j] -= step_size * (m[j] / denom);
       }
     }
 
@@ -186,23 +185,23 @@ __global__ __launch_bounds__(kBlockSize) void fused_adam_clip_kernel(
     for (int s = 0; s < kPacks; ++s) {
       const int i = base + s * blockDim.x * 4;
       if (vectorized[s]) {
-        store_f4(param + i, p[s][0], p[s][1], p[s][2], p[s][3]);
+        store_f4(param + i, p[s * 4 + 0], p[s * 4 + 1], p[s * 4 + 2], p[s * 4 + 3]);
         if constexpr (std::is_same_v<MomentT, float>) {
-          store_f4(exp_avg + i, m[s][0], m[s][1], m[s][2], m[s][3]);
-          store_f4(exp_avg_sq + i, v[s][0], v[s][1], v[s][2], v[s][3]);
+          store_f4(exp_avg + i, m[s * 4 + 0], m[s * 4 + 1], m[s * 4 + 2], m[s * 4 + 3]);
+          store_f4(exp_avg_sq + i, v[s * 4 + 0], v[s * 4 + 1], v[s * 4 + 2], v[s * 4 + 3]);
         } else {
-          store_u2(exp_avg + i, pack_bf16x4(m[s]));
-          store_u2(exp_avg_sq + i, pack_bf16x4(v[s]));
+          store_u2(exp_avg + i, pack_bf16x4(m + s * 4));
+          store_u2(exp_avg_sq + i, pack_bf16x4(v + s * 4));
         }
-        if (model_param != nullptr) store_u2(model_param + i, pack_bf16x4(p[s]));
+        if (model_param != nullptr) store_u2(model_param + i, pack_bf16x4(p + s * 4));
       } else {
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
           if (i + j < n_this) {
-            param[i + j] = p[s][j];
-            exp_avg[i + j] = m[s][j];
-            exp_avg_sq[i + j] = v[s][j];
-            if (model_param != nullptr) model_param[i + j] = static_cast<c10::BFloat16>(p[s][j]);
+            param[i + j] = p[s * 4 + j];
+            exp_avg[i + j] = m[s * 4 + j];
+            exp_avg_sq[i + j] = v[s * 4 + j];
+            if (model_param != nullptr) model_param[i + j] = static_cast<c10::BFloat16>(p[s * 4 + j]);
           }
         }
       }
