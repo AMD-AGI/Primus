@@ -1,0 +1,38 @@
+# GPT-OSS-120B FP8 tensorwise on 64 MI355X without pipeline parallelism: the tuned config at PP1
+# (DP64 with EP8, 4 micro-batches of 8 per rank) plus
+# - full recompute of the first 7 of the 36 layers, so that the whole model's activations fit:
+#   peak 281.7 GiB per GPU (6 layers was 0.4-0.7 % faster, but peaked at 287.3 GiB, the limit);
+# - no attention mask from the dataloader: the causal flash attention does not read it, and
+#   building, pinning and copying it for every micro-batch stalled the host (-3.0 % step);
+# - BFloat16 operands for the FP32 router's two backward GEMMs, accumulated in FP32 (-1.7 % step).
+# The deferred output-layer weight gradient, the forward prefix and the early expert gather need
+# two pipeline stages and are off; the 8-bit expert gather stays on.
+# Measured on 64 GPUs in one allocation, median of steps 3-50: 3627.1 ms per step against 4033.2 ms
+# for the PP2 benchmark config with this change's two options and two queue pairs (+11.2 % tokens
+# per second per GPU, MFU 0.536 -> 0.596). Against the tuned config about +7.6 %: an estimate across
+# allocations, since the tuned config's four settings take 3.2 % off that baseline.
+# Trade-offs: those of the tuned config (no per-bucket NaN check of the gradients, no logged
+# gradient norm), the recomputed layers, and about 6 GiB of free memory per GPU.
+# The env block repeats the tuned config's: a config's env is not inherited through extends (so the
+# benchmark config's expandable segments are not set here either, as measured).
+extends:
+  - gpt_oss_120B-FP8-tensorwise-64gpu-tuned.yaml
+env:
+  NCCL_IB_QPS_PER_CONNECTION: "2"
+  PRIMUS_FUSED_ADAM_CLIP: "1"
+  PRIMUS_FUSED_ADAM_BF16_WRITEBACK: "1"
+  PRIMUS_STATIC_BF16_LOSS_SCALE_CPU: "1"
+  PRIMUS_FUSED_RESIDUAL_NORM: "1"
+modules:
+  pre_trainer:
+    overrides:
+      pipeline_model_parallel_size: 1
+      decoder_first_pipeline_num_layers: null
+      pipeline_forward_prefix_layers: 0
+      early_expert_param_gather: false
+      defer_output_wgrad_compute: false
+      recompute_granularity: full
+      recompute_method: block
+      recompute_num_layers: 7
+      create_attention_mask_in_dataloader: false
+      moe_router_bwd_bf16: true
