@@ -108,6 +108,19 @@ __all__ = [
 ]
 
 
+def _cap_wgrad_accum_merge(cap):
+    """Lower Primus-Turbo's ``PRIMUS_TURBO_WGRAD_ACCUM_MERGE`` to ``cap`` (None: leave it)."""
+    if cap is None:
+        return
+    from primus_turbo.common import envs
+
+    if envs.PRIMUS_TURBO_WGRAD_ACCUM_MERGE > cap:
+        log_rank_0(
+            f"Muse Spark Mega MoE: PRIMUS_TURBO_WGRAD_ACCUM_MERGE {envs.PRIMUS_TURBO_WGRAD_ACCUM_MERGE} -> {cap}"
+        )
+        envs.set_env("PRIMUS_TURBO_WGRAD_ACCUM_MERGE", str(cap))
+
+
 class _FSDP2LayoutBase(MegatronModule):
     """Empty leading base: lets FSDP2's ``fully_shard`` swap the router's class.
 
@@ -644,6 +657,7 @@ class MuseSparkMoELayer(MoELayer):
             f"Muse Spark MoE: Primus-Turbo Mega MoE (EP {ep_size}, post-norm stage2) in place of "
             f"{type(self.token_dispatcher).__name__} + {type(self.experts).__name__}"
         )
+        _cap_wgrad_accum_merge(getattr(config, "muse_spark_mega_moe_wgrad_accum_merge", None))
 
     def forward(self, hidden_states, intermediate_tensors=None, padding_mask=None):
         if not self.mega_moe:
