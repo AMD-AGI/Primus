@@ -1,0 +1,31 @@
+# GPT-OSS-120B FP8 tensorwise on 64 MI355X (8 nodes x 8): the PP1 config
+# (gpt_oss_120B-FP8-tensorwise-64gpu-pp1.yaml) with three more options, each off by default:
+# - expert_fp8_gather_release_u8: free the 8-bit expert gather's uint8 buffers between the first
+#   micro-batch's weight-cache build and the next optimizer step;
+# - turbo_fp8_output_layer: the output layer's three GEMMs in FP8 tensorwise on Primus-Turbo;
+# - expert_grad_reduce_fp8: reduce-scatter the expert gradients in FP8, summed in FP32.
+# A Primus without these options ignores the three keys and runs the PP1 config.
+# Every other setting, 7 recomputed layers among them, is the PP1 config's.
+# About 17 % more tokens per second per GPU than the PP2 reference (the benchmark config with the
+# deferred output-layer weight gradient, the 8-bit expert gather and two queue pairs per
+# connection), measured over 200 iterations (pass --train_iters 200; the benchmark config runs 25).
+# Benchmark settings: the peak is about 288 GiB per GPU, with almost no headroom; a longer sequence,
+# a larger micro-batch or another allocator setting may not fit. The FP8 output layer and the FP8
+# expert gradient reduction change the numerics, and, as in the tuned config, the per-bucket NaN
+# check is off (check_for_nan_in_loss_and_grad: false).
+# The env block repeats the PP1 config's: on this branch's base a config's env is not inherited
+# through extends.
+extends:
+  - gpt_oss_120B-FP8-tensorwise-64gpu-pp1.yaml
+env:
+  NCCL_IB_QPS_PER_CONNECTION: "2"
+  PRIMUS_FUSED_ADAM_CLIP: "1"
+  PRIMUS_FUSED_ADAM_BF16_WRITEBACK: "1"
+  PRIMUS_STATIC_BF16_LOSS_SCALE_CPU: "1"
+  PRIMUS_FUSED_RESIDUAL_NORM: "1"
+modules:
+  pre_trainer:
+    overrides:
+      expert_fp8_gather_release_u8: true
+      turbo_fp8_output_layer: true
+      expert_grad_reduce_fp8: true

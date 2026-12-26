@@ -340,6 +340,20 @@ def validate_args_on_rocm(args):
 
         validate_turbo_fused_grouped_gemm_delay_wgrad(args)
     if any(
+        getattr(args, name, False)
+        for name in (
+            "turbo_fp8_output_layer",
+            "turbo_fp8_output_layer_fwd_only",
+            "turbo_fp8_output_layer_bwd_rowwise",
+            "turbo_fp8_output_layer_ce_fused_topout",
+        )
+    ):
+        from primus.backends.megatron.patches.turbo.fp8_output_layer_patches import (
+            validate_turbo_fp8_output_layer,
+        )
+
+        validate_turbo_fp8_output_layer(args)
+    if any(
         getattr(args, name, None)
         for name in (
             "expert_fp8_param_gather",

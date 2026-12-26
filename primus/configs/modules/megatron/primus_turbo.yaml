@@ -94,6 +94,37 @@ turbo_gemm_wgrad_accum_fusion: null
 # where TE's MXFP8 recipe runs, they run TE MXFP8 instead. A list or a comma-separated string; null / empty keeps
 # every K3 linear on Turbo.
 turbo_gemm_k3_bf16_linears: null
+# GPTModel's output layer on the Primus-Turbo GEMMs inside the model's FP8 context: with
+# fp8_recipe tensorwise its logits, input-gradient and weight-gradient GEMMs run as gemm_fp8
+# (current scaling, BF16 logits) instead of BF16. A numerics change. Requires enable_primus_turbo,
+# fp8 with fp8_recipe tensorwise, model_type gpt, tensor parallel size 1 and
+# untie_embeddings_and_output_weights; refused with defer_output_wgrad_compute, fp8_output_proj,
+# fp8_output_proj_tensorwise, defer_embedding_wgrad_compute, enable_fused_linear_ce,
+# first_last_layers_bf16, multi-token prediction and the zero-bubble / V pipeline schedules.
+turbo_fp8_output_layer: false
+# The output layer with an FP8 forward and a BF16 backward: its logits are turbo_fp8_output_layer's
+# (Turbo gemm_fp8, tensorwise e4m3, bit for bit), while its input and weight gradients are Megatron's
+# BF16 ColumnParallelLinear backward on the saved BF16 input and weight (bit for bit, given the same
+# incoming gradient). Implies turbo_fp8_output_layer for the forward, with the same requirements and
+# refusals; setting both is allowed and gives this layer. A numerics change (the forward's).
+turbo_fp8_output_layer_fwd_only: false
+# With turbo_fp8_output_layer_fwd_only (required): the output layer's input gradient dY @ W on Turbo's
+# rowwise FP8 GEMM, dY cast per token (each row's largest entry, the label's, left out of the cast and
+# added back exactly) and W per column of the hidden size (e4m3), once a step for W.
+# With turbo_fp8_output_layer_bwd_impl: turbo_ck (the default), the logits and the BF16 weight gradient are
+# unchanged (bit for bit); hipblaslt_topout also runs the wgrad in e4m3 (below). A numerics change (the dgrad's).
+turbo_fp8_output_layer_bwd_rowwise: false
+# With turbo_fp8_output_layer_bwd_rowwise: where its GEMMs run, one of turbo_ck, hipblaslt_topout and
+# dgrad_hipblaslt_topout. turbo_ck: the dgrad on Turbo's rowwise
+# GEMM, BF16 wgrad (as above). hipblaslt_topout: dgrad and wgrad in e4m3 on hipBLASLt (torch._scaled_mm),
+# one top-out cast of dY per token shared by both, the label entry added back exactly to dX and dW.
+# dgrad_hipblaslt_topout: the dgrad so, the wgrad BF16 (bit for bit turbo_fp8_output_layer_fwd_only's).
+turbo_fp8_output_layer_bwd_impl: turbo_ck
+# With turbo_fp8_output_layer_bwd_impl: hipblaslt_topout: the cross entropy's backward writes the
+# per-token e4m3 top-out rows of dY, their transpose, scales and label entries directly (one fused
+# Triton pass over the logits, no BF16 dY), bit for bit what the switch off gives. Needs
+# cross_entropy_loss_fusion with cross_entropy_fusion_impl: te.
+turbo_fp8_output_layer_ce_fused_topout: false
 # Fuse the dense SwiGLU MLP chain (fc1 + GLU + fc2) into Primus-Turbo's
 # FlyDSL MXFP4 dense MLP op. Analog of turbo_fused_grouped_gemm for G=1.
 # Default off; Llama-3.1-8B opts in from the experiment YAML.
