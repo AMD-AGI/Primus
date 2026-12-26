@@ -256,7 +256,9 @@ class SliceShardBuildHook:
     def apply(self, model: Any, config: Any) -> Any:
         pm = get_parallel_mesh()
         for chunk in getattr(model, CHUNKS_ATTR):
-            check_uniform_param_dtype(chunk)  # as the engine's FSDP hook does: a clear error before FSDP2's own
+            check_uniform_param_dtype(
+                chunk
+            )  # as the engine's FSDP hook does: a clear error before FSDP2's own
             apply_fsdp(chunk, pm, **fsdp_kwargs(chunk, config))
             chunk.bind_parameters()  # the model's bare parameters become the chunk's shards before the weights are allocated
         return model
@@ -281,6 +283,8 @@ def _pair_group():
         if dist.get_rank() in (first, first + 1):
             mine = group
     return mine
+
+
 def _cp_size(pm: Any) -> int:
     """The context-parallel degree of the parallel mesh ``pm`` (1 without CP)."""
     return int(getattr(getattr(pm, "dims", None), "cp", 1) or 1)
