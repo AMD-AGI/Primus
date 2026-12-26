@@ -22,7 +22,8 @@
 #               Primus-Turbo whose fused_mega_moe_stage2 takes post_norm_weight (AMD-AGI/Primus-Turbo#819)
 # DTYPE selects the recipe: BF16 (default) or MXFP8 (Mega MoE's experts stay bf16 with it).
 # Primus-Turbo: megamoe's merged expert wgrads need AMD-AGI/Primus-Turbo#895; the FlyDSL norm / SwiGLU backward
-# kernels come with AMD-AGI/Primus-Turbo#896 (without them the compiled backward runs). See README.md.
+# kernels come with AMD-AGI/Primus-Turbo#896 (without them the compiled backward runs); deepep's faster notify and
+# sync-free permute come with AMD-AGI/Primus-Turbo#897 / #898. See README.md.
 # GBS defaults to 48 at any MBS, the MAIDAS projection's Config 1 (12 micro-batches per GPU at MBS 1, 6 at MBS 2).
 # Extra Megatron overrides go in EXTRA_ARGS.
 set -euo pipefail
