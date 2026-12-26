@@ -48,6 +48,12 @@ kernels (`primus_turbo.flydsl.normalization.muse_norm_bwd_kernel`, `primus_turbo
 when the installed Primus-Turbo has them, else the compiled backward runs. The compiled norms use Inductor's
 coordinate-descent tuning.
 
+With `deepep`, DeepEP's receive buffers are sized for every token of the 4 ranks (`turbo_deepep_worst_case_recv`,
+see `docs/03-configuration-reference/megatron-parameters.md`), so a dispatch does not wait on the host for its
+received token count. With a Primus-Turbo that has AMD-AGI/Primus-Turbo#898, the worst-case dispatch also hands its
+per-expert counts to the permute without a stream sync, and AMD-AGI/Primus-Turbo#897 sends the dispatch's
+per-expert counts thread-parallel. All three are bit-identical.
+
 ### Primus-Turbo
 
 The proxies need a Primus-Turbo with:
@@ -55,7 +61,10 @@ The proxies need a Primus-Turbo with:
 - `fused_mega_moe_stage2(post_norm_weight=...)` for `MOE=megamoe` (AMD-AGI/Primus-Turbo#819);
 - the merged Mega MoE expert wgrads for `PRIMUS_TURBO_WGRAD_ACCUM_MERGE` with `MOE=megamoe` (AMD-AGI/Primus-Turbo#895);
 - the FlyDSL norm and SwiGLU backward kernels (AMD-AGI/Primus-Turbo#896); optional, without them the compiled
-  backward runs, slower.
+  backward runs, slower;
+- for `MOE=deepep`, the thread-parallel `notify_dispatch` (AMD-AGI/Primus-Turbo#897) and the worst-case dispatch's
+  per-expert counts handed to the permute (AMD-AGI/Primus-Turbo#898); optional, without them the dispatch and the
+  permute are slower.
 
 To build one before the run, set `REBUILD_PRIMUS_TURBO=1 GPU_ARCHS=gfx1250 PRIMUS_TURBO_REF=<commit>` (see
 `runner/helpers/hooks/00_rebuild_primus_turbo.sh`).
