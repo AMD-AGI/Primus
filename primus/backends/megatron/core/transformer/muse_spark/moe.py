@@ -238,6 +238,43 @@ def _run_forward_pre_hooks(module, x):
     return args[0]
 
 
+_FLYDSL_SWIGLU = []
+
+
+def _flydsl_swiglu_bwd(x):
+    """Primus-Turbo's FlyDSL SwiGLU backward when it takes ``x`` (gfx1250, a supported width), else None."""
+    if not _FLYDSL_SWIGLU:
+        kernels = None
+        try:
+            from primus.core.utils.gpu_arch import is_gfx1250
+
+            if is_gfx1250():
+                from primus_turbo.flydsl.activation import (
+                    muse_swiglu_bwd_kernel as kernels,
+                )
+        except ImportError:
+            kernels = None
+        _FLYDSL_SWIGLU.append(kernels)
+    kernels = _FLYDSL_SWIGLU[0]
+    return kernels if kernels is not None and kernels.muse_swiglu_bwd_supported(x) else None
+
+
+class _SwiGLUFlyDSLBackward(torch.autograd.Function):
+    """``compiled(swiglu_math)`` forward; the backward as Primus-Turbo's FlyDSL kernel (the eager bf16 formula, at
+    about three times the bandwidth of the compiled region's backward on gfx1250)."""
+
+    @staticmethod
+    def forward(ctx, x, kernels):
+        ctx.save_for_backward(x)
+        ctx.kernels = kernels
+        return compiled(swiglu_math)(x)
+
+    @staticmethod
+    def backward(ctx, g):
+        (x,) = ctx.saved_tensors
+        return ctx.kernels.muse_swiglu_bwd(x, g.contiguous()), None
+
+
 class _PostExpertNormMixin:
     """Run the experts with unit probs, then ``post_expert_norm`` and the routing prob."""
 
@@ -260,6 +297,9 @@ class _PostExpertNormMixin:
             and c.activation_func_clamp_value is None
             and not c.glu_linear_offset
         ):
+            kernels = _flydsl_swiglu_bwd(intermediate_parallel)
+            if kernels is not None and torch.is_grad_enabled() and intermediate_parallel.requires_grad:
+                return _SwiGLUFlyDSLBackward.apply(intermediate_parallel, kernels)
             return compiled(swiglu_math)(intermediate_parallel)
         return super().bias_act_func(intermediate_parallel, bias_parallel, permuted_probs)
 

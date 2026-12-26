@@ -200,8 +200,14 @@ def compiled(fn):
 
     Shapes are static until one changes: under expert parallelism the expert SwiGLU sees a
     different row count every step, and ``dynamic=False`` would recompile for each until
-    ``fullgraph=True`` hits the recompile limit."""
+    ``fullgraph=True`` hits the recompile limit.
+
+    Inductor's coordinate-descent tuning picks each reduction's block sizes and warps: on gfx1250 the gated residual
+    regions and the backward regions run 15-45 % faster than with its default heuristics, for a few seconds more
+    compile time per region and shape."""
     c = _COMPILED.get(fn)
     if c is None:
-        c = _COMPILED[fn] = torch.compile(fn, dynamic=None, fullgraph=True)
+        c = _COMPILED[fn] = torch.compile(
+            fn, dynamic=None, fullgraph=True, options={"coordinate_descent_tuning": True}
+        )
     return c
