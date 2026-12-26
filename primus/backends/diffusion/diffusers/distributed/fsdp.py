@@ -46,6 +46,7 @@ options.declare(
     "keep_self_attention_outputs",  # with activation_checkpointing: save each self-attention output (default false)
     "keep_ffn_up_outputs",  # with activation_checkpointing: save each FFN up-projection output (default false)
     "activation_checkpointing_skip_last_blocks",  # with activation_checkpointing: the last N units run without it (0)
+    "param_dtype",  # parameter storage dtype: "float32" (default: fp32 master weights, bf16 autocast) | "bfloat16"
 )
 
 SKIP_LAST_KEY = "primus_diffusion_parallel.activation_checkpointing_skip_last_blocks"
@@ -71,6 +72,49 @@ def reduce_dtype_from_options() -> str:
             f"primus_diffusion_parallel.reduce_dtype must be one of {_REDUCE_DTYPES}, got {value!r}"
         )
     return value
+
+
+_PARAM_DTYPES = ("float32", "bfloat16")
+
+
+def param_dtype_from_options() -> str:
+    """``primus_diffusion_parallel.param_dtype`` (default ``float32``). ``bfloat16`` stores the parameters, the gradients and
+    the AdamW state in bf16 and runs without autocast (the NeMo AutoModel recipes' ``torch_dtype == compute_dtype`` setup);
+    ``float32`` keeps fp32 master weights under bf16 autocast, bit for bit as before the key existed."""
+    value = options.string("primus_diffusion_parallel.param_dtype", "float32").lower()
+    if value not in _PARAM_DTYPES:
+        raise ValueError(
+            f"primus_diffusion_parallel.param_dtype must be one of {_PARAM_DTYPES}, got {value!r}"
+        )
+    return value
+
+
+def check_uniform_param_dtype(model: Any) -> None:
+    """``param_dtype: bfloat16`` under FSDP2 needs every trainable parameter in one dtype: FSDP2 raises ``FSDP expects
+    uniform original parameter dtype`` at the first forward when a wrap unit mixes them. A model that keeps some modules
+    in fp32 inside a bf16 load (the Wan classes: ``scale_shift_table``, the time embedder, ``norm2``) does, so it is
+    refused here, naming the key and the fp32 parameters. Frozen parameters (the base weights under LoRA) do not count.
+    """
+    import torch
+
+    param_dtype = param_dtype_from_options()
+    if param_dtype == "float32":
+        return
+    by_dtype: dict = {}
+    for name, p in model.named_parameters():
+        if p.requires_grad:
+            by_dtype.setdefault(p.dtype, []).append(name)
+    if len(by_dtype) < 2:
+        return
+    wanted = getattr(torch, param_dtype)
+    odd = sorted(name for dtype, names in by_dtype.items() if dtype != wanted for name in names)
+    modules = sorted({name.rpartition(".")[0] or name for name in odd})
+    shown = ", ".join(modules[:4]) + (f", ... ({len(modules)} modules)" if len(modules) > 4 else "")
+    raise ValueError(
+        f"primus_diffusion_parallel.param_dtype: {param_dtype} cannot be used with FSDP for {type(model).__name__}: it keeps "
+        f"{len(odd)} trainable parameters in another dtype than {param_dtype} ({shown}), and FSDP2 needs one dtype per "
+        f"wrap unit. Use param_dtype: float32, or a model whose parameters all load in {param_dtype} (Flux does)"
+    )
 
 
 BF16_GATHER_MODES = ("off", "blocks", "all")
@@ -294,6 +338,7 @@ class FsdpBuildHook:
         return applies
 
     def apply(self, model: Any, config: Any) -> Any:
+        check_uniform_param_dtype(model)
         return apply_fsdp(model, get_parallel_mesh(), **fsdp_kwargs(model, config))
 
 
