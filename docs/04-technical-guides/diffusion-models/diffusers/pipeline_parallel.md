@@ -149,10 +149,10 @@ The trainer runs it for one configuration (see "The trainer's slice run" below);
           rank: 1                # the virtual rank this process plays
           schedule: interleaved  # interleaved | zbv (zbv: V = 2) | 1f1b (V = 1)
           microbatches: 8
-          neighbours: synthetic  # synthetic | replay ({mode: replay, path: file}) | traffic (not supported yet: raises)
-          timing: free           # free | replay (not supported yet: raises)
+          neighbours: synthetic  # synthetic | replay ({mode: replay, path: file}) | traffic (real-size point-to-point between the two ranks of a pair)
+          timing: free           # free | replay (idle gaps from the schedule simulator before each receive)
           cp: 1                  # context-parallel degree (equal to parallelism.sp_size): the carry is the CP-local shape
-          dp_replicas: 1         # only 1 (a larger value raises: the replica emulation is not built yet)
+          dp_replicas: 1         # R > 1: all-reduce the replicate buffers of hybrid sharding at the end of each step (nothing held between steps)
 ```
 
 `synthetic` hands the stage a seeded carry of the exact shape and a seeded gradient and drops what it sends; `replay` uses the
@@ -167,6 +167,92 @@ The runner and the recorder call and patch members of torch's private `torch.dis
 parameters the runner passes; a torch that lacks one is refused with the member named. After a torch bump run the slice tests
 (`tests/unit_tests/backends/diffusion/diffusers/distributed/test_slice_*.py`), which compare the slice bitwise with a real pipeline.
 
+### `neighbours: traffic` (the pipeline's point-to-point at real size)
+
+`synthetic` makes the neighbours up and sends nothing. `traffic` keeps the made-up carry (so the stage computes on the same values and
+every gradient is bitwise the `synthetic` one) and makes the real pipeline's sends and receives of rank `k` as well, with the dtype, shape
+and count of the tensors the real `get_{fwd,bwd}_{send,recv}_ops` build for each action: a forward send per stage whose next stage is on
+another rank, the input gradients as the backward send (a missing gradient is not sent), the receives into buffers of the carry's
+signature. The slice's world is split into pairs of ranks (`2j` with `2j + 1`, so it needs an even number of ranks; each pair has a
+process group of its own, passed to `SliceRunner` as `traffic_group`). Pair rank 0 plays the real rank (it sends where the real rank sends
+and receives where it receives); pair rank 1 plays the neighbour side of each message, so both sides run the same schedule, reach the
+same points together and cannot deadlock. The received data is scratch and is dropped. A send is posted after the action's timer has
+stopped (the real pipeline's sends are actions of their own, outside the stage's forward and backward) and the step waits for all of
+them at its end. `SliceResult.p2p` is the step's message log, `(direction, kind, stage, micro-batch) -> ((dtype, shape), ...)` (the key and
+value of `PipelineRecorder.p2p`); the counts come from `slice_runner.p2p_bytes(result.p2p)`, which gives `{"send": [tensors, bytes],
+"recv": [tensors, bytes]}` of the step. On CPU/gloo every message has its own tag; NCCL and RCCL match by order.
+
+It keeps `synthetic`'s receive (a CPU draw and a blocking copy of the made-up carry), so `traffic` is for checking and sizing the traffic
+and not for timing a stage on a GPU; the trainer takes it for rank 0 only (a rank that is not 0 needs a recording to know the carry's
+shapes), like `synthetic`.
+
+Tested on CPU (gloo) only: the traffic over RCCL, which matches messages by order and not by tag, has not run on a GPU.
+
+### `timing: replay` (the idle gaps of the real pipeline)
+
+`timing: free` runs the actions back to back, so an action that waits for a neighbour in the real pipeline starts at once. `timing:
+replay` puts the real pipeline's idle time back: before each action that receives (the forward of a stage whose previous stage is on
+another rank, the `I` or `B` of a stage whose next stage is) the stage waits the gap that the schedule simulator
+(`slice_runner.simulate_schedule`) gives for that action. The simulator runs torch's action lists of all `pp` ranks against each other with
+a cost for each `F`, `I`, `W` or `B` of each stage: a rank runs its actions in order and an action starts when the rank is free and its
+input has been sent (plus `p2p` seconds between ranks; the V turn inside a rank is immediate). Sends take no rank time and receives do not
+block, as in the real runtime. With uniform costs it gives the closed forms of `1f1b` (`(p - 1) / (M + p - 1)`) and of the interleaved
+schedule (`(p - 1) / V` of a stage's time on top of `M`), and with `lockstep=True` (one unit step per action, sends and receives included)
+it puts every action of every schedule, ZBV included, at the step of torch's own `_simulate_comms_compute`.
+
+Where the costs come from: the first `primus_diffusion_pp.record_warmup_steps` steps of the run (default 1: the steps the real run's
+records skip as well, because on a GPU the first step carries lazy initialisation and first launches) run without gaps and are not
+measured; the next step runs without gaps too and records the time of every action; the median per kind and stage (a stage this rank
+does not run costs the mean of the ones it does) is the cost table, and the steps after it wait the gaps. Pass
+`replay=ReplayTiming(costs=..., p2p=..., jitter=..., seed=..., warmup_steps=..., calibration_steps=...)` from code to give the costs of
+every stage, a message latency, a seeded spread or the number of steps to skip and to measure (`warmup_steps` is 0 there; the trainer
+passes `record_warmup_steps`). `SliceResult.gaps` lists the gap asked for and the time the wait took, per receiving action, and
+`SliceRunner.simulation` is the simulator's run. The gaps change no value (the numerics of `free` and `replay` are the same bits).
+
+On a CUDA device the gap is a busy wait on the current stream (`DeviceWaiter`: torch's own sleep op, `torch.cuda._sleep`, calibrated to
+cycles per second once per run with CUDA events), because the real stage idles in a receive that keeps the stream busy; a host sleep would
+only delay the next launch. On the CPU it is a host sleep (`HostWaiter`). The gap is placed before the receive. With the interleaved and
+ZBV schedules, whose action lists carry the gather as an action of its own, the stage's gather for the next action has been issued before
+the gap, so the all-gather overlaps the idle time as it does in the real pipeline. With `1f1b`, the only schedule the trainer's slice
+runs, FSDP gathers inside `F` and `B` (its hooks), after the gap: no gather overlaps the idle time, and the all-gather time is inside the
+action's own record.
+
+Tested on CPU (gloo) only: `DeviceWaiter` (the sleep op, its calibration and the wait on a stream) has run with fakes and has not run on a
+GPU, so it is not known that the device wait lasts the time asked for.
+
+### `dp_replicas` (the data-parallel replicas of hybrid sharding)
+
+A slice has one data-parallel replica; the real run, with hybrid sharding (`parallelism.dp_replicate: R`), has R. FSDP2 reduce-scatters
+the gradient of each of its parameter groups over the shard group and then all-reduces the scattered gradient over the replicate group,
+**in place** on the reduce-scatter output: the group's padded shard in the reduce dtype (`float32` by default), the tensor that backs the
+sharded gradients (each `.grad` is a view of it when the reduce dtype is the gradient's dtype). So a real HSDP rank holds no buffer beside
+its gradients, and at the same shard size it holds what the slice holds at `dp_replicas: 1`. A group whose parameters got no gradient does
+not reduce.
+
+With `dp_replicas: R` (R > 1) the slice, at the end of every step, all-reduces what the replicate group would all-reduce: one buffer per
+FSDP2 parameter group that has a parameter with a gradient, with that group's padded-shard size and reduce dtype, over the slice's world
+(the stage's world in the trainer; `replicate_group=` of `SliceRunner` from code). The all-reduces run one after the other through **one
+scratch tensor** of the largest group's bytes, allocated inside the call and freed at its end: **nothing is held between steps**, the same
+operations and bytes cross the links as in the real run, and the memory after a step equals the memory at `dp_replicas: 1`. No gradient,
+loss or parameter changes (bitwise equal to `dp_replicas: 1`). `SliceResult.replicate` gives `groups` (the all-reduces), `ops`, `bytes` (the
+payload of the step), `scratch_bytes` (the transient peak), `resident_bytes` (0: what the call leaves allocated; on a CUDA device the
+allocator's own count of it) and `seconds` of the all-reduces (CUDA events on a device), and the trainer logs the first step once. The payload
+does not depend on R: a ring all-reduce over R ranks moves `2 (R - 1) / R` of it per rank and the emulation's ring is over the slice's world,
+so the difference to the real replicate group's time (for example one over the NIC) is added by the projection, not measured. The
+all-reduces are issued after the last action, so they are not overlapped with the stage's compute as a real replicate all-reduce is (which
+starts when a stage's last backward ends).
+
+Refused, because the slice would report less than a real rank holds or counts: a group whose reduce dtype is not its gradient's dtype
+(`reduce_dtype: bfloat16` with float32 master parameters: a real rank keeps the bfloat16 reduce output until the backward ends, next to the
+gradient), and a chunk that has trainable parameters and ran a backward but got no gradient in any of its groups (the gradient went missing, so a
+count of its all-reduce would be short; the message names the stage). Every chunk must be an FSDP2 root; the trainer's slice already is. It is not hybrid sharding itself:
+`parallelism.dp_replicate > 1` is still refused for a slice.
+
+Tested on CPU (gloo) only: the all-reduce on RCCL and the CUDA allocator's count of the memory (`resident_bytes`) have not run on a GPU.
+The ZBV test cases shard with `reshard_after_forward: false` (with `true` the slice runner refuses the schedule when it is made, see the
+`zbv` note above; the test makes one with `true` and checks the refusal) and compare every parameter's gradient of the slice with the real
+rank's.
+
 ### The trainer's slice run
 
 With `parallelism.pp_size: 1` and `primus_diffusion_pp.virtual` set, the trainer plays pipeline rank `rank` of the emulated pipeline on
@@ -178,9 +264,9 @@ reads the samples and draws the noise rank `(k, s)` of the real run does. What i
 does not own the last stage logs `loss=nan` (no loss, not zero), and the global gradient norm is the recorded one of the step
 (`neighbours: replay`) or the stage's local norm (`neighbours: synthetic`, said once in the log).
 
-Supported: `V: 1`, `schedule: 1f1b`, `neighbours: replay`, or `synthetic` for rank 0, `timing: free`, `cp: 1` or, for a model that declares
+Supported: `V: 1`, `schedule: 1f1b`, `neighbours: replay`, or `synthetic` or `traffic` for rank 0, `timing: free` or `replay`, `cp: 1` or, for a model that declares
 `pp_cp`, `cp` equal to `parallelism.sp_size` (see "Context parallelism" above; the recording paths then need `{cp_rank}`), no tensor
-parallelism, no hybrid sharding, `dp_replicas: 1`, activation checkpointing off or full (`activation_checkpointing_skip_last_blocks` is refused), expert parallelism off or token-choice, and no checkpoint or
+parallelism, no hybrid sharding (`dp_replicas` emulates it), activation checkpointing off or full (`activation_checkpointing_skip_last_blocks` is refused), expert parallelism off or token-choice, and no checkpoint or
 export (`training.save_steps` unset, no `training.output_dir` with `checkpoint.final_save`). `microbatches` must equal
 `training.gradient_accumulation_steps`. Everything else is refused at setup with a message that names the key and says "not supported yet".
 
