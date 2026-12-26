@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import functools
 from typing import Optional, Tuple, Union
 
 import torch
@@ -102,6 +103,29 @@ class PrimusGroupedMLP(TEGroupedMLP):
         self.turbo_fused_grouped_gemm = getattr(args, "turbo_fused_grouped_gemm", False)
         if self.turbo_fused_grouped_gemm:
             self._check_turbo_fused_grouped_gemm_contract()
+        self.wgrad_deferral = None
+        if (
+            self.turbo_fused_grouped_gemm
+            and getattr(args, "turbo_fused_grouped_gemm_delay_wgrad", False)
+            and config.overlap_moe_expert_parallel_comm
+        ):
+            self.enable_wgrad_deferral()
+
+    def enable_wgrad_deferral(self) -> None:
+        """``turbo_fused_grouped_gemm_delay_wgrad``: the fused FP8 (tensorwise) op's wgrad GEMMs wait for
+        ``self.wgrad_deferral.run()``, which the combined-1F1B mlp node calls in its backward_dw
+        (``patches/moe_patches/deferred_expert_wgrad_patches.py``)."""
+        from primus.backends.megatron.core.transformer.deferred_expert_wgrad import (
+            ExpertWgradDeferral,
+        )
+        from primus.backends.megatron.patches.moe_patches.deferred_expert_wgrad_patches import (
+            DEFERRAL_ATTR,
+        )
+
+        self.wgrad_deferral = ExpertWgradDeferral()
+        # DDP's grad-ready hooks of these weights are held until the wgrad has run.
+        for linear in (self.linear_fc1, self.linear_fc2):
+            setattr(linear.weights, DEFERRAL_ATTR, self.wgrad_deferral)
 
     def _check_turbo_fused_grouped_gemm_contract(self) -> None:
         """Fail early on configs the fused grouped-MLP op does not implement."""
@@ -331,6 +355,17 @@ class PrimusGroupedMLP(TEGroupedMLP):
                 "`turbo_fused_grouped_gemm` only available when Turbo FP8 "
                 "(current or mxfp8 scaling) or Turbo FP4 is enabled."
             )
+
+        if (
+            self.wgrad_deferral is not None
+            and PrimusTurboLowPrecisionGlobalStateManager.is_turbo_fp8_enabled()
+            and quant_config.current_scaling()
+        ):
+            from primus.backends.megatron.core.transformer.deferred_expert_wgrad import (
+                grouped_mlp_fp8_deferred_wgrad,
+            )
+
+            mlp_op = functools.partial(grouped_mlp_fp8_deferred_wgrad, self.wgrad_deferral)
 
         def _turbo_fused_grouped_mlp(hidden, group_lens, probs):
             # w1/w2 stay in the closure: they may be a QuantizedTensorPair (not a

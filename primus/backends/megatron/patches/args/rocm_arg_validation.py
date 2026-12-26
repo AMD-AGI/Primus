@@ -325,6 +325,12 @@ def validate_args_on_rocm(args):
         )
 
         validate_output_wgrad_deferral(args)
+    if getattr(args, "turbo_fused_grouped_gemm_delay_wgrad", False):
+        from primus.backends.megatron.patches.moe_patches.deferred_expert_wgrad_patches import (
+            validate_turbo_fused_grouped_gemm_delay_wgrad,
+        )
+
+        validate_turbo_fused_grouped_gemm_delay_wgrad(args)
     if any(
         getattr(args, name, None)
         for name in (
