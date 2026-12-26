@@ -340,4 +340,7 @@ class ContextParallelBuildHook:
 
     def apply(self, model: Any, config: Any) -> Any:
         ulysses, ring = cp_degrees()
+        target = model.get_base_model() if hasattr(model, "get_base_model") else model
+        if isinstance(target, PrimusDiffusionModel):  # the model refuses what it cannot do, before the plan
+            target.check_context_parallel(ulysses, ring, getattr(config, "autocast_dtype", None))
         return enable_context_parallel(model, ulysses, ring)

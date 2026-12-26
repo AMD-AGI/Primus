@@ -1,0 +1,17 @@
+# FLUX.2 Klein on the diffusers path (model.impl: diffusers); the same class serves FLUX.2 dev (model.name: flux2).
+# The path is a diffusers-format directory (or hub id). Subfolder: explicit model.config.subfolder ('' = root) wins;
+# config.json at the root loads from the root; model_index.json or transformer/config.json selects "transformer"; any
+# other existing directory is an error; a path that does not exist is a hub id ("transformer").
+# Text-to-image only. Latents must be 2x2-patchified and batch-norm normalized (the statistics live in the VAE); a dataset
+# holding the VAE layout (in_channels // 4 channels, not normalized) is refused.
+# Context parallelism with fp32 blocks under bf16 autocast needs primus_diffusion_attention.backend: flash (refused at setup
+# with the native sdpa backend; see docs/04-technical-guides/diffusion-models/diffusers/model_breadth.md). `fp8` is not declared.
+# The default is the undistilled FLUX.2-klein-base-4B, the usual fine-tuning target; FLUX.2-klein-4B is step-distilled
+# (same transformer shape). Released Klein shape: 24 heads x 128, 5 double + 20 single blocks, joint_attention_dim 7680,
+# in_channels 128, guidance_embeds false. (The shape was read from the hub config.json; no weights were loaded here.)
+# For a random-init model drop load_from_pretrained_path and give `arch` (the released transformer/config.json fields).
+model:
+  name: flux2
+  impl: diffusers
+  config:
+    load_from_pretrained_path: ${PRETRAINED_PATH:black-forest-labs/FLUX.2-klein-base-4B}
