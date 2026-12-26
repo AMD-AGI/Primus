@@ -129,8 +129,8 @@ def validate_eval_micro_batch_size(args) -> None:
 
     Evaluation swaps ``args.micro_batch_size`` to ``eval_micro_batch_size`` (so the
     tensor-parallel batch broadcast agrees), but buffers sized from the training
-    microbatch at init are not rebuilt: Turbo sync-free MoE stages 2 and 3, TP
-    communication overlap and per-layer CUDA graphs.
+    microbatch at init are not rebuilt: Turbo sync-free MoE stages 2 and 3, the Turbo DeepEP
+    worst-case receive buffers, TP communication overlap and per-layer CUDA graphs.
     """
     eval_size = getattr(args, "eval_micro_batch_size", None)
     if eval_size is None or eval_size == args.micro_batch_size:
@@ -138,6 +138,8 @@ def validate_eval_micro_batch_size(args) -> None:
     conflicts = []
     if (getattr(args, "turbo_sync_free_moe_stage", 0) or 0) >= 2:
         conflicts.append("turbo_sync_free_moe_stage >= 2")
+    if getattr(args, "turbo_deepep_worst_case_recv", False):
+        conflicts.append("turbo_deepep_worst_case_recv=True")
     if getattr(args, "tp_comm_overlap", False):
         conflicts.append("tp_comm_overlap=True")
     if getattr(args, "cuda_graph_impl", "none") in ("local", "transformer_engine"):
@@ -192,6 +194,17 @@ def validate_turbo_grouped_gemm_with_muon(args) -> None:
             "3-D expert weights are not orthogonalized by Muon and would train with "
             f"{getattr(args, 'muon_scalar_optimizer', 'adam')} instead. {advice}."
         )
+
+
+def validate_turbo_deepep_worst_case_recv(args) -> None:
+    """The worst-case DeepEP receive buffers leave the per-expert token counts on the device, which
+    only the Turbo grouped GEMM experts read."""
+    option = "turbo_deepep_worst_case_recv"
+    if not getattr(args, option, False):
+        return
+    for required in ("enable_primus_turbo", "use_turbo_deepep", "use_turbo_grouped_gemm"):
+        if not getattr(args, required, False):
+            raise ValueError(f"{option}=True requires {required}=True.")
 
 
 def validate_turbo_fp8_permute(args) -> None:
@@ -421,6 +434,7 @@ def validate_args_on_rocm(args):
     validate_turbo_grouped_gemm_without_padding(args)
     validate_turbo_grouped_gemm_with_muon(args)
     validate_turbo_fp8_permute(args)
+    validate_turbo_deepep_worst_case_recv(args)
     validate_turbo_attention_backend(args)
     # After sync-free MoE, which may auto-enable use_turbo_grouped_gemm.
     warn_turbo_grouped_gemm_without_expandable_segments(args)

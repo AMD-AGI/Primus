@@ -3037,7 +3037,8 @@ class PrimusTurboDeepEPTokenDispatcher(MoETokenDispatcher):
 
         # enable sync-free moe to elimiate deepep cpu busy-wait
         num_worst_tokens, permute_max_token_num = 0, 0
-        if args.turbo_sync_free_moe_stage > 1:
+        # turbo_deepep_worst_case_recv: the worst-case receive buffers of stage 2 without its fused router
+        if args.turbo_sync_free_moe_stage > 1 or getattr(args, "turbo_deepep_worst_case_recv", False):
             if args.sequence_parallel:
                 seq_length = args.seq_length // self.tp_size
             else:
