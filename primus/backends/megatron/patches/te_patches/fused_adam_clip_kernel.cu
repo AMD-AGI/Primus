@@ -15,12 +15,11 @@
 namespace {
 
 constexpr int kBlockSize = 512;
-constexpr int kIlp = 8;
+constexpr int kPacks = 2;
 
-// Every operand is read and written once per step: the 16-byte accesses are non-temporal, which keeps them from
-// evicting each other in the caches (faster than plain accesses on gfx1250).
+// Every operand is read and written once per step: the accesses are non-temporal, which keeps them from evicting
+// each other in the caches (faster than plain accesses on gfx1250).
 typedef float NtF4 __attribute__((ext_vector_type(4)));
-typedef unsigned int NtU4 __attribute__((ext_vector_type(4)));
 
 __device__ __forceinline__ float4 load_f4(const float* p) {
   const NtF4 v = __builtin_nontemporal_load(reinterpret_cast<const NtF4*>(p));
@@ -32,40 +31,37 @@ __device__ __forceinline__ void store_f4(float* p, float x, float y, float z, fl
   __builtin_nontemporal_store(v, reinterpret_cast<NtF4*>(p));
 }
 
+typedef unsigned int NtU2 __attribute__((ext_vector_type(2)));
+
 template <typename T>
-__device__ __forceinline__ uint4 load_u4(const T* p) {
-  const NtU4 v = __builtin_nontemporal_load(reinterpret_cast<const NtU4*>(p));
-  return {v.x, v.y, v.z, v.w};
+__device__ __forceinline__ uint2 load_u2(const T* p) {
+  const NtU2 v = __builtin_nontemporal_load(reinterpret_cast<const NtU2*>(p));
+  return {v.x, v.y};
 }
 
 template <typename T>
-__device__ __forceinline__ void store_u4(T* p, const uint4& u) {
-  const NtU4 v = {u.x, u.y, u.z, u.w};
-  __builtin_nontemporal_store(v, reinterpret_cast<NtU4*>(p));
+__device__ __forceinline__ void store_u2(T* p, const uint2& u) {
+  const NtU2 v = {u.x, u.y};
+  __builtin_nontemporal_store(v, reinterpret_cast<NtU2*>(p));
 }
 
-__device__ __forceinline__ void unpack_bf16x8(const uint4& packed, float* values) {
-  const uint32_t words[kIlp / 2] = {packed.x, packed.y, packed.z, packed.w};
+__device__ __forceinline__ void unpack_bf16x4(const uint2& packed, float* values) {
+  const uint32_t words[2] = {packed.x, packed.y};
 #pragma unroll
-  for (int j = 0; j < kIlp / 2; ++j) {
-    values[j * 2] = c10::detail::f32_from_bits(
-        static_cast<uint16_t>(words[j] & UINT32_C(0xffff)));
-    values[j * 2 + 1] = c10::detail::f32_from_bits(
-        static_cast<uint16_t>(words[j] >> 16));
+  for (int j = 0; j < 2; ++j) {
+    values[j * 2] = c10::detail::f32_from_bits(static_cast<uint16_t>(words[j] & UINT32_C(0xffff)));
+    values[j * 2 + 1] = c10::detail::f32_from_bits(static_cast<uint16_t>(words[j] >> 16));
   }
 }
 
-__device__ __forceinline__ uint4 pack_bf16x8(const float* values) {
-  uint32_t words[kIlp / 2];
+__device__ __forceinline__ uint2 pack_bf16x4(const float* values) {
+  uint32_t words[2];
 #pragma unroll
-  for (int j = 0; j < kIlp / 2; ++j) {
-    words[j] = static_cast<uint32_t>(
-                   c10::detail::round_to_nearest_even(values[j * 2])) |
-        (static_cast<uint32_t>(
-             c10::detail::round_to_nearest_even(values[j * 2 + 1]))
-         << 16);
+  for (int j = 0; j < 2; ++j) {
+    words[j] = static_cast<uint32_t>(c10::detail::round_to_nearest_even(values[j * 2])) |
+        (static_cast<uint32_t>(c10::detail::round_to_nearest_even(values[j * 2 + 1])) << 16);
   }
-  return {words[0], words[1], words[2], words[3]};
+  return {words[0], words[1]};
 }
 
 template <bool AdamW, typename MomentT, typename GradT>
@@ -126,57 +122,53 @@ __global__ __launch_bounds__(kBlockSize) void fused_adam_clip_kernel(
   __syncthreads();
   const float grad_scale = grad_scale_shared;
 
-  for (int i = threadIdx.x * kIlp; i < n_this;
-       i += blockDim.x * kIlp) {
-    float g[kIlp] = {};
-    float p[kIlp] = {};
-    float m[kIlp] = {};
-    float v[kIlp] = {};
-    const bool vectorized = aligned && i + kIlp <= n_this;
-
-    if (vectorized) {
-      const float4 p0 = load_f4(param + i);
-      const float4 p1 = load_f4(param + i + 4);
-      if constexpr (std::is_same_v<GradT, float>) {
-        const float4 g0 = load_f4(grad + i);
-        const float4 g1 = load_f4(grad + i + 4);
-        g[0] = g0.x; g[1] = g0.y; g[2] = g0.z; g[3] = g0.w;
-        g[4] = g1.x; g[5] = g1.y; g[6] = g1.z; g[7] = g1.w;
-      } else {
-        const uint4 packed_g = load_u4(grad + i);
-        unpack_bf16x8(packed_g, g);
-      }
-      p[0] = p0.x; p[1] = p0.y; p[2] = p0.z; p[3] = p0.w;
-      p[4] = p1.x; p[5] = p1.y; p[6] = p1.z; p[7] = p1.w;
-      if constexpr (std::is_same_v<MomentT, float>) {
-        const float4 m0 = load_f4(exp_avg + i);
-        const float4 m1 = load_f4(exp_avg + i + 4);
-        const float4 v0 = load_f4(exp_avg_sq + i);
-        const float4 v1 = load_f4(exp_avg_sq + i + 4);
-        m[0] = m0.x; m[1] = m0.y; m[2] = m0.z; m[3] = m0.w;
-        m[4] = m1.x; m[5] = m1.y; m[6] = m1.z; m[7] = m1.w;
-        v[0] = v0.x; v[1] = v0.y; v[2] = v0.z; v[3] = v0.w;
-        v[4] = v1.x; v[5] = v1.y; v[6] = v1.z; v[7] = v1.w;
-      } else {
-        const uint4 packed_m = load_u4(exp_avg + i);
-        const uint4 packed_v = load_u4(exp_avg_sq + i);
-        unpack_bf16x8(packed_m, m);
-        unpack_bf16x8(packed_v, v);
-      }
-    } else {
+  // Lane-contiguous layout: a thread's kPacks packs of 4 elements are blockDim.x * 4 elements apart, so each
+  // load / store instruction of a wave covers one contiguous range.
+  for (int base = threadIdx.x * 4; base < n_this; base += blockDim.x * 4 * kPacks) {
+    // One flat update loop over all packs (pack s in elements 4s..4s+3): with it the compiler makes the
+    // fused-multiply-add choices that keep the result bit-identical to TE's multi_tensor_adam.
+    float g[kPacks * 4] = {};
+    float p[kPacks * 4] = {};
+    float m[kPacks * 4] = {};
+    float v[kPacks * 4] = {};
+    bool vectorized[kPacks];
 #pragma unroll
-      for (int j = 0; j < kIlp; ++j) {
-        if (i + j < n_this) {
-          g[j] = grad[i + j];
-          p[j] = param[i + j];
-          m[j] = exp_avg[i + j];
-          v[j] = exp_avg_sq[i + j];
+    for (int s = 0; s < kPacks; ++s) {
+      const int i = base + s * blockDim.x * 4;
+      vectorized[s] = aligned && i + 4 <= n_this;
+      if (vectorized[s]) {
+        const float4 p0 = load_f4(param + i);
+        p[s * 4 + 0] = p0.x; p[s * 4 + 1] = p0.y; p[s * 4 + 2] = p0.z; p[s * 4 + 3] = p0.w;
+        if constexpr (std::is_same_v<GradT, float>) {
+          const float4 g0 = load_f4(grad + i);
+          g[s * 4 + 0] = g0.x; g[s * 4 + 1] = g0.y; g[s * 4 + 2] = g0.z; g[s * 4 + 3] = g0.w;
+        } else {
+          unpack_bf16x4(load_u2(grad + i), g + s * 4);
+        }
+        if constexpr (std::is_same_v<MomentT, float>) {
+          const float4 m0 = load_f4(exp_avg + i);
+          const float4 v0 = load_f4(exp_avg_sq + i);
+          m[s * 4 + 0] = m0.x; m[s * 4 + 1] = m0.y; m[s * 4 + 2] = m0.z; m[s * 4 + 3] = m0.w;
+          v[s * 4 + 0] = v0.x; v[s * 4 + 1] = v0.y; v[s * 4 + 2] = v0.z; v[s * 4 + 3] = v0.w;
+        } else {
+          unpack_bf16x4(load_u2(exp_avg + i), m + s * 4);
+          unpack_bf16x4(load_u2(exp_avg_sq + i), v + s * 4);
+        }
+      } else {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          if (i + j < n_this) {
+            g[s * 4 + j] = grad[i + j];
+            p[s * 4 + j] = param[i + j];
+            m[s * 4 + j] = exp_avg[i + j];
+            v[s * 4 + j] = exp_avg_sq[i + j];
+          }
         }
       }
     }
 
 #pragma unroll
-    for (int j = 0; j < kIlp; ++j) {
+    for (int j = 0; j < kPacks * 4; ++j) {
       g[j] *= grad_scale;
       if constexpr (!AdamW) g[j] += decay * p[j];
       m[j] = beta1 * m[j] + (1.0f - beta1) * g[j];
@@ -189,28 +181,27 @@ __global__ __launch_bounds__(kBlockSize) void fused_adam_clip_kernel(
       }
     }
 
-    if (vectorized) {
-      store_f4(param + i, p[0], p[1], p[2], p[3]);
-      store_f4(param + i + 4, p[4], p[5], p[6], p[7]);
-      if constexpr (std::is_same_v<MomentT, float>) {
-        store_f4(exp_avg + i, m[0], m[1], m[2], m[3]);
-        store_f4(exp_avg + i + 4, m[4], m[5], m[6], m[7]);
-        store_f4(exp_avg_sq + i, v[0], v[1], v[2], v[3]);
-        store_f4(exp_avg_sq + i + 4, v[4], v[5], v[6], v[7]);
-      } else {
-        store_u4(exp_avg + i, pack_bf16x8(m));
-        store_u4(exp_avg_sq + i, pack_bf16x8(v));
-      }
-      if (model_param != nullptr) store_u4(model_param + i, pack_bf16x8(p));
-    } else {
 #pragma unroll
-      for (int j = 0; j < kIlp; ++j) {
-        if (i + j < n_this) {
-          param[i + j] = p[j];
-          exp_avg[i + j] = m[j];
-          exp_avg_sq[i + j] = v[j];
-          if (model_param != nullptr) {
-            model_param[i + j] = static_cast<c10::BFloat16>(p[j]);
+    for (int s = 0; s < kPacks; ++s) {
+      const int i = base + s * blockDim.x * 4;
+      if (vectorized[s]) {
+        store_f4(param + i, p[s * 4 + 0], p[s * 4 + 1], p[s * 4 + 2], p[s * 4 + 3]);
+        if constexpr (std::is_same_v<MomentT, float>) {
+          store_f4(exp_avg + i, m[s * 4 + 0], m[s * 4 + 1], m[s * 4 + 2], m[s * 4 + 3]);
+          store_f4(exp_avg_sq + i, v[s * 4 + 0], v[s * 4 + 1], v[s * 4 + 2], v[s * 4 + 3]);
+        } else {
+          store_u2(exp_avg + i, pack_bf16x4(m + s * 4));
+          store_u2(exp_avg_sq + i, pack_bf16x4(v + s * 4));
+        }
+        if (model_param != nullptr) store_u2(model_param + i, pack_bf16x4(p + s * 4));
+      } else {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          if (i + j < n_this) {
+            param[i + j] = p[s * 4 + j];
+            exp_avg[i + j] = m[s * 4 + j];
+            exp_avg_sq[i + j] = v[s * 4 + j];
+            if (model_param != nullptr) model_param[i + j] = static_cast<c10::BFloat16>(p[s * 4 + j]);
           }
         }
       }
