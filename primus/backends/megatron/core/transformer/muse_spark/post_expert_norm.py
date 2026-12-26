@@ -206,9 +206,11 @@ _MAX_BWD_ROWS = 4  # most rows one backward program loads per tile
 _BWD_TILE_ELEMS = 4096  # backward tile size cap: rows per tile = this // BLOCK_H (1 at H >= 4096)
 _MAX_WARPS = 16  # num_warps cap (the hardware limit is 16 wavefronts per block)
 _COLS_PER_WARP = 256  # num_warps = BLOCK_H // this (256 columns per warp / wavefront)
+_FWD_COLS_PER_WARP = 1024  # forward: fewer warps per row (one row per program; less cross-warp reduction)
+_BWD_ELEMS_PER_WARP = 1024  # backward: elements of a tile per warp
 _BWD_PROGRAMS_PER_SM = 4  # backward grid: this many programs per SM / CU (dw partial sums)
 _FALLBACK_SMS = 4  # SM count when the device has none (the Triton interpreter on CPU)
-_ACCUM_BLOCK, _ACCUM_ROWS = 256, 32  # dw -> main_grad kernel: columns per program, partials per step
+_ACCUM_BLOCK, _ACCUM_ROWS = 32, 128  # dw -> main_grad kernel: columns per program, partials per step
 
 
 def _launch_cfg(h):
@@ -254,7 +256,7 @@ class _PostExpertNormProbs(torch.autograd.Function):
                 float(eps),
                 BLOCK_H=block,
                 HAS_P=has_p,
-                num_warps=warps,
+                num_warps=max(1, min(warps, block // _FWD_COLS_PER_WARP)),
             )
         ctx.has_p = has_p
         ctx.save_for_backward(y, weight, probs if has_p else None, rstd)
@@ -313,7 +315,7 @@ class _PostExpertNormProbs(torch.autograd.Function):
                 HAS_P=has_p,
                 HAS_DW=has_dw,
                 GATHER=gather,
-                num_warps=warps,
+                num_warps=max(1, min(warps, block * block_t // _BWD_ELEMS_PER_WARP)),
             )
         main = None
         if has_dw and ctx.weight_param is not None:
