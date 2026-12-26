@@ -80,8 +80,9 @@ wait in the all-to-all: `primus_diffusion_resilience.collective_timeout_s` is th
   computes from its own copy of the micro-batch.
 * `router: token_choice` with `pp_size > 1` is allowed (see "Token-choice for Nucleus-Image"). Refused with it: `primus_diffusion_moe.metrics: detailed`
   (the per-layer keys are numbered inside a stage; `brief` folds the values over the pipeline group) and
-  `primus_diffusion_pp.stage_metadata: dynamic` (torch's own metadata inference can run a stage forward with autograd on, which
-  the gates would count as a training step; use `static`). Everything refused with PP alone (see [pipeline_parallel.md](pipeline_parallel.md)) stays refused.
+  `primus_diffusion_pp.stage_metadata: dynamic` unless torch provides `PipelineStage.register_forward_context` (torch's own
+  metadata inference runs a stage forward with autograd on; the pipeline engine registers a forward context that marks it, so the
+  gates do not count it as a training step; without the API use `static`). Everything refused with PP alone (see [pipeline_parallel.md](pipeline_parallel.md)) stays refused.
 * Example configs: `examples/diffusion/configs/MI355X/nucleus_moe_reduced_diffusers-pp2_ep2_dp2_m2.yaml` (4 GPUs) and its
   reference `...-ref_ep2_dp2_m2.yaml` (2 GPUs, dp 2, the same two micro-batches per step, no pipeline).
 

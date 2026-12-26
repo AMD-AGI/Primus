@@ -378,11 +378,16 @@ def validate_pp(
     from primus.backends.diffusion.diffusers.distributed.ep import EpConfig
 
     if cfg.stage_metadata == "dynamic" and EpConfig.from_options().router == "token_choice":
-        raise ValueError(
-            f"{where} is refused with {SECTION}.stage_metadata: dynamic and primus_diffusion_moe.router: token_choice: "
-            "torch's own metadata inference can run a stage forward with autograd on, and the token-choice gates would "
-            f"count that forward as a training step (use {SECTION}.stage_metadata: static)"
-        )
+        from torch.distributed.pipelining import PipelineStage
+
+        if not hasattr(PipelineStage, "register_forward_context"):
+            # decided from the options and the torch build alone, on every rank: a check on the stages that hold gates would
+            # raise on those ranks only and leave their pipeline peers waiting
+            raise ValueError(
+                f"{where} with {SECTION}.stage_metadata: dynamic and primus_diffusion_moe.router: token_choice needs torch's "
+                f"PipelineStage.register_forward_context (torch {torch.__version__} has none): without it the token-choice "
+                f"gates would count torch's metadata probe as a training step (use {SECTION}.stage_metadata: static)"
+            )
     if cp > 1 and not pp_cp:
         raise ValueError(
             f"{where} is refused with context parallelism (parallelism.sp_size {cp}): diffusers' CP plan hooks the "
@@ -1035,11 +1040,48 @@ class PipelineEngine(DiffusersEngine):
         if self.pp_config.stage_metadata == "static":
             kw = self._static_metadata(micro, pm, ranks, device)
         stage = PipelineStage(self.module, pm.pp_rank, pm.dims.pp, device, group=pm.pp_group, **kw)
+        if self.pp_config.stage_metadata == "dynamic":
+            self._skip_gate_counting_in_metadata_probe(stage)
         cls = {"gpipe": ScheduleGPipe, "1f1b": Schedule1F1B}[self.pp_config.schedule]
         schedule = cls(stage, self._microbatches, loss_fn=self._loss_closure, scale_grads=True)
         if self._records is not None:
             self._records.attach(stage, schedule)
         return schedule
+
+    def _skip_gate_counting_in_metadata_probe(self, stage) -> None:
+        """Torch's dynamic metadata probe runs the stage forward on made-up inputs with autograd on, which a token-choice gate would
+        count as a micro-batch of the step: mark it, so the gates skip it (``ep_token_choice.metadata_inference``).
+        """
+        from primus.backends.diffusion.diffusers.distributed.ep_token_choice import (
+            TokenChoiceGate,
+            metadata_inference,
+        )
+
+        register = getattr(stage, "register_forward_context", None)
+        if register is None:
+            if any(isinstance(m, TokenChoiceGate) for m in self.module.modules()):
+                raise RuntimeError(
+                    f"{SECTION}.stage_metadata: dynamic with a token-choice router needs torch's "
+                    f"PipelineStage.register_forward_context (torch {torch.__version__} has none): use stage_metadata: static"
+                )
+            return
+
+        @contextlib.contextmanager
+        def context(info):
+            if not hasattr(info, "is_metadata_inference"):
+                # a torch that renamed the flag would otherwise leave the probe counted with no sign of it
+                raise RuntimeError(
+                    "torch's PipelineStage forward context info has no is_metadata_inference: the token-choice gates cannot "
+                    f"tell the dynamic metadata probe from a training forward (torch {torch.__version__}); "
+                    f"use {SECTION}.stage_metadata: static"
+                )
+            if info.is_metadata_inference:
+                with metadata_inference():
+                    yield
+            else:
+                yield
+
+        register(context)
 
     def _static_metadata(self, micro: _Micro, pm, ranks, device) -> Dict[str, Any]:
         """``input_args`` / ``output_args`` / ``input_grads`` / ``output_grads`` of this stage, from one no-grad dry run of
