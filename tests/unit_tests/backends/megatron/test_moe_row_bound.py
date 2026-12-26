@@ -187,3 +187,66 @@ def test_fused_permute_cast_bit_identical(recv, tail):
     assert torch.equal(new["gperm"]._scale_inv, ref["gperm"]._scale_inv)
     for k in ("out", "gx", "gp"):
         assert torch.equal(_bits(new[k][:recv]), _bits(ref[k][:recv])), k
+
+
+# ---- turbo_fp8_delayed_scaling on the fused permute cast ----
+
+
+def _delayed_chain(idx, probs, x, gy, sx, sg, cur):
+    """The fused chain with delayed casts: scales sx (tokens) and sg (combine gradient), slots recorded."""
+    slots = torch.zeros(2, 256, device="cuda")
+    xi, pi = x.clone().requires_grad_(), probs.clone().requires_grad_()
+    permuted, rmap, tpe, bound, pprobs = row_bounded_permute(
+        xi,
+        idx,
+        pi,
+        num_local_experts=E_LOC,
+        num_topk=TOPK,
+        pad_multiple=PAD,
+        num_permuted_tokens=-1,
+        quantize_dtype=torch.float8_e4m3fn,
+        fused_cast=True,
+        delayed=(sx, slots[0], cur),
+    )
+    g = torch.Generator(device="cuda").manual_seed(2)
+    y = torch.randn(permuted.shape[0], H, dtype=torch.bfloat16, device="cuda", generator=g).requires_grad_()
+    out = row_bounded_unpermute(
+        y,
+        rmap,
+        bound,
+        restore_shape=x.shape,
+        num_local_experts=E_LOC,
+        num_topk=TOPK,
+        pad_multiple=PAD,
+        grad_quantize_dtype=torch.float8_e5m2,
+        fused_cast=True,
+        delayed=(sg, slots[1], cur),
+    )
+    (gperm,) = torch.autograd.grad(out, y, gy)
+    return permuted, gperm, slots.amax(-1)
+
+
+@pytest.mark.parametrize("recv", [389, 1024])
+def test_delayed_permute_cast_bitwise_at_current_scale(recv):
+    worst = 1024
+    idx, probs, x, gy = _inputs(worst, recv, 0.0)
+    ref = _chain(True, idx, probs, x, gy, True, fused_cast=True)
+    routed = torch.zeros(worst, dtype=torch.bool, device="cuda")
+    routed[:recv] = (idx[:recv] >= 0).any(1)
+    want = torch.stack([x[routed].abs().amax().float(), gy[routed].abs().amax().float()])
+    # today's scales (fp8_max / routed amax, one float32 division), held: bit-identical data and scale_inv.
+    # (``448.0 / want[0]`` would be ``want[0].reciprocal() * 448``: two roundings.)
+    fp8_max = torch.tensor([448.0, 57344.0], device=want.device)
+    sx, sg = (fp8_max / want).split(1)
+    perm, gperm, amax = _delayed_chain(idx, probs, x, gy, sx, sg, False)
+    assert torch.equal(_bits(perm), _bits(ref["permuted"])) and torch.equal(_bits(gperm), _bits(ref["gperm"]))
+    assert torch.equal(perm._scale_inv.reshape(1), ref["permuted"]._scale_inv.reshape(1))
+    assert torch.equal(gperm._scale_inv.reshape(1), ref["gperm"]._scale_inv.reshape(1))
+    # the first step (no scale held): today's cast, its amax recorded
+    perm0, gperm0, amax0 = _delayed_chain(
+        idx, probs, x, gy, torch.ones(1, device="cuda"), torch.ones(1, device="cuda"), True
+    )
+    assert torch.equal(_bits(perm0), _bits(ref["permuted"])) and torch.equal(
+        _bits(gperm0), _bits(ref["gperm"])
+    )
+    assert torch.equal(amax, want) and torch.equal(amax0, want)

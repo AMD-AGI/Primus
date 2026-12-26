@@ -832,6 +832,27 @@ def _is_fp4_or_fp8_enabled():
     )
 
 
+def _turbo_fp8_delayed_scaling(module, quant_config) -> bool:
+    """``turbo_fp8_delayed_scaling``: the dense linears' tensorwise FP8 casts use delayed scales
+    (``turbo_fp8_delayed.py``). Off, outside FP8 tensorwise current scaling, or on a class that opts
+    out (the output layer), keeps the default path."""
+    if not quant_config.current_scaling() or not getattr(module, "fp8_delayed_scaling_capable", True):
+        return False
+    try:
+        return bool(getattr(get_args(), "turbo_fp8_delayed_scaling", False))
+    except AssertionError:  # Megatron's args are not initialized (e.g. a unit test)
+        return False
+
+
+def delayed_fp8_linear(*args):
+    # imported on use: the module reaches into Turbo's gemm_fp8 internals, which only this switch needs
+    from primus.backends.megatron.core.extensions.turbo_fp8_delayed import (
+        delayed_fp8_linear as impl,
+    )
+
+    return impl(*args)
+
+
 def _use_split_wgrad_op():
     args = get_args()
 
@@ -1638,7 +1659,16 @@ class PrimusTurboLinear(TELinear):
                     or quant_config.block_scaling()
                 ), "Turbo FP8 is enabled but quant config is not mxfp8, current scaling, or block scaling."
 
-                if get_num_microbatches() == 1:
+                if _turbo_fp8_delayed_scaling(self, quant_config):
+                    out = delayed_fp8_linear(
+                        self,
+                        x,
+                        weight,
+                        quant_config,
+                        _fuse_wgrad_accum_pattern(self.config, weight),
+                        is_first_microbatch,
+                    )
+                elif get_num_microbatches() == 1:
                     out = primus_turbo_torch.ops.gemm_fp8(
                         x,
                         weight,
@@ -1853,7 +1883,16 @@ class PrimusTurboRowParallelLinear(TERowParallelLinear):
                     or quant_config.block_scaling()
                 ), "Turbo FP8 is enabled but quant config is not mxfp8, current scaling, or block scaling."
 
-                if get_num_microbatches() == 1:
+                if _turbo_fp8_delayed_scaling(self, quant_config):
+                    out = delayed_fp8_linear(
+                        self,
+                        x,
+                        weight,
+                        quant_config,
+                        _fuse_wgrad_accum_pattern(self.config, weight),
+                        is_first_microbatch,
+                    )
+                elif get_num_microbatches() == 1:
                     out = primus_turbo_torch.ops.gemm_fp8(
                         x,
                         weight,
@@ -2067,7 +2106,16 @@ class PrimusTurboColumnParallelLinear(TEColumnParallelLinear):
                     or quant_config.block_scaling()
                 ), "Turbo FP8 is enabled but quant config is not mxfp8, current scaling, or block scaling."
 
-                if get_num_microbatches() == 1:
+                if _turbo_fp8_delayed_scaling(self, quant_config):
+                    out = delayed_fp8_linear(
+                        self,
+                        x,
+                        weight,
+                        quant_config,
+                        _fuse_wgrad_accum_pattern(self.config, weight),
+                        is_first_microbatch,
+                    )
+                elif get_num_microbatches() == 1:
                     out = primus_turbo_torch.ops.gemm_fp8(
                         x,
                         weight,
@@ -2197,6 +2245,9 @@ class PrimusTurboOutputLayer(PrimusTurboColumnParallelLinear):
     same forward; the input and weight gradients are ``ColumnParallelLinear``'s BF16 backward on the
     saved BF16 input and weight (:class:`_Fp8ForwardBf16Backward`).
     """
+
+    # keeps current scaling under turbo_fp8_delayed_scaling (its scope is the decoder's linears)
+    fp8_delayed_scaling_capable = False
 
     def __init__(
         self,
@@ -2801,7 +2852,16 @@ class PrimusTurboLayerNormColumnParallelLinear(TELayerNormColumnParallelLinear):
                     or quant_config.block_scaling()
                 ), "Turbo FP8 is enabled but quant config is not mxfp8, current scaling, or block scaling."
 
-                if get_num_microbatches() == 1:
+                if _turbo_fp8_delayed_scaling(self, quant_config):
+                    out = delayed_fp8_linear(
+                        self,
+                        inp,
+                        weight,
+                        quant_config,
+                        _fuse_wgrad_accum_pattern(self.config, weight),
+                        is_first_microbatch,
+                    )
+                elif get_num_microbatches() == 1:
                     out = primus_turbo_torch.ops.gemm_fp8(
                         inp,
                         weight,
@@ -3580,6 +3640,14 @@ class PrimusTurboDeepEPTokenDispatcher(MoETokenDispatcher):
         self.row_bounded_permute = args.turbo_sync_free_moe_stage == 2
         # turbo_fused_permute_cast: the row-bounded FP8 permute casts in its load (no FP8 staging copy)
         self.fused_permute_cast = bool(getattr(args, "turbo_fused_permute_cast", False))
+        # turbo_fp8_delayed_scaling: those two casts (tokens forward, combine gradient backward) use held
+        # scales and record the routed amax in the cast (turbo_fp8_delayed.py), no routed-amax pass
+        self.delayed_permute_cast = (
+            self.row_bounded_permute
+            and self.fused_permute_cast
+            and bool(getattr(args, "turbo_fp8_delayed_scaling", False))
+        )
+        self._fp8_delayed_scales = None
         # the permute preprocessing token_dispatch issued for the next dispatch_postprocess
         self._permute_preprocessed = None
 
@@ -3766,6 +3834,7 @@ class PrimusTurboDeepEPTokenDispatcher(MoETokenDispatcher):
             quantize_dtype=quantize_dtype,
             preprocessed=preprocessed,
             fused_cast=self.fused_permute_cast,
+            delayed=self._delayed_cast(0, quantize_dtype, hidden_states),
         )
         if not d.deepep_use_cuda_num_tokens_per_expert:
             tokens_per_expert = tokens_per_expert.cpu()
@@ -3794,7 +3863,26 @@ class PrimusTurboDeepEPTokenDispatcher(MoETokenDispatcher):
             pad_multiple=d.pad_multiple,
             grad_quantize_dtype=grad_quantize_dtype,
             fused_cast=self.fused_permute_cast,
+            delayed=self._delayed_cast(2, grad_quantize_dtype, hidden_states),
         )
+
+    def _delayed_cast(self, track, dtype, like):
+        """``(scale, amax_slots, current)`` of a delayed-scale permute cast (track 0: the dispatched tokens,
+        2: the combine gradient), or None for the current-scaling cast."""
+        if not self.delayed_permute_cast or dtype is None:
+            return None
+        from primus.backends.megatron.core.extensions import turbo_fp8_delayed
+
+        st = self._fp8_delayed_scales
+        if st is None:
+            fwd, bwd = self._fp8_permute_dtypes()
+            fmax = (torch.finfo(fwd).max, torch.finfo(fwd).max, torch.finfo(bwd).max)
+            st = self._fp8_delayed_scales = turbo_fp8_delayed.DelayedScales(
+                like.device, fmax, tracks=(turbo_fp8_delayed.X, turbo_fp8_delayed.G)
+            )
+            turbo_fp8_delayed.registry().register(st)
+        current = st.current[track] and not torch.cuda.is_current_stream_capturing()
+        return st.scale[track], st.slots[track], current
 
     def token_combine(
         self,

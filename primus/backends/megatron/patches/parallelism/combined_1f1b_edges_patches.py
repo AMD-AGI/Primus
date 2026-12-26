@@ -52,9 +52,13 @@ def validate_combined_1f1b_edges(args) -> None:
             f"{TAIL} needs a deferred expert wgrad: turbo_fused_grouped_gemm_delay_wgrad or delay_wgrad_compute."
         )
     if args.hidden_dropout or args.attention_dropout:
-        raise ValueError(f"{HEAD}/{TAIL} reorder the layer passes, so they need hidden/attention dropout of 0.")
-    if getattr(args, "fp8", None) and getattr(args, "fp8_recipe", None) in ("delayed", "Fp8Recipe.delayed"):
-        raise ValueError(f"{HEAD}/{TAIL} do not support the delayed FP8 recipe (its amax history follows the forward order).")
+        raise ValueError(
+            f"{HEAD}/{TAIL} reorder the layer passes, so they need hidden/attention dropout of 0."
+        )
+    if getattr(args, "fp8", None) and str(getattr(args, "fp8_recipe", None)).endswith("delayed"):
+        raise ValueError(
+            f"{HEAD}/{TAIL} do not support the delayed FP8 recipe (its amax history follows the forward order)."
+        )
     if getattr(args, "moe_input_jitter_eps", None):
         raise ValueError(f"{HEAD}/{TAIL} need moe_input_jitter_eps unset (its RNG draws would change order).")
     # transformer_engine graphs capture the layers in the default schedule's order; local graphs

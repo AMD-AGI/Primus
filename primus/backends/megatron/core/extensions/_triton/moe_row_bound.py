@@ -21,7 +21,7 @@ unpermuted output (DeepEP's combine sends back only received rows).
 
 from __future__ import annotations
 
-from typing import Optional
+from typing import Optional, Tuple
 
 import torch
 import triton
@@ -183,13 +183,41 @@ def _unpermute_rows_kernel(
 
 
 @triton.jit
-def _permute_cast_kernel(x_ptr, out_ptr, scale_ptr, map_ptr, bound_ptr, probs_ptr, pout_ptr, H, KP4, MAPW,
-                         MAX_N, PAD, PSTRIDE, E: tl.constexpr, HAS_PROBS: tl.constexpr, FP8_MAX: tl.constexpr,
-                         FP8: tl.constexpr, STREAM: tl.constexpr, BLOCK_T: tl.constexpr, BLOCK_W: tl.constexpr):
+def _permute_cast_kernel(
+    x_ptr,
+    out_ptr,
+    scale_ptr,
+    map_ptr,
+    bound_ptr,
+    probs_ptr,
+    pout_ptr,
+    amax_ptr,
+    scale_inv_ptr,
+    H,
+    KP4,
+    MAPW,
+    MAX_N,
+    PAD,
+    PSTRIDE,
+    E: tl.constexpr,
+    HAS_PROBS: tl.constexpr,
+    FP8_MAX: tl.constexpr,
+    FP8: tl.constexpr,
+    STREAM: tl.constexpr,
+    AMAX: tl.constexpr,
+    N_SLOTS: tl.constexpr,
+    BLOCK_T: tl.constexpr,
+    BLOCK_W: tl.constexpr,
+):
     # Turbo's permute_kernel over the tensorwise FP8 cast of each token (the cast of _cast_rows_kernel, in
     # the load). out_ptr is the FP8 output viewed as int32 words of 4 bytes [num_permuted, KP / 4]. Tokens
     # [0, n) scatter to their one-based destinations; the pad_multiple padding tokens after them (row_id_map
     # rows MAX_N + i) write zeros to their negative destinations.
+    # AMAX (a given, delayed scale): also raise amax_ptr to the abs-max of the routed tokens (those with a
+    # real destination, as Turbo's permute_routed_amax), and write scale_inv = 1 / scale.
+    if AMAX:
+        if (tl.program_id(0) == 0) & (tl.program_id(1) == 0):
+            tl.store(scale_inv_ptr, tl.div_rn(tl.full((), 1.0, tl.float32), tl.load(scale_ptr)))
     n = tl.load(bound_ptr)
     t0 = tl.program_id(0) * BLOCK_T
     if t0 >= n + PAD:
@@ -214,11 +242,13 @@ def _permute_cast_kernel(x_ptr, out_ptr, scale_ptr, map_ptr, bound_ptr, probs_pt
     packed = tl.sum(b << (sub * 8).to(tl.uint32)[None, None, :], axis=2)  # little-endian bytes, disjoint bits
     packed = tl.where(real[:, None], packed, 0)
     wmask = w < KP4
+    routed = tl.zeros([BLOCK_T], dtype=tl.int32)
     # a token has at most top-k destinations, a padding token at most E
     for k in range(0, tl.max(cnt, axis=0)):
         valid = tmask & (k < cnt)
         d = tl.load(map_ptr + rows * MAPW + k, mask=valid, other=1)
         pos = d > 0
+        routed = tl.where(valid & pos & real, 1, routed)
         dst = tl.where(pos, d - 1, -d - 1).to(tl.int64)
         v = tl.where(pos[:, None], packed, 0)
         if STREAM:
@@ -236,26 +266,62 @@ def _permute_cast_kernel(x_ptr, out_ptr, scale_ptr, map_ptr, bound_ptr, probs_pt
                 pcol = tl.load(map_ptr + rows * MAPW + E + k, mask=pm, other=0)
                 p = tl.load(probs_ptr + toks.to(tl.int64) * PSTRIDE + pcol, mask=pm, other=0.0)
                 tl.store(pout_ptr + dst, p, mask=valid)
+    if AMAX:
+        # the abs-max as int32 bits (amax_ptr is the float32 slots viewed as int32): for non-negative
+        # floats the bit order is the value order, and a NaN (0x7fc00000) ranks above +inf, so it is kept.
+        # Most programs find their max already reached and skip the atomic.
+        a = tl.where(routed[:, None, None] > 0, tl.abs(x.to(tl.float32)), 0.0).to(tl.int32, bitcast=True)
+        m = tl.max(tl.max(tl.max(a, axis=2), axis=1), axis=0)
+        slot = (tl.program_id(0) * tl.num_programs(1) + tl.program_id(1)) % N_SLOTS
+        if m > tl.load(amax_ptr + slot):
+            tl.atomic_max(amax_ptr + slot, m, sem="relaxed")
 
 
-def permute_cast_fp8_tensorwise(tokens: torch.Tensor, row_id_map: torch.Tensor, bound: torch.Tensor,
-                                amax_partials: torch.Tensor, num_permuted: int, num_local_experts: int,
-                                pad_multiple: int, probs: Optional[torch.Tensor], probs_topk_stride: int,
-                                dtype: torch.dtype, block_t: int = _PCAST_BLOCK_T, block_w: int = _PCAST_BLOCK_W,
-                                num_warps: int = _PCAST_WARPS, stream_store: bool = True):
+def permute_cast_fp8_tensorwise(
+    tokens: torch.Tensor,
+    row_id_map: torch.Tensor,
+    bound: torch.Tensor,
+    amax_partials: torch.Tensor,
+    num_permuted: int,
+    num_local_experts: int,
+    pad_multiple: int,
+    probs: Optional[torch.Tensor],
+    probs_topk_stride: int,
+    dtype: torch.dtype,
+    block_t: int = _PCAST_BLOCK_T,
+    block_w: int = _PCAST_BLOCK_W,
+    num_warps: int = _PCAST_WARPS,
+    stream_store: bool = True,
+    delayed: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+):
     """``quantize_rows_fp8_tensorwise`` followed by Turbo's FP8 ``moe_permute_impl`` (TURBO backend) in one
     kernel, without the FP8 staging copy of the tokens: (permuted_fp8 [num_permuted, KP], scale_inv,
     permuted_probs). Bit-identical to that chain: the same scale and the same elementwise cast, scattered
-    to the same rows."""
+    to the same rows.
+
+    ``delayed`` (``turbo_fp8_delayed_scaling``): ``(scale, amax_slots)``, a one-element float32 scale to
+    cast with instead of one from ``amax_partials`` (then unused), and float32 slots the kernel raises to
+    the abs-max of the routed tokens (the tokens ``permute_routed_amax`` reads), spread over the slots
+    to keep the atomics apart; their max is the amax. The owner resets them to +0."""
     tokens = tokens.contiguous()
     m, h = tokens.shape
     kp = triton.cdiv(h, _K_ALIGN) * _K_ALIGN
     fp8_max = float(torch.finfo(dtype).max)
     scale = torch.empty((), dtype=torch.float32, device=tokens.device)
     scale_inv = torch.empty((), dtype=torch.float32, device=tokens.device)
-    n_partials = amax_partials.numel()
-    _scale_from_partials_kernel[(1,)](amax_partials, n_partials, scale, scale_inv, FP8_MAX=fp8_max,
-                                      BLOCK=triton.next_power_of_2(n_partials))
+    if delayed is None:
+        n_partials = amax_partials.numel()
+        _scale_from_partials_kernel[(1,)](
+            amax_partials,
+            n_partials,
+            scale,
+            scale_inv,
+            FP8_MAX=fp8_max,
+            BLOCK=triton.next_power_of_2(n_partials),
+        )
+        amax_slots = scale
+    else:
+        scale, amax_slots = delayed
     run = num_permuted > 0 and m > 0
     alloc = torch.empty if run else torch.zeros
     out = alloc((num_permuted, kp), dtype=dtype, device=tokens.device)
@@ -268,10 +334,34 @@ def permute_cast_fp8_tensorwise(tokens: torch.Tensor, row_id_map: torch.Tensor, 
         max_n = int(row_id_map.shape[0]) - pad_multiple
         grid = (triton.cdiv(max_n + pad_multiple, block_t), triton.cdiv(kp // 4, block_w))
         _permute_cast_kernel[grid](
-            tokens, out.view(torch.int32), scale, row_id_map, bound, probs if has_probs else scale, pout if has_probs else scale,
-            h, kp // 4, mapw, max_n, pad_multiple, probs_topk_stride if probs_topk_stride > 0 else num_local_experts,
-            E=num_local_experts, HAS_PROBS=has_probs, FP8_MAX=fp8_max, FP8=_TL_FP8[dtype], STREAM=stream_store,
-            BLOCK_T=block_t, BLOCK_W=block_w, num_warps=num_warps)
+            tokens,
+            out.view(torch.int32),
+            scale,
+            row_id_map,
+            bound,
+            probs if has_probs else scale,
+            pout if has_probs else scale,
+            amax_slots.view(torch.int32),
+            scale_inv,
+            h,
+            kp // 4,
+            mapw,
+            max_n,
+            pad_multiple,
+            probs_topk_stride if probs_topk_stride > 0 else num_local_experts,
+            E=num_local_experts,
+            HAS_PROBS=has_probs,
+            FP8_MAX=fp8_max,
+            FP8=_TL_FP8[dtype],
+            STREAM=stream_store,
+            AMAX=delayed is not None,
+            N_SLOTS=amax_slots.numel(),
+            BLOCK_T=block_t,
+            BLOCK_W=block_w,
+            num_warps=num_warps,
+        )
+    elif delayed is not None:
+        torch.div(1.0, scale.reshape(()), out=scale_inv)
     return out, scale_inv, pout
 
 
@@ -368,16 +458,60 @@ def unpermute_rows(
     return out, pout
 
 
-def _permute_quantized(tokens, row_id_map, bound, num_permuted, num_local_experts, pad_multiple, probs,
-                       probs_topk_stride, quantize_dtype, group_lens, fused_cast=False):
+def _permute_quantized(
+    tokens,
+    row_id_map,
+    bound,
+    num_permuted,
+    num_local_experts,
+    pad_multiple,
+    probs,
+    probs_topk_stride,
+    quantize_dtype,
+    group_lens,
+    fused_cast=False,
+    delayed=None,
+):
     """Turbo's ``_permute_quantized_tensorwise`` with the cast bounded by ``bound``; ``fused_cast`` casts
-    in the permute's load (``permute_cast_fp8_tensorwise``) instead of through an FP8 copy of the tokens."""
+    in the permute's load (``permute_cast_fp8_tensorwise``) instead of through an FP8 copy of the tokens.
+    ``delayed``: ``(scale, amax_slots, current)``: ``permute_cast_fp8_tensorwise``'s pair and no routed-amax
+    pass, or with ``current`` (no scale held yet) the current-scaling scale, its amax recorded (needs ``fused_cast``).
+    """
     hidden_size = int(tokens.shape[-1])
-    partials = moe_permute_routed_amax_impl(tokens, row_id_map, bound, num_local_experts)
+    if delayed is not None:
+        assert fused_cast, "a delayed-scale permute cast needs turbo_fused_permute_cast"
+        scale, slots, current = delayed
+        partials = None
+        if current:
+            # no scale held yet (the first step): the current-scaling scale from the routed amax, which is recorded
+            partials = moe_permute_routed_amax_impl(tokens, row_id_map, bound, num_local_experts)
+            torch.maximum(slots[:1], partials.amax().reshape(1), out=slots[:1])
+            scale = torch.empty(1, dtype=torch.float32, device=tokens.device)
+            _scale_from_partials_kernel[(1,)](
+                partials,
+                partials.numel(),
+                scale,
+                torch.empty_like(scale),
+                FP8_MAX=float(torch.finfo(quantize_dtype).max),
+                BLOCK=triton.next_power_of_2(partials.numel()),
+            )
+        delayed = (scale, slots)
+    else:
+        partials = moe_permute_routed_amax_impl(tokens, row_id_map, bound, num_local_experts)
     if fused_cast:
         permuted_fp8, scale_inv, permuted_probs = permute_cast_fp8_tensorwise(
-            tokens, row_id_map, bound, partials, num_permuted, num_local_experts, pad_multiple, probs,
-            probs_topk_stride, quantize_dtype)
+            tokens,
+            row_id_map,
+            bound,
+            partials,
+            num_permuted,
+            num_local_experts,
+            pad_multiple,
+            probs,
+            probs_topk_stride,
+            quantize_dtype,
+            delayed=delayed,
+        )
     else:
         tokens_fp8, scale_inv = quantize_rows_fp8_tensorwise(tokens, bound, partials, quantize_dtype)
         permuted_fp8, _, permuted_probs = moe_permute_impl(
@@ -470,8 +604,20 @@ class _RowBoundedPermute(torch.autograd.Function):
     count; backward is Turbo's, an unpermute bounded by that count."""
 
     @staticmethod
-    def forward(ctx, tokens, topk_indices, probs, num_local_experts, num_topk, pad_multiple, num_permuted_tokens,
-                quantize_dtype, preprocessed, fused_cast):
+    def forward(
+        ctx,
+        tokens,
+        topk_indices,
+        probs,
+        num_local_experts,
+        num_topk,
+        pad_multiple,
+        num_permuted_tokens,
+        quantize_dtype,
+        preprocessed,
+        fused_cast,
+        delayed,
+    ):
         ctx.set_materialize_grads(False)
         num_dispatched, hidden_size = int(tokens.shape[0]), int(tokens.shape[-1])
         probs_topk_stride = num_topk
@@ -498,8 +644,18 @@ class _RowBoundedPermute(torch.autograd.Function):
             )
         if quantize_dtype is not None:
             permuted, permuted_probs = _permute_quantized(
-                tokens, row_id_map, bound, num_permuted, num_local_experts, pad_multiple, backend_probs,
-                backend_stride, quantize_dtype, tokens_per_expert, fused_cast,
+                tokens,
+                row_id_map,
+                bound,
+                num_permuted,
+                num_local_experts,
+                pad_multiple,
+                backend_probs,
+                backend_stride,
+                quantize_dtype,
+                tokens_per_expert,
+                fused_cast,
+                delayed,
             )
         else:
             permuted, _, permuted_probs = moe_permute_impl(
@@ -544,7 +700,7 @@ class _RowBoundedPermute(torch.autograd.Function):
             grad_permuted_probs,
             ctx.probs_topk_stride if grad_permuted_probs is not None else 0,
         )
-        return grad_tokens, None, grad_probs, None, None, None, None, None, None, None
+        return grad_tokens, None, grad_probs, None, None, None, None, None, None, None, None
 
 
 class _RowBoundedUnpermute(torch.autograd.Function):
@@ -552,15 +708,26 @@ class _RowBoundedUnpermute(torch.autograd.Function):
     backward's FP8 cast included."""
 
     @staticmethod
-    def forward(ctx, permuted, row_id_map, bound, num_dispatched, num_local_experts, max_k, pad_multiple,
-                grad_quantize_dtype, fused_cast):
+    def forward(
+        ctx,
+        permuted,
+        row_id_map,
+        bound,
+        num_dispatched,
+        num_local_experts,
+        max_k,
+        pad_multiple,
+        grad_quantize_dtype,
+        fused_cast,
+        delayed,
+    ):
         ctx.set_materialize_grads(False)
         hidden_size = int(permuted.shape[-1])
         out, _ = unpermute_rows(permuted, row_id_map, bound, num_dispatched, num_local_experts, max_k)
         ctx.num_dispatched, ctx.hidden_size = num_dispatched, hidden_size
         ctx.num_local_experts, ctx.num_permuted = num_local_experts, int(permuted.shape[0])
         ctx.pad_multiple, ctx.tokens_dtype = pad_multiple, permuted.dtype
-        ctx.grad_quantize_dtype, ctx.fused_cast = grad_quantize_dtype, fused_cast
+        ctx.grad_quantize_dtype, ctx.fused_cast, ctx.delayed = grad_quantize_dtype, fused_cast, delayed
         ctx.save_for_backward(row_id_map, bound)
         return out
 
@@ -574,8 +741,18 @@ class _RowBoundedUnpermute(torch.autograd.Function):
         grad_out = grad_out.contiguous()
         if ctx.grad_quantize_dtype is not None:
             grad_permuted, _ = _permute_quantized(
-                grad_out, row_id_map, bound, ctx.num_permuted, ctx.num_local_experts, ctx.pad_multiple, None, 0,
-                ctx.grad_quantize_dtype, None, ctx.fused_cast,
+                grad_out,
+                row_id_map,
+                bound,
+                ctx.num_permuted,
+                ctx.num_local_experts,
+                ctx.pad_multiple,
+                None,
+                0,
+                ctx.grad_quantize_dtype,
+                None,
+                ctx.fused_cast,
+                ctx.delayed,
             )
         else:
             grad_permuted, _, _ = moe_permute_impl(
@@ -593,35 +770,81 @@ class _RowBoundedUnpermute(torch.autograd.Function):
                 False,
                 0,
             )
-        return grad_permuted, None, None, None, None, None, None, None, None
+        return grad_permuted, None, None, None, None, None, None, None, None, None
 
 
-def row_bounded_permute(tokens: torch.Tensor, topk_indices: torch.Tensor, probs: torch.Tensor, *,
-                        num_local_experts: int, num_topk: int, pad_multiple: int, num_permuted_tokens: int,
-                        quantize_dtype: Optional[torch.dtype] = None,
-                        preprocessed: Optional[PermutePreprocess] = None, fused_cast: bool = False):
+def row_bounded_permute(
+    tokens: torch.Tensor,
+    topk_indices: torch.Tensor,
+    probs: torch.Tensor,
+    *,
+    num_local_experts: int,
+    num_topk: int,
+    pad_multiple: int,
+    num_permuted_tokens: int,
+    quantize_dtype: Optional[torch.dtype] = None,
+    preprocessed: Optional[PermutePreprocess] = None,
+    fused_cast: bool = False,
+    delayed: Optional[Tuple[torch.Tensor, torch.Tensor, bool]] = None,
+):
     """``turbo.ops.moe_permute(tokens, topk_indices=..., probs=..., probs_layout="topk",
     backend=BackendType.TURBO, quantize_dtype=...)`` with the FP8 cast bounded by the received rows.
 
     ``fused_cast``: cast to FP8 in the permute's load (``turbo_fused_permute_cast``), no FP8 staging copy.
+
+    ``delayed``: ``(scale, amax_slots, current)`` for the FP8 cast (``turbo_fp8_delayed_scaling``): a held
+    scale and the slots that record the routed tokens' abs-max, instead of Turbo's routed-amax pass; with
+    ``current`` (no scale held yet) the current-scaling cast, its amax recorded. Needs ``fused_cast``.
 
     ``preprocessed``: ``permute_preprocess_ahead(topk_indices, ...)`` issued earlier; the permute then waits on
     its event for the row count instead of reading it with a sync of the current stream.
 
     Returns (permuted, row_id_map, tokens_per_expert, bound, permuted_probs); ``bound`` is the device
     count of received rows that ``row_bounded_unpermute`` takes."""
-    return _RowBoundedPermute.apply(tokens, topk_indices, probs, num_local_experts, num_topk, pad_multiple,
-                                    num_permuted_tokens, quantize_dtype, preprocessed, fused_cast)
+    return _RowBoundedPermute.apply(
+        tokens,
+        topk_indices,
+        probs,
+        num_local_experts,
+        num_topk,
+        pad_multiple,
+        num_permuted_tokens,
+        quantize_dtype,
+        preprocessed,
+        fused_cast,
+        delayed,
+    )
 
 
-def row_bounded_unpermute(permuted: torch.Tensor, row_id_map: torch.Tensor, bound: torch.Tensor, *,
-                          restore_shape: torch.Size, num_local_experts: int, num_topk: int, pad_multiple: int,
-                          grad_quantize_dtype: Optional[torch.dtype] = None, fused_cast: bool = False) -> torch.Tensor:
+def row_bounded_unpermute(
+    permuted: torch.Tensor,
+    row_id_map: torch.Tensor,
+    bound: torch.Tensor,
+    *,
+    restore_shape: torch.Size,
+    num_local_experts: int,
+    num_topk: int,
+    pad_multiple: int,
+    grad_quantize_dtype: Optional[torch.dtype] = None,
+    fused_cast: bool = False,
+    delayed: Optional[Tuple[torch.Tensor, torch.Tensor, bool]] = None,
+) -> torch.Tensor:
     """``turbo.ops.moe_unpermute(permuted, row_id_map, restore_shape=..., backend=BackendType.TURBO,
-    grad_quantize_dtype=...)[0]`` over the rows below ``bound``, its backward's FP8 cast included."""
+    grad_quantize_dtype=...)[0]`` over the rows below ``bound``, its backward's FP8 cast included
+    (``delayed``: as ``row_bounded_permute``'s, for that cast)."""
     assert len(restore_shape) == 2 and int(restore_shape[1]) == int(permuted.shape[-1])
-    return _RowBoundedUnpermute.apply(permuted, row_id_map, bound, int(restore_shape[0]), num_local_experts,
-                                      num_topk, pad_multiple, grad_quantize_dtype, fused_cast)
+    return _RowBoundedUnpermute.apply(
+        permuted,
+        row_id_map,
+        bound,
+        int(restore_shape[0]),
+        num_local_experts,
+        num_topk,
+        pad_multiple,
+        grad_quantize_dtype,
+        fused_cast,
+        delayed,
+    )
 
 
 __all__ = [

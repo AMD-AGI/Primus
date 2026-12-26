@@ -372,6 +372,12 @@ def validate_args_on_rocm(args):
         )
 
         validate_expert_grad_reduce_fp8(args)
+    if getattr(args, "turbo_fp8_delayed_scaling", False):
+        from primus.backends.megatron.patches.turbo.fp8_delayed_scaling_patches import (
+            validate_turbo_fp8_delayed_scaling,
+        )
+
+        validate_turbo_fp8_delayed_scaling(args)
 
     # Primus-Turbo auto-tuning
     use_turbo_autotune = getattr(args, "use_turbo_autotune", False)

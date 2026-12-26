@@ -159,6 +159,14 @@ turbo_fp8_permute: false
 # micro-batch per step. That costs one more quantization of both copies per micro-batch and layer and saves the
 # resident copies. Same scaling recipe, same wgrad accumulation. Only the FP8 grouped experts read it.
 turbo_grouped_gemm_cache_quantized_weights: true
+# FP8 tensorwise: the Turbo dense linears (QKV, out-projection) cast x, the weight and dY with scales
+# from the previous step(s), recording each tensor's abs-max in the cast's own read, instead of an
+# amax pass before every cast. Scale = fp8_max / max(the last turbo_fp8_amax_history_len amaxes),
+# updated before each step; the first step uses current scaling. A numerics change (delayed scales).
+# Requires enable_primus_turbo, use_turbo_gemm, fp8 with fp8_recipe tensorwise, and turbo_fp8_amax_history_len
+# an integer in 1..16.
+turbo_fp8_delayed_scaling: false
+turbo_fp8_amax_history_len: 1
 # With turbo_fp8_permute at turbo_sync_free_moe_stage 2: cast to FP8 in the permute's load, forward and
 # combine-backward, instead of writing an FP8 copy of the received tokens that the permute reads back.
 # Bit-identical (same scale, same elementwise cast). Off keeps the cast-then-permute chain.
