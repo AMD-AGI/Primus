@@ -636,3 +636,15 @@ def test_fused_resume_matches_uninterrupted_and_mismatch_is_refused(tmp_path):
     loop(build_fused(fused=False), 3, out=out2, save_steps=3, resume=False)
     with pytest.raises(ValueError, match="fused_qkv=false, this run has true"):
         loop(build_fused(), 6, out=out2, resume=True)
+
+
+def test_an_rl_sampler_refuses_the_forward_switch_instead_of_ignoring_it(fresh_options):
+    """``fprop_switch_step`` is a step callback of the trainer loop; an engine built with ``sampler=`` (an RL driver) does not run it."""
+    fresh_options.load({"primus_diffusion_precision": {"fprop_switch_step": 3}})
+    eng = DiffusersEngine(tm.tiny_wan(), EngineConfig(lr=1e-3), sampler=object())
+    with pytest.raises(ValueError, match=r"fprop_switch_step is refused with an RL sampler.*trainer loop"):
+        eng.initialize()
+    fresh_options.load({"primus_diffusion_precision": {"fprop_switch_step": 0}})
+    DiffusersEngine(
+        tm.tiny_wan(), EngineConfig(lr=1e-3), sampler=object()
+    ).initialize()  # the key off: the plain RL engine

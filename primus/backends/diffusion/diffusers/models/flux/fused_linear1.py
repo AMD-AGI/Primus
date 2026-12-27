@@ -28,7 +28,9 @@ it (a bf16 or fp32 master cast to bf16, the pre-quantized weight the ``mxfp6_pre
 ``zero1_flat`` builds over its planes). The call passes the ``main_grad`` arguments of ``quantization/wgrad_args.py`` once a weight
 carries ``FUSED_WGRAD_FLAG``, which ``flat_fused_wgrad`` (``distributed/flat_wgrad.py``, ``sharding: zero1_flat``) sets on ``linear1``
 and ``proj_out``; without that key nothing sets it and the call passes none. A recipe with no weight gradient into ``main_grad``
-(A6W4, a later change) passes none either.
+(the A6W4 recipe) passes none either. The A6W4 forward runs it as Turbo's A6W4 branch of
+``linear_act_fp6`` (the bias in the GEMM epilogue, padded from the MLP's ``[F]`` to ``[N]`` by Turbo), on FSDP2 with
+``mxfp6_prequant_gather`` (``linear1`` is one more ``Float6Linear`` of the wrap unit: its ``[3Ko + F, H]`` weight is one A6W4 shard weight).
 
 Requires (each a ``ValueError`` naming the missing key, at setup and again at build): ``fused_single_mlp`` (the key replaces the call
 that key's forward makes), ``fused_qkv`` and ``fused_qk_norm_rope`` (the attention reads the projection output in place) and
@@ -77,6 +79,7 @@ options.declare(
 
 LINEAR_KEY = "primus_diffusion_precision.linear"
 BACKEND_KEY = "primus_diffusion_precision.mxfp6_backend"
+FPROP_WEIGHT_KEY = "primus_diffusion_precision.mxfp6_fprop_weight"
 
 #: the module that holds the fused first linear (native's name), in ``proj_mlp``'s slot of the block
 LINEAR1 = "linear1"
@@ -114,9 +117,10 @@ def is_bound(block: nn.Module) -> bool:
 def check_options() -> None:
     """Raise ``ValueError`` for a key combination the option values alone rule out (setup, before the model is built, and again by
     the build hook). A key that is off is never checked. LoRA and the parallelism axes are refused by their own setup checks (the
-    trainer's lists, :func:`check_model_state`); no sharding is refused here (``linear1`` is one parameter). The recipe needs
-    ``mxfp6_backend: flydsl_hybrid`` (as ``fused_single_act_pack`` does). Under DDP and FSDP2 the one-weight layout is covered by CPU tests with a
-    fake Turbo (2 ranks, gloo); no GPU run of this key is in this change.
+    trainer's lists, :func:`check_model_state`); no sharding is refused here (``linear1`` is one parameter). The A6W6 recipe needs
+    ``mxfp6_backend: flydsl_hybrid`` (as ``fused_single_act_pack`` does); the A6W4 forward (``mxfp6_fprop_weight: mxfp4``) has no
+    hybrid backend (``primus_diffusion_precision`` refuses it there), so that refusal is for A6W6 only. Under DDP and FSDP2 the
+    one-weight layout is covered by CPU tests with a fake Turbo (2 ranks, gloo); no GPU run of this key is in this change.
     """
     if not option():
         return
@@ -129,12 +133,14 @@ def check_options() -> None:
             f"{KEY} needs {LINEAR_KEY}: mxfp6 (got {linear}): it is the MXFP6 first linear of the single block (Turbo's "
             f"linear_act_fp6); set {LINEAR_KEY}: mxfp6 or turn {KEY} off"
         )
+    a6w4 = str(options.get(FPROP_WEIGHT_KEY, "mxfp6") or "mxfp6").strip().lower() == "mxfp4"
     backend = str(options.get(BACKEND_KEY, "default") or "default").strip().lower()
-    if backend != "flydsl_hybrid":
+    if not a6w4 and backend != "flydsl_hybrid":
         raise ValueError(
             f"{KEY} needs {BACKEND_KEY}: flydsl_hybrid (got {backend}): the one-GEMM first linear and the pending activation "
             "that mlp_proj_fp6 takes from it are written for that backend's tilescale layout, as fused_single_act_pack's merged "
-            f"kernel is; set {BACKEND_KEY}: flydsl_hybrid or turn {KEY} off"
+            f"kernel is; set {BACKEND_KEY}: flydsl_hybrid or turn {KEY} off (the A6W4 forward, {FPROP_WEIGHT_KEY}: mxfp4, "
+            "has no hybrid backend and does not need it)"
         )
 
 

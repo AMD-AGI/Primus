@@ -46,6 +46,7 @@ for _hook in (
     slice_engine.SliceShardBuildHook(),
     ddp.DdpBuildHook(),
     flat_buckets.FlatBuildHook(),
+    mx6_prequant_gather.MXFP6A6W4CopyOutBuildHook(),
     MetaMaterializeBuildHook(),
 ):
     if not any(h.name == _hook.name for h in extension_points.model_build_hooks):

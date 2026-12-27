@@ -63,6 +63,7 @@ def test_hook_orders_and_discovery(fresh_options):
         FSDP_HOOK_ORDER,
     )
     from primus.backends.diffusion.diffusers.distributed.mx6_prequant_gather import (
+        COPY_OUT_HOOK_ORDER,
         PREQUANT_HOOK_ORDER,
     )
     from primus.backends.diffusion.diffusers.distributed.tp import TP_HOOK_ORDER
@@ -82,10 +83,11 @@ def test_hook_orders_and_discovery(fresh_options):
         AC_HOOK_ORDER,
         PREQUANT_HOOK_ORDER,  # the pre-quantized FSDP2 all-gather wraps the weights FSDP is about to shard
         FSDP_HOOK_ORDER,
+        COPY_OUT_HOOK_ORDER,  # the one-pass copy-out goes onto the param groups FSDP just made
     ]
 
     chain.append(COMPILE_HOOK_ORDER)  # compile runs after FSDP wrapping
-    assert chain == [100, 150, 200, 250, 260, 270, 290, 300, 350, 400, 500] and chain == sorted(chain)
+    assert chain == [100, 150, 200, 250, 260, 270, 290, 300, 350, 400, 450, 500] and chain == sorted(chain)
     # the registered hooks, strictly, in a fresh interpreter (other tests in this process swap the registry's contents)
     code = (
         "from primus.backends.diffusion.diffusers import components\n"
@@ -119,6 +121,7 @@ def test_hook_orders_and_discovery(fresh_options):
         ("pipeline_slice_fsdp", 400),  # registered between the FSDP and DDP hooks (distributed/register.py)
         ("ddp", 400),
         ("zero1_flat", 400),
+        ("mxfp6_a6w4_copy_out", 450),
         # a meta-built stage is allocated and filled last: after the pipeline trim and the FSDP / DDP wrapping (4xx) that run on the meta
         # model, before compile (500), which wants real parameters
         ("meta_materialize", 450),
