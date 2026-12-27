@@ -145,6 +145,16 @@ modules:
       turbo_grouped_gemm_backend: ${PRIMUS_TURBO_GROUPED_GEMM_BACKEND:default}
       muse_spark_compile_norms: ${PRIMUS_MUSE_COMPILE_NORMS:true}
       muse_spark_fused_qk_norm_rope: ${PRIMUS_MUSE_FUSED_QK_NORM_ROPE:true}
+      # decoder settings of the MI455X Muse Spark proxy (examples/megatron/configs/MI455X/
+      # muse_spark_816B_A42B-BF16-pretrain-1gpu-proxy.yaml): the logit soft-cap inside the deferred cross
+      # entropy; the small parameters' gradients into main_grad in their backward kernels, the rest batched
+      # into one launch; the fp32 router GEMMs on bf16 matrix cores. Not its expert-wgrad accumulation
+      # (turbo_grouped_gemm_wgrad_accum_fusion and the PRIMUS_TURBO_WGRAD_ACCUM_* merge): on the default
+      # (Triton) grouped GEMM the fp32 accumulating wgrad is ~3x slower than the bf16 one plus the add
+      muse_spark_triton_softcap: true
+      muse_spark_norm_wgrad_accum: true
+      grad_accum_batch_small: true
+      muse_spark_router_bf16x3_gemm: true
 
       # torch profiler on rank 0 for steps [start, end) (PRIMUS_PROFILE: true / false): the trace goes to
       # <workspace>/<work_group>/<user_name>/<exp_name>/tensorboard. No shapes or stacks: they add host

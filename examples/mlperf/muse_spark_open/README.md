@@ -21,7 +21,7 @@ native Megatron backend.
 | Single node, 4-layer cut (`config_MI355X_1x8x1_cut4.sh`) | **Runs end to end** (tested on 8x MI325X): conversion with the vision tower, trainable tower, TextVQA data, evaluation by generation, MLLOG |
 | Full model, 16 nodes (`config_MI355X_16x8x1.sh`) | **Runs** on 16 x 8 MI355X: zero-shot evaluation, LR sweep, seeds and GBS 64 / 128 / 256 to one epoch, save and reload, HF export of the trained model |
 | Several nodes (`run_with_slurm.sh`) | **Runs** on 16 x 8 MI355X with Apptainer: the full model, 20 steps, the validation-loss target reached at the step-10 evaluation (`run_stop` `success`), one seed and one rendezvous on every node; `--convert` of the 4-layer cut. Docker: the commands are unit-tested, a multi-node run is still to do |
-| One MI455X, 1-layer cut (`configs/MI455X/config_MI455X_1x1x1_cut1.sh`) | **Not run yet**: the configuration and launcher ([MI455X](#mi455x)) |
+| One MI455X, 1-layer cut (`configs/MI455X/config_MI455X_1x1x1_cut1.sh`) | **Runs end to end** on one MI455X: conversion with the vision tower and Primus-Turbo attention, 30 training steps, evaluation by generation, MLLOG, a profiler trace ([MI455X](#mi455x)) |
 | Quality target | not set yet: zero-shot 79.6 %, one epoch at LR 1.25e-6 90.0-90.8 % (1,000 questions); validation loss 0.200-0.207 at the end of the epoch, every run below 0.210 by 0.8 epoch |
 
 The checks behind the implementation (each against Hugging Face `transformers` 5.20, the
