@@ -398,6 +398,9 @@ def install(monkeypatch, *, wgrad_api: bool = True):
             raise AssertionError("not called")
 
         ops.gemm_fp6, ops.mlp_fp6 = old_gemm, old_mlp
+        # a real ``core.grad_ownership`` that an earlier test left in ``sys.modules`` (GPU visible) must not show behind the
+        # fake ``core`` package: an old Turbo has no such module
+        monkeypatch.delitem(sys.modules, "primus_turbo.pytorch.core.grad_ownership", raising=False)
     monkeypatch.setattr(fused_single_mlp, "taken", lambda hidden_states, dtype: True)
     monkeypatch.setattr(fused_mlp, "taken", lambda hidden_states, dtype: True)
     return sys.modules[__name__]
