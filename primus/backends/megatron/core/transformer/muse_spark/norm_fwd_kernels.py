@@ -27,11 +27,8 @@ elements, and from the eager formulas only by the fp32 reduction order. The back
 gradients of the two bf16 tensors (the head norm, the gate) as autograd does.
 
 Used on gfx1250 for bf16 rows of a power-of-two width (``muse_spark_norm_wgrad_accum``'s autograd Functions for the
-first two, ``MuseSparkSelfAttention`` for the o_norm gate); ``PRIMUS_MUSE_NORM_FWD_KERNELS=0`` keeps the compiled
-regions.
+first two, ``MuseSparkSelfAttention`` for the o_norm gate); anything else takes the compiled regions.
 """
-
-import os
 
 import torch
 import triton
@@ -43,8 +40,6 @@ _MAX_WIDTH = 16384
 
 
 def _enabled() -> bool:
-    if os.environ.get("PRIMUS_MUSE_NORM_FWD_KERNELS", "1") == "0":
-        return False
     from primus.core.utils.gpu_arch import is_gfx1250
 
     return is_gfx1250()
