@@ -183,6 +183,12 @@ Differences from the Megatron submission:
   until step 7325 and then in MXFP6; this recipe runs MXFP6 there throughout.
 - Attention is the same kernel as the Megatron submission's. The native submission ran its FlyDSL attention, which this recipe
   does not select.
+- The Megatron submission casts its batch to bf16 and computes the posterior sample, the noise, `x_t` and the target in bf16,
+  outside autocast. This recipe keeps fp32 master weights and runs the step under bf16 autocast, where `exp` runs in float32, so
+  its objective computes those four tensors in float32 (the loss is float32 in both). The effect has not been measured.
+- The Megatron submission's Q/K RMSNorms use epsilon 1e-6. This recipe's model config sets `qk_norm_eps: null`, the native
+  `nn.RMSNorm(eps=None)` behaviour: the float32 machine epsilon (2^-23, about 1.2e-7), also for bf16 inputs. The effect has not
+  been measured.
 
 Data: the same `DATADIR` layout, `scripts/download_ref_data.sh` and `scripts/stage_dataset_local.sh` as above.
 
