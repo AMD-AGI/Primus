@@ -565,9 +565,11 @@ def test_only_draws_keeps_batch_noise_and_sha_and_the_floor_cli_runs(tiny, tmp_p
     d = fl["draws"]["s00"]
     assert list(fl["draws"]) == ["s00"] and d["xt_sha1"] == full["s00"]["xt_sha1"] and d["noise_seed"] == 78
     assert d["batch_index"] == 2 and d["xt_sha1_equals_strata"] and d["N_fp32_loss_rel_vs_strata"] < 1e-7
-    assert (
-        set(d["variants"]) == {"N_fp32", "N_fp32_b", "N32~a", "N32~b", "H_fp32"} and len(d["floor_rels"]) == 3
+    # a GPU-visible run measures the bf16 noise draw too (wan_census.fp32_floor_draw, report only)
+    expected = {"N_fp32", "N_fp32_b", "N32~a", "N32~b", "H_fp32"} | (
+        {"N_bf16"} if torch.cuda.is_available() else set()
     )
+    assert set(d["variants"]) == expected and len(d["floor_rels"]) == 3
     assert fl["verdict"]["verdict"] in ("EXPLAINED", "IMPLEMENTATION DIFFERENCE", "NOT REPRODUCED")
     with pytest.raises(SystemExit):
         wc.parse_args(base + ["--out", "x", "--fp32-floor"])  # needs --only-draws
