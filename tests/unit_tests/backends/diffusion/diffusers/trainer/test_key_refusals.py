@@ -38,9 +38,13 @@ AXIS_NAMES = {"sp_size": "context", "tp_size": "tensor", "pp_size": "pipeline"}
 WAN = [row for row in wan_key_refusals() if row.family == "wan"]
 # a Flux key can need another one (fused_adaln needs fused_gelu): the cases that expect the setup to pass use the Wan rows
 FLUX = [row for row in wan_key_refusals() if row.family == "flux"]
-CASES = [pytest.param(row.key, axis, id=f"{row.key.rsplit('.', 1)[-1]}-{axis}") for row in WAN for axis in row.axes]
+CASES = [
+    pytest.param(row.key, axis, id=f"{row.key.rsplit('.', 1)[-1]}-{axis}") for row in WAN for axis in row.axes
+]
 FLUX_CASES = [
-    pytest.param(row.key, axis, id=f"{row.key.rsplit('.', 1)[-1]}-{axis}") for row in FLUX for axis in row.axes
+    pytest.param(row.key, axis, id=f"{row.key.rsplit('.', 1)[-1]}-{axis}")
+    for row in FLUX
+    for axis in row.axes
 ]
 LORA_KEYS = [pytest.param(row.key, id=row.key.rsplit(".", 1)[-1]) for row in WAN if row.lora]
 FLUX_LORA_KEYS = [pytest.param(row.key, id=row.key.rsplit(".", 1)[-1]) for row in FLUX]

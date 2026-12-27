@@ -942,7 +942,9 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
         cfg = EngineConfig.from_sections(sections, device=device)
         # primus_diffusion_precision.autocast_dtype: bf16 (default) computes in bf16 over fp32 master weights; fp32
         # turns autocast off (fp32 compute). With bf16 storage there is nothing to cast (no autocast, as AutoModel)
-        cfg.autocast_dtype = Precision.from_options().torch_autocast_dtype() if param_dtype == "float32" else None
+        cfg.autocast_dtype = (
+            Precision.from_options().torch_autocast_dtype() if param_dtype == "float32" else None
+        )
         cfg.param_dtype = param_dtype
         if param_dtype != "float32":
             log_rank_0(

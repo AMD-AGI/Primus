@@ -50,7 +50,15 @@ PUBLIC_KEYS = {
     # micro-batches are training.gradient_accumulation_steps);
     # ep_size: the expert-parallel degree (1 = off; experimental; a subset of the data-parallel ranks, see
     # distributed/ep.py)
-    "parallelism": {"dp_replicate", "sp_size", "ring_degree", "tp_size", "tp_sequence_parallel", "pp_size", "ep_size"},
+    "parallelism": {
+        "dp_replicate",
+        "sp_size",
+        "ring_degree",
+        "tp_size",
+        "tp_sequence_parallel",
+        "pp_size",
+        "ep_size",
+    },
     "optimizer": {"lr", "weight_decay", "betas", "eps", "max_grad_norm", "impl"},
     "lr_scheduler": {"type", "warmup_steps"},
     # resume: load the newest complete checkpoint of output_dir at start (default true);

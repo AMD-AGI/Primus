@@ -94,7 +94,7 @@ def configured_backend(model: Any = None) -> str:
     :data:`DEFAULT_BACKEND` when it can run here and ``sdpa`` when it cannot: Primus-Turbo does not import or finds no
     GPU, another override owns diffusers' FLASH/AITER backends, or diffusers has no ``flash_attn`` for its FLASH
     name (``set_attention_backend("flash")`` checks that). ``sdpa`` also when ``model`` (an instance or a class) does
-    not use diffusers' attention dispatch (``attention_dispatch = False``)"""
+    not use diffusers' attention dispatch (``attention_dispatch = False``)."""
     backend = options.string(_BACKEND_KEY, DEFAULT_BACKEND)
     if backend not in BACKENDS:
         raise ValueError(f"{_BACKEND_KEY} must be one of {BACKENDS}, got {backend!r}")
