@@ -83,9 +83,7 @@ from primus.backends.diffusion.diffusers.engine.engine import DiffusersEngine
 
 _LOG = logging.getLogger(__name__)
 
-CHUNKS_ATTR = (
-    "_primus_slice_chunks"  #: the model's chunks (made by the slice build hook, sharded by the shard hook)
-)
+CHUNKS_ATTR = "_primus_slice_chunks"  #: the model's chunks (made by the slice build hook or, for two chunks per rank, ``pp_virtual``'s; sharded by the shard hook)
 SHARD_HOOK_ORDER = FSDP_HOOK_ORDER
 
 
@@ -220,7 +218,9 @@ class SliceBuildHook:
 class SliceShardBuildHook:
     """Order 400 (the FSDP hook's): every chunk is an FSDP2 root over the data-parallel shard group, with the policy the engine's FSDP hook
     gives its stage (:func:`fsdp.fsdp_kwargs`). The experts' own unit (order 390, :func:`ep.apply_expert_fsdp`) was applied to the
-    stage's model before, as in the engine; the chunk's FSDP2 root leaves a nested unit's parameters to it."""
+    stage's model before, as in the engine; the chunk's FSDP2 root leaves a nested unit's parameters to it. It shards the chunks of any
+    model that has them: the slice's and the pipeline engine's with two chunks per rank (``pp_virtual.build_virtual_rank``).
+    """
 
     name = "pipeline_slice_fsdp"
     order = SHARD_HOOK_ORDER

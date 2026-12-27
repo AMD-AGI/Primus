@@ -152,10 +152,10 @@ def test_ep_accepts_the_plain_request(fresh_options):
     _validate()
 
 
-def test_ep_refuses_explicit_compile(fresh_options):
+def test_ep_accepts_explicit_compile(fresh_options):
+    """Compile with the MoE layers run eagerly (``test_moe_compile_unit.py``): the setup refusal is gone."""
     _load(primus_diffusion_compile={"enable": True})
-    with pytest.raises(ValueError, match="compile"):
-        _validate()
+    _validate()
 
 
 def test_ep_refuses_validation_sampling(fresh_options):
@@ -384,7 +384,12 @@ def test_policy_pins_bf16_gather_for_the_fp32_router_at_ep_size_1(fresh_options)
     _load(primus_diffusion_perf={"policy": "performance"}, primus_diffusion_parallel={"sharding": "zero3"})
     res = pol.resolve(pol.Facts(fsdp=True, ep=1, moe_router=True), {})
     assert res.items[pol.K_BF16].value == "off" and res.items[pol.K_BF16].source == "pinned"
-    assert res.items[pol.K_COMPILE].source != "pinned" or "ep_size" not in res.items[pol.K_COMPILE].note
+    # expert choice at ep_size 1 is a timed run of the MoE compile default: compile is on from the policy
+    assert res.items[pol.K_COMPILE].value is True and res.items[pol.K_COMPILE].source == "policy"
+    # the folded clip is on; the policy default keeps sync-free off while compile is on (an explicit true wins)
+    assert res.items[pol.K_FOLD].value is True
+    assert res.items[pol.K_SYNC].value is False and res.items[pol.K_SYNC].source == "pinned"
+    assert "per-block compile is on" in res.items[pol.K_SYNC].note
 
 
 def test_policy_keeps_bf16_gather_with_the_model_router(fresh_options):

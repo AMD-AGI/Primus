@@ -80,7 +80,7 @@ FSDP hook wraps each experts module as its own FSDP unit over ``ep_shard`` befor
 
 Refusals (``validate_ep``, at setup, one test each): a model without ``Capabilities.ep`` (the registry), context
 parallelism (expert-choice only), HSDP (``dp_replicate > 1``), ``ddp`` / ``zero1`` sharding, quantization, LoRA, any objective but ``flow_matching``,
-explicit compile, in-loop validation sampling (sampling runs the whole model on one rank, and the experts need every EP
+in-loop validation sampling (sampling runs the whole model on one rank, and the experts need every EP
 rank), ``keep_*`` selective AC, ``optimizer.impl: fused`` (DTensor parameters),
 an explicit folded clip, ``drop_last: false`` and a data index with several latent shapes (the equal-split contract: every EP
 rank runs the same local batch shape; a first-call check agrees on it as the belt), ``expert_backend`` other than ``bmm`` with expert-choice routing.
@@ -102,11 +102,21 @@ a model that declares ``Capabilities(ep_routers=("token_choice",))`` (the regist
 ``ep_size``). All refusals above apply to it unchanged. ``aux_loss_coeff`` / ``bias_update_factor`` / ``expert_backend: loop`` are
 refused with ``router: expert_choice``; ``expert_backend`` defaults to ``loop`` with it and ``bmm`` is refused. Its one host sync (the
 per-layer counts) is confined to that mode. At ``ep_size`` 1 ``validate_token_choice`` refuses what is not validated (non-flow_matching
-objectives, compile, selective AC) and the perf policy pins sync-free / compile / the folded clip off (``Facts.token_choice``).
+objectives, selective AC) and the perf policy pins sync-free / the folded clip off (``Facts.token_choice``) and compile off, except that
+compile is on by default under pipeline parallelism with ``1f1b`` or ``dualpipev`` with ``defer_wgrad`` (without activation checkpointing), and
+without pipeline parallelism only at ``ep_size`` 4 with ``expert_backend: grouped_mm`` (see "Compile").
 **Notes:** the local safetensors fast path bypasses diffusers' key conversions and ``_keep_in_fp32_modules`` (strict
 key / shape check), and ``local_experts`` patches ``SwiGLUExperts.__init__`` class-wide (not thread-safe); the AC recompute of a token-choice
 block re-issues its count all-to-all and ``.tolist()`` (correct, symmetric; replaying the split lists is a possible optimisation, needs a
 GPU collective count).
+
+**Compile.** An explicit ``primus_diffusion_compile.enable: true`` is accepted (the performance policy turns it on by default under pipeline
+parallelism for token choice with ``1f1b`` or ``dualpipev`` with ``defer_wgrad``, and without pipeline parallelism for what a step-time check timed:
+token choice with ``expert_backend: grouped_mm`` at ``ep_size`` 4 and expert choice with the model's own experts at ``ep_size`` 1, with no activation
+checkpointing and ``fullgraph`` unset or false; other runs stay opt-in). Each MoE layer of the model's ``ep_plan()`` runs eagerly behind one deliberate graph break (``compile/hook.py``: ``run_eagerly``): its
+dispatch reads the expert token counts on the host, which a graph must not see; the blocks compile with ``fullgraph: false`` and an explicit
+``fullgraph: true`` is refused at setup. The all-to-alls, the hook points of the threaded DualPipeV overlap and the deferred expert weight gradient all
+sit inside the eager layer.
 
 **Grouped GEMM experts.** ``primus_diffusion_moe.expert_backend: grouped_mm`` (token-choice only, any ``ep_size`` including 1) runs the
 expert GEMMs through Primus-Turbo's public ``grouped_gemm`` (``ep_token_choice.experts_grouped_mm``). ``validate_expert_backend`` refuses it at
@@ -127,6 +137,10 @@ import torch.nn.functional as F
 from torch import nn
 
 from primus.backends.diffusion.diffusers import options
+from primus.backends.diffusion.diffusers.distributed.pp_overlap import (
+    COORDINATOR,
+    sync_hook,
+)
 from primus.backends.diffusion.diffusers.distributed.state import get_parallel_mesh
 
 _LOG = logging.getLogger(__name__)
@@ -312,14 +326,6 @@ def validate_ep(
             f"{where} is refused with the {objective!r} objective: only flow_matching is validated with the expert "
             "all-to-all (dpo runs several forwards before one backward; others are not validated)"
         )
-    from primus.backends.diffusion.diffusers.compile.config import SECTION as COMPILE
-    from primus.backends.diffusion.diffusers.compile.config import CompileConfig
-
-    if CompileConfig.from_options().enable:
-        raise ValueError(
-            f"{where} is refused with {COMPILE}.enable: true: the expert all-to-all and DTensor weights are not "
-            "validated under compile (the performance default is pinned off with EP)"
-        )
     if (options.integer("primus_diffusion_validation.every_n_steps", 0) or 0) > 0:
         raise ValueError(
             f"{where} is refused with in-loop validation sampling (primus_diffusion_validation.every_n_steps): "
@@ -358,20 +364,12 @@ def validate_token_choice(objective: str = "flow_matching") -> None:
     """The refusals of ``primus_diffusion_moe.router: token_choice`` that do not depend on ``ep_size`` (``validate_ep`` covers the rest at
     ``ep_size > 1``; it calls nothing here). Token-choice at ``ep_size`` 1 has the same data-dependent dispatch (a ``.tolist()`` per layer
     for the ``loop`` backend), the router replay under activation checkpointing and the ``_current_graph_task_id`` recompute detection,
-    none of which is validated with compile, a multi-forward objective or selective AC (the sync-free loop is refused by the perf
+    none of which is validated with a multi-forward objective or selective AC (the sync-free loop is refused by the perf
     policy: ``perf.policy.Facts.token_choice``)."""
     where = f"{SECTION}.router: token_choice"
     if objective != "flow_matching":
         raise ValueError(
             f"{where} is refused with the {objective!r} objective: only flow_matching (one forward per backward) is validated"
-        )
-    from primus.backends.diffusion.diffusers.compile.config import SECTION as COMPILE
-    from primus.backends.diffusion.diffusers.compile.config import CompileConfig
-
-    if CompileConfig.from_options().enable:
-        raise ValueError(
-            f"{where} is refused with {COMPILE}.enable: true: the dispatch (.tolist(), the recompute detection) is not "
-            "validated under compile"
         )
     from primus.backends.diffusion.diffusers.distributed import selective_ac
 
@@ -454,11 +452,43 @@ class _EqualSplitAllToAll(torch.autograd.Function):
         return out, None, None
 
 
-def all_to_all(x: torch.Tensor, group: Any, out_shape: Any = None) -> torch.Tensor:
+class _OverlappedEqualSplitAllToAll(torch.autograd.Function):
+    """:class:`_EqualSplitAllToAll` issued with ``async_op=True`` (the threaded DualPipeV overlap, ``pp_overlap``): the collective is
+    recorded with ``COORDINATOR.submit`` and the next ``sync_hook`` of the thread waits for it, in the forward and in the backward
+    alike; it is issued inside ``COORDINATOR.issue_scope`` (on an accelerator a stream of its own that waits for the point before the
+    hook's barrier only, with the copy and the output buffer). Only a call that is followed by a hook may select it
+    (``all_to_all(..., overlapped=True)``)."""
+
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, group: Any, out_shape: Any) -> torch.Tensor:
+        ctx.group, ctx.in_shape = group, tuple(x.shape)
+        with COORDINATOR.issue_scope(x.device) as scope:  # the copy, the buffer and the issue: see pp_overlap
+            x = scope.contiguous(x)
+            out = scope.empty(out_shape, x)
+            work = dist.all_to_all_single(out, x, group=group, async_op=True)
+        COORDINATOR.submit(work, x, out)
+        return out
+
+    @staticmethod
+    def backward(ctx, grad: torch.Tensor):
+        with COORDINATOR.issue_scope(grad.device) as scope:
+            grad = scope.contiguous(grad)
+            out = scope.empty(ctx.in_shape, grad)
+            work = dist.all_to_all_single(out, grad, group=ctx.group, async_op=True)
+        COORDINATOR.submit(work, grad, out)
+        return out, None, None
+
+
+def all_to_all(x: torch.Tensor, group: Any, out_shape: Any = None, overlapped: bool = False) -> torch.Tensor:
     """Equal-split all-to-all along dim 0. ``out_shape`` (same element count; default ``x.shape``) lets the caller receive
     straight into the shape it needs, so the result is the autograd function's own output and not a view of it (FSDP2 warns
-    about a wrapped module that returns a view)."""
-    return _EqualSplitAllToAll.apply(x, group, tuple(x.shape) if out_shape is None else tuple(out_shape))
+    about a wrapped module that returns a view). ``overlapped=True`` (a caller whose result is next met by a ``sync_hook``) makes
+    the exchange asynchronous while the threaded DualPipeV overlap is installed; otherwise, and always by default, it is the
+    synchronous exchange."""
+    shape = tuple(x.shape) if out_shape is None else tuple(out_shape)
+    if overlapped and COORDINATOR.installed:
+        return _OverlappedEqualSplitAllToAll.apply(x, group, shape)
+    return _EqualSplitAllToAll.apply(x, group, shape)
 
 
 class PrimusEpExperts(nn.Module):
@@ -467,6 +497,10 @@ class PrimusEpExperts(nn.Module):
     ``x`` is ``[E * n, H]`` expert-major with ``n`` tokens per expert (expert-choice routing)."""
 
     # set by ``apply_ep``: ``_ep_group``, ``_ep_size``, ``_shape_agreed``, ``_agreed_rows``
+
+    #: the dispatch and the combine are bracketed with ``pp_overlap.sync_hook`` (the threaded DualPipeV overlap meets here; identity
+    #: otherwise); under that overlap the two all-to-alls are asynchronous and waited for by the next hook
+    overlap_hooks = True
 
     def forward(self, x: torch.Tensor, num_tokens_per_expert: torch.Tensor) -> torch.Tensor:
         ep, experts = self._ep_size, self.num_experts
@@ -486,8 +520,10 @@ class PrimusEpExperts(nn.Module):
             )
         n, hidden = x.shape[0] // experts, x.shape[-1]
         # chunk g of the send buffer: the experts of EP rank g (expert-major layout)
-        send = x.reshape(ep, local, n, hidden)
-        recv = all_to_all(send, self._ep_group)  # [source, local experts, n, H]
+        send = sync_hook(x.reshape(ep, local, n, hidden), "A")  # overlap hook points A..D: see pp_overlap
+        recv = sync_hook(
+            all_to_all(send, self._ep_group, overlapped=True), "B"
+        )  # [source, local experts, n, H]
         batch = recv.permute(1, 0, 2, 3).reshape(local, ep * n, hidden)
         w_up, w_down = self.gate_up_proj.to_local(), self.down_proj.to_local()
         gate_up = torch.bmm(batch, w_up)
@@ -495,7 +531,9 @@ class PrimusEpExperts(nn.Module):
         out = torch.bmm(F.silu(gate) * up, w_down)
         back = out.reshape(local, ep, n, hidden).permute(1, 0, 2, 3)
         # [owner, local experts, n, H] = experts in global order, received flat as [E * n, H] (not a view)
-        result = all_to_all(back, self._ep_group, (experts * n, hidden))
+        result = sync_hook(
+            all_to_all(sync_hook(back, "C"), self._ep_group, (experts * n, hidden), overlapped=True), "D"
+        )
         return result.type_as(x)
 
     def _agree_on_shape(self, rows: int, device: Any) -> None:

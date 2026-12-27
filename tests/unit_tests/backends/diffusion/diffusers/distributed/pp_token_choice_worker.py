@@ -437,6 +437,10 @@ def _trainer_case(rank, world, result_dir):
     t.module_world_size = world
     t.setup()
     assert t.pmesh.dims.pp == 2 and t.pmesh.dims.ep == 2
+    from primus.backends.diffusion.diffusers.perf import policy
+
+    # token choice under PP with 1f1b: the compile default is on (each MoE layer runs eagerly)
+    assert t.perf.value(policy.K_COMPILE) is True and t.perf.items[policy.K_COMPILE].source == "policy"
     t.init()
     assert isinstance(t.engine, PipelineEngine) and t.engine._microbatches == 2
     assert len(tc.token_choice_moes(t.engine.module)) >= 1

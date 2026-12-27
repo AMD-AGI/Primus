@@ -106,10 +106,16 @@ def test_first_and_last_stage_blocks_are_fixed_and_the_rest_is_even(n, pp, first
 # ---------------------------------------------------------------- refusals (one pair each: accept / refuse)
 
 
-def test_virtual_stages_other_than_one_is_not_supported_yet():
+def test_virtual_stages_other_than_one_or_two_is_not_supported_yet():
     assert sizes(resolve_layout(8, 2, cfg(virtual_stages=1))) == [4, 4]
+    assert sizes(resolve_layout(8, 4, cfg(virtual_stages=2))) == [
+        2,
+        2,
+        2,
+        2,
+    ]  # the layout of the 2 x 2 stages
     with pytest.raises(ValueError, match="not supported yet"):
-        resolve_layout(8, 2, cfg(virtual_stages=2))
+        resolve_layout(8, 2, cfg(virtual_stages=3))
     with pytest.raises(ValueError, match="virtual_stages must be"):
         resolve_layout(8, 2, cfg(virtual_stages=0))
     with pytest.raises(ValueError, match="virtual_stages must be"):
@@ -427,6 +433,17 @@ def test_layout_report_lines():
     assert "M" in layout_report([[0, 1], [2, 3]], stats, schedule="gpipe")[1]
 
 
+@pytest.mark.parametrize("schedule", ["zbv", "dualpipev"])
+def test_layout_report_does_not_print_the_1f1b_bound_for_the_v_schedules(schedule):
+    stats = PpStats(PpCosts((1.0, 1.0, 1.0, 1.0), prologue=2.0, epilogue=0.0), (10,) * 4, 5, 3)
+    lines = layout_report([[0, 1], [2, 3]], stats, shard=8, schedule=schedule)
+    assert "micro-batches in flight n/a" in lines[1] and "micro-batches in flight n/a" in lines[2]
+    assert "<=" not in lines[1] + lines[2]
+    assert (
+        "micro-batches in flight <=2" in layout_report([[0, 1], [2, 3]], stats, shard=8, schedule="1f1b")[1]
+    )
+
+
 def _with_experts(model, rows=4, dim=64):
     """Give every block a 3-D parameter on a module the FLOP counter does not count (an expert weight run by bmm)."""
     for blk in model.blocks:
@@ -545,7 +562,7 @@ def test_the_keys_parse_and_default_to_the_old_behaviour(fresh_options):
 @pytest.mark.parametrize(
     "section,match",
     [
-        ({"virtual_stages": 2}, "not supported yet"),
+        ({"virtual_stages": 3}, "not supported yet"),
         ({"balance": "memory"}, "balance must be one of"),
         ({"first_stage_blocks": 0}, "first_stage_blocks must be >= 1"),
         ({"prologue_cost": -1}, "prologue_cost must be"),

@@ -94,6 +94,7 @@ expert-choice. The aux loss gradient reaches the router through the same path, s
 
 from __future__ import annotations
 
+import inspect
 import logging
 import threading
 from dataclasses import dataclass
@@ -103,6 +104,12 @@ import torch
 import torch.distributed as dist
 import torch.nn.functional as F
 from torch import nn
+
+from primus.backends.diffusion.diffusers.distributed.pp_overlap import (
+    COORDINATOR,
+    read_after,
+    sync_hook,
+)
 
 _LOG = logging.getLogger(__name__)
 
@@ -252,7 +259,7 @@ class TokenChoiceGate(nn.Module):
         load = None
         counting = cfg.bias_update_factor > 0 or self.record_stats
         if counting or cfg.aux_loss_coeff > 0:
-            load = torch.bincount(indices.flatten(), minlength=cfg.num_experts)
+            load = _token_counts(indices.flatten(), minlength=cfg.num_experts)
         # a forward without autograd is not a training forward of the step: the pipeline engine's no-grad dry run (stage metadata) must
         # not add a micro-batch to the counts or the aux values
         step_forward = self.training and not recompute and torch.is_grad_enabled()
@@ -357,7 +364,7 @@ def turbo_grouped_gemm() -> Callable[..., torch.Tensor]:
     an exception when Turbo or the op is missing (tests replace this function with a reference)."""
     from primus_turbo.pytorch.ops import grouped_gemm  # noqa: PLC0415
 
-    def run(a, b, group_lens, group_offs):
+    def run(a, b, group_lens, group_offs, wgrad_store=None):
         dtype = autocast_dtype(a.device)
         if dtype is not None:  # what ``torch.matmul`` does under autocast: fp32 masters, bf16 / fp16 compute
             a = a.to(dtype)
@@ -366,7 +373,14 @@ def turbo_grouped_gemm() -> Callable[..., torch.Tensor]:
                 f"expert_backend: grouped_mm needs bf16 / fp16 expert inputs (Turbo grouped_gemm), got {a.dtype} with autocast off; "
                 "run under autocast / bf16 or use expert_backend: loop"
             )
-        return grouped_gemm(a, b.to(a.dtype), group_lens, group_offs, trans_b=False)
+        w = b.to(a.dtype)
+        if wgrad_store is None:
+            return grouped_gemm(a, w, group_lens, group_offs, trans_b=False)
+        # ``primus_diffusion_pp.defer_wgrad`` (wgrad_store.py): Turbo defers the weight gradient only of a leaf weight, and ``w`` (the cast
+        # of the local shard of the parameter) is none. The call gets a throwaway leaf; the store keeps the gradient edge of ``w``, which
+        # the W step feeds the result to, so the parameter's chain (cast, to_local, accumulator) runs there as it would in this backward.
+        alias = w.detach().requires_grad_(True) if torch.is_grad_enabled() and w.requires_grad else w
+        return grouped_gemm(a, alias, group_lens, group_offs, trans_b=False, wgrad_sink=wgrad_store.target(w))
 
     return run
 
@@ -382,16 +396,43 @@ def require_grouped_mm() -> None:
         ) from exc
 
 
+def require_wgrad_sink() -> None:
+    """The setup refusal of ``primus_diffusion_pp.defer_wgrad: true``: a Primus-Turbo whose ``grouped_gemm`` has no ``wgrad_sink``
+    parameter. The call with ``wgrad_sink=`` would otherwise fail with a ``TypeError`` in the first expert forward of the step, on the
+    ranks whose stage has a MoE layer, while the other ranks of the pipeline wait in their point-to-point."""
+    try:
+        from primus_turbo.pytorch.ops import grouped_gemm  # noqa: PLC0415
+
+        params = inspect.signature(grouped_gemm).parameters
+    except Exception as exc:  # noqa: BLE001  (Turbo's import raises RuntimeError on a host without a GPU)
+        raise ValueError(
+            "primus_diffusion_pp.defer_wgrad: true needs Primus-Turbo's grouped_gemm with the wgrad_sink keyword, and "
+            f"primus_turbo.pytorch.ops.grouped_gemm cannot be inspected here ({type(exc).__name__}: {exc}); "
+            "use defer_wgrad: false with expert_backend: loop"
+        ) from exc
+    if "wgrad_sink" not in params:
+        raise ValueError(
+            "primus_diffusion_pp.defer_wgrad: true needs a Primus-Turbo whose grouped_gemm takes wgrad_sink, and the installed "
+            "one does not: it is added by the Primus-Turbo pull request 'feat(grouped_gemm): defer the weight gradient of the "
+            "grouped ops to a sink with wgrad_sink' (branch feat/grouped_gemm/deferred-wgrad-sink of AMD-AGI/Primus-Turbo, on the "
+            "dense wgrad_sink pull request, branch feat/gemm/deferred-wgrad-sink); use a Turbo that includes it, or "
+            "defer_wgrad: false with expert_backend: loop"
+        )
+
+
 def experts_grouped_mm(
     x: torch.Tensor,
     counts: Optional[List[int]],
     w_up: torch.Tensor,
     w_down: torch.Tensor,
     lens: Optional[torch.Tensor] = None,
+    wgrad_store: Any = None,
 ) -> torch.Tensor:
-    """Same contract as ``experts_loop`` with two Turbo grouped GEMMs (up, then down after the SwiGLU). ``lens`` is the device int64
-    ``group_lens`` (built from the device counts by the caller: no host copy); ``counts`` (host list) is only used to build it when
-    the caller has none. An empty group is a zero-length group (the gradient of its weight is then Turbo's to produce; not validated on a GPU here).
+    """Same contract as ``experts_loop`` with two Turbo grouped GEMMs (up, then down after the SwiGLU). ``wgrad_store`` (a
+    ``wgrad_store.DeferredWgradStore``, set by ``primus_diffusion_pp.defer_wgrad``) defers both weight gradients to the pipeline's W
+    step. ``lens`` is the device int64 ``group_lens`` (built from the device counts by the caller: no host copy); ``counts`` (host
+    list) is only used to build it when the caller has none. An empty group is a zero-length group (the gradient of its weight is then
+    Turbo's to produce; not validated on a GPU here).
     Refuses one local expert with no row (``AMD-AGI/Primus-Turbo#764``, see the module docstring)."""
     if w_up.shape[0] == 1 and x.shape[0] == 0:
         raise RuntimeError(
@@ -404,8 +445,9 @@ def experts_grouped_mm(
     if lens is None:
         lens = torch.tensor(counts, dtype=torch.int64, device=x.device)
     offs = torch.cat([lens.new_zeros(1), torch.cumsum(lens, 0)])
-    gate, up = gg(x, w_up, lens, offs).chunk(2, dim=-1)
-    return gg(F.silu(gate) * up, w_down, lens, offs)
+    sink = {} if wgrad_store is None else {"wgrad_store": wgrad_store}
+    gate, up = gg(x, w_up, lens, offs, **sink).chunk(2, dim=-1)
+    return gg(F.silu(gate) * up, w_down, lens, offs, **sink)
 
 
 #: the backend seam: ``name -> fn(x_expert_major, counts_host | None, w_up, w_down, lens_device)``. A backend listed in ``HOST_FREE_BACKENDS``
@@ -446,14 +488,90 @@ class _SplitAllToAll(torch.autograd.Function):
         return out, None, None, None
 
 
+class _OverlappedSplitAllToAll(torch.autograd.Function):
+    """:class:`_SplitAllToAll` issued with ``async_op=True`` (the threaded DualPipeV overlap, ``pp_overlap``): the collective is recorded
+    with ``COORDINATOR.submit`` and the next ``sync_hook`` of the thread waits for it, in the forward and in the backward alike; it is
+    issued inside ``COORDINATOR.issue_scope`` (on an accelerator a stream of its own that waits for the point before the hook's barrier
+    only, with the copy and the output buffer). Only a call that is followed by a hook may select it
+    (``split_all_to_all(..., overlapped=True)``)."""
+
+    @staticmethod
+    def forward(
+        ctx, x: torch.Tensor, group: Any, in_splits: List[int], out_splits: List[int]
+    ) -> torch.Tensor:
+        ctx.group, ctx.in_splits, ctx.out_splits = group, in_splits, out_splits
+        with COORDINATOR.issue_scope(x.device) as scope:  # the copy, the buffer and the issue: see pp_overlap
+            x = scope.contiguous(x)
+            out = scope.empty((sum(out_splits),) + tuple(x.shape[1:]), x)
+            work = dist.all_to_all_single(
+                out, x, output_split_sizes=out_splits, input_split_sizes=in_splits, group=group, async_op=True
+            )
+        COORDINATOR.submit(work, x, out)
+        return out
+
+    @staticmethod
+    def backward(ctx, grad: torch.Tensor):
+        with COORDINATOR.issue_scope(grad.device) as scope:
+            grad = scope.contiguous(grad)
+            out = scope.empty((sum(ctx.in_splits),) + tuple(grad.shape[1:]), grad)
+            work = dist.all_to_all_single(
+                out,
+                grad,
+                output_split_sizes=ctx.in_splits,
+                input_split_sizes=ctx.out_splits,
+                group=ctx.group,
+                async_op=True,
+            )
+        COORDINATOR.submit(work, grad, out)
+        return out, None, None, None
+
+
 def split_all_to_all(
-    x: torch.Tensor, group: Any, in_splits: List[int], out_splits: List[int]
+    x: torch.Tensor, group: Any, in_splits: List[int], out_splits: List[int], overlapped: bool = False
 ) -> torch.Tensor:
+    """Variable-split all-to-all along dim 0. ``overlapped=True`` (a caller whose result is next met by a ``sync_hook``) makes the
+    exchange asynchronous while the threaded DualPipeV overlap is installed; otherwise, and always by default, it is the synchronous
+    exchange."""
+    if overlapped and COORDINATOR.installed:
+        return _OverlappedSplitAllToAll.apply(x, group, list(in_splits), list(out_splits))
     return _SplitAllToAll.apply(x, group, list(in_splits), list(out_splits))
 
 
+def _exchange_counts_overlapped(
+    counts: torch.Tensor, group: Any, ep: int, local: int
+) -> Tuple[List[int], List[int], List[List[int]], torch.Tensor]:
+    """:func:`exchange_counts` with the count all-to-all asynchronous and its host read waiting for that exchange alone
+    (``pp_overlap.read_after``): the synchronous read waits for the thread's whole stream, which is shared with the other thread.
+    """
+    with COORDINATOR.issue_scope(counts.device) as scope:
+        send_buffer = scope.contiguous(counts)
+        recv = scope.empty(counts.shape, counts)
+        work = dist.all_to_all_single(recv, send_buffer, group=group, async_op=True)
+    host = read_after(
+        work,
+        counts.device,
+        lambda: torch.cat([counts.view(ep, local).sum(dim=1), recv.view(ep, local).flatten()]),
+    )
+    send = host[:ep]
+    matrix = [host[ep + s * local : ep + (s + 1) * local] for s in range(ep)]
+    return send, [sum(row) for row in matrix], matrix, recv.view(ep, local).sum(dim=0)
+
+
+def _token_counts(index: torch.Tensor, minlength: int) -> torch.Tensor:
+    """``torch.bincount(index, minlength=minlength)`` for an ``index`` in ``[0, minlength)``. While the threaded DualPipeV overlap's
+    coordinator is installed it is a scatter-add into a tensor of the fixed size instead: ``bincount`` sizes its output from the data,
+    which reads the maximum on the host and so drains the stream the two threads share (twice per layer forward, before the hook A);
+    the scatter-add does not. Integer counts, so the two are bitwise equal."""
+    if COORDINATOR.installed:
+        index = index.to(torch.long)
+        return torch.zeros(minlength, dtype=torch.long, device=index.device).scatter_add_(
+            0, index, torch.ones_like(index)
+        )
+    return torch.bincount(index, minlength=minlength)
+
+
 def exchange_counts(
-    counts: torch.Tensor, group: Any, ep: int
+    counts: torch.Tensor, group: Any, ep: int, overlapped: bool = False
 ) -> Tuple[List[int], List[int], List[List[int]], torch.Tensor]:
     """``counts [E]`` (this rank's tokens per global expert). One small ``all_to_all_single`` gives, for every source rank, its counts
     for this rank's ``E/ep`` experts; then the **one host sync** of the token-choice path (``.tolist()``) turns the counts into split
@@ -461,6 +579,8 @@ def exchange_counts(
     is the device int64 tensor of rows per local expert (the ``group_lens`` of a grouped GEMM, no host copy).
     """
     local = counts.numel() // ep
+    if overlapped and COORDINATOR.installed:
+        return _exchange_counts_overlapped(counts, group, ep, local)
     recv = torch.empty_like(counts)
     dist.all_to_all_single(recv, counts.contiguous(), group=group)  # equal splits of ``local`` entries
     packed = torch.cat([counts.view(ep, local).sum(dim=1), recv.view(ep, local).flatten()])
@@ -480,6 +600,15 @@ class TokenChoiceExperts(nn.Module):
     Without EP (``_ep_group is None``) the same code runs with no exchange (the single-process reference path of the tests is
     independent of it: a dense per-token loop). ``apply_token_choice_ep`` wraps the weights as ``Shard(0)`` DTensors.
     """
+
+    #: the dispatch and the combine are bracketed with ``pp_overlap.sync_hook`` (the threaded DualPipeV overlap meets here; identity
+    #: otherwise); under that overlap the count exchange, the dispatch and the combine are asynchronous, the dispatch and the combine
+    #: waited for by the next hook and the count read waiting for its own exchange only
+    overlap_hooks = True
+
+    #: the deferred weight gradients' sink of this module's stage (``wgrad_store.attach_wgrad_store``; ``None``: not deferred). A class
+    #: attribute: the nucleus conversion turns a module into this class in place, without ``__init__``
+    wgrad_store: Any = None
 
     def __init__(self, num_experts: int, hidden: int, inter: int, backend: str = "loop") -> None:
         super().__init__()
@@ -517,17 +646,24 @@ class TokenChoiceExperts(nn.Module):
             rows = rows.to(
                 dtype
             )  # dispatch in the compute dtype (a matmul would cast anyway): half the all-to-all bytes of fp32
-        counts = torch.bincount(flat_expert, minlength=experts)
+        counts = _token_counts(flat_expert, minlength=experts)
         w_up, w_down = self._local_weights()
         compute = EXPERT_COMPUTE[self.backend]
+        sink = (
+            {"wgrad_store": self.wgrad_store}
+            if self.wgrad_store is not None and self.backend == "grouped_mm"
+            else {}
+        )
         if self._ep_group is None or ep == 1:
             host = counts.tolist() if self.backend not in HOST_FREE_BACKENDS else None
-            out = compute(rows, host, w_up, w_down, counts)
+            out = compute(rows, host, w_up, w_down, counts, **sink)
         else:
-            send, recv, matrix, local_lens = exchange_counts(counts, self._ep_group, ep)
+            rows = sync_hook(rows, "A")  # overlap hook points A..D: see pp_overlap
+            send, recv, matrix, local_lens = exchange_counts(counts, self._ep_group, ep, overlapped=True)
             got = split_all_to_all(
-                rows, self._ep_group, send, recv
+                rows, self._ep_group, send, recv, overlapped=True
             )  # [sum recv, H]: source-major, expert-major inside
+            got = sync_hook(got, "B")
             # regroup by local expert: expert j = the j-th chunk of every source
             sizes = [c for row in matrix for c in row]  # (source, expert) chunks of ``got``
             chunks = got.split(sizes, dim=0)
@@ -538,12 +674,17 @@ class TokenChoiceExperts(nn.Module):
                 w_up,
                 w_down,
                 local_lens,
+                **sink,
             )
             pieces = out_e.split([matrix[s][j] for j in range(local) for s in range(ep)], dim=0)
             back = torch.cat(
                 [pieces[j * ep + s] for s in range(ep) for j in range(local)], dim=0
             )  # (source, expert) order
-            out = split_all_to_all(back, self._ep_group, recv, send)  # reverse: swapped splits
+            back = sync_hook(back, "C")
+            out = split_all_to_all(
+                back, self._ep_group, recv, send, overlapped=True
+            )  # reverse: swapped splits
+            out = sync_hook(out, "D")
         # the k expert outputs of a token are summed in fp32 (the weights are fp32), then cast to the input dtype
         weighted = out.float() * weights.reshape(-1)[order].unsqueeze(-1).float()
         y = torch.zeros(n_tokens, hidden, dtype=torch.float32, device=x.device)

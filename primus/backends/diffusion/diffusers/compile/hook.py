@@ -33,12 +33,17 @@ blocks return slices of a joint tensor, which would otherwise be a second entry 
 from __future__ import annotations
 
 import logging
+import types
 from typing import Any, List
+
+import torch
 
 from primus.backends.diffusion.diffusers import options
 from primus.backends.diffusion.diffusers.compile.config import (
+    SECTION,
     CompileConfig,
     check_context_parallel,
+    moe_fullgraph_error,
 )
 
 COMPILE_PREPARE_HOOK_ORDER = 290
@@ -79,16 +84,72 @@ def _compile_forward_only(model: Any) -> bool:
     return flat_of(model) is not None
 
 
+def moe_layers(model: Any) -> List[Any]:
+    """The mixture-of-experts layers of the model (its ``ep_plan()``, token-choice layers included); empty for a model without one."""
+    plan = getattr(model, "ep_plan", None)
+    return list(plan() or ()) if callable(plan) else []
+
+
+def run_eagerly(layer: Any) -> None:
+    """Make ``layer``'s forward a deliberate graph break of the compiled block around it: ``torch.compiler.disable`` on the layer's class
+    function, set on the instance as a bound method (a ``deepcopy`` of the layer rebinds it to the copy). The layer's router, dispatch,
+    experts and combine then run eagerly and no routing value (the expert token counts are read on the host) enters a compiled graph; the
+    block's compiled parts see the layer's ``[B, S, D]`` output only. Idempotent."""
+    if getattr(layer.forward, "_primus_run_eagerly", False):
+        return
+    disabled = torch.compiler.disable(type(layer).forward)
+    disabled._primus_run_eagerly = True
+    layer.forward = types.MethodType(disabled, layer)
+
+
+#: the first line of the graph-break reason dynamo counts for a function wrapped by ``torch.compiler.disable``: the deliberate break of a
+#: MoE layer run eagerly (:func:`run_eagerly`)
+DELIBERATE_BREAK = "Skip calling `torch.compiler.disable()`d function"
+
+
+def unexpected_graph_breaks() -> List[str]:
+    """The first lines of the graph-break reasons dynamo has counted in this process other than the deliberate break of a MoE layer run
+    eagerly. A MoE model compiles with ``fullgraph: false`` for every block, so a new break anywhere (an attention part, the dense block)
+    would otherwise run part of a compiled block eagerly without a word. A break of another ``torch.compiler.disable``d function counts
+    as the deliberate one (same first line)."""
+    from torch._dynamo.utils import counters
+
+    reasons = {str(key).split("\n", 1)[0] for key in counters["graph_break"]}
+    reasons.discard(DELIBERATE_BREAK)
+    return sorted(reasons)
+
+
+def warn_unexpected_graph_breaks() -> List[str]:
+    """Log one warning (the caller decides which rank and when: once, after the first compiled step) when
+    :func:`unexpected_graph_breaks` is not empty; returns the reasons."""
+    reasons = unexpected_graph_breaks()
+    if reasons:
+        _LOG.warning(
+            "[compile] graph break(s) other than a MoE layer run eagerly: %s. Part of a compiled block runs eagerly and the graph is split "
+            "(more cache entries); find the cause with TORCH_LOGS=graph_breaks.",
+            "; ".join(reasons),
+        )
+    return reasons
+
+
 def apply_compile(model: Any, cfg: CompileConfig) -> Any:
     import torch
 
     kwargs = cfg.compile_kwargs()
+    layers = moe_layers(model)
+    if layers:
+        # a MoE block has one deliberate graph break, at its MoE layer: the block compiles with ``fullgraph=False``
+        if options.explicit(f"{SECTION}.fullgraph") and cfg.fullgraph:
+            raise ValueError(moe_fullgraph_error())
+        kwargs["fullgraph"] = False
     _warn_recompile_budget_once()
     if not hasattr(model, "fsdp_wrap_units"):
         raise ValueError("primus_diffusion_compile.enable is set but the model has no fsdp_wrap_units()")
     prepare = getattr(model, "prepare_for_compile", None)
     if prepare is not None:
         prepare()  # model-specific input stabilisation (e.g. Flux single blocks: contiguous outputs)
+    for layer in layers:
+        run_eagerly(layer)
     n = 0
     forward_only = _compile_forward_only(model)
     for unit in compile_units(model):
@@ -102,7 +163,13 @@ def apply_compile(model: Any, cfg: CompileConfig) -> Any:
         n += 1
     if n == 0:
         raise ValueError("primus_diffusion_compile.enable is set but the model has no fsdp_wrap_units()")
-    _LOG.info("[compile] compiled %d wrap units (strategy=%s, %s)", n, cfg.strategy, kwargs)
+    _LOG.info(
+        "[compile] compiled %d wrap units (strategy=%s, %s)%s",
+        n,
+        cfg.strategy,
+        kwargs,
+        f"; {len(layers)} MoE layers run eagerly (one graph break each)" if layers else "",
+    )
     return model
 
 

@@ -5,7 +5,8 @@
 ###############################################################################
 
 """Options of the per-block compile (section ``primus_diffusion_compile``). Default: off (the ``performance`` perf
-policy turns it on for CP = 1)."""
+policy turns it on for CP = 1). A model with MoE layers
+(``ep_plan()``) compiles with ``fullgraph: false`` and runs each MoE layer eagerly behind one deliberate graph break (``hook.run_eagerly``)."""
 
 from __future__ import annotations
 
@@ -21,7 +22,7 @@ options.declare(
     "strategy",  # only "per_block": each FSDP wrap unit compiled on its own (the native default)
     "backend",  # torch.compile backend, default inductor
     "mode",  # torch.compile mode ("default", "reduce-overhead", "max-autotune", "max-autotune-no-cudagraphs"); unset = default
-    "fullgraph",  # error on a graph break instead of falling back; default true (as native)
+    "fullgraph",  # error on a graph break instead of falling back; default true (as native); a model with MoE layers compiles with false
     "dynamic",  # dynamic shapes; default false (as native)
     "options",  # mapping of Inductor config entries passed as torch.compile(options=...), e.g. {combo_kernels: true}; default none
 )
@@ -52,6 +53,10 @@ def parse_compile_options(raw: Any) -> Tuple[Tuple[str, Any], ...]:
             )
         pairs.append((key.strip(), value))
     return tuple(pairs)
+#: the modes that capture CUDA graphs (inductor's ``triton.cudagraphs``)
+CUDAGRAPH_MODES = ("reduce-overhead", "max-autotune")
+#: the ``backend`` value that captures CUDA graphs (dynamo's cudagraph trees), the same hazard through another key
+CUDAGRAPH_BACKEND = "cudagraphs"
 
 
 @dataclass(frozen=True)
@@ -111,6 +116,27 @@ class CompileConfig:
         if self.options:  # absent when empty: the call is then exactly what it was before the key existed
             kwargs["options"] = dict(self.options)
         return kwargs
+
+
+def moe_fullgraph_error() -> str:
+    """The refusal of an explicit ``fullgraph: true`` for a model with MoE layers."""
+    return (
+        f"{SECTION}.fullgraph: true is refused for a model with MoE layers: the MoE layer runs eagerly (its dispatch reads the "
+        "expert token counts on the host), so each MoE block has one deliberate graph break; leave fullgraph unset or set it to false"
+    )
+
+
+def check_moe_fullgraph(has_moe_layers: bool) -> None:
+    """An explicit ``fullgraph: true`` with compile on is refused for a model that has MoE layers: the layers the compile hook runs eagerly,
+    i.e. a non-empty ``ep_plan()`` of the built model (the class capability ``Capabilities.ep`` only says that the model *can* have them).
+    """
+    if (
+        has_moe_layers
+        and options.flag(f"{SECTION}.enable", False)
+        and options.explicit(f"{SECTION}.fullgraph")
+    ):
+        if options.flag(f"{SECTION}.fullgraph", True):
+            raise ValueError(moe_fullgraph_error())
 
 
 def check_context_parallel(cp: int) -> None:
