@@ -202,20 +202,21 @@ class ValidationSampler(BaseStepCallback):
             dtype = torch.bfloat16
         predict = _with_guidance(engine.module, cfg.guidance_scale)
         outputs: List[torch.Tensor] = []
-        for i, cond in enumerate(conds):
-            gen = torch.Generator().manual_seed(int(cfg.seed) + i)
-            noise = torch.randn((1,) + shape, generator=gen, dtype=torch.float32).to(dtype)
-            res = engine.sample_with(
-                sampler,
-                noise,
-                cond,
-                predict=predict,
-                num_steps=cfg.num_steps,
-                negative_conditioning=neg,
-                guidance_scale=cfg.cfg_scale,
-                generator=gen,
-            )
-            outputs.append(res.latents.detach().float().cpu())
+        with trainer.eval_scope():  # the samples are one evaluation pass: the state it must not change is put back after the last
+            for i, cond in enumerate(conds):
+                gen = torch.Generator().manual_seed(int(cfg.seed) + i)
+                noise = torch.randn((1,) + shape, generator=gen, dtype=torch.float32).to(dtype)
+                res = engine.sample_with(
+                    sampler,
+                    noise,
+                    cond,
+                    predict=predict,
+                    num_steps=cfg.num_steps,
+                    negative_conditioning=neg,
+                    guidance_scale=cfg.cfg_scale,
+                    generator=gen,
+                )
+                outputs.append(res.latents.detach().float().cpu())
         self.calls.append(step)
         if engine.is_mp_src_rank_with_outputs() and self._writer_rank(engine):
             self._write(trainer, step, outputs, conds)

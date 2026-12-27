@@ -57,6 +57,22 @@ def test_an_evaluation_reads_the_host_once():
     assert dict(census.violations) == {"tolist": 1}, census.summary()  # the packed [loss sum, count] read
 
 
+def test_after_batch_runs_once_per_batch_after_its_forward_and_adds_no_host_read():
+    order = []
+
+    class Recording(Objective):
+        def compute_loss(self, model, batch, generator=None):
+            order.append("forward")
+            return super().compute_loss(model, batch, generator)
+
+    with SyncCensus(count_cpu=True) as census:
+        loss = evaluation.evaluate(
+            Engine(), Recording(), Source(), expected_samples=12, after_batch=lambda: order.append("hook")
+        )
+    assert loss == pytest.approx(1.5) and order == ["forward", "hook"] * 4
+    assert dict(census.violations) == {"tolist": 1}, census.summary()  # the hook is the callback's own work
+
+
 def test_the_engines_unreduced_eval_loss_is_a_device_tensor_and_reads_nothing():
     eng = DiffusersEngine(
         torch.nn.Linear(4, 4), EngineConfig(optimizer_impl="fused"), extension_points=ExtensionPoints()
