@@ -155,7 +155,7 @@ def test_a_2d_key_padding_mask_is_reshaped_like_the_native_backend():
     torch.testing.assert_close(fn(q, k, v, attn_mask=mask), ref)
 
 
-def test_masked_call_with_turbo_flash_installed_equals_torch_sdpa_and_does_not_raise(fake_turbo):
+def test_masked_call_with_turbo_flash_installed_equals_torch_sdpa_and_does_not_raise(fake_turbo, monkeypatch):
     """diffusers 0.43's FLASH function raises on any mask: the installed override must not hand a masked call to it."""
     import torch.nn.functional as F
     from diffusers.models.attention_dispatch import AttentionBackendName
@@ -166,16 +166,23 @@ def test_masked_call_with_turbo_flash_installed_equals_torch_sdpa_and_does_not_r
     original = reg._backends[AttentionBackendName.FLASH]
     with pytest.raises(ValueError, match="attn_mask"):
         original(query=q, key=k, value=v, attn_mask=mask)  # the problem the fallback avoids
+    ran = []
+    # the fake kernel, recorded: its output equals torch SDPA's, so only a record tells the two paths apart
+    flash = fake_turbo.flash_attn_func
+    fake_turbo.flash_attn_func = lambda *a, **kw: ran.append(1) or flash(*a, **kw)
     assert db.install_turbo_attention("flash", configured_backend="flash")
     out = reg._backends[AttentionBackendName.FLASH](query=q, key=k, value=v, attn_mask=mask)
+    assert not ran  # the masked call went to torch SDPA, not to the kernel
     ref = F.scaled_dot_product_attention(
         q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2), attn_mask=mask[:, None, None, :]
     ).transpose(1, 2)
     torch.testing.assert_close(out, ref)
+    # the CPU tensors stand in for device tensors: the kernel takes the call
+    monkeypatch.setattr(db, "_on_gpu", lambda t: True)
     served = reg._backends[AttentionBackendName.FLASH](
         query=q, key=k, value=v
     )  # the unmasked call runs the kernel
-    assert served.shape == q.shape
+    assert served.shape == q.shape and len(ran) == 1
 
 
 def test_cp_without_cp_kernel_falls_back_and_with_it_runs(monkeypatch):
@@ -222,6 +229,8 @@ def test_a_cpu_call_takes_torch_sdpa_and_the_kernel_is_not_called(monkeypatch, c
     reason logged, not to a kernel that cannot read them."""
     import torch.nn.functional as F
 
+    # the reason is logged once per process: this test must see its own
+    monkeypatch.setattr(db, "_warned", set())
     torch.manual_seed(0)
     q, k, v = (torch.randn(2, 5, 3, 8, dtype=torch.bfloat16) for _ in range(3))
     fn, calls = make(unsupported=db._unsupported_shape)
