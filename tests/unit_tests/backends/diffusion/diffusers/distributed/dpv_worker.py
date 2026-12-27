@@ -18,7 +18,8 @@ line by line:
    included) and, per action, the stage calls made (``forward_one_chunk`` / ``backward_one_chunk`` / ``backward_weight_one_chunk`` of the
    expected stage and micro-batch; the two sub-actions of an ``OVERLAP_F_B`` as a set, they run on two threads in the threaded variant);
    and each stage's weight gradients land in micro-batch order (from the action list, so a torch change fails loudly); and no send's
-   payload changes between the send and its wait (the transport may read it at any time in between);
+   payload changes between the send and its wait (the transport may read it at any time in between; this check wraps torch's
+   ``_PendingSendTracker``, which torch 2.15 introduced, so on an older torch it does not run and the rest of the line still does);
 2. every parameter of every chunk of every rank has a ``.grad`` after every step in every variant (``v1`` included; a missing one is a
    failure, not a difference of name sets) unless no forward of the plain model reaches it, and the non-empty gradient shards of step 0
    are non-zero; and against ``v1``: the loss of step 0, the micro-batch losses, every parameter-gradient shard of step 0, the token-choice loads, the
@@ -296,6 +297,8 @@ class _Instrument:
 
     def __enter__(self):
         sched, cls, po, coord = self.sched, self.stage_cls, self.po, self.coord
+        # torch 2.15 added the tracker; without it the payload check does not run
+        tracker = getattr(sched, "_PendingSendTracker", None)
         self._saved = dict(
             name=sched._get_profiler_function_name,
             fwd=cls.forward_one_chunk,
@@ -308,8 +311,8 @@ class _Instrument:
             bwd_hook=coord.backward_hook,
             submit=coord.submit,
             wait_pending=coord.wait_pending,
-            send=sched._PendingSendTracker.register,
-            send_wait=sched._PendingSendTracker.wait,
+            send=getattr(tracker, "register", None),
+            send_wait=getattr(tracker, "wait", None),
         )
         me, saved = self, self._saved
 
@@ -367,8 +370,9 @@ class _Instrument:
                         )
             return saved["send_wait"](tracker, key)
 
-        sched._PendingSendTracker.register = send
-        sched._PendingSendTracker.wait = send_wait
+        if tracker is not None:
+            tracker.register = send
+            tracker.wait = send_wait
 
         def a2a(output, input, output_split_sizes=None, input_split_sizes=None, group=None, async_op=False):
             me._emit(
@@ -477,7 +481,9 @@ class _Instrument:
         )
         dist.all_to_all_single = saved["a2a"]
         po.overlap_callback = saved["cb"]
-        sched._PendingSendTracker.register, sched._PendingSendTracker.wait = saved["send"], saved["send_wait"]
+        tracker = getattr(sched, "_PendingSendTracker", None)
+        if tracker is not None:
+            tracker.register, tracker.wait = saved["send"], saved["send_wait"]
         for name in ("enable", "forward_hook", "backward_hook", "submit", "wait_pending"):
             coord.__dict__.pop(name, None)
 
