@@ -204,7 +204,9 @@ def fuse_model(model: nn.Module) -> int:
 
 def split_table(model: nn.Module) -> Dict[str, List[Tuple[str, int, int]]]:
     """``{fused parameter name: [(stock name, row offset, rows), ...]}`` for every fused attention of ``model`` (names
-    without wrapper prefixes, ``.weight`` and ``.bias``). Empty when nothing is fused."""
+    without wrapper prefixes, ``.weight`` and ``.bias``). Empty when nothing is fused. A projection that is no longer a module
+    of its attention (``fused_linear1`` folded a single block's ``to_qkv`` into its ``linear1``) has no entry here.
+    """
     from primus.backends.diffusion.diffusers.export.names import clean_name
 
     table: Dict[str, List[Tuple[str, int, int]]] = {}
@@ -214,7 +216,11 @@ def split_table(model: nn.Module) -> Dict[str, List[Tuple[str, int, int]]]:
             continue
         base = clean_name(module_name)
         for target, parts in streams(attn):
-            fused = attn._modules[target]
+            fused = attn._modules.get(target)
+            if (
+                fused is None
+            ):  # a single block's to_qkv that ``fused_linear1`` folded into its ``linear1`` (that table has the rows)
+                continue
             for kind in ("weight", "bias"):
                 if getattr(fused, kind, None) is None:
                     continue

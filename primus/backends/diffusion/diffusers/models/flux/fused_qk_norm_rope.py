@@ -155,11 +155,25 @@ class QKNormRopeAttnProcessor(FluxAttnProcessor):
         attention_mask: Optional[torch.Tensor] = None,
         image_rotary_emb=None,
         pre_bias: bool = False,
+        qkv_out: Optional[torch.Tensor] = None,
+        qkv_bias: Optional[torch.Tensor] = None,
     ):
         """``pre_bias`` (two-stream attention only): return the two out-projections' outputs without their biases, for a
-        caller that adds them itself (``gated_residual_adaln`` with ``bias_img`` / ``bias_txt``)."""
+        caller that adds them itself (``gated_residual_adaln`` with ``bias_img`` / ``bias_txt``).
+
+        ``qkv_out`` (single-stream attention only; ``primus_diffusion_flux.fused_linear1``): the q/k/v projection's output,
+        ``[B, S, 3H]``, that the caller already computed (as the first ``3H`` columns of a wider GEMM, so a view with a row stride
+        of more than ``3H``); ``hidden_states`` is not projected again and ``attn.to_qkv`` is not read (under that key the attention
+        has none: the projection is the first rows of the block's ``linear1``). ``qkv_bias`` is its bias, ``[3H]``, added by the op
+        as for the projection computed here (``None``: ``qkv_out`` already has its bias, or there is none)."""
         if pre_bias and encoder_hidden_states is None:
             raise ValueError(f"{KEY}: pre_bias is for the two-stream attention (the double blocks)")
+        if qkv_out is not None and encoder_hidden_states is not None:
+            raise ValueError(f"{KEY}: qkv_out is for the single-stream attention (the single blocks)")
+        if qkv_bias is not None and qkv_out is None:
+            raise ValueError(
+                f"{KEY}: qkv_bias goes with qkv_out (the bias of a projection the caller computed)"
+            )
         if self._parallel_config is not None:
             raise ValueError(f"{KEY} is not supported with context parallelism")
         if image_rotary_emb is None:
@@ -171,7 +185,10 @@ class QKNormRopeAttnProcessor(FluxAttnProcessor):
             )
         cos, sin = image_rotary_emb
         cos, sin = cos.to(self.table_dtype), sin.to(self.table_dtype)
-        qkv, bias = project_without_bias(attn.to_qkv, hidden_states)
+        if qkv_out is None:
+            qkv, bias = project_without_bias(attn.to_qkv, hidden_states)
+        else:
+            qkv, bias = qkv_out, qkv_bias
         w_q, w_k, bias = _op_dtypes(qkv, bias, attn.norm_q, attn.norm_k, "")
         fwd._count("dit_qk_norm_rope")
         if two_streams:

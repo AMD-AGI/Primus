@@ -91,6 +91,11 @@ Tokens are zero-padded to 256 and sliced back, as ``Float6Linear`` does. The pad
 changes, and only the scale of a 32-token column block that straddles the padding differs from the unfused chain's. Training
 shapes are multiples of 256 and take no padding.
 
+``primus_diffusion_flux.fused_linear1`` (needs this key; :mod:`fused_linear1`) replaces the first half of the call: ``to_qkv`` and
+``proj_mlp`` become ONE ``linear1`` parameter (built here, at the same hook), run as one ``linear_act_fp6`` whose q/k/v columns go to the
+attention in place and whose MLP columns, the activation pending, go to ``mlp_proj_fp6`` over the whole ``proj_out`` (not split). The
+recipe is the precision config's, as for this key; no sharding is refused, since ``linear1`` is one parameter (it needs ``mxfp6_backend: flydsl_hybrid``)
+
 The build hook runs at order 215: after quantization (200, which makes the ``Float6Linear``s) and the double-block feed-forward
 key (210), before the LoRA slot (250), context parallelism, activation checkpointing, compile preparation and FSDP.
 """
@@ -100,14 +105,17 @@ from __future__ import annotations
 import inspect
 import logging
 import types
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, NamedTuple, Optional
 
 import torch
 from torch import nn
 
 from primus.backends.diffusion.diffusers import options
 from primus.backends.diffusion.diffusers.models.flux import fused_forwards as fwd
-from primus.backends.diffusion.diffusers.models.flux import split_proj_out
+from primus.backends.diffusion.diffusers.models.flux import (
+    fused_linear1,
+    split_proj_out,
+)
 from primus.backends.diffusion.diffusers.models.flux.fused_ops import (
     _FLAG as FUSED_OPS_FLAG,
 )
@@ -135,6 +143,8 @@ from primus.backends.diffusion.diffusers.quantization.turbo import (
     require_a6w4_fused_op,
 )
 from primus.backends.diffusion.diffusers.quantization.wgrad_args import (
+    linear_act_wgrad_kwargs,
+    mlp_proj_pending_wgrad_kwargs,
     mlp_proj_wgrad_kwargs,
     weight_in,
 )
@@ -418,6 +428,91 @@ def _proj_out(
     return out, dtype
 
 
+class Linear1First(NamedTuple):
+    """What :func:`_linear1_first` hands on: ``qkv`` ``[B, S, 3Ko]`` is the q/k/v projection (a column view with a row stride of
+    ``3Ko + F``), ``qkv_bias`` the bias the fused q/k norm and RoPE op adds to it (``None``: ``qkv`` has its bias already, or there
+    is none). The op took the call: ``pending`` is the MLP's pre-activation (the last ``F`` columns, the GELU not applied) for
+    :func:`_linear1_proj_out`, and ``act`` is ``None``; the op did not: ``pending`` is ``None`` and ``act`` is the activation
+    ``[B, S, F]`` of one ``linear1`` call."""
+
+    qkv: torch.Tensor
+    qkv_bias: Optional[torch.Tensor]
+    pending: Any
+    act: Optional[torch.Tensor]
+    dtype: torch.dtype
+    real: int
+
+
+def _linear1_first(block: nn.Module, ops, norm_hidden_states, colsum: bool) -> Linear1First:
+    """The first linear of the block under ``fused_linear1``: ``ops.linear_act_fp6`` over the block's ONE ``linear1`` weight (the
+    weight a ``Float6Linear`` takes: ``fused_linear1`` module docstring), with the MLP's ``[F]`` bias as the activation's (the q/k/v
+    bias is the rope op's, :attr:`Linear1First.qkv_bias`). A call the op does not take (``eval()`` with ``eval_precision: bf16``, a
+    non-CUDA or non-BF16 activation, fewer tokens than ``min_tokens``) is one call of ``linear1`` (its own ``Float6Linear`` path, with
+    the bias) split into the q/k/v columns and the GELU of the MLP columns. ``colsum`` is ``fused_bias_colsum``, passed only when the
+    op takes it."""
+    global _CALLS
+    linear1 = block.linear1
+    qkv_rows, act_rows = fused_linear1.sizes_of(block)
+    x2d, weight, dtype = _compute(norm_hidden_states, linear1)
+    if (
+        (linear1.eval_bf16 and not block.training)
+        or not taken(norm_hidden_states, dtype)
+        or x2d.shape[0] < linear1.min_tokens
+    ):
+        y = linear1(norm_hidden_states)
+        return Linear1First(
+            y[..., :qkv_rows], None, None, block.act_mlp(y[..., qkv_rows:]), dtype, x2d.shape[0]
+        )
+    if not torch.compiler.is_compiling():
+        _CALLS += 1
+    padded_x, real = _pad_tokens(x2d, MXFP6_ALIGN)
+    head, pending = ops.linear_act_fp6(
+        padded_x,
+        weight,
+        fused_linear1.act_bias(linear1, qkv_rows, dtype),
+        linear1.config,
+        act_features=act_rows,
+        **({"triton_colsum": True} if colsum else {}),
+        **linear_act_wgrad_kwargs(linear1),
+    )
+    if real != padded_x.shape[0]:
+        head = head[:real]
+    return Linear1First(
+        head.view(*norm_hidden_states.shape[:-1], qkv_rows),
+        fused_linear1.qkv_bias(linear1, qkv_rows),
+        pending,
+        None,
+        dtype,
+        real,
+    )
+
+
+def _linear1_proj_out(block: nn.Module, ops, first: Linear1First, attn_output, merged_pack: bool = False):
+    """The ``ops.mlp_proj_fp6`` over the whole ``proj_out`` for a block whose first linear :func:`_linear1_first` ran through the op:
+    ``(out [tokens, H], dtype)`` without ``proj_out``'s bias (the caller adds it), the activation taken from ``first``'s pending MLP
+    columns; ``None`` when the op did not take the first linear (``first.pending`` is ``None``)."""
+    if first.pending is None:
+        return None
+    proj_out = block.proj_out
+    o2d = attn_output.reshape(-1, attn_output.shape[-1]).to(first.dtype).contiguous()
+    padded_o, _ = _pad_tokens(o2d, MXFP6_ALIGN)
+    out = ops.mlp_proj_fp6(
+        first.pending,
+        None,
+        None,
+        padded_o,
+        weight_in(proj_out, first.dtype),
+        None,
+        None,
+        config=block.linear1.config,
+        **({"merged_act_pack": True} if merged_pack else {}),
+        **mlp_proj_pending_wgrad_kwargs(proj_out),
+    )
+    if first.real != padded_o.shape[0]:
+        out = out[: first.real]
+    return out, first.dtype
+
+
 def single_mlp_out(
     block: nn.Module,
     ops,
@@ -427,6 +522,8 @@ def single_mlp_out(
     colsum: bool = False,
     merged_pack: bool = False,
     whole: bool = False,
+    first=None,
+    linear1: bool = False,
 ) -> torch.Tensor:
     """diffusers' ``gate * proj_out(cat([attn_output, act_mlp(proj_mlp(norm_hidden_states))], dim=2))`` with the MLP, the
     concatenation and ``proj_out`` as ``ops.mlp_proj_fp6`` over the two halves of ``proj_out`` (``proj_out_attn`` and
@@ -434,16 +531,29 @@ def single_mlp_out(
     is the K-split sum ``proj_out_attn(attn_output) + proj_out_mlp(act)`` through each half's own ``Float6Linear`` path.
     With ``whole`` (the A6W4 forward) ``proj_out`` is not split: the op gets its whole weight and the fallback is diffusers'
     expression, ``proj_out`` over the concatenation.
+
+    ``linear1`` (``fused_linear1``): ``proj_out`` is whole in either recipe and the first linear was :func:`_linear1_first`'s
+    (``first``); when its op did not take the call (``first.pending`` is ``None``) this is diffusers' stock expression on the whole
+    ``proj_out``, over the activation ``first`` carries.
     """
-    fused = _proj_out(block, ops, norm_hidden_states, attn_output, colsum, merged_pack, whole)
-    if fused is None:
-        _count_fallback()
-        mlp_hidden_states = block.act_mlp(block.proj_mlp(norm_hidden_states))
-        if whole:
-            return gate.unsqueeze(1) * block.proj_out(torch.cat([attn_output, mlp_hidden_states], dim=2))
-        return gate.unsqueeze(1) * (block.proj_out_attn(attn_output) + block.proj_out_mlp(mlp_hidden_states))
+    if linear1:
+        fused = _linear1_proj_out(block, ops, first, attn_output, merged_pack)
+        projection = block.proj_out
+        if fused is None:
+            _count_fallback()
+            return gate.unsqueeze(1) * projection(torch.cat([attn_output, first.act], dim=2))
+    else:
+        fused = _proj_out(block, ops, norm_hidden_states, attn_output, colsum, merged_pack, whole)
+        projection = out_projection(block, whole)
+        if fused is None:
+            _count_fallback()
+            mlp_hidden_states = block.act_mlp(block.proj_mlp(norm_hidden_states))
+            if whole:
+                return gate.unsqueeze(1) * block.proj_out(torch.cat([attn_output, mlp_hidden_states], dim=2))
+            return gate.unsqueeze(1) * (
+                block.proj_out_attn(attn_output) + block.proj_out_mlp(mlp_hidden_states)
+            )
     out, dtype = fused
-    projection = out_projection(block, whole)
     batch, seq, _ = norm_hidden_states.shape
     if projection.bias is not None:
         out = out + projection.bias.to(dtype)
@@ -462,6 +572,8 @@ def single_gated_outputs(
     colsum: bool = False,
     merged_pack: bool = False,
     whole: bool = False,
+    first=None,
+    linear1: bool = False,
 ):
     """The single block's two outputs ``(residual + gate * proj_out(...))[:, :text_seq_len]`` and ``[:, text_seq_len:]``, as
     ``((text, image), fresh)``, with ``proj_out``'s bias and the gated residual as Turbo's ``gated_bias_residual``
@@ -475,19 +587,23 @@ def single_gated_outputs(
     the two residual gradients, with no concatenation; a call the op does not take concatenates the pair.
     ``text_seq_len=None`` is the joint stream (``joint_single_stream``): ``residual`` is then one tensor and the result is the one
     fresh joint tensor, not a pair. ``whole`` is the A6W4 forward's unsplit ``proj_out`` (:func:`_proj_out`): its bias is the
-    bias of the block's ``proj_out``.
+    bias of the block's ``proj_out``. ``first`` and ``linear1`` are ``fused_linear1``'s (:func:`single_mlp_out`).
     """
     pair = isinstance(residual, tuple)
-    fused = _proj_out(block, ops, norm_hidden_states, attn_output, colsum, merged_pack, whole)
+    if linear1:
+        fused = _linear1_proj_out(block, ops, first, attn_output, merged_pack)
+        projection = block.proj_out
+    else:
+        fused = _proj_out(block, ops, norm_hidden_states, attn_output, colsum, merged_pack, whole)
+        projection = out_projection(block, whole)
     if fused is None:
         if pair:
             residual = torch.cat(residual, dim=1)
         hidden_states = residual + single_mlp_out(
-            block, ops, norm_hidden_states, attn_output, gate, colsum, merged_pack, whole
+            block, ops, norm_hidden_states, attn_output, gate, colsum, merged_pack, whole, first, linear1
         )
     else:
         out, dtype = fused
-        projection = out_projection(block, whole)
         batch, seq, _ = norm_hidden_states.shape
         out = out.view(batch, seq, projection.out_features)
         bias = None if projection.bias is None else projection.bias.to(dtype)
@@ -533,7 +649,13 @@ def _norm_decline(norm, hidden_states: torch.Tensor) -> str:
 
 
 def single_block_forward(
-    ops, mod_ops=None, gbr_ops=None, colsum: bool = False, merged_pack: bool = False, whole: bool = False
+    ops,
+    mod_ops=None,
+    gbr_ops=None,
+    colsum: bool = False,
+    merged_pack: bool = False,
+    whole: bool = False,
+    linear1: bool = False,
 ) -> Callable:
     """diffusers' ``FluxSingleTransformerBlock.forward`` with ``act_mlp(proj_mlp(x))``, the concatenation and ``proj_out`` as
     one ``mlp_proj_fp6`` (:func:`single_mlp_out`). With ``mod_ops`` (``fused_ln_modulate_bwd`` is on) the block's LayerNorm +
@@ -545,6 +667,13 @@ def single_block_forward(
     a fallback's slices), so it must not be wrapped in ``_with_fresh_outputs``. ``colsum`` is ``fused_bias_colsum``;
     ``merged_pack`` is ``fused_single_act_pack`` (:func:`_proj_out`'s); ``whole`` says the blocks keep ``proj_out`` whole (the
     A6W4 forward: :func:`_proj_out`'s), and is a build-time constant of the forward.
+
+    ``linear1`` (``fused_linear1``): ``to_qkv`` and ``proj_mlp`` are one ``linear_act_fp6`` (:func:`_linear1_first`) whose q/k/v
+    columns the attention reads in place (``qkv_out``) and whose MLP columns reach the whole ``proj_out`` as a pending activation
+    (:func:`_linear1_proj_out`). The modulated stream then has one consumer, so ``fused_ln_modulate_bwd`` gives the block one alias
+    of it and not the two-alias split. The residual halves (``LN_RESIDUAL_HALVES``) belong to the two-alias split, so with ``fused_linear1``
+    the residual stays one joined tensor, as in the joint stream: ``gated_bias_residual`` gets one whole residual (no ``resid2``) in the pair
+    mode as well, and the cost of a joined residual that the README gives for ``fused_ln_modulate_bwd`` applies to the combination.
 
     ``encoder_hidden_states=None`` is the joint stream (``joint_single_stream``, :mod:`joint_single`): ``hidden_states`` is
     the whole text + image stream, there is no concatenation and no slicing, and the block returns the one joint tensor
@@ -564,7 +693,13 @@ def single_block_forward(
         if mod_ops is not None and fwd.is_adaln_zero_single(self.norm) and fwd._bsh_ok(hidden_states):
             norm = self.norm
             shift_msa, scale_msa, gate = norm.linear(norm.silu(temb)).chunk(3, dim=1)
-            if (
+            if linear1:
+                # one consumer of the modulated stream (the joined first linear): one alias, no two-alias split
+                norm_hidden_states, residual = fwd.ln_modulate(
+                    mod_ops, hidden_states, scale_msa, shift_msa, norm.norm.eps
+                )
+                norm_hidden_mlp = norm_hidden_states
+            elif (
                 isinstance(mod_ops, fwd.LnModulateBwdOps)
                 and LN_SPLIT_CONSUMERS
                 and LN_RESIDUAL_HALVES
@@ -592,9 +727,11 @@ def single_block_forward(
             norm_hidden_states, gate = self.norm(hidden_states, emb=temb)
             norm_hidden_mlp = norm_hidden_states
         joint_attention_kwargs = joint_attention_kwargs or {}
+        first = _linear1_first(self, ops, norm_hidden_mlp, colsum) if linear1 else None
         attn_output = self.attn(
             hidden_states=norm_hidden_states,
             image_rotary_emb=image_rotary_emb,
+            **({} if first is None else {"qkv_out": first.qkv, "qkv_bias": first.qkv_bias}),
             **joint_attention_kwargs,
         )
         if gbr_ops is not None:
@@ -610,12 +747,16 @@ def single_block_forward(
                 colsum,
                 merged_pack,
                 whole,
+                first,
+                linear1,
             )
             if joint:
                 return out  # the one joint tensor (``single_gated_outputs`` with no text length)
             text, image = out
             return (text, image) if fresh else fresh_pair(self, text, image)
-        mlp_out = single_mlp_out(self, ops, norm_hidden_mlp, attn_output, gate, colsum, merged_pack, whole)
+        mlp_out = single_mlp_out(
+            self, ops, norm_hidden_mlp, attn_output, gate, colsum, merged_pack, whole, first, linear1
+        )
         if residual_img is not None:
             text_out = residual + mlp_out[:, :text_seq_len]
             image_out = residual_img + mlp_out[:, text_seq_len:]
@@ -702,17 +843,24 @@ def enable(model: nn.Module) -> Dict[str, int]:
             f"entry in another mode); the key is all {len(singles)} single blocks or none"
         )
     check_glue_keys()
-    ops = turbo_ops(KEY, "mlp_proj_fp6")
     whole = is_a6w4(
         ref_block.proj_mlp.config
     )  # the A6W4 forward contracts proj_out in one GEMM: it is not split
+    linear1 = fused_linear1.option()
+    if linear1:
+        fused_linear1.check_options()
+        for where, block in singles:
+            fused_linear1.check_block(where, block)
+        ops = turbo_ops(fused_linear1.KEY, "mlp_proj_fp6", "linear_act_fp6")
+    else:
+        ops = turbo_ops(KEY, "mlp_proj_fp6")
     if whole:  # a Turbo with the config field may still lack the A6W4 branch of the op
         require_a6w4_fused_op(KEY, "mlp_proj_fp6", prequantized=bool(ref_block.proj_mlp.prequantized_weights))
     merged_pack = pack_option()
     if merged_pack:
         check_act_pack(ops, ref_block.proj_mlp.config)
     colsum = options.flag(BIAS_COLSUM_KEY, False)
-    if colsum:
+    if colsum and not linear1:
         require_colsum(ops.mlp_proj_fp6, "mlp_proj_fp6")
     gbr_ops = (
         turbo_ops(GATED_RESIDUAL_KEY, "gated_bias_residual", "gated_bias_residual_shape_error")
@@ -727,32 +875,49 @@ def enable(model: nn.Module) -> Dict[str, int]:
         if options.flag(LN_MODULATE_BWD_KEY, False)
         else None
     )
-    inner = single_block_forward(ops, mod_ops, gbr_ops, colsum, merged_pack, whole)
+    inner = single_block_forward(ops, mod_ops, gbr_ops, colsum, merged_pack, whole, linear1)
     forward = (
         inner if gbr_ops is not None else _with_fresh_outputs(inner)
     )  # the folded forward returns fresh outputs
     for _, block in singles:
-        if not whole:
+        if (
+            linear1
+        ):  # to_qkv + proj_mlp become linear1; proj_out stays whole: the op contracts the whole [H, Ko + F] weight
+            fused_linear1.fuse_block(block)
+        elif not whole:
             split_proj_out.split_block(block, block.proj_mlp.out_features)
         _bind(block, forward)
-    if not whole:
+    if linear1:
+        setattr(model, fused_linear1.MODEL_FLAG, True)  # the resume guard and the runtime record read it
+    elif not whole:
         model._primus_split_proj_out = True  # the model's export, save_pretrained and resume guard read it
     reset_calls()
     report_after_first_forward(model, report_calls)
     log(
-        f"fused Flux single-block MLP: {len(singles)} single blocks run Turbo's mlp_proj_fp6 "
-        + (
-            "(the MXFP6 linears' config; A6W4 forward: proj_out stays whole, one GEMM over [attention | MLP])"
-            if whole
-            else f"(the MXFP6 linears' config); each proj_out is split into proj_out_attn and proj_out_mlp "
-            f"({len(singles)} more MXFP6 linears than the swap counted)"
+        (
+            f"fused Flux single-block first linear (fused_linear1): {len(singles)} single blocks hold to_qkv and proj_mlp as one "
+            "linear1 parameter, run Turbo's linear_act_fp6 over it (one GEMM, the activation pending) and mlp_proj_fp6 over the whole "
+            "proj_out (not split)"
+            + ("; fc1's bias gradient is one Triton column sum (fused_bias_colsum)" if colsum else "")
+            if linear1
+            else f"fused Flux single-block MLP: {len(singles)} single blocks run Turbo's mlp_proj_fp6 "
+            + (
+                "(the MXFP6 linears' config; A6W4 forward: proj_out stays whole, one GEMM over [attention | MLP])"
+                if whole
+                else f"(the MXFP6 linears' config); each proj_out is split into proj_out_attn and proj_out_mlp "
+                f"({len(singles)} more MXFP6 linears than the swap counted)"
+            )
         )
         + (
             "; its LayerNorm + modulation is Turbo's adaln_modulate_bsh_rows_alias (fused_ln_modulate_bwd)"
             if mod_ops
             else ""
         )
-        + ("; fc1's bias gradient is one Triton column sum (fused_bias_colsum)" if colsum else "")
+        + (
+            "; fc1's bias gradient is one Triton column sum (fused_bias_colsum)"
+            if colsum and not linear1
+            else ""
+        )
         + (
             "; the attention output is packed with the activation (fused_single_act_pack)"
             if merged_pack
@@ -776,11 +941,15 @@ class FusedSingleMlpBuildHook:
     order = FUSED_SINGLE_MLP_HOOK_ORDER
 
     def applies(self, model: Any, config: Any) -> bool:
-        return option() or pack_option()  # the pack key alone is an error (apply), not a silent no-op
+        # the pack key and the linear1 key alone are errors (apply), not silent no-ops
+        return option() or pack_option() or fused_linear1.option()
 
     def apply(self, model: Any, config: Any) -> Any:
         if pack_option() and not option():
             raise ValueError(f"{PACK_KEY} needs {KEY}: it is an option of the fused single block")
+        if fused_linear1.option():
+            fused_linear1.check_options()  # also names a missing fused_single_mlp
+            fused_linear1.check_model_state(model, config)
         if lora_active(config):
             raise ValueError(f"{KEY} is not supported with LoRA (primus_diffusion_lora.rank > 0)")
         enable(model)
