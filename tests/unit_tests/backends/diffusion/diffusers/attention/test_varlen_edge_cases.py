@@ -62,7 +62,10 @@ def _run(kind, ac, route, keep_attention=False):
 @pytest.mark.parametrize("kind", ["wan", "qwen", "flux"])
 def test_activation_checkpointing_gives_the_same_loss_and_gradients(kind, route, request, fresh_options):
     """The block is recomputed inside backward(), after predict returned: the recompute must see the varlen state."""
-    sections = {"primus_diffusion_varlen": {"enable": True}}
+    sections = {
+        "primus_diffusion_varlen": {"enable": True},
+        "primus_diffusion_attention": {"backend": "sdpa"},
+    }
     if route == "turbo":
         request.getfixturevalue("turbo_route")
         sections["primus_diffusion_attention"] = {"backend": "flash"}
@@ -98,6 +101,7 @@ def test_activation_checkpointing_with_kept_attention_outputs(fresh_options):
     fresh_options.load(
         {
             "primus_diffusion_varlen": {"enable": True},
+            "primus_diffusion_attention": {"backend": "sdpa"},
             "primus_diffusion_parallel": {
                 "activation_checkpointing": True,
                 "keep_self_attention_outputs": True,
@@ -149,6 +153,7 @@ def test_ac_with_two_microbatches_of_different_lengths_matches_no_ac(kind, fresh
     fresh_options.load(
         {
             "primus_diffusion_varlen": {"enable": True},
+            "primus_diffusion_attention": {"backend": "sdpa"},
             "primus_diffusion_parallel": {"activation_checkpointing": True},
         }
     )
@@ -179,7 +184,9 @@ def test_a_direct_forward_after_predict_is_a_passthrough_without_ac():
 def test_a_direct_forward_after_predict_with_ac_is_refused_clearly(fresh_options):
     from primus.backends.diffusion.diffusers.distributed import fsdp
 
-    fresh_options.load({"primus_diffusion_varlen": {"enable": True}})
+    fresh_options.load(
+        {"primus_diffusion_varlen": {"enable": True}, "primus_diffusion_attention": {"backend": "sdpa"}}
+    )
     model = hooked("wan")
     fsdp.apply_activation_checkpointing(model)
     latents, t, cond, mask = batch_for("wan")

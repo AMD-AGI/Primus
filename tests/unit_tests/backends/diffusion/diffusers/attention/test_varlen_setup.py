@@ -359,7 +359,7 @@ def test_flux_is_refused_at_setup_with_a_clear_message():
 
 # ------------------------------------------------------------------ Wan image-to-video is refused
 def test_image_to_video_wan_is_refused_at_build():
-    load(primus_diffusion_varlen={"enable": True})
+    load(primus_diffusion_varlen={"enable": True}, primus_diffusion_attention={"backend": "sdpa"})
     model = tm.tiny_wan()
     model.blocks[0].attn2.add_k_proj = torch.nn.Linear(8, 32)  # the I2V image cross-attention branch
     with pytest.raises(ValueError, match="image-to-video Wan"):
@@ -368,7 +368,7 @@ def test_image_to_video_wan_is_refused_at_build():
 
 
 def test_image_conditioning_is_refused_at_the_forward_with_a_clear_message():
-    load(primus_diffusion_varlen={"enable": True})
+    load(primus_diffusion_varlen={"enable": True}, primus_diffusion_attention={"backend": "sdpa"})
     model = tm.tiny_wan()
     varlen.VarlenBuildHook().apply(model, None)
     latents, t, cond = tm.wan_batch(2)

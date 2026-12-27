@@ -38,7 +38,9 @@ LENGTHS = [2, 6, 4]  # text width 6, three different real lengths
 
 @pytest.fixture(autouse=True)
 def _varlen_on(fresh_options):
-    fresh_options.load({"primus_diffusion_varlen": {"enable": True}})
+    fresh_options.load(
+        {"primus_diffusion_varlen": {"enable": True}, "primus_diffusion_attention": {"backend": "sdpa"}}
+    )
     yield
 
 
@@ -353,6 +355,8 @@ def test_key_unset_the_varlen_hook_installs_its_dispatch_when_the_attention_hook
     """The default backend is Turbo flash. A varlen hook that read its own ``sdpa`` default would leave the key-padding
     mask to reach the Turbo override, which sends it to its torch SDPA fallback, so the varlen kernel would never run.
     """
+    # the attention key stays unset: the default is what is tested
+    fresh_options.load({"primus_diffusion_varlen": {"enable": True}})
     from diffusers.models import attention_dispatch as ad
 
     # set_attention_backend("flash") checks the package flag; the default is the one the flash-default change ships
@@ -371,6 +375,8 @@ def test_key_unset_the_varlen_hook_installs_its_dispatch_when_the_attention_hook
 
 def test_key_unset_and_turbo_unusable_varlen_stays_on_masked_sdpa(turbo_route, fresh_options, monkeypatch):
     """The attention hook fell back to sdpa, so the varlen hook must not probe the Turbo kernel or wrap the registry."""
+    # the attention key stays unset: the default is what is tested
+    fresh_options.load({"primus_diffusion_varlen": {"enable": True}})
 
     def refuse(fp8=False):
         raise ImportError("no Primus-Turbo here")
