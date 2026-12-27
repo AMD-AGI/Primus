@@ -77,6 +77,11 @@ def install_stand_in(monkeypatch, *, helper="new", usp=True):
         db, "_on_gpu", lambda t: True
     )  # the stand-in serves the CPU tensors of a test as device tensors
     truth = Truth()
+    # A real Primus-Turbo imported earlier in this process (a GPU run) leaves its modules in ``sys.modules``, and an import of
+    # ``primus_turbo.pytorch.ops.attention.usp`` finds the real ``...usp`` there whatever the fake parents are. Remove them all
+    # (monkeypatch puts them back), so the helper below is the only one the code under test can see.
+    for name in [n for n in sys.modules if n == "primus_turbo" or n.startswith("primus_turbo.")]:
+        monkeypatch.delitem(sys.modules, name)
 
     def make(name, **attrs):
         mod = types.ModuleType(name)
