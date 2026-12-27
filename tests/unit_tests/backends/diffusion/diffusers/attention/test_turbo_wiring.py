@@ -200,7 +200,8 @@ def test_cp_without_cp_kernel_falls_back_and_with_it_runs(monkeypatch):
     assert fn2(odd, odd, odd, _parallel_config=cfg) == "sdpa" and sdpa[-1] is cfg
 
 
-def test_shape_dtype_guard():
+def test_shape_dtype_guard(monkeypatch):
+    monkeypatch.setattr(db, "_on_gpu", lambda t: True)  # CPU tensors stand in for device tensors
     assert (
         db._unsupported_shape(torch.zeros(1, 4, 2, 8), torch.zeros(1, 4, 2, 8), None, False) is not None
     )  # fp32
@@ -208,6 +209,25 @@ def test_shape_dtype_guard():
     assert db._unsupported_shape(bf, bf, bf, False) is None
     gqa = torch.zeros(1, 4, 1, 8, dtype=torch.bfloat16)
     assert "grouped" in db._unsupported_shape(bf, gqa, gqa, False)
+
+
+def test_a_cpu_call_takes_torch_sdpa_and_the_kernel_is_not_called(monkeypatch, caplog):
+    """A CPU-intended run on a machine where Primus-Turbo imports: tensors that are not on a GPU go to torch SDPA with the
+    reason logged, not to a kernel that cannot read them."""
+    import torch.nn.functional as F
+
+    torch.manual_seed(0)
+    q, k, v = (torch.randn(2, 5, 3, 8, dtype=torch.bfloat16) for _ in range(3))
+    fn, calls = make(unsupported=db._unsupported_shape)
+    with caplog.at_level(logging.WARNING, logger=db.logger.name):
+        out = fn(q, k, v)
+    ref = F.scaled_dot_product_attention(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)).transpose(
+        1, 2
+    )
+    torch.testing.assert_close(out, ref)
+    assert not calls and any("the tensors are not on a GPU" in r.getMessage() for r in caplog.records)
+    monkeypatch.setattr(db, "_on_gpu", lambda t: True)  # the same call on a device runs the kernel
+    assert fn(q, k, v) == "kernel" and len(calls) == 1
 
 
 def test_install_rebinds_and_uninstalls(monkeypatch):
@@ -246,7 +266,8 @@ def test_install_rejects_unknown_mode_and_missing_turbo():
             db.install_turbo_attention("flash")  # probe fails before anything is rebound
 
 
-def test_fp8_guards():
+def test_fp8_guards(monkeypatch):
+    monkeypatch.setattr(db, "_on_gpu", lambda t: True)  # CPU tensors stand in for device tensors
     bf = lambda s: torch.zeros(1, s, 2, 8, dtype=torch.bfloat16)  # noqa: E731
     assert db._unsupported_fp8(bf(128), bf(128), bf(128), False) is None
     assert db._unsupported_fp8(bf(100), bf(128), bf(128), False) is None  # unaligned queries are padded

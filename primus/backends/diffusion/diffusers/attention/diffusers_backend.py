@@ -15,9 +15,10 @@ arguments and its constraints stay as they are. A stock diffusers pipeline can t
     from primus.backends.diffusion.diffusers.attention import diffusers_backend as db
     db.install_turbo_attention("flash")           # then model.set_attention_backend("flash")
 
-Calls the kernel cannot serve (additive mask, dropout, grouped-query heads, an unsupported dtype, and Ulysses
-context parallelism without ``flash_attn_usp_func``) fall back, with a one-time warning, to torch SDPA: diffusers'
-native backend, which takes such calls. They do not go to the original FLASH function, which raises on any mask.
+Calls the kernel cannot serve (additive mask, dropout, grouped-query heads, an unsupported dtype, tensors that are not
+on a GPU, and Ulysses context parallelism without ``flash_attn_usp_func``) fall back, with a one-time warning, to torch
+SDPA: diffusers' native backend, which takes such calls. They do not go to the original FLASH function, which raises
+on any mask.
 Calls SDPA cannot express keep the original kernel: ``return_lse``, a sliding window, and a ring context-parallel
 call (diffusers' native ring path asks for the log-sum-exp). The calls whose answer now comes from a different
 kernel are the ones that ran on flash_attn (diffusers' FLASH backend) and now run on SDPA: a context-parallel call
@@ -566,8 +567,18 @@ def _supported_dtypes(fp8: bool):
     return (torch.bfloat16,) if fp8 else (torch.bfloat16, torch.float16)  # FP8 backward asserts bf16
 
 
+def _on_gpu(t) -> bool:
+    """Whether Turbo's kernels can read ``t``. They take device tensors only: a CPU run on a machine where Primus-Turbo
+    imports (a CPU-intended run on a GPU node, or the CPU workers of a test) must reach torch SDPA, not the kernel.
+    """
+    return t.is_cuda
+
+
 def _unsupported_shape(q, k, v, is_causal, fp8: bool = False) -> Optional[str]:
-    """Calls Turbo's kernels do not serve exactly; they fall back to torch SDPA (see :func:`make_override`)."""
+    """Calls Turbo's kernels do not serve exactly (tensors off the GPU, a dtype, grouped-query heads); they fall back
+    to torch SDPA (see :func:`make_override`)."""
+    if not _on_gpu(q):
+        return "the tensors are not on a GPU"
     if q.dtype not in _supported_dtypes(fp8):
         return f"dtype {q.dtype} is not {'bf16' if fp8 else 'bf16/fp16'}"
     if k.shape[2] != q.shape[2]:
