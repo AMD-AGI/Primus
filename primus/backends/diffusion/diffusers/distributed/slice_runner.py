@@ -283,11 +283,10 @@ def _signature_problem(owner: str, fn: Any, names: Sequence[str]) -> Optional[st
     return None
 
 
-def require_torch_pipelining() -> None:
-    """Refuse a torch whose ``torch.distributed.pipelining`` lacks a member the slice runner and the pipeline recorder use, or has it
-    with other parameters, with every such member named. They are private to torch, so a torch bump can rename or reshape one; most of
-    them would fail at the first step, but a recorder that patches a renamed receive would not notice. The slice tests (``-k slice``
-    in ``tests/unit_tests/backends/diffusion/diffusers/distributed``) are what to run on a torch bump."""
+def torch_pipelining_problems() -> Optional[str]:
+    """What is missing in this torch's ``torch.distributed.pipelining`` for the slice runner and the pipeline recorder, as the message
+    :func:`require_torch_pipelining` raises (``None``: nothing). It does not raise, so a caller that only wants to know (a test that
+    skips on a torch the runner refuses) can ask."""
     problems: List[str] = []
     try:
         from torch.distributed.pipelining import (
@@ -299,9 +298,9 @@ def require_torch_pipelining() -> None:
             schedules,
         )
     except ImportError as exc:
-        raise NotImplementedError(
+        return (
             f"torch {torch.__version__} has no torch.distributed.pipelining the slice runner can use: {exc}"
-        ) from exc
+        )
     if not hasattr(getattr(_utils, "InferenceMode", None), "STATIC"):
         problems.append("pipelining._utils.InferenceMode.STATIC is missing")
     for name, names in _STAGE_MEMBERS.items():
@@ -336,10 +335,21 @@ def require_torch_pipelining() -> None:
     if not isinstance(Schedule1F1B, type):
         problems.append("pipelining.Schedule1F1B is missing")
     if problems:
-        raise NotImplementedError(
+        return (
             f"torch {torch.__version__} does not provide what the slice runner uses of torch.distributed.pipelining: "
             + "; ".join(problems)
         )
+    return None
+
+
+def require_torch_pipelining() -> None:
+    """Refuse a torch whose ``torch.distributed.pipelining`` lacks a member the slice runner and the pipeline recorder use, or has it
+    with other parameters, with every such member named. They are private to torch, so a torch bump can rename or reshape one; most of
+    them would fail at the first step, but a recorder that patches a renamed receive would not notice. The slice tests (``-k slice``
+    in ``tests/unit_tests/backends/diffusion/diffusers/distributed``) are what to run on a torch bump."""
+    message = torch_pipelining_problems()
+    if message is not None:
+        raise NotImplementedError(message)
 
 
 def _bare_schedule(schedule: str, pp: int, V: int, microbatches: int):
@@ -412,7 +422,9 @@ def torch_lowered_actions(
     not part of a slice): the compute actions, torch's ``UNSHARD`` / ``RESHARD`` placement (``_add_unshard_reshard``; the
     interleaved and V schedules) and ``REDUCE_GRAD`` / ``WAIT_REDUCE_GRAD`` after the last backward of each stage
     (``_add_reduce_grad``; also the ``1f1b`` list). ``max_active_stages`` is torch's default (3), with the full look-ahead.
+    A torch that :func:`require_torch_pipelining` refuses raises its ``NotImplementedError`` here, not a ``TypeError`` of torch.
     """
+    require_torch_pipelining()  # the helpers below read torch's private lowering; a torch without it is refused by name here too
     obj = _bare_schedule(schedule, pp, V, microbatches)
     try:
         if schedule == "1f1b":
