@@ -86,6 +86,15 @@ METRIC_SCHEMA = {
         # ported per-sample FLOPs count. See primus/tools/metrics/flops.py.
         "tflops_gpu": PERF_THROUGHPUT_TFLOPS_PER_GPU,
     },
+    # The in-tree diffusers backend (primus/backends/diffusion/diffusers/metrics/vocabulary.py): its step
+    # callbacks log global samples/s and tokens/s, so the consumer divides by the world size first.
+    "diffusers": {
+        "step_time_ms": PERF_ITERATION_TIME_MS,
+        "samples_gpu": PERF_SAMPLES_PER_SEC_PER_GPU,
+        "tflops_gpu": PERF_THROUGHPUT_TFLOPS_PER_GPU,
+        "tokens_gpu": PERF_TPS_TOKENS_PER_SEC_PER_GPU,
+        "mem_gb": PERF_MAX_MEMORY_ALLOCATED_GB,
+    },
     # MaxText/MaxDiffusion report per-device rather than per-GPU; the names are
     # the closest equivalent and are reported as such.
     "maxtext": {
