@@ -12,6 +12,9 @@ recipe whose layout changed since its last ``step()``, as Turbo's does), and ``c
 state: cast each operand with its stored scale, or with its own maximum while it has none, and record the maximum). Nothing
 here computes a quantized GEMM, and the readiness is immediate (Turbo readies an operand one ``step()`` later): the tests that
 need the real timing run on the real classes.
+
+Scale convention, as Turbo's: ``scale`` is the multiplier of the cast, ``scale = 448 / max(amax, 1e-12)`` (``step()`` sets it),
+and the dequantisation factor would be ``1 / scale``. The scale a cast used, in ``casts``, is in the same convention.
 """
 
 import contextlib
@@ -19,6 +22,7 @@ import contextlib
 import torch
 
 FP8_MAX = 448.0
+AMAX_EPS = 1e-12  # Turbo's AMAX_SCALE_EPS
 FORWARD_OPERANDS = ("input", "weight")
 
 casts = []  # (id of the state, operand, scale the cast used), in call order
@@ -62,7 +66,7 @@ class DelayedScaling:
         for s in self.states:
             for i, name in enumerate(FORWARD_OPERANDS):
                 if name in s.operands and s.amax[i] > 0:
-                    s.scale[i] = s.amax[i] / FP8_MAX
+                    s.scale[i] = FP8_MAX / s.amax[i].clamp_min(AMAX_EPS)
                     s.amax[i] = 0.0
                     s.ready[i] = True
 
@@ -111,9 +115,10 @@ def cast(state, a, b):
     for i, (name, t) in enumerate(zip(FORWARD_OPERANDS, (a, b))):
         if name not in state.operands:
             continue
-        measured = t.detach().abs().max().float() / FP8_MAX
+        amax = t.detach().abs().max().float()
+        measured = FP8_MAX / amax.clamp_min(AMAX_EPS)  # the scale of a cast that measures its own maximum
         casts.append((id(state), name, (state.scale[i] if state.ready[i] else measured).item()))
-        state.amax[i] = torch.maximum(state.amax[i], measured * FP8_MAX)
+        state.amax[i] = torch.maximum(state.amax[i], amax)
 
 
 def reset_log():

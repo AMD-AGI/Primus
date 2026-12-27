@@ -108,7 +108,7 @@ def test_the_sampler_forwards_all_cast_with_the_scale_the_training_step_left(mon
     fds.casts.clear()
     with sched.eval_scope(trainer):
         model.a(x(8)), model.a(x(16)), model.a(x(32))
-    assert input_scales() == [pytest.approx(2 / 448)] * 3
+    assert input_scales() == [pytest.approx(448 / 2)] * 3
 
 
 def test_the_mlperf_batches_see_the_maxima_of_the_batch_before_through_the_per_batch_hook(monkeypatch):
@@ -121,9 +121,9 @@ def test_the_mlperf_batches_see_the_maxima_of_the_batch_before_through_the_per_b
             model.a(x(scale))
             sched.on_eval_batch_end(trainer)  # what the evaluation loop calls after each batch
     first, second, third = input_scales()
-    assert first == pytest.approx(2 / 448)  # the first batch casts with the scale the training step left
-    assert second == pytest.approx(8 / 448) and third == pytest.approx(
-        16 / 448
+    assert first == pytest.approx(448 / 2)  # the first batch casts with the scale the training step left
+    assert second == pytest.approx(448 / 8) and third == pytest.approx(
+        448 / 16
     )  # batch k uses batch k-1's maxima
     assert values(model)["a"] == before  # and the pass as a whole leaves nothing
 
@@ -179,7 +179,7 @@ def test_a_pass_before_the_first_recipe_step_casts_dynamically_and_the_recipe_is
     assert values(model)["a"][1] == [0.0, 0.0] and values(model)["a"][2] == [False, False]
     fds.casts.clear()
     model.a(x(7))
-    assert input_scales() == [pytest.approx(7 / 448)]  # measured on the spot, not the evaluation's 9/448
+    assert input_scales() == [pytest.approx(448 / 7)]  # measured on the spot, not the evaluation's 448/9
 
 
 def test_a_weight_load_takes_the_recipe_back_to_the_unstepped_pass(monkeypatch):

@@ -479,7 +479,7 @@ def test_on_step_end_turns_the_recorded_maxima_into_the_next_scales(monkeypatch)
     model.a(torch.full((300, 1024), 8.0))
     assert not any(state.ready)  # nothing is a scale yet: the forward measured
     sched.on_step_end(trainer, 3, {})
-    assert state.ready == [True, True] and state.scale[0].item() == pytest.approx(8.0 / 448.0)
+    assert state.ready == [True, True] and state.scale[0].item() == pytest.approx(448.0 / 8.0)
 
 
 def test_reset_states_resets_the_recipe_in_place(monkeypatch):
@@ -698,7 +698,7 @@ def test_check_runs_the_fp8_op_twice_with_a_scratch_recipe_and_steps_it_in_betwe
     (recipe,) = fds.DelayedScaling.instances  # a scratch recipe and state, not the model's
     assert recipe.states == [first["state"]] and recipe.steps == 2
     # the second call cast with the scale the step made from the first call's maxima
-    assert [c[2] for c in fds.casts if c[1] == "input"] == [pytest.approx(0.5 / 448)] * 2
+    assert [c[2] for c in fds.casts if c[1] == "input"] == [pytest.approx(448 / 0.5)] * 2
 
 
 def test_check_without_the_switch_does_not_touch_the_fp8_op(monkeypatch):
