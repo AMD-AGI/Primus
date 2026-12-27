@@ -14,8 +14,16 @@ import pytest
 torch = pytest.importorskip("torch")
 # requires-diffusers: collected only when diffusers imports (see conftest.py)
 
+from torch.distributed.pipelining import PipelineStage  # noqa: E402
+
 from tests.unit_tests.backends.diffusion.diffusers.distributed import (  # noqa: E402
     pp_token_choice_worker as worker,
+)
+
+#: dynamic stage metadata with token choice is refused at setup without this torch API (see ``validate_pp``)
+needs_forward_context = pytest.mark.skipif(
+    not hasattr(PipelineStage, "register_forward_context"),
+    reason="this torch has no PipelineStage.register_forward_context",
 )
 
 
@@ -24,6 +32,20 @@ def test_token_choice_under_pp_equals_the_single_process_run(case):
     """Loss, norm, every gradient (the router weight's carries the aux-loss gradient), counts, bias and metrics."""
     detected = worker.spawn_case(case)
     assert all(not kinds for kinds in detected.values()), detected
+
+
+@needs_forward_context
+def test_dynamic_stage_metadata_leaves_the_gate_statistics_equal_to_the_single_process_run():
+    """``stage_metadata: dynamic`` runs a forward per stage with autograd on before the first action; the gates must not count it
+    (counts, bias and aux metrics equal the one-process run, as with static metadata)."""
+    detected = worker.spawn_case("pp2_dynamic")
+    assert all(not kinds for kinds in detected.values()), detected
+
+
+@needs_forward_context
+def test_a_gate_that_counts_the_dynamic_metadata_probe_is_detected():
+    detected = worker.spawn_case("mutant_pp2_dynamic_counted")
+    assert "loads" in set().union(*detected.values()), detected
 
 
 def test_the_double_scaled_aux_loss_is_detected_in_the_router_gradient():
