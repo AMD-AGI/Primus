@@ -20,8 +20,8 @@ Mutants (``mutant`` in a case spec) patch one production behaviour and the case 
 ``double_scale`` (the aux-loss scale back to ``1 / grad_accum``, divided again by the schedule), ``no_dp_reduce`` (the counts are not
 reduced), and for the mesh cases the reduction over the context-parallel group only, the data-parallel group only, or the world.
 
-``mesh_*`` cases check only the reduction group of the counts on a ``pp 2 x cp 2 x dp_replicate 2`` mesh (8 ranks): pipeline x context
-parallelism is refused by ``validate_pp`` today, so no model runs there; the gates hold counts that differ per rank.
+``mesh_*`` cases check only the reduction group of the counts on a ``pp 2 x cp 2 x dp_replicate 2`` mesh (8 ranks): no model runs there
+(``ppcp_worker.py`` runs the model at pp 2 x cp 2); the gates hold counts that differ per rank.
 """
 
 import json

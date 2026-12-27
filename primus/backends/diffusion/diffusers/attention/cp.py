@@ -126,6 +126,72 @@ def resolve_plan(model: Any) -> Any:
     return plan
 
 
+def _stage_names(module: Any, name: str) -> "list[str]":
+    """The dotted names, resolvable on the pipeline stage ``module``, that the plan key ``name`` stands for: a name whose module the stage
+    dropped gives none, and a ``*`` over the stage's ``nn.ModuleDict`` of blocks (keyed by their full-model index) gives one name per block
+    it kept. ``""`` is the module itself."""
+    import torch
+
+    if name == "":
+        return [""]
+    first, _, rest = name.partition(".")
+    if first == "*":
+        if isinstance(module, torch.nn.ModuleDict):
+            keys = list(module.keys())
+        elif isinstance(module, torch.nn.ModuleList):
+            keys = [str(i) for i in range(len(module))]
+        else:
+            raise ContextParallelUnsupported(
+                f"the wildcard '*' of a context-parallel plan needs a list of modules, got {type(module).__name__}"
+            )
+        children = [
+            (k, module[k] if isinstance(module, torch.nn.ModuleDict) else module[int(k)]) for k in keys
+        ]
+    else:
+        child = getattr(
+            module, first, None
+        )  # ``nn.Module.__getattr__`` finds submodules (a ModuleDict's keys too)
+        children = [] if child is None else [(first, child)]
+    names = []
+    for key, child in children:
+        names += [f"{key}.{tail}" if tail else key for tail in _stage_names(child, rest)]
+    return names
+
+
+def stage_plan(model: Any, plan: Any) -> Any:
+    """``plan`` (a ``cp_plan()`` dict, diffusers' format) restricted to the modules a **pipeline stage** kept, for a model trimmed by
+    ``distributed.pp`` (``pp_stage`` / ``pp_stages``; any other model gets its plan back unchanged).
+
+    The trim keeps a stage's blocks in an ``nn.ModuleDict`` under their full-model index and drops the prologue and epilogue modules of the
+    other stages, so a plan written for the full model (``transformer_blocks.0``: split the image where the first block is called;
+    ``transformer_blocks.*``; ``proj_out``: gather the prediction) names modules a stage does not have, and diffusers resolves a name by
+    attribute and a ``*`` over an ``nn.ModuleList`` only. The key of a dropped module is left out (a stage that does not own block 0 gets no
+    image split: its carry is split already), and a ``*`` over the blocks becomes one key per block the stage kept. The build hooks enable
+    context parallelism before the trim, so the hooks sit on the module instances the stage keeps and this is not needed there; it is for
+    a stage that is trimmed first.
+    """
+    if getattr(model, "pp_stage", None) is None and getattr(model, "pp_stages", None) is None:
+        return plan
+    resolved = {}
+    for name, entry in plan.items():
+        for concrete in _stage_names(model, name):
+            if concrete not in resolved:
+                resolved[concrete] = entry
+            elif (
+                isinstance(entry, dict)
+                and isinstance(resolved[concrete], dict)
+                and not (entry.keys() & resolved[concrete].keys())
+            ):
+                # block 0 is named by ``transformer_blocks.0`` and by the ``*``: one hook that splits both inputs is what the two
+                # hooks of the full model do together (different inputs, so the order does not matter)
+                resolved[concrete] = {**resolved[concrete], **entry}
+            else:
+                raise ContextParallelUnsupported(
+                    f"the context-parallel plan names '{concrete}' twice with entries that cannot be combined on a pipeline stage"
+                )
+    return resolved
+
+
 def active_cp_degree(model: Any) -> int:
     """The context-parallel degree ``enable_context_parallel`` applied to ``model`` (1 when none)."""
     target = model.get_base_model() if hasattr(model, "get_base_model") else model
@@ -178,7 +244,7 @@ def enable_context_parallel(
     # A PEFT wrapper has no enable_parallelism; the plan's module names are those of the base model, whose
     # (LoRA-wrapped) submodules the hooks attach to.
     target = model.get_base_model() if hasattr(model, "get_base_model") else model
-    plan = resolve_plan(target)
+    plan = stage_plan(target, resolve_plan(target))
     heads = getattr(getattr(target, "config", None), "num_attention_heads", None)
     if ulysses_degree > 1 and isinstance(heads, int) and heads % ulysses_degree:
         raise ContextParallelUnsupported(

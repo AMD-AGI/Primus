@@ -36,8 +36,11 @@ after the other through a scratch tensor that it frees at once, so it holds noth
 place); no gradient changes (:class:`slice_runner.ReplicateBuffers`).
 
 Supported (everything else is refused at setup with a message): ``V: 1``, ``schedule: 1f1b``, ``neighbours: replay``, ``synthetic`` or
-``traffic`` (``synthetic`` and ``traffic`` only for the rank that owns stage 0; ``traffic`` needs an even world), ``timing: free`` or ``replay``, no context or tensor parallelism, no hybrid sharding
-(``parallelism.dp_replicate``; ``dp_replicas`` is its emulation), activation checkpointing off or full, expert parallelism off or token-choice.
+``traffic`` (``synthetic`` and ``traffic`` only for the rank that owns stage 0; ``traffic`` needs an even world), ``timing: free`` or ``replay``, no tensor parallelism, no hybrid sharding
+(``parallelism.dp_replicate``; ``dp_replicas`` is its emulation), activation checkpointing off or full, expert parallelism off or token-choice, context parallelism for a model that declares
+``Capabilities.pp_cp`` (``virtual.cp`` equal to ``parallelism.sp_size``: the slice runs on the CP ranks the stage has in the real run, its
+stage forward runs under the CP plan's hooks, and a replayed recording is per CP rank: ``{cp_rank}`` in the path; with ``cp > 1`` only
+``neighbours: replay`` or ``synthetic``, ``timing: free`` and ``dp_replicas: 1``).
 """
 
 from __future__ import annotations
@@ -57,6 +60,7 @@ from primus.backends.diffusion.diffusers.distributed.fsdp import (
     FSDP_HOOK_ORDER,
     SKIP_LAST_KEY,
     apply_fsdp,
+    check_uniform_param_dtype,
     fsdp_kwargs,
     skip_last_blocks_from_options,
 )
@@ -108,9 +112,11 @@ def validate_slice(
     dp_replicate: int = 1,
     ep: int = 1,
     checkpoints: bool = False,
+    pp_cp: bool = False,
 ) -> None:
     """The refusals of a slice run, at setup (``primus_diffusion_pp.virtual`` is set). The runs a pipeline stage cannot do are refused
-    alike (:func:`pp._refuse_unsupported_runs`); what the slice does not wire yet is refused here, each with its own message.
+    alike (:func:`pp._refuse_unsupported_runs`); what the slice does not wire yet is refused here, each with its own message. ``pp_cp``:
+    the model's ``Capabilities.pp_cp`` (context parallelism is accepted for it).
     """
     where = f"{SECTION}.{VIRTUAL_KEY}"
     cfg = SliceConfig.from_options()  # a bad section fails here, with its key
@@ -141,7 +147,20 @@ def validate_slice(
             f"neighbours: {cfg.neighbours} for rank {cfg.rank} (it needs the carry shapes of a recording; use neighbours: replay)"
         )
     if cfg.cp != 1 or cp > 1:
-        refuse(f"context parallelism (virtual cp {cfg.cp}, parallelism.sp_size {cp})")
+        if not pp_cp:
+            refuse(f"context parallelism (virtual cp {cfg.cp}, parallelism.sp_size {cp})")
+        if cfg.cp != cp:
+            raise ValueError(
+                f"{where}.cp ({cfg.cp}) must equal parallelism.sp_size ({cp}): the slice runs on the context-parallel ranks its stage "
+                "has in the real pipeline, so both name that degree"
+            )
+        # traffic, replayed idle gaps and emulated replicas are validated without context parallelism
+        if cfg.neighbours == "traffic":
+            refuse(f"neighbours: traffic with context parallelism (virtual cp {cfg.cp})")
+        if cfg.timing != "free":
+            refuse(f"timing: {cfg.timing} with context parallelism (virtual cp {cfg.cp})")
+        if cfg.dp_replicas != 1:
+            refuse(f"dp_replicas: {cfg.dp_replicas} with context parallelism (virtual cp {cfg.cp})")
     if tp > 1:
         refuse(f"tensor parallelism (parallelism.tp_size {tp})")
     if dp_replicate > 1:
@@ -237,6 +256,9 @@ class SliceShardBuildHook:
     def apply(self, model: Any, config: Any) -> Any:
         pm = get_parallel_mesh()
         for chunk in getattr(model, CHUNKS_ATTR):
+            check_uniform_param_dtype(
+                chunk
+            )  # as the engine's FSDP hook does: a clear error before FSDP2's own
             apply_fsdp(chunk, pm, **fsdp_kwargs(chunk, config))
             chunk.bind_parameters()  # the model's bare parameters become the chunk's shards before the weights are allocated
         return model
@@ -261,6 +283,11 @@ def _pair_group():
         if dist.get_rank() in (first, first + 1):
             mine = group
     return mine
+
+
+def _cp_size(pm: Any) -> int:
+    """The context-parallel degree of the parallel mesh ``pm`` (1 without CP)."""
+    return int(getattr(getattr(pm, "dims", None), "cp", 1) or 1)
 
 
 def _one_rank_group():
@@ -377,6 +404,8 @@ class SliceEngine(PipelineEngine):
                 1,
                 pm.dp_size,
                 keep=("step",),
+                cp_rank=pm.cp_rank if _cp_size(pm) > 1 else 0,
+                cp_size=_cp_size(pm),
             )
             _log_rank_0(
                 f"slice run (neighbours: replay): step n replays the boundary tensors and the global gradient norm of step n of the "
@@ -403,6 +432,8 @@ class SliceEngine(PipelineEngine):
         for what, mine, theirs in (
             ("data-parallel size", pm.dp_size, recording.dp_size),
             ("expert-parallel size", int(pm.dims.ep), recording.ep),
+            # a file without the field predates PP x CP, which was refused: it was recorded without context parallelism
+            ("context-parallel size", _cp_size(pm), 1 if recording.cp is None else recording.cp),
         ):
             if theirs is not None and theirs != mine:
                 raise ValueError(

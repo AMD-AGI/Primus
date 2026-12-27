@@ -579,10 +579,15 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
             )
 
             resume_from = latest_checkpoint(str(output_dir))
+        cp = int(parallelism.get("sp_size", 1) or 1)
+        model = getattr(args, "model", None)
+        pp_cp = False  # only a context-parallel run asks: the model's declaration lets pipeline stages run under CP
+        if cp > 1 and model:
+            pp_cp = bool(registry.capabilities_of(registry.get_by_name(model["name"]).primus_cls).pp_cp)
         pp_validate(
             pp_degree(parallelism),
             ddp.sharding_from_options(),
-            int(parallelism.get("sp_size", 1) or 1),
+            cp,
             tp_degree(parallelism),
             lora=(options.integer("primus_diffusion_lora.rank", 0) or 0) > 0,
             quantized=precision != "bf16" or attention_turbo.installed_backend() == "fp8",
@@ -601,6 +606,7 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
                 and PpConfig.from_options().virtual_stages > 1
             ),
             resume_from=resume_from,
+            pp_cp=pp_cp,
         )
 
     def _validate_ep(self, args) -> None:

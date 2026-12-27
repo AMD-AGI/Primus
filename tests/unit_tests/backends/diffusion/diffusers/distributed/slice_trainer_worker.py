@@ -34,6 +34,11 @@ Criteria, fixed before the build (every step; each is a bitwise comparison of wh
 * at rest ``model.named_parameters()`` and the runner's ``named_parameters()`` yield the same objects, and the optimizer holds them;
 * the recordings of different steps differ (a slice that replayed one step at every step could not pass).
 
+The ``*cp2*`` cases run the real pipeline as ``pp 2`` x ``sp 2`` (context parallelism, world 4: rank ``k * 2 + c`` is stage ``k``, CP rank
+``c``, one data-parallel index) and each slice as ``sp 2`` (world 2, ``virtual.cp 2``, process ``c`` is CP rank ``c``); the record paths
+carry ``{cp_rank}``. The same criteria hold per rank ``(k, c)``; the recordings say they were taken at CP 2 and their carry signature is
+``nucleus_cp_carry_meta`` (image ``S/cp``, the text at its full length, ``temb`` unsplit).
+
 The ``p2*`` cases (three steps on both sides) add the per-action records: only the steps after the warm-up, every step the same action
 sequence as the real stage's, the memory fields present (``null`` on the CPU), and the stages of the slice keep no state of the
 previous step. ``p2_missing``: a slice run longer than the recording is refused at the first step without one. ``syn`` (rank 0,
@@ -75,6 +80,10 @@ CASES = {
     "nuc_ep2_r1": dict(model="nucleus", ep=2, reshard=True),
     "nuc_ep2_ac_r0": dict(model="nucleus", ep=2, reshard=False, ac=True),
     "nuc_ep2_ac_r1": dict(model="nucleus", ep=2, reshard=True, ac=True),
+    # context parallelism: the real pipeline is pp 2 x sp 2, each slice sp 2 (the stage forward runs under the CP plan's hooks)
+    "nuc_cp2_ep2_r0": dict(model="nucleus", ep=2, cp=2, reshard=False),
+    "nuc_cp2_ep1_r1": dict(model="nucleus", ep=1, cp=2, reshard=True),
+    "p2_nuc_cp2_ep2": dict(model="nucleus", ep=2, cp=2, reshard=False, steps=2),
     # three steps on both sides: every step bitwise, and the records
     "p2": dict(model="wan", reshard=False, steps=3),
     "p2_ac_r1": dict(model="wan", reshard=True, ac=True, steps=3),
@@ -108,9 +117,46 @@ def _spec(case):
     spec = dict(CASES[case])
     spec.setdefault("steps", 1)
     spec.setdefault("ep", 1)
+    spec.setdefault("cp", 1)
     spec.setdefault("ac", False)
     spec.setdefault("slice_ranks", (0, 1))
     return spec
+
+
+def _tag(spec, c):
+    """The file-name part of the CP rank (empty without context parallelism: the names of the other cases are unchanged)."""
+    return f"_cp{c}" if spec["cp"] > 1 else ""
+
+
+def _real_ids(spec, rank):
+    """``(k, s, c)`` of rank ``rank`` of the real world 4: pipeline stage, data-parallel index, CP rank."""
+    return (rank // 2, 0, rank % 2) if spec["cp"] > 1 else (rank // 2, rank % 2, 0)
+
+
+def _slice_ids(spec, rank):
+    """``(s, c)`` of rank ``rank`` of a slice world 2: data-parallel index, CP rank."""
+    return (0, rank) if spec["cp"] > 1 else (rank, 0)
+
+
+def _gloo_sum(engine, spec):
+    """gloo has no PREMUL_SUM, which FSDP2 uses once a divide factor is set (the dense units under CP: ``apply_fsdp`` divides by the
+    data-parallel size, not by the shard group's dp x cp): force the plain sum, as the expert units do themselves (``apply_expert_fsdp``)
+    and ``nucleus_cp_worker`` does for the dense ones. Covers the chunks of a slice engine, which the model holds in an attribute.
+    """
+    if spec["cp"] == 1:
+        return
+    from torch.distributed.fsdp import FSDPModule
+
+    from primus.backends.diffusion.diffusers.distributed import ep_token_choice as tc
+    from primus.backends.diffusion.diffusers.distributed.slice_engine import CHUNKS_ATTR
+
+    seen = set()
+    for root in [engine.module, *(getattr(engine.module, CHUNKS_ATTR, None) or [])]:
+        for m in root.modules():
+            if id(m) not in seen and isinstance(m, FSDPModule) and not isinstance(m, tc.TokenChoiceExperts):
+                seen.add(id(m))
+                m.set_force_sum_reduction_for_comms(True)
+    assert seen, "no dense FSDP unit found"
 
 
 def _rendezvous_file():
@@ -136,23 +182,31 @@ def _args(spec, root, phase, k=None):
     from primus.backends.diffusion.diffusers.args import DiffusersArgBuilder
 
     pp_section = {"schedule": "1f1b"}
+    cp_tok = (
+        "_cp{cp_rank}" if spec["cp"] > 1 else ""
+    )  # a path shared by the CP ranks is refused: each writes and reads its own
     if phase in ("real", "real_act"):
         if phase == "real" and not spec.get("no_records"):
             pp_section.update(
-                record_pipeline=os.path.join(root, "rec_pp{pp_rank}_dp{dp_rank}_s{step}.pt"),
+                record_pipeline=os.path.join(root, f"rec_pp{{pp_rank}}_dp{{dp_rank}}{cp_tok}_s{{step}}.pt"),
                 record_warmup_steps=0,
             )
         if phase == "real_act":
             pp_section.update(
-                record_actions=os.path.join(root, "real_actions_pp{pp_rank}_dp{dp_rank}.jsonl"),
+                record_actions=os.path.join(root, f"real_actions_pp{{pp_rank}}_dp{{dp_rank}}{cp_tok}.jsonl"),
                 record_warmup_steps=1,
             )
         parallelism = {"pp_size": 2, "ep_size": spec["ep"]}
+        if spec["cp"] > 1:
+            parallelism["sp_size"] = spec["cp"]
     else:
         neighbours = (
             ("traffic" if spec.get("traffic") else "synthetic")
             if spec.get("synthetic")
-            else {"mode": "replay", "path": os.path.join(root, "rec_pp{pp_rank}_dp{dp_rank}_s{step}.pt")}
+            else {
+                "mode": "replay",
+                "path": os.path.join(root, f"rec_pp{{pp_rank}}_dp{{dp_rank}}{cp_tok}_s{{step}}.pt"),
+            }
         )
         pp_section.update(
             virtual=dict(
@@ -164,11 +218,14 @@ def _args(spec, root, phase, k=None):
                 neighbours=neighbours,
                 timing=spec.get("timing", "free"),
                 dp_replicas=spec.get("dp_replicas", 1),
+                **({"cp": spec["cp"]} if spec["cp"] > 1 else {}),
             ),
-            record_actions=os.path.join(root, "slice_actions_pp{pp_rank}_dp{dp_rank}.jsonl"),
+            record_actions=os.path.join(root, f"slice_actions_pp{{pp_rank}}_dp{{dp_rank}}{cp_tok}.jsonl"),
             record_warmup_steps=1,
         )
         parallelism = {"pp_size": 1, "ep_size": spec["ep"]}
+        if spec["cp"] > 1:
+            parallelism["sp_size"] = spec["cp"]
     if spec["model"] == "wan":
         model = {
             "name": "tiny-wan",
@@ -414,13 +471,15 @@ def _real(rank, world, root, spec, phase="real"):
     what every step held; ``real_act``: the per-action record only."""
     from primus.backends.diffusion.diffusers.distributed.pp import PipelineEngine
 
-    k, s = rank // 2, rank % 2
+    k, s, c = _real_ids(spec, rank)
     t = _trainer(spec, root, phase, world, rank)
     try:
         t.setup()
         assert t.pmesh.dims.pp == 2 and t.pmesh.pp_rank == k and t.pmesh.dp_rank == s
+        assert t.pmesh.dims.cp == spec["cp"] and t.pmesh.cp_rank == c
         t.init()
         engine = t.engine
+        _gloo_sum(engine, spec)
         assert isinstance(engine, PipelineEngine) and engine._microbatches == M
         if phase == "real_act":
             t.train()
@@ -455,9 +514,9 @@ def _real(rank, world, root, spec, phase="real"):
         if not engine._records.recorder.rec.forward == {} == engine._records.recorder.rec.backward:
             problems.append("the real stage still holds the recorded tensors after the run")
         for i in range(1, spec["steps"] + 1):
-            if not os.path.exists(os.path.join(root, f"rec_pp{k}_dp{s}_s{i}.pt")):
+            if not os.path.exists(os.path.join(root, f"rec_pp{k}_dp{s}{_tag(spec, c)}_s{i}.pt")):
                 problems.append(f"no recording of step {i}")
-        torch.save(store, os.path.join(root, f"ref_pp{k}_dp{s}.pt"))
+        torch.save(store, os.path.join(root, f"ref_pp{k}_dp{s}{_tag(spec, c)}.pt"))
         return dict(problems=problems)
     finally:
         t.cleanup()
@@ -590,16 +649,43 @@ def _compare(store, ref, k, owns_last, spec, problems, steps_run):
             problems.append("vacuous: the gradients of steps 1 and 2 are equal")
 
 
-def _compare_recordings(root, k, s, steps_run, problems):
-    """The recordings of different steps differ (tensors and norm): replaying step 1 at every step would show."""
+def _compare_recordings(root, k, s, c, spec, steps_run, problems):
+    """The recordings of different steps differ (tensors and norm): replaying step 1 at every step would show. Their data layout is the
+    real run's (data-parallel and context-parallel size) and, under CP, the carry is the CP-local one of ``nucleus_cp_carry_meta``.
+    """
     from primus.backends.diffusion.diffusers.distributed.slice_runner import Recording
 
-    recs = [Recording.load(os.path.join(root, f"rec_pp{k}_dp{s}_s{i}.pt")) for i in range(1, steps_run + 1)]
+    recs = [
+        Recording.load(os.path.join(root, f"rec_pp{k}_dp{s}{_tag(spec, c)}_s{i}.pt"))
+        for i in range(1, steps_run + 1)
+    ]
     for i, rec in enumerate(recs, start=1):
-        if rec.step != i or rec.dp_size != WORLD_SLICE or rec.grad_norm_sq is None:
+        if (
+            rec.step != i
+            or rec.dp_size != WORLD_SLICE // spec["cp"]
+            or rec.cp != spec["cp"]
+            or rec.grad_norm_sq is None
+        ):
             problems.append(
-                f"recording {i} says step {rec.step}, dp_size {rec.dp_size}, norm {rec.grad_norm_sq}"
+                f"recording {i} says step {rec.step}, dp_size {rec.dp_size}, cp {rec.cp}, norm {rec.grad_norm_sq}"
             )
+    if spec["cp"] > 1:
+        from primus.backends.diffusion.diffusers.models.nucleus_image.model import (
+            PrimusNucleusMoEImageTransformer,
+            nucleus_cp_carry_meta,
+        )
+
+        model = PrimusNucleusMoEImageTransformer.load(
+            {"arch": dict(ew.ARCH), "seed": 0}, torch.float32, meta=True
+        )
+        want = nucleus_cp_carry_meta(
+            model, ew._batch(0)["conditioning"]["img_shapes"], 6, spec["cp"], torch.float32
+        )
+        got = recs[0].carry_meta()
+        # the shapes; the dtypes are the real run's under its autocast (the hidden state bfloat16, the text and ``temb`` float32), where
+        # ``nucleus_cp_carry_meta`` states one dtype for the three
+        if got is None or tuple(shape for shape, _ in got) != tuple(shape for shape, _ in want):
+            problems.append(f"the recorded carry is {got}, nucleus_cp_carry_meta says {want}")
     if steps_run > 1:
         a, b = recs[0], recs[1]
         table = a.forward if a.forward else a.backward
@@ -663,6 +749,11 @@ def _compare_records(engine, store, real_header, real_steps, spec, problems):
                     )
         if not engine._gap_note_logged:
             problems.append("no step of the run replayed the gaps")
+    for key in ("cp", "cp_rank"):  # present under context parallelism only
+        if header.get(key) != real_header.get(key) or (spec["cp"] > 1 and key not in header):
+            problems.append(f"header {key}: slice {header.get(key)} vs real {real_header.get(key)}")
+    if spec["cp"] > 1 and header.get("cp") != spec["cp"]:
+        problems.append(f"header cp {header.get('cp')}, want {spec['cp']}")
     # no state of a previous step stays in the stages
     for s_idx, stage in engine._runner.stages.items():
         if len(stage.output_chunks) > M:
@@ -679,13 +770,15 @@ def _slice(rank, world, root, spec, k):
     """The slice of pipeline rank ``k``: world 2, process ``rank`` is data-parallel index ``s``."""
     from primus.backends.diffusion.diffusers.distributed.slice_engine import SliceEngine
 
-    s = rank
+    s, c = _slice_ids(spec, rank)
     t = _trainer(spec, root, "slice", world, rank, k)
     try:
         t.setup()
         assert t.pmesh.dims.pp == 1 and t.pmesh.dp_rank == s
+        assert t.pmesh.dims.cp == spec["cp"] and t.pmesh.cp_rank == c
         t.init()
         engine = t.engine
+        _gloo_sum(engine, spec)
         assert isinstance(engine, SliceEngine) and engine._microbatches == M
         store = {}
         _install(engine, store, True, t.loop)
@@ -754,13 +847,15 @@ def _slice(rank, world, root, spec, k):
                 if nb.moved["send"][1] != nb.moved["recv"][1] or nb.moved["send"][1] == 0:
                     problems.append(f"traffic: unequal or no bytes {nb.moved}")
             return dict(problems=problems)
-        ref = torch.load(os.path.join(root, f"ref_pp{k}_dp{s}.pt"), weights_only=False)
+        ref = torch.load(os.path.join(root, f"ref_pp{k}_dp{s}{_tag(spec, c)}.pt"), weights_only=False)
         _compare(store, ref, k, owns_last, spec, problems, steps_run)
-        _compare_recordings(root, k, s, min(steps_run, spec["steps"]), problems)
+        _compare_recordings(root, k, s, c, spec, min(steps_run, spec["steps"]), problems)
         if spec["steps"] > 1 and not refusal:
-            real_header, real_steps = _read_records(os.path.join(root, f"real_actions_pp{k}_dp{s}.jsonl"))
+            real_header, real_steps = _read_records(
+                os.path.join(root, f"real_actions_pp{k}_dp{s}{_tag(spec, c)}.jsonl")
+            )
             store["header"], store["actions"] = _read_records(
-                os.path.join(root, f"slice_actions_pp{k}_dp{s}.jsonl")
+                os.path.join(root, f"slice_actions_pp{k}_dp{s}{_tag(spec, c)}.jsonl")
             )
             _compare_records(engine, store, real_header, real_steps, spec, problems)
         return dict(problems=problems)
@@ -772,6 +867,10 @@ def _slice(rank, world, root, spec, k):
 
 
 def run(rank, world, init_file, phase, case, root, k):
+    if (
+        _spec(case)["cp"] > 1
+    ):  # CPU: diffusers' enable_parallelism picks a device index with it (as nucleus_cp_worker does)
+        torch.accelerator.device_count = lambda: 1
     dist.init_process_group("gloo", rank=rank, world_size=world, init_method=f"file://{init_file}")
     out = os.path.join(root, f"res_{phase}_k{k}_r{rank}.json")
     try:

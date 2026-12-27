@@ -204,6 +204,11 @@ class ParallelMesh:
         return self.dims.dp_size
 
     @property
+    def cp_rank(self) -> int:
+        """Index of this rank in its context-parallel group (0 without CP): which sequence shard it holds."""
+        return self.dims.coords(self.rank)[2]
+
+    @property
     def pp_rank(self) -> int:
         return self.dims.pp_rank(self.rank)
 

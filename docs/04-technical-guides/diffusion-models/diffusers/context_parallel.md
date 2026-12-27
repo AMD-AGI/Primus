@@ -53,7 +53,8 @@ sums over the sequence shards; they are summed over the CP ranks and averaged ov
 | Nucleus-Image: `sp_size > 1` on a diffusers other than 0.43.x | `ContextParallelUnsupported` naming the version: the image queries meet image + text keys of a different length, and the Primus fix of diffusers' Ulysses backward is written for 0.43.x |
 | Nucleus-Image: a text mask under CP | `ContextParallelUnsupported` (the joint image + text mask does not follow the Ulysses key order); an all-ones mask is dropped by the adapter |
 | Nucleus-Image: an image or text length that does not divide by `sp_size` | `ContextParallelUnsupported` naming the axis (for example 32,760 image tokens at `sp_size: 16`) |
-| Nucleus-Image with `primus_diffusion_moe.router: expert_choice` and `sp_size > 1` (at any `ep_size`) | `ValueError` at setup (use `token_choice`): expert-choice routing picks tokens over a sample's whole sequence, a shard would change the choice; pipeline parallelism with CP is refused |
+| Nucleus-Image with `primus_diffusion_moe.router: expert_choice` and `sp_size > 1` (at any `ep_size`) | `ValueError` at setup (use `token_choice`): expert-choice routing picks tokens over a sample's whole sequence, a shard would change the choice |
+| `parallelism.pp_size > 1` with `sp_size > 1` for a model that does not declare `pp_cp` (every model except Nucleus-Image) | `ValueError` at setup (not supported yet); Nucleus-Image runs it, see [Context parallelism](pipeline_parallel.md#context-parallelism) in the pipeline-parallel guide |
 | The model does not declare CP support | `ContextParallelUnsupported` |
 | CP degrees in the model hook differ from the parallel layout, or the launched world differs from the CP group without the parallel mesh | `ValueError` |
 
@@ -97,6 +98,7 @@ available in the sync-free loop; a compiled call is not counted (compile is refu
 | Wan | video tokens (the text context is not split: every rank attends to the full text) | gathered before the loss |
 | Qwen-Image | image and text tokens, their rope tables, the prompt mask (Ulysses only) | `proj_out` gathered |
 | Flux | image and text tokens, `img_ids`, `txt_ids` | `proj_out` gathered |
+| FLUX.2 / Klein (Ulysses 2 and 4 tested on CPU; no ring, no GPU run) | image and text tokens, `img_ids`, `txt_ids` (the stock diffusers `_cp_plan`; lengths must divide by the CP degree) | `proj_out` gathered |
 | Nucleus-Image MoE (Ulysses only, token-choice with EP) | image tokens at the first block, text tokens at every block (a block returns only the image stream), the rope tables from `pos_embed`; `temb` is not split | `proj_out` gathered |
 
 The `cp` column of [the support matrix](support_matrix.md) lists which models declare CP.

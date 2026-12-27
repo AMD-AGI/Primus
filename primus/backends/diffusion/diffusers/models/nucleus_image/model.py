@@ -404,6 +404,13 @@ def nucleus_cp_carry_meta(model, img_shapes, text_len, cp, dtype):
     )
 
 
+def nucleus_pp_check_inputs(model, latents, timestep, conditioning):
+    """``PpPlan.check_inputs``: the refusals ``predict`` makes under context parallelism (a text mask, a clip or text length that does not
+    divide by the CP degree), for a pipeline stage, whose entry never calls ``predict``. A no-op without context parallelism.
+    """
+    model._check_cp_inputs(latents, conditioning)
+
+
 def nucleus_first_args(model, latents, timestep, conditioning):
     """The first stage's positional arguments: what ``PrimusNucleusMoEImageTransformer.predict`` passes to the stock forward."""
     return (latents, timestep, conditioning["encoder_hidden_states"])
@@ -421,7 +428,9 @@ def nucleus_stage_kwargs(model, latents, timestep, conditioning):
 class PrimusNucleusMoEImageTransformer(PrimusDiffusionModel, NucleusMoEImageTransformer2DModel):
     INTERFACE_VERSION = 1
     # cp: Ulysses only (see :meth:`cp_plan`); ring, a text mask and a length that does not divide are refused (:meth:`_check_cp_inputs`)
-    capabilities = Capabilities(cp=True, ep=True, pp=True, ep_routers=("expert_choice", "token_choice"))
+    capabilities = Capabilities(
+        cp=True, ep=True, pp=True, pp_cp=True, ep_routers=("expert_choice", "token_choice")
+    )
     #: the packed expert weights are drawn from ``N(0, expert_init_std)`` per global expert (``meta_build.init_experts``)
     expert_init_std = EXPERT_INIT_STD
     expert_weight_names = EXPERT_WEIGHTS
@@ -560,7 +569,15 @@ class PrimusNucleusMoEImageTransformer(PrimusDiffusionModel, NucleusMoEImageTran
     def pp_plan(self) -> PpPlan:
         """Pipeline stages: blocks split contiguously, the embedders (``img_in``, ``txt_norm``, ``time_text_embed``) on the first
         stage, the output norm and projection on the last, the parameter-free ``pos_embed`` on every stage (it rebuilds the
-        rotary table from ``stage_kwargs``)."""
+        rotary table from ``stage_kwargs``).
+
+        **Under context parallelism** (``Capabilities.pp_cp``) the stage entry needs no code of its own: ``cp_plan`` hooks the block, ``pos_embed``
+        and ``proj_out`` *module instances* (at build order 260, before the pipeline trim at 350, so the hooks sit on the blocks a stage keeps
+        and the other stages' blocks are dropped with theirs), and the stage forward calls them by keyword like the stock forward. The first
+        stage's block 0 splits the image tokens, every block splits the text, ``pos_embed`` splits the rotary table, the last stage's ``proj_out``
+        gathers the prediction. The carry between two stages is therefore the CP-local one of :func:`nucleus_cp_carry_meta` (image ``S/cp``, the
+        text at its full length, ``temb`` unsplit), and ``check_inputs`` makes the refusals ``predict`` makes.
+        """
         return PpPlan(
             blocks="transformer_blocks",
             prologue=("img_in", "txt_norm", "time_text_embed"),
@@ -568,6 +585,7 @@ class PrimusNucleusMoEImageTransformer(PrimusDiffusionModel, NucleusMoEImageTran
             forward=nucleus_stage_forward,
             first_args=nucleus_first_args,
             stage_kwargs=nucleus_stage_kwargs,
+            check_inputs=nucleus_pp_check_inputs,
         )
 
     def pp_block_costs(self, image_tokens=None, text_tokens=None):

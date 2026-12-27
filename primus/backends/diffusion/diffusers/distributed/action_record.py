@@ -13,8 +13,9 @@ YAML (``primus_diffusion_pp``, off by default, no environment variables)::
       record_warmup_steps: 1                                            # steps <= this are not written (default 1)
       record_pipeline: /path/pipeline_pp{pp_rank}_dp{dp_rank}_s{step}.pt  # real pipeline only: what the rank received, per step
 
-``{pp_rank}`` and ``{dp_rank}`` in a path are the rank's pipeline stage (the virtual rank of a slice) and data-parallel index; a
-path that would be shared by several ranks of the run is refused at start-up. ``record_pipeline`` has one file per step
+``{pp_rank}``, ``{dp_rank}`` and ``{cp_rank}`` in a path are the rank's pipeline stage (the virtual rank of a slice), data-parallel
+index and context-parallel index (the ranks of one CP group hold different sequence shards, so with ``sp_size > 1`` the path needs
+``{cp_rank}``); a path that would be shared by several ranks of the run is refused at start-up. ``record_pipeline`` has one file per step
 (``{step}``, 1-based, required).
 
 * **Per-action record** (``record_actions``, JSON lines). The first line is the header (``format``, ``version``, ``source``:
@@ -88,22 +89,31 @@ class RecordConfig:
 
 
 def resolve_path(
-    template: str, key: str, pp_rank: int, dp_rank: int, pp_ranks: int, dp_size: int, keep: Sequence[str] = ()
+    template: str,
+    key: str,
+    pp_rank: int,
+    dp_rank: int,
+    pp_ranks: int,
+    dp_size: int,
+    keep: Sequence[str] = (),
+    cp_rank: int = 0,
+    cp_size: int = 1,
 ) -> str:
-    """``template`` with ``{pp_rank}`` and ``{dp_rank}`` filled in (the placeholders in ``keep``, e.g. ``step``, stay for a later
-    ``format``). A template that every rank of the run would resolve to the same file is an error (the ranks would overwrite each
-    other)."""
+    """``template`` with ``{pp_rank}``, ``{dp_rank}`` and ``{cp_rank}`` filled in (the placeholders in ``keep``, e.g. ``step``, stay for a
+    later ``format``). A template that several ranks of the run would resolve to the same file is an error (the ranks would overwrite each
+    other): ``{cp_rank}`` is needed when ``cp_size > 1``, and is optional otherwise."""
     where = f"{SECTION}.{key}"
-    for field, needed in (("pp_rank", pp_ranks > 1), ("dp_rank", dp_size > 1)):
-        if needed and "{" + field + "}" not in template:
+    for field, count in (("pp_rank", pp_ranks), ("dp_rank", dp_size), ("cp_rank", cp_size)):
+        if count > 1 and "{" + field + "}" not in template:
             raise ValueError(
-                f"{where} {template!r} is shared by the {pp_ranks if field == 'pp_rank' else dp_size} ranks it varies over: "
-                "put {" + field + "} in the path"
+                f"{where} {template!r} is shared by the {count} ranks it varies over: put {'{' + field + '}'} in the path"
             )
     try:
-        return template.format(pp_rank=pp_rank, dp_rank=dp_rank, **{k: "{" + k + "}" for k in keep})
+        return template.format(
+            pp_rank=pp_rank, dp_rank=dp_rank, cp_rank=cp_rank, **{k: "{" + k + "}" for k in keep}
+        )
     except (KeyError, IndexError, ValueError) as exc:
-        allowed = " and ".join("{" + f + "}" for f in ("pp_rank", "dp_rank", *keep))
+        allowed = ", ".join("{" + f + "}" for f in ("pp_rank", "dp_rank", "cp_rank", *keep))
         raise ValueError(f"{where} {template!r}: only {allowed} may be used in it ({exc})") from exc
 
 
@@ -286,6 +296,9 @@ class EngineRecords:
         self.actions: Optional[ActionRecorder] = None
         self.pipeline_path: Optional[str] = None
         dp_rank, dp_size = pmesh.dp_rank, pmesh.dp_size
+        dims = getattr(pmesh, "dims", None)
+        cp_size = int(getattr(dims, "cp", 1) or 1)
+        cp_rank = pmesh.cp_rank if cp_size > 1 else 0
         pp_ranks = pp if ranks_over_pp is None else ranks_over_pp
         if cfg.actions is not None:
             header = dict(
@@ -296,12 +309,31 @@ class EngineRecords:
                 schedule=schedule,
                 microbatches=int(microbatches),
             )
-            path = resolve_path(cfg.actions, "record_actions", pp_rank, dp_rank, pp_ranks, dp_size)
+            if cp_size > 1:  # a run without context parallelism writes the header it always wrote
+                header.update(cp=cp_size, cp_rank=cp_rank)
+            path = resolve_path(
+                cfg.actions,
+                "record_actions",
+                pp_rank,
+                dp_rank,
+                pp_ranks,
+                dp_size,
+                cp_rank=cp_rank,
+                cp_size=cp_size,
+            )
             self.actions = ActionRecorder(path, header, cfg.warmup_steps, device)
-        self.dp_size, self.ep = dp_size, int(getattr(getattr(pmesh, "dims", None), "ep", 1) or 1)
+        self.dp_size, self.ep, self.cp = dp_size, int(getattr(dims, "ep", 1) or 1), cp_size
         if cfg.pipeline is not None:
             self.pipeline_path = resolve_path(
-                cfg.pipeline, "record_pipeline", pp_rank, dp_rank, pp_ranks, dp_size, keep=("step",)
+                cfg.pipeline,
+                "record_pipeline",
+                pp_rank,
+                dp_rank,
+                pp_ranks,
+                dp_size,
+                keep=("step",),
+                cp_rank=cp_rank,
+                cp_size=cp_size,
             )
         self.timer: Optional[StageActionTimer] = None
         self.recorder: Any = None
@@ -349,6 +381,7 @@ class EngineRecords:
             rec = self.recorder.recording()
             self._snapshot = rec.snapshot(cpu=True)
             self._snapshot.step, self._snapshot.dp_size, self._snapshot.ep = self.step, self.dp_size, self.ep
+            self._snapshot.cp = self.cp
             rec.forward.clear()
             rec.backward.clear()
 
