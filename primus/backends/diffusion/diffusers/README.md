@@ -1174,8 +1174,8 @@ bucket view), `flat_small_grad_bytes` is unchanged, `all_gather_backend: rccl_sd
 pool and launches the five plane gathers from the same high-priority side stream as the bf16 gathers, and `flat_optimizer: fused` writes the fused kernel's
 bf16 output of a weight sub-bucket (it has no resident bf16 copy) into one scratch shared by those buckets and still packs the planes from the fp32 master.
 `finish_grad_sync` also checks once (and again after every `sync_params_from_masters`, i.e. a resume) that every parameter the manager holds is the object
-the model holds: a parameter replaced after the build (`load_state_dict(assign=True)`) has no hook and would train on a zero gradient. Evidence: CPU only
-(fake Turbo planes on gloo).
+the model holds: a parameter replaced after the build (`load_state_dict(assign=True)`) has no hook and would train on a zero gradient. Evidence: CPU tests with fake Turbo planes on gloo; on a GPU the flat gather
+ran inside an 8-GPU training run at an earlier head of this branch, and no gathered plane was compared there with an independent pack of the whole bf16 weight.
 Opting a model in: set `capabilities.fp8` (fp8) and/or `capabilities.mx` (mxfp8, mxfp6, mxfp4) **and override
 `quant_filters()`** (the hook refuses a model that inherits the default, which would swap every linear). Exclude
 the timestep, text and condition embedders, modulation/AdaLN linears (`*norm*`, `*_mod*`), `proj_out`/`norm_out`
