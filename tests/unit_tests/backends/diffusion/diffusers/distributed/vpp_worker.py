@@ -31,6 +31,7 @@ case. The Wan cases of the GPU smoke passed on MI355X (the four ``pp`` 2 cases o
 other cases have not been run on a GPU. The unit tests run it on gloo / CPU only.
 """
 
+import inspect
 import json
 import os
 import sys
@@ -350,7 +351,13 @@ def _bare_list(pp, virtual, M, rank):
     rounds = max(1, M // pp)
     obj.number_of_rounds, obj.microbatches_per_round = rounds, M // rounds
     ops = obj._calculate_single_rank_operations(rank)
-    ops = _add_unshard_reshard(ops, max_active_stages=3, unshard_lookahead=3)
+    # the look-ahead keyword is the signature of a newer torch; the runtime of an older one calls the function without it
+    kwargs = (
+        {"unshard_lookahead": 3}
+        if "unshard_lookahead" in inspect.signature(_add_unshard_reshard).parameters
+        else {}
+    )
+    ops = _add_unshard_reshard(ops, max_active_stages=3, **kwargs)
     ops = _add_reduce_grad(ops, M)
     return [repr(a) for a in ops]
 
