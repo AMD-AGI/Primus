@@ -37,6 +37,7 @@ options.declare(
     "log_interval",  # sync-free loop: pack and read the step metrics every N steps (default 1), one collective per window
     "memory",  # report the peak allocated / reserved GPU memory (max over ranks) at log steps (default off)
     "memory_interval",  # memory metrics every N steps (default 1)
+    "tp_replica_check_steps",  # TP runs: steps (1-based list, e.g. [1, 100, 200]) at which to compare the TP-replicated parameters across the TP peers; off when unset
     "profile",  # torch.profiler window: {start_step, num_steps, ranks, warmup_steps}; off when unset
 )
 
@@ -150,3 +151,18 @@ class ProfileConfig:
             ranks=tuple(whole("ranks", r) for r in ranks),
             warmup_steps=whole("warmup_steps", raw.get("warmup_steps", 0)),
         )
+
+
+def tp_replica_check_steps() -> Tuple[int, ...]:
+    """``primus_diffusion_metrics.tp_replica_check_steps``: a step number or a list of them (1-based, as logged), or
+    ``()`` when unset. Raises on anything else (a malformed value must not silently turn the check off)."""
+    key = f"{SECTION}.tp_replica_check_steps"
+    raw = options.get(key)
+    if raw is None:
+        return ()
+    items = [raw] if isinstance(raw, int) and not isinstance(raw, bool) else raw
+    if not isinstance(items, (list, tuple)) or any(
+        isinstance(v, bool) or not isinstance(v, int) or v < 1 for v in items
+    ):
+        raise ValueError(f"{key} must be a step number or a list of step numbers >= 1, got {raw!r}")
+    return tuple(sorted(set(items)))

@@ -145,7 +145,7 @@ def test_unknown_public_key_raises_with_a_hint(clean_options, section, key, hint
 @pytest.mark.parametrize(
     "key",
     [
-        "tp_size",
+        "tp_degree",
         "pp_size",
         "ep_size",
         "tensor_model_parallel_size",
@@ -153,9 +153,15 @@ def test_unknown_public_key_raises_with_a_hint(clean_options, section, key, hint
         "expert_model_parallel_size",
     ],
 )
-def test_tp_pp_ep_are_rejected_as_unsupported(clean_options, key):
-    with pytest.raises(ValueError, match="TP/PP/EP\\) are not supported"):
+def test_pp_ep_and_other_tensor_keys_are_rejected_as_unsupported(clean_options, key):
+    with pytest.raises(
+        ValueError, match="PP/EP\\) and tensor-parallel keys other than tp_size are not supported"
+    ):
         _build(_params(parallelism={key: 2}))
+
+
+def test_tp_size_is_a_public_parallelism_key(clean_options):
+    _validated(_params(parallelism={"tp_size": 2}))
 
 
 def test_cp_size_points_at_sp_size(clean_options):
@@ -383,3 +389,50 @@ def test_every_diffusers_wan_example_is_covered_by_the_flash_test():
     root = Path(__file__).resolve().parents[5]
     found = sorted(p.name for p in (root / "examples/diffusion/configs").glob("*/wan*_diffusers-*.yaml"))
     assert found == sorted(WAN_DIFFUSERS_PRESETS)  # a new Wan diffusers preset must set the attention backend
+
+
+def _tp_ddp_files():
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[5]
+    return sorted((root / "examples/diffusion/configs/MI355X/tp_ddp").glob("*.yaml"))
+
+
+def _as_dict(value):
+    from types import SimpleNamespace
+
+    if isinstance(value, SimpleNamespace):
+        value = vars(value)
+    if isinstance(value, dict):
+        return {k: _as_dict(v) for k, v in value.items()}
+    return value
+
+
+def test_tp_ddp_configs_validate_with_one_attention_block_and_with_the_tp_keys_absent(
+    clean_options, tmp_path, monkeypatch
+):
+    """Every config of the tp_ddp directory validates; the attention block is identical in all of them (flash, the same
+    backward determinism: only the sharding / TP setting differs); the DDP-only configs carry no ``tp_size``; and each file
+    still validates with the TP-only keys removed (as on a base without TP)."""
+    import copy
+
+    pytest.importorskip("yaml")
+    monkeypatch.setenv("PRIMUS_WORKSPACE", str(tmp_path))
+    monkeypatch.setenv("OUTPUT_DIR", str(tmp_path / "run"))
+    files = _tp_ddp_files()
+    assert len(files) == 8  # a vanished glob must not pass
+    attention_blocks = set()
+    for path in files:
+        params = _as_dict(_preset_params(f"tp_ddp/{path.name}", "pre_trainer"))
+        _validated(copy.deepcopy(params))
+        attention_blocks.add(tuple(sorted(params["primus_diffusion_attention"].items())))
+        tp_size = params["parallelism"].get("tp_size")
+        if "_tp" not in path.stem:
+            assert tp_size is None, path.name
+        else:
+            assert tp_size and tp_size > 1, path.name
+        stripped = copy.deepcopy(params)
+        stripped["parallelism"].pop("tp_size", None)
+        (stripped.get("primus_diffusion_metrics") or {}).pop("tp_replica_check_steps", None)
+        _validated(stripped)
+    assert attention_blocks == {(("backend", "flash"), ("deterministic", False))}

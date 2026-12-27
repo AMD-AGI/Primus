@@ -26,6 +26,8 @@ from primus.backends.diffusion.diffusers.interface import (
     Capabilities,
     PrimusDiffusionModel,
     QuantFilters,
+    TpHeadPlan,
+    TpSequencePlan,
 )
 from primus.backends.diffusion.diffusers.metrics import flops as flops_lib
 from primus.backends.diffusion.diffusers.models._subfolder import resolve_subfolder
@@ -50,6 +52,7 @@ class PrimusWanTransformer(PrimusDiffusionModel, WanTransformer3DModel):
     projection_fusion_key = fused_qkv.KEY
     capabilities = Capabilities(
         cp=True,
+        tp=True,
         fp8=True,
         mx=True,
         lora=True,
@@ -140,6 +143,109 @@ class PrimusWanTransformer(PrimusDiffusionModel, WanTransformer3DModel):
 
     def fsdp_wrap_units(self):
         return list(self.blocks)
+
+    def _tp_attentions(self):
+        """``(name, WanAttention)`` of every self- and cross-attention module."""
+        return [
+            (f"blocks.{i}.{a}", getattr(blk, a))
+            for i, blk in enumerate(self.blocks)
+            for a in ("attn1", "attn2")
+        ]
+
+    def tp_plan(self):
+        """attention heads and the FFN of every block.
+
+        Q/K/V (and the I2V ``add_k_proj`` / ``add_v_proj``) are column-parallel, so rank ``r`` owns the whole heads
+        ``[r * H/tp, (r + 1) * H/tp)``; ``to_out.0`` is row-parallel (forward all-reduce, replicated bias); the FFN is
+        colwise / rowwise as before. The QK norms (one RMSNorm over all heads) and ``attn.heads`` are handled by
+        :meth:`tp_head_plan`. Everything else is replicated: ``norm1/2/3``, ``scale_shift_table``, the embedders,
+        ``rope`` and ``proj_out``.
+
+        The embedders, ``time_proj`` and ``proj_out`` stay replicated. AutoModel's
+        ``WanParallelizationStrategy`` shards them too, but FSDP2 already shards the parameters (no memory saved), their
+        compute is negligible, and they add collectives (a backward all-gather of ``seq x dim`` for ``proj_out``; for
+        Wan 2.2 TI2V's per-token timesteps a forward all-gather of ``[B, seq, 6 * dim]``) and need non-default layouts
+        that fail at the first forward rather than at setup.
+        """
+        from torch.distributed.tensor.parallel import ColwiseParallel, RowwiseParallel
+
+        plan = {}
+        for name, attn in self._tp_attentions():
+            for proj in ("to_q", "to_k", "to_v"):
+                plan[f"{name}.{proj}"] = ColwiseParallel()
+            if attn.add_k_proj is not None:
+                plan[f"{name}.add_k_proj"] = ColwiseParallel()
+                plan[f"{name}.add_v_proj"] = ColwiseParallel()
+            plan[f"{name}.to_out.0"] = RowwiseParallel()
+        for i in range(len(self.blocks)):
+            plan[f"blocks.{i}.ffn.net.0.proj"] = ColwiseParallel()
+            plan[f"blocks.{i}.ffn.net.2"] = RowwiseParallel()
+        return plan
+
+    def tp_head_plan(self):
+        norms = []
+        for name, attn in self._tp_attentions():
+            norms += [f"{name}.norm_q", f"{name}.norm_k"]
+            if attn.add_k_proj is not None:
+                norms.append(f"{name}.norm_added_k")
+        return TpHeadPlan(
+            heads=self.config.num_attention_heads,
+            attention=[name for name, _ in self._tp_attentions()],
+            norms=norms,
+        )
+
+    def tp_sequence_plan(self):
+        """Opt-in sequence parallelism under TP (``parallelism.tp_sequence_parallel``), torchtitan's layout.
+
+        The residual stream between the blocks is the local ``[B, S / tp, D]`` token shard. ``patch_embedding`` hands each
+        rank its token range (``ScatterTokens``; the 3-D RoPE frequencies stay full length because attention runs on the
+        gathered sequence), and ``norm_out`` gathers it back in front of the replicated head. In a block the norms, the
+        modulation (``[B, 1, D]``: the same for every token), the gates and the residual adds run on the local tokens;
+        ``attn1``, ``attn2`` and ``ffn`` all-gather their input (``Shard(1)`` to ``Replicate``, one gather feeding
+        q/k/v, whose backward is one reduce-scatter) and ``to_out.0`` / ``ffn.net.2`` reduce-scatter their output
+        (``RowwiseParallel(output_layouts=Shard(1))``). The text context stays replicated (cross-attention reads it for
+        K/V only). ``scale_shift_table`` and the ``norm2`` affine are applied to local tokens, so their gradients are partial
+        sums over ``tp`` (``partial_grad_params``); the timestep projection's gradient is summed at the embedder
+        (``ReplicatedCondition``). Per-token timestep embeddings (Wan 2.2 TI2V) are refused at the first forward.
+        """
+        from torch.distributed.tensor import Replicate, Shard
+        from torch.distributed.tensor.parallel import (
+            PrepareModuleInput,
+            RowwiseParallel,
+        )
+
+        from primus.backends.diffusion.diffusers.distributed.tp_sp import (
+            ReplicatedCondition,
+            ScatterTokens,
+        )
+
+        styles = {
+            "patch_embedding": ScatterTokens(),
+            "condition_embedder": ReplicatedCondition(),
+            "norm_out": PrepareModuleInput(
+                input_layouts=Shard(1), desired_input_layouts=Replicate(), use_local_output=True
+            ),
+        }
+        partial = []
+        for i, block in enumerate(self.blocks):
+            name = f"blocks.{i}"
+            for attn in ("attn1", "attn2"):
+                # WanTransformerBlock calls ``attn(hidden_states, encoder_hidden_states, attention_mask, rotary_emb)``
+                # positionally (diffusers 0.43.0): only the hidden states are gathered, the text stays replicated.
+                styles[f"{name}.{attn}"] = PrepareModuleInput(
+                    input_layouts=(Shard(1), None, None, None),
+                    desired_input_layouts=(Replicate(), None, None, None),
+                )
+                styles[f"{name}.{attn}.to_out.0"] = RowwiseParallel(output_layouts=Shard(1))
+            styles[f"{name}.ffn"] = PrepareModuleInput(
+                input_layouts=Shard(1), desired_input_layouts=Replicate()
+            )
+            styles[f"{name}.ffn.net.2"] = RowwiseParallel(output_layouts=Shard(1))
+            partial.append(f"{name}.scale_shift_table")
+            partial += [
+                f"{name}.norm2.{p}" for p, _ in block.norm2.named_parameters()
+            ]  # none when norm2 is Identity
+        return TpSequencePlan(styles=styles, partial_grad_params=partial)
 
     def ac_ffn_up_linears(self):
         """Each block's FFN up-projection (``dim -> ffn_dim``), whose output selective AC can keep."""

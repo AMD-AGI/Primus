@@ -12,6 +12,7 @@ from primus.backends.diffusion.diffusers.distributed import (
     fsdp,
     mx6_prequant_gather,
     projection_fusion,
+    tp,
 )
 from primus.backends.diffusion.diffusers.protocols import (
     extension_points,
@@ -20,6 +21,7 @@ from primus.backends.diffusion.diffusers.protocols import (
 
 for _hook in (
     projection_fusion.ProjectionFusionBuildHook(),
+    tp.TpBuildHook(),
     fsdp.ActivationCheckpointBuildHook(),
     mx6_prequant_gather.MXFP6PrequantGatherBuildHook(),
     fsdp.FsdpBuildHook(),
