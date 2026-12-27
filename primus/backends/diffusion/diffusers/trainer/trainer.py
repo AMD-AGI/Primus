@@ -127,6 +127,15 @@ def _load_kwargs(model_cls: Any, device: str) -> dict:
     return {"device": device} if "device" in inspect.signature(model_cls.load).parameters else {}
 
 
+#: Metrics logged at full float precision (``%.9g`` round-trips a float32 and carries 9 digits of a float64), so an
+#: equivalence check can compare two runs' step lines directly; the rest keep 5 significant digits.
+_FULL_PRECISION_METRICS = frozenset({"loss", "grad_norm"})
+
+
+def _fmt_metric(key: str, value: Any) -> str:
+    return format(value, ".9g" if key in _FULL_PRECISION_METRICS else ".5g")
+
+
 def assert_sharded(engine: Any, pmesh: Any) -> None:
     """A multi-rank run must have an FSDP-wrapped (``sharding: zero2 | zero3``) or DDP-wrapped (``ddp | zero1``)
     model: without it every rank trains its own unsynchronised replica while the logged loss (a data-parallel
@@ -172,6 +181,9 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
             args
         )  # before the option checks: it injects the compile default
         self._validate_run_options(args)
+        from primus.backends.diffusion.diffusers.quantization.precision import Precision
+
+        Precision.from_options().validate_autocast_compat()  # after the perf policy: it may have injected a bf16 gather
         self._validate_sharding(args)
         extension_points.validate_setup(self)  # callbacks refuse their bad options here (MLPerf mode)
         self.registration = registry.get_by_name(args.model["name"])
@@ -489,6 +501,7 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
         from primus.backends.diffusion.diffusers.objectives.factory import (
             build_objective,
         )
+        from primus.backends.diffusion.diffusers.quantization.precision import Precision
         from primus.backends.diffusion.diffusers.trainer.loop import TrainerLoop
 
         args = self.backend_args
@@ -505,7 +518,9 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
         self._apply_profile_to_model(model)
         self._apply_sigma_window(model)
         cfg = EngineConfig.from_sections(sections, device=device)
-        cfg.autocast_dtype = torch.bfloat16  # bf16 compute over fp32 master weights
+        # primus_diffusion_precision.autocast_dtype: bf16 (default) computes in bf16 over fp32 master weights; fp32
+        # turns autocast off (fp32 compute)
+        cfg.autocast_dtype = Precision.from_options().torch_autocast_dtype()
         cfg.optimizer_impl = self.perf.value(
             perf_policy.K_IMPL
         )  # explicit optimizer.impl or the policy's (auto)
@@ -557,7 +572,7 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
             keep_every_n_steps=retention.keep_every_n_steps,
             final_save=self._final_save(sections.get("checkpoint")),
             log=lambda step, m: log_rank_0(
-                f"[diffusers] step {step} " + " ".join(f"{k}={v:.5g}" for k, v in m.items())
+                f"[diffusers] step {step} " + " ".join(f"{k}={_fmt_metric(k, v)}" for k, v in m.items())
             ),
             sync_free=self.engine.config.sync_free,
             metrics_interval=options.integer("primus_diffusion_metrics.log_interval", 1) or 1,

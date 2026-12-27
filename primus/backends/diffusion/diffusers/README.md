@@ -109,7 +109,7 @@ defaults; `trainer_state.pt` stores the resolved record of the run that saved it
 
 | Knob | `conservative` (the old code) | `performance` | Safety condition (a failure pins the knob to the conservative value, with a logged reason) |
 |---|---|---|---|
-| FSDP param gather (`parallel.bf16_all_gather`) | off (fp32 gather) | `blocks`: wrap units gather in bf16, the root (embedders, final norm / projection) stays fp32; masters stay fp32 | no quantized linear / fp8 attention backend (they read the parameters directly); no FSDP: inert |
+| FSDP param gather (`parallel.bf16_all_gather`) | off (fp32 gather) | `blocks`: wrap units gather in bf16, the root (embedders, final norm / projection) stays fp32; masters stay fp32 | no quantized linear / fp8 attention backend (they read the parameters directly); no `autocast_dtype: fp32` (no autocast dtype to gather in); no FSDP: inert |
 | Root and last unit resharding (`parallel.reshard_root_after_forward`, `no_reshard_units`) | resharded | `false` and `[-1]`: not resharded | no FSDP: inert; a model without wrap units pins the last-unit default off (recorded as pinned) |
 | `optimizer.impl` | `torch` (foreach) | `auto`: `local_shard` under FSDP2, `fused` for plain tensors (on one GPU `auto` -> `fused` is not bitwise equal to `torch`, the foreach AdamW) | at build: DTensor Shard/Replicate params, or fused supported; else `torch` with the reason |
 | Gradient clip (`perf.fold_grad_clip`) | explicit `clip_grad_norm_` (grads multiplied) | folded: the fused kernel divides the grads by `grad_scale = 1/c` (c = the clip coefficient) and writes the clipped gradient back into `p.grad`; the post-step state matches the explicit clip | `impl` is `local_shard` or `fused` on plain tensors; fp32 gradients checked at every step; else the explicit clip |
@@ -564,6 +564,8 @@ fp8/fp4 rate, so the MFU of a mixed model against that peak is conservative. MLf
 a no-op when the package is missing, logs asynchronously when mlflow supports it (and every
 `mlflow_log_interval` steps), and records the `primus_diffusion_*` options and loop settings as parameters and the
 final checkpoint path. A failing `flops_per_sample` or a missing `_base_model` logs once and reports no MFU.
+The rank-0 step line (`[diffusers] step N key=value ...`) prints `loss` and `grad_norm` with 9 significant digits
+(`%.9g`, so two runs' lines compare at fp32 precision) and every other metric with 5.
 
 **Memory, timing, summary and profiler options** (`primus_diffusion_metrics`). `memory: true` adds
 `mem_peak_allocated_gb` and `mem_peak_reserved_gb` to the step metrics every `memory_interval` steps (default 1; off by
@@ -639,6 +641,7 @@ primus_diffusion_precision:
   fprop_switch_step: 0           # >0: from this step MXFP4 forwards run in fprop_after_switch (fp8 | bf16)
   fprop_after_switch: fp8        # must equal mxfp4_backward (a forward-only switch needs a Turbo op with per-pass precision: refused)
   eval_precision: same           # same | bf16: forward of the quantized linears in eval() mode
+  autocast_dtype: bf16           # bf16 (default) | fp32: compute dtype over the fp32 masters; fp32 = autocast off (refused with a low-precision linear, a non-sdpa attention backend, bf16_all_gather and the options that need bf16 autocast, such as the `flux_mlperf` objective, so MLPerf mode runs only with bf16)
 ```
 
 `groups` names come from the model's `precision_groups()` (FQN globs). Flux (`models/flux/quant.py`, unfused layout):

@@ -58,12 +58,14 @@ class PrecisionStateProvider:
                 "mxfp4_sensitive_precision": p.band_precision,
                 "groups": dict(p.groups), "fprop_switch_step": p.fprop_switch_step,
                 "fprop_after_switch": p.fprop_after_switch, "eval_precision": p.eval_precision,
+                "autocast_dtype": p.autocast_dtype,
                 "fprop_switched": _schedule.switched_next}  # fmt: skip
 
     def load_state_dict(self, state):
         state = dict(state)
         # the schedule follows the step and only warns when this flag disagrees (see schedule.py)
         _schedule.saved_switched = state.pop("fprop_switched", None)
+        state.setdefault("autocast_dtype", "bf16")  # a record from before the key existed ran bf16 autocast
         now = self.state_dict()
         now.pop("fprop_switched")
         diff = {k: (v, now.get(k)) for k, v in state.items() if now.get(k) != v}
