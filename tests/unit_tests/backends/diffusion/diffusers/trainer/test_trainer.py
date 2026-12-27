@@ -935,7 +935,8 @@ def test_load_gets_the_run_device_only_when_the_class_takes_one(tmp_path, fresh_
     t = _trainer(args)
     t.setup()
     t.init()
-    assert seen == ["cpu"]  # the CPU container: the device the trainer chose in setup()
+    # the device the trainer chose in setup(): the CPU in a container without a GPU, the current GPU where one is visible
+    assert seen == ["cpu" if t.device_type == "cpu" else f"cuda:{torch.cuda.current_device()}"]
 
 
 def test_a_gloo_run_on_a_gpu_node_builds_the_flux_init_on_the_cpu(tmp_path, monkeypatch):
