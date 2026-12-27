@@ -31,7 +31,7 @@ Source of truth: `primus/backends/diffusion/diffusers/requirements.txt`. Keep th
 | peft | 0.21.2 | 0.22.0 | v26.10 already satisfies >=0.22.0 |
 | safetensors | 0.8.0 | 0.8.0 | not touched |
 
-The v26.8 column comes from `pip list` in the image. The v26.10 column comes from `pip list` and a read-only inspection of the image (no GPU run). The CPU unit suite passes on both images with the isolated pin install. The GPU paths were not validated on v26.10: no model, precision (FP8/MX), parallelism (TP/CP/EP), kept op or convergence result was run there. On either image the pins change diffusers and torchao (and peft on v26.8) and leave
+The v26.8 column comes from `pip list` in the image. The v26.10 column comes from `pip list` and a read-only inspection of the image (no GPU run). The CPU unit suite passes on both images in a container without a GPU, with the isolated pin install; a test whose feature needs a newer torch than the image skips and names the torch member it needs. The GPU paths were not validated on v26.10: no model, precision (FP8/MX), parallelism (TP/CP/EP), kept op or convergence result was run there. On either image the pins change diffusers and torchao (and peft on v26.8) and leave
 torch, triton and Primus-Turbo alone; v26.10 additionally has no `primus-mllog` (`mlperf_common` and `mlperf_logging` are
 present) and its Turbo still lacks the `linear_nt` / gated-residual ops, as v26.8 does.
 
