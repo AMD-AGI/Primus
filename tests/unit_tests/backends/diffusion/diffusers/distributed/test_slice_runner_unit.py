@@ -324,6 +324,36 @@ def test_the_runner_and_the_recorder_check_torch_at_setup(monkeypatch):
         sr.PipelineRecorder(2, 1, 0, "1f1b", 2)
 
 
+@pytest.mark.parametrize("member", ["_add_send_recv", "_add_wait_send"])
+@pytest.mark.parametrize(
+    "call",
+    [
+        lambda: sr.torch_lowered_actions("1f1b", 2, 1, 4, 0),
+        lambda: sr._comm_lists("1f1b", 2, 1, 4),
+        lambda: sr.simulate_schedule("1f1b", 2, 1, 4, lockstep=True),
+    ],
+    ids=["torch_lowered_actions", "comm_lists", "simulate_schedule"],
+)
+def test_the_send_and_receive_lowering_helpers_refuse_a_missing_member_by_name(monkeypatch, call, member):
+    """The helpers that read torch's send / receive lowering (``_add_send_recv``, ``_add_wait_send``) refuse a torch without one by name
+    (``NotImplementedError``), not by calling ``None`` or by an ``ImportError``. Not marked: it runs on every torch.
+    """
+    from torch.distributed.pipelining import schedules
+
+    monkeypatch.setattr(schedules, member, None, raising=False)
+    with pytest.raises(NotImplementedError, match=rf"schedules\.{member} is missing"):
+        call()
+
+
+def test_a_missing_send_wait_kind_is_named_by_the_simulator(monkeypatch):
+    from torch.distributed.pipelining import schedules
+
+    kinds = {name: name for name in sr._COMPUTATION_TYPES if name != "WAIT_SEND_F"}
+    monkeypatch.setattr(schedules, "_ComputationType", types.SimpleNamespace(**kinds))
+    with pytest.raises(NotImplementedError, match=r"_ComputationType\.WAIT_SEND_F is missing"):
+        sr.simulate_schedule("1f1b", 2, 1, 4, lockstep=True)
+
+
 # ------------------------------------------------------------------------------------------------ torch's action lists
 
 
