@@ -29,6 +29,7 @@ from __future__ import annotations
 import contextlib
 import glob
 import json
+import logging
 import math
 import os
 import threading
@@ -202,7 +203,11 @@ def load_local_checkpoint(model, directory: str, ep_slice, files) -> None:
 
 
 class NucleusConditioningAdapter(QwenImageConditioningAdapter):
-    """Qwen-Image's adapter with the flat ``img_shapes`` ``[(1, H/2, W/2)] * B`` of the Nucleus pipeline."""
+    """Qwen-Image's adapter with the flat ``img_shapes`` ``[(F, H/2, W/2)] * B`` of the Nucleus pipeline (F = 1 for an image;
+    a video latent ``[B, C, F, H, W]`` keeps its F frames, see ``PrimusNucleusMoEImageTransformer.pack_latents``).
+    """
+
+    allow_frames = True
 
     def adapt(self, batch):
         latents, cond = super().adapt(batch)
@@ -294,6 +299,21 @@ def _rotary_for(pos_embed, img_shapes, text_seq_len, device):
     return tables
 
 
+_NO_LENGTH_WARNED: list = []
+
+
+def _synthetic_tokens():
+    """``(image tokens, text tokens)`` of one sample of the synthetic source in the options, ``(None, None)`` without one."""
+    from primus.backends.diffusion.diffusers import options
+    from primus.backends.diffusion.diffusers.data.synthetic import SyntheticConfig
+
+    raw = options.get("primus_diffusion_data.synthetic")
+    if raw is None:
+        return None, None
+    cfg = SyntheticConfig.from_mapping(raw)
+    return cfg.tokens_per_sample(), cfg.text_len
+
+
 def nucleus_stage_forward(
     model, blocks, carry, shape, first, last, *, img_shapes, encoder_hidden_states_mask=None
 ):
@@ -347,6 +367,43 @@ def nucleus_stage_forward(
     return model.proj_out(hidden_states)
 
 
+def nucleus_cp_carry_meta(model, img_shapes, text_len, cp, dtype):
+    """The ``(shape, dtype)`` signature of the carry one rank of a ``cp``-way Ulysses group holds between two blocks:
+    ``(hidden_states, encoder_hidden_states, temb)``, one ``((*shape), dtype)`` per tensor, so a pipeline stage can state its static
+    metadata from the config without running a prologue. Test-only groundwork: nothing under ``primus/`` calls it yet.
+
+    A rank holds ``B x S/cp x inner_dim`` image tokens between two blocks. The text travels at its **full** length,
+    ``B x T x joint_attention_dim`` (the normalised text, which a block reads and does not update): the cp plan splits it again
+    at the entry of every block (diffusers passes the same text to each block), so a block computes on ``T/cp`` text tokens
+    but the stage boundary carries all ``T``, and the stage glue builds the rotary table from the carried length. ``temb`` is per
+    sample and is **not** split (``B x inner_dim``). ``S`` is the full clip, ``F x H/2 x W/2`` of ``img_shapes`` (a list with one
+    ``(F, H/2, W/2)`` per sample); ``cp == 1`` is the unsplit carry. A pre-hook on any block after the first sees these shapes
+    (tested); inside the block the text is ``T/cp``. Raises ``ValueError`` when ``S`` or ``text_len`` does not divide by ``cp``
+    (the model's own check, ``require_even_split``, is the same rule).
+    """
+    if cp < 1:
+        raise ValueError(f"cp must be >= 1, got {cp}")
+    if not img_shapes:
+        raise ValueError("img_shapes must list one (F, H/2, W/2) per sample")
+    first = tuple(img_shapes[0])
+    frames, h2, w2 = first
+    tokens = int(frames) * int(h2) * int(w2)
+    bad = {n: v for n, v in (("image_tokens", tokens), ("text_tokens", int(text_len))) if v % cp}
+    if bad:
+        raise ValueError(
+            "context parallelism splits the sequence axes evenly over %d ranks, but %s is not divisible by %d"
+            % (cp, ", ".join(f"{n}={v}" for n, v in bad.items()), cp)
+        )
+    cfg = model.config
+    batch = len(img_shapes)
+    inner = int(cfg.num_attention_heads) * int(cfg.attention_head_dim)
+    return (
+        ((batch, tokens // cp, inner), dtype),
+        ((batch, int(text_len), int(cfg.joint_attention_dim)), dtype),
+        ((batch, inner), dtype),
+    )
+
+
 def nucleus_first_args(model, latents, timestep, conditioning):
     """The first stage's positional arguments: what ``PrimusNucleusMoEImageTransformer.predict`` passes to the stock forward."""
     return (latents, timestep, conditioning["encoder_hidden_states"])
@@ -363,10 +420,12 @@ def nucleus_stage_kwargs(model, latents, timestep, conditioning):
 @register_model(NucleusMoEImageTransformer2DModel, name="nucleus_moe")
 class PrimusNucleusMoEImageTransformer(PrimusDiffusionModel, NucleusMoEImageTransformer2DModel):
     INTERFACE_VERSION = 1
-    capabilities = Capabilities(ep=True, pp=True, ep_routers=("expert_choice", "token_choice"))
+    # cp: Ulysses only (see :meth:`cp_plan`); ring, a text mask and a length that does not divide are refused (:meth:`_check_cp_inputs`)
+    capabilities = Capabilities(cp=True, ep=True, pp=True, ep_routers=("expert_choice", "token_choice"))
     #: the packed expert weights are drawn from ``N(0, expert_init_std)`` per global expert (``meta_build.init_experts``)
     expert_init_std = EXPERT_INIT_STD
     expert_weight_names = EXPERT_WEIGHTS
+    cp_unequal_kv = True  # the image queries meet image + text keys: see ``attention.cp.fix_ulysses_backward_for_unequal_kv``
 
     def predict(self, latents, timestep, conditioning, guidance=None):
         """``latents`` packed ``[B, N, 4*C]``; ``timestep`` ``[B]`` in [0, 1]; ``conditioning`` from the adapter."""
@@ -381,6 +440,7 @@ class PrimusNucleusMoEImageTransformer(PrimusDiffusionModel, NucleusMoEImageTran
                 "this rank holds pipeline stages %s: the model cannot predict on its own (use the pipeline engine)"
                 % (tuple(self.pp_stages),)
             )
+        self._check_cp_inputs(latents, conditioning)
         return self(
             hidden_states=latents,
             timestep=timestep,
@@ -390,21 +450,100 @@ class PrimusNucleusMoEImageTransformer(PrimusDiffusionModel, NucleusMoEImageTran
             return_dict=False,
         )[0]
 
+    def cp_plan(self):
+        """Ulysses context parallelism. The stock Qwen-Image plan without its Qwen-only keys, with one change: the text split is at every
+        block. Qwen-Image's blocks return the text they were given, so splitting it at the first block carries on; a Nucleus block
+        returns only the image stream, and the stock forward hands the *same full text tensor* to every block, so a split at block 0 alone
+        leaves blocks 1 and later with the full text against a split rotary table (measured: a shape mismatch in the text key's rotary
+        embedding at block 1). So the packed image tokens are split where the first block is called, the text tokens where each block is
+        called (axis 1), the rotary table that ``pos_embed`` returns is split on axis 0 to match (the text length it sees is the full one,
+        so the text positions are right), and the prediction is gathered on axis 1 at ``proj_out`` (the loss sees the full sequence on
+        every rank). ``temb`` is per sample and is not split: the token-choice router reads ``cat(temb, x)`` for each local token. Each
+        rank's queries are its image tokens; the keys and values it contributes are its image and text shards, which Ulysses all-gathers
+        by head (the joint key order is ``[img0; txt0; img1; txt1; ...]``, to which full attention without a mask is invariant).
+        """
+        from diffusers.models._modeling_parallel import (
+            ContextParallelInput,
+            ContextParallelOutput,
+        )
+
+        return {
+            "transformer_blocks.0": {
+                "hidden_states": ContextParallelInput(split_dim=1, expected_dims=3, split_output=False),
+            },
+            "transformer_blocks.*": {
+                "encoder_hidden_states": ContextParallelInput(
+                    split_dim=1, expected_dims=3, split_output=False
+                ),
+            },
+            "pos_embed": {
+                0: ContextParallelInput(split_dim=0, expected_dims=2, split_output=True),
+                1: ContextParallelInput(split_dim=0, expected_dims=2, split_output=True),
+            },
+            "proj_out": ContextParallelOutput(gather_dim=1, expected_dims=3),
+        }
+
+    def check_cp_degrees(self, ulysses: int, ring: int) -> None:
+        """Called by ``enable_context_parallel``: Nucleus runs Ulysses only (the ring loop is untested with image queries against
+        image + text keys, which differ in length)."""
+        if ring > 1:
+            from primus.backends.diffusion.diffusers.attention.cp import (
+                ContextParallelUnsupported,
+            )
+
+            raise ContextParallelUnsupported(
+                f"Nucleus-Image ring context parallelism is not supported (parallelism.ring_degree {ring}): the image queries "
+                "meet image + text keys of a different length, which the ring loop has not been checked for; use Ulysses only "
+                "(ring_degree: 1) or train without context parallelism"
+            )
+
+    def _check_cp_inputs(self, latents, conditioning) -> None:
+        """Under CP: refuse what cannot run, in readable text (diffusers' split hook would assert deep inside a hook).
+
+        * ring degree above 1 (also refused when CP is enabled);
+        * a text mask: the joint mask ``cat(image, text)`` does not follow the Ulysses key order ``[img0; txt0; img1; txt1; ...]``;
+        * a clip or text length that does not divide by the CP degree (never padded: a pad would change the attention and the
+          router's token set).
+        """
+        from primus.backends.diffusion.diffusers.attention.cp import (
+            ContextParallelUnsupported,
+            active_cp_degree,
+            active_ring_degree,
+            require_even_split,
+        )
+
+        degree = active_cp_degree(self)
+        if degree == 1:
+            return
+        if active_ring_degree(self) > 1:
+            self.check_cp_degrees(degree, active_ring_degree(self))
+        if conditioning.get("encoder_hidden_states_mask") is not None:
+            raise ContextParallelUnsupported(
+                "Nucleus-Image under context parallelism takes no text mask (the joint image + text mask does not follow the "
+                "Ulysses key order); pass equal-length prompts (an all-ones mask is dropped by the conditioning adapter) or "
+                "train without context parallelism"
+            )
+        require_even_split(
+            self, image_tokens=latents.shape[1], text_tokens=conditioning["encoder_hidden_states"].shape[1]
+        )
+
     # ---- latents ---------------------------------------------------------------------------------
     def pack_latents(self, latents):
-        """``[B, C, 1, H, W]`` -> ``[B, (H/2)*(W/2), 4*C]`` (the pipeline's ``_pack_latents``)."""
-        bsz, ch, _, height, width = latents.shape
+        """``[B, C, F, H, W]`` -> ``[B, F*(H/2)*(W/2), 4*C]``: 2x2 spatial patches as the pipeline's ``_pack_latents`` does, tokens in
+        frame, row, column order (the order ``NucleusMoEEmbedRope`` lays its ``(F, H/2, W/2)`` positions out in), each token's
+        features ordered ``(C, 2, 2)``. ``F = 1`` is the image packing, unchanged."""
+        bsz, ch, frames, height, width = latents.shape
         if height % 2 or width % 2:
             raise ValueError(f"latent height and width must be even to pack, got {height}x{width}")
-        x = latents.reshape(bsz, ch, height // 2, 2, width // 2, 2).permute(0, 2, 4, 1, 3, 5)
-        return x.reshape(bsz, (height // 2) * (width // 2), ch * 4)
+        x = latents.reshape(bsz, ch, frames, height // 2, 2, width // 2, 2).permute(0, 2, 3, 5, 1, 4, 6)
+        return x.reshape(bsz, frames * (height // 2) * (width // 2), ch * 4)
 
     def unpack_latents(self, latents, conditioning):
-        """Inverse of :meth:`pack_latents`; the grid comes from ``conditioning["img_shapes"]``."""
+        """Inverse of :meth:`pack_latents`; the ``(F, H/2, W/2)`` grid comes from ``conditioning["img_shapes"]``."""
         bsz, _, packed = latents.shape
-        _, h2, w2 = conditioning["img_shapes"][0]
-        x = latents.reshape(bsz, h2, w2, packed // 4, 2, 2).permute(0, 3, 1, 4, 2, 5)
-        return x.reshape(bsz, packed // 4, 1, h2 * 2, w2 * 2)
+        frames, h2, w2 = conditioning["img_shapes"][0]
+        x = latents.reshape(bsz, frames, h2, w2, packed // 4, 2, 2).permute(0, 4, 1, 2, 5, 3, 6)
+        return x.reshape(bsz, packed // 4, frames, h2 * 2, w2 * 2)
 
     def conditioning_adapter(self, normalize_latents: bool = False) -> NucleusConditioningAdapter:
         """Encoded datasets hold model-space latents (no normalisation statistics are known for this model)."""
@@ -431,20 +570,70 @@ class PrimusNucleusMoEImageTransformer(PrimusDiffusionModel, NucleusMoEImageTran
             stage_kwargs=nucleus_stage_kwargs,
         )
 
-    def pp_block_costs(self):
+    def pp_block_costs(self, image_tokens=None, text_tokens=None):
         """Analytic per-block costs for ``balance: cost``: forward FLOPs of one token with the **active** experts only (the
         packed expert weights are 3-D parameters the default count cannot see), and the bytes one token moves through the
         expert-parallel all-to-alls (dispatch + combine, at the activation width of 2 bytes). Total parameters, which decide memory,
-        are counted from the modules by the layout report. Shapes only: works on a meta model."""
+        are counted from the modules by the layout report. Shapes only: works on a meta model.
+
+        **Attention term.** The linear layers cost the same per token at any sequence length; the joint attention does not: an image
+        token's query meets all ``image_tokens + text_tokens`` keys, ``4 * (image_tokens + text_tokens) * inner_dim`` forward FLOPs per
+        token (QK^T and PV; the projections are in the linear count). At 32,760 tokens of a 6144-wide MoE block the attention is about
+        half of the block's FLOPs (about two-thirds at 75,600), so a layout balanced on the linear count alone misjudges the blocks. The
+        lengths are the arguments, else the synthetic source's ``(F, H/2, W/2)`` grid and ``text_len``
+        (``primus_diffusion_data.synthetic``), each resolved on its own: an argument that is given wins, the other comes from the
+        synthetic source (0 text tokens without one); with no image length the term is zero (the linear-only count, which is also
+        the behaviour before this term).
+
+        **Multiplicity.** Once the lengths are known every layer is counted at its real multiplicity per image token: the
+        modulation (``img_mod``, ``time_text_embed``, ``norm_out``) runs once per sample, so it weighs ``1 / image_tokens``; the
+        text-side layers (``encoder_proj``, ``add_k_proj``, ``add_v_proj``, ``txt_norm``) run on ``text_tokens`` tokens, so they weigh
+        ``text_tokens / image_tokens``. Without lengths the old per-token count is kept.
+
+        **Unit and CP.** The unit is forward FLOPs (the same as the default count); backward and kernel-efficiency weights belong to the
+        projection tool. Under context parallelism each local query still sees all keys, so ``image_tokens`` is the full clip, never
+        ``S / cp``."""
         from primus.backends.diffusion.diffusers.metrics.flops import layer_flops
+
+        if image_tokens is None or text_tokens is None:
+            synthetic_image, synthetic_text = _synthetic_tokens()
+            image_tokens = synthetic_image if image_tokens is None else image_tokens
+            text_tokens = synthetic_text if text_tokens is None else text_tokens
+        keys = int(image_tokens) + int(text_tokens or 0) if image_tokens else 0
+        # multiplicity per image token of the per-sample and per-text-token layers (1.0 each when the length is unknown)
+        per_sample = 1.0 / int(image_tokens) if image_tokens else 1.0
+        per_text = int(text_tokens or 0) / int(image_tokens) if image_tokens else 1.0
+
+        if not image_tokens:
+            from primus.backends.diffusion.diffusers import options
+
+            if options.get("primus_diffusion_pp.balance") == "cost" and not _NO_LENGTH_WARNED:
+                _NO_LENGTH_WARNED.append(True)
+                logging.getLogger(__name__).warning(
+                    "pp_block_costs: no image-token count (the data source is not synthetic), so the attention term is zero and "
+                    "balance: cost sees the linear count only"
+                )
+
+        def weight(name):
+            segs = name.split(".")
+            if "img_mod" in segs or "time_text_embed" in segs or "norm_out" in segs:
+                return per_sample
+            if segs[-1] in ("encoder_proj", "add_k_proj", "add_v_proj", "txt_norm"):
+                return per_text
+            return 1.0
 
         blocks = self.transformer_blocks
         blocks = list(blocks.values()) if isinstance(blocks, nn.ModuleDict) else list(blocks)
         flops, a2a = [], []
         for block in blocks:
-            f = float(sum(layer_flops(m, 1) for m in block.modules()))
+            f = float(sum(layer_flops(m, 1) * weight(n) for n, m in block.named_modules()))
+            f += (
+                4.0
+                * keys
+                * sum(m.inner_dim for m in block.modules() if hasattr(m, "inner_dim") and hasattr(m, "to_q"))
+            )
             moved = 0.0
-            for layer in (m for m in block.modules() if isinstance(m, NucleusMoELayer)):
+            for layer in (m for m in block.modules() if isinstance(m, (NucleusMoELayer, TokenChoiceMoE))):
                 experts = layer.experts
                 # one expert's tensor (the shape after the leading expert dim): a local-slice build holds fewer experts than
                 # ``num_experts`` counts, so numel // num_experts would undercount
@@ -459,7 +648,13 @@ class PrimusNucleusMoEImageTransformer(PrimusDiffusionModel, NucleusMoEImageTran
         from primus.backends.diffusion.diffusers.distributed.pp_layout import PpCosts
 
         def part(names):
-            return float(sum(layer_flops(m, 1) for n in names for m in getattr(self, n).modules()))
+            return float(
+                sum(
+                    layer_flops(m, 1) * weight(f"{n}.{k}" if k else n)
+                    for n in names
+                    for k, m in getattr(self, n).named_modules()
+                )
+            )
 
         plan = self.pp_plan()
         return PpCosts(tuple(flops), part(plan.prologue), part(plan.epilogue), tuple(a2a))

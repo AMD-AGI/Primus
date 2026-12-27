@@ -841,6 +841,36 @@ def test_one_gpu_tiny_run_writes_a_run_summary_with_step_times_and_data_wait(
     assert all("step_time_ms" in m and "data_wait_ms" in m for m in t.loop.history)
 
 
+def test_attention_call_counts_are_a_step_metric_that_is_off_by_default(tmp_path, fresh_options, tiny_source):
+    """The registered metrics callback in a real tiny run: with ``attention_calls`` the step metrics carry the five count keys
+    (the tiny model runs the sdpa backend, so every count is 0); without it none of them appears and counting stays off.
+    """
+    from primus.backends.diffusion.diffusers.attention import diffusers_backend as db
+
+    keys = {
+        "attn_calls_usp_fwd_min",
+        "attn_calls_usp_fwd_max",
+        "attn_calls_usp_bwd_min",
+        "attn_calls_usp_bwd_max",
+        "attn_calls_fallback_max",
+    }
+
+    def run(name, **extra):
+        out = {"steps": 3, "output_dir": str(tmp_path / name), "save_steps": 0}
+        t = _trainer(_args(tmp_path, training=out, checkpoint={"final_save": False}, **extra))
+        t.setup()
+        t.init()
+        t.train()
+        return t.loop.history
+
+    history = run("off")
+    assert history and not any(keys & set(m) for m in history) and db._counting is False
+    fresh_options.reset_for_tests()
+    history = run("on", primus_diffusion_metrics={"attention_calls": True})
+    assert len(history) == 3 and all(keys <= set(m) and all(m[k] == 0.0 for k in keys) for m in history)
+    assert db._counting is False  # train end turned it off again
+
+
 def test_the_loop_measures_the_time_blocked_in_the_data_iterator(tmp_path, fresh_options, tiny_source):
     import time
 

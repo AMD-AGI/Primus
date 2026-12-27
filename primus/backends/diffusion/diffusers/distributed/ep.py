@@ -246,6 +246,14 @@ class EpConfig:
 # --------------------------------------------------------------------------------------------- refusals
 
 
+def _refuse_expert_choice_with_cp(subject: str, cp: int, router: str) -> None:
+    raise ValueError(
+        f"{subject} is refused with context parallelism (parallelism.sp_size {cp}) and primus_diffusion_moe.router: "
+        f"{router}: expert-choice routing picks the top tokens over a sample's whole sequence; a sequence shard would "
+        "change which tokens an expert takes (token_choice routes every token on its own and is allowed with CP)"
+    )
+
+
 def validate_ep(
     ep: int,
     sharding: str,
@@ -258,9 +266,11 @@ def validate_ep(
     world_size: Optional[int] = None,
     tp: int = 1,
     pp: int = 1,
+    moe: bool = False,
 ) -> None:
-    """The refusals of the module docstring, at setup. Does nothing for ``ep == 1``. (The capability check is the registry's:
-    ``Capabilities.ep``.) ``world_size`` is the **fold size**, the number of ranks the expert mesh is carved from in one pipeline
+    """The refusals of the module docstring, at setup. Does nothing for ``ep == 1``, except that the expert-choice router with
+    context parallelism is refused at any ``ep`` for a model with MoE layers (``moe``: the model declares
+    ``Capabilities.ep``; ``ep > 1`` implies it). (The capability check is the registry's: ``Capabilities.ep``.) ``world_size`` is the **fold size**, the number of ranks the expert mesh is carved from in one pipeline
     stage and tensor-parallel coordinate: ``dp_replicate x dp_shard x cp = world / (pp x tp)`` (the whole world when
     ``pp = tp = 1``). When known and > 1 (a one-process setup is checked when the mesh is built) it checks that ``ep`` divides
     it; ``ParallelDims`` checks it again when the mesh is built. ``tp`` and ``pp`` are the tensor- and pipeline-parallel degrees.
@@ -282,17 +292,15 @@ def validate_ep(
             "the experts' class under the adapters; not validated"
         )
     if ep <= 1:
+        if moe and cp > 1 and EpConfig.from_options().router != "token_choice":
+            _refuse_expert_choice_with_cp("a model with MoE layers", cp, EpConfig.from_options().router)
         if EpConfig.from_options().router == "token_choice":
             validate_token_choice(objective)
         return
     where = f"parallelism.ep_size: {ep}"
     router = EpConfig.from_options().router  # a bad primus_diffusion_moe value fails here
     if cp > 1 and router != "token_choice":
-        raise ValueError(
-            f"{where} is refused with context parallelism (parallelism.sp_size {cp}) and primus_diffusion_moe.router: "
-            f"{router}: expert-choice routing picks the top tokens over a sample's whole sequence; a sequence shard would "
-            "change which tokens an expert takes (token_choice routes every token on its own and is allowed with CP)"
-        )
+        _refuse_expert_choice_with_cp(where, cp, router)
     if world_size is not None and world_size > 1 and world_size % ep:
         raise ValueError(
             f"{where} must divide the folded rank count dp_replicate x dp_shard x cp = {world_size} (the expert-parallel "
