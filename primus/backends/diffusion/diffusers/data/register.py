@@ -59,16 +59,11 @@ def build_synthetic_latents(model: Any = None, config: Optional[Mapping[str, Any
 
 
 def build_online(model: Any = None, config: Optional[Mapping[str, Any]] = None):
-    from primus.backends.diffusion.diffusers.data.online import (
-        OnlineEncodingSource,
-        load_callable,
-    )
+    from primus.backends.diffusion.diffusers.data.encoders import build_parts
+    from primus.backends.diffusion.diffusers.data.online import OnlineEncodingSource
 
     config = config or {}
     cfg = DataConfig.from_options()
-    missing = [k for k in ("reader", "vae", "text_encoder") if not getattr(cfg, k)]
-    if missing:
-        raise ValueError("the online data source needs primus_diffusion_data." + ", ".join(missing))
     device = config.get("device")  # the trainer's device (a gloo run on a GPU node is on the CPU)
     if device is None:
         try:
@@ -78,14 +73,10 @@ def build_online(model: Any = None, config: Optional[Mapping[str, Any]] = None):
         except Exception:  # noqa: BLE001
             device = "cpu"
     dp_rank, dp_size = dp_slice(config)
-    parts = {
-        k: load_callable(getattr(cfg, k))(config=config, device=device)
-        for k in ("reader", "vae", "text_encoder")
-    }
+    reader, vae, text_encoder = build_parts(cfg, config, device, route="wan")
     return OnlineEncodingSource(
-        parts["reader"], parts["vae"], parts["text_encoder"], cfg, dp_rank, dp_size,
-        adapter=_adapter(model, cfg), device=device,
-    )  # fmt: skip
+        reader, vae, text_encoder, cfg, dp_rank, dp_size, adapter=_adapter(model, cfg), device=device
+    )
 
 
 def build_preference_pairs(model: Any = None, config: Optional[Mapping[str, Any]] = None):

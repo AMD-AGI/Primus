@@ -4,7 +4,7 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""Flux on the diffusers path (importing this package registers ``flux``, the ``flux_precomputed`` data sources, the
+"""Flux on the diffusers path (importing this package registers ``flux``, the ``flux_precomputed`` and ``flux_online`` data sources, the
 ``flux_mlperf`` objective; the MLPerf callback and stop guard are registered by the ``mlperf`` component package)."""
 
 from primus.backends.diffusion.diffusers.models.flux import (  # noqa: F401
@@ -18,6 +18,7 @@ from primus.backends.diffusion.diffusers.models.flux import (  # noqa: F401
     main_grad_linear,
     model,
     objective,
+    online,
 )
 from primus.backends.diffusion.diffusers.protocols import (  # noqa: E402
     extension_points,
