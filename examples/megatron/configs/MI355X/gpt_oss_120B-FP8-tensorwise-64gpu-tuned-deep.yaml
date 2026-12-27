@@ -1,0 +1,71 @@
+# GPT-OSS-120B FP8 tensorwise on 64 MI355X (8 nodes), measured with this repository at 3,312.6 ms per step
+# (65.3 % MFU against the BF16 dense peak; median of iterations 3-100 with --train_iters 100) against 4,153.5 ms for
+# the tuned config it extends (3,329 ms against 4,172 ms on the v26.11 code it was tuned on); the training loss stays
+# within the reference's seed-to-seed spread in every window over 100 iterations, two seeds per arm; peak memory
+# 277.2 GiB per GPU. On top of the tuned config:
+# - layout: pipeline-parallel size 1 (no recompute, micro-batch 4) with the combined-1F1B MoE overlap, DeepEP on
+#   64 CUs, the head and tail of that schedule (combined_1f1b_head_prefix_layers, combined_1f1b_tail_defer_wgrad)
+#   and the attention block captured as a local CUDA graph. The tuned config's pipeline-only options are off here
+#   (defer_output_wgrad_compute, early_expert_param_gather, pipeline_forward_prefix_layers,
+#   decoder_first_pipeline_num_layers): they need two pipeline stages;
+# - sync-free MoE stage 2 on the received rows (turbo_sync_free_moe_row_bounded), the expert wgrad deferred to
+#   backward_dw, the fused residual norm with the router-gradient merge, a BF16 router backward, the 8-bit expert
+#   gather buffers released between uses, and the expert gradients reduce-scattered in FP8 with their scaling folded
+#   into the cast;
+# - FP8 casts with delayed scales on the Turbo dense linears, the dense wgrad accumulated in the GEMM epilogue, and
+#   grad_accum_group 2 (its bitwise check was on one GPU; at this point it is covered by the 64-GPU loss check);
+# - the output layer in FP8: the forward, and the backward on hipBLASLt with each token's label entry kept exact,
+#   whose FP8 rows the cross entropy writes (turbo_fp8_output_layer_ce_fused_topout); the label correction on the
+#   touched rows (PRIMUS_OUT_TOPADD_ROWS) and tuned hipBLASLt solutions for its GEMMs (PRIMUS_OUT_TUNED_GEMMS,
+#   TunableOp lookups, process-wide for GEMMs of the listed shapes);
+# - eight hardware queues and 16 RCCL channels and CTAs per communicator (NCCL_MIN/MAX_NCHANNELS, NCCL_MIN/MAX_CTAS).
+# Options that change numerics: the FP8 casts with delayed scales, the FP8 output layer, the FP8 expert gradient
+# reduce-scatter and the BF16 router backward; see their entries in docs/03-configuration-reference/
+# megatron-parameters.md, environment-variables.md and docs/04-technical-guides/moe-training.md.
+# The env block holds what the measured runs set beyond the tuned config's env, which extends inherits.
+extends:
+  - gpt_oss_120B-FP8-tensorwise-64gpu-tuned.yaml
+env:
+  GPU_MAX_HW_QUEUES: '8'
+  NCCL_MAX_CTAS: '16'
+  NCCL_MAX_NCHANNELS: '16'
+  NCCL_MIN_CTAS: '16'
+  NCCL_MIN_NCHANNELS: '16'
+  PRIMUS_OUT_TOPADD_ROWS: '1'
+  PRIMUS_OUT_TUNED_GEMMS: '1'
+modules:
+  pre_trainer:
+    overrides:
+      combined_1f1b_head_prefix_layers: 6
+      combined_1f1b_tail_defer_wgrad: 24
+      create_attention_mask_in_dataloader: false
+      cuda_graph_impl: local
+      cuda_graph_modules:
+      - attn
+      decoder_first_pipeline_num_layers: null
+      defer_output_wgrad_compute: false
+      early_expert_param_gather: false
+      expert_fp8_gather_release_u8: true
+      expert_grad_reduce_fp8: true
+      expert_grad_reduce_fp8_fold_scale: true
+      grad_accum_group: 2
+      micro_batch_size: 4
+      moe_router_bwd_bf16: true
+      moe_router_grad_merge: true
+      overlap_moe_expert_parallel_comm: true
+      pipeline_forward_prefix_layers: 0
+      pipeline_model_parallel_size: 1
+      recompute_granularity: null
+      recompute_method: null
+      recompute_num_layers: null
+      turbo_deepep_num_cu: 64
+      turbo_fp8_amax_history_len: 1
+      turbo_fp8_delayed_scaling: true
+      turbo_fp8_output_layer_bwd_impl: hipblaslt_topout
+      turbo_fp8_output_layer_bwd_rowwise: true
+      turbo_fp8_output_layer_ce_fused_topout: true
+      turbo_fp8_output_layer_fwd_only: true
+      turbo_fused_grouped_gemm_delay_wgrad: true
+      turbo_gemm_wgrad_accum_fusion: true
+      turbo_sync_free_moe_stage: 2
+      turbo_sync_free_moe_row_bounded: true

@@ -207,6 +207,26 @@ def validate_turbo_fp8_permute(args) -> None:
         raise ValueError(f"{option}=True does not support recompute of moe_act.")
 
 
+def validate_turbo_sync_free_moe_row_bounded(args) -> None:
+    """``turbo_sync_free_moe_row_bounded`` applies at ``turbo_sync_free_moe_stage`` 2, in the Turbo DeepEP
+    dispatcher (DeepEP's worst-case allocation comes with stage 2; the float32 routing probabilities with
+    ``use_turbo_deepep``). Without it, ``turbo_fused_permute_cast`` (and the delayed-scale permute cast) has
+    nothing to fuse into: say so at startup rather than silently keeping Turbo's chain."""
+    stage = getattr(args, "turbo_sync_free_moe_stage", 0) or 0
+    if getattr(args, "turbo_sync_free_moe_row_bounded", False):
+        if stage != 2:
+            raise ValueError(
+                f"turbo_sync_free_moe_row_bounded=True applies only at turbo_sync_free_moe_stage 2, not {stage}."
+            )
+        if not getattr(args, "use_turbo_deepep", False):
+            raise ValueError("turbo_sync_free_moe_row_bounded=True requires use_turbo_deepep=True.")
+    elif getattr(args, "turbo_fused_permute_cast", False):
+        warning_rank_0(
+            "turbo_fused_permute_cast=True has no effect without turbo_sync_free_moe_row_bounded=True at "
+            "turbo_sync_free_moe_stage 2: the permute keeps Turbo's cast-then-permute chain."
+        )
+
+
 def validate_turbo_attention_backend(args) -> None:
     """``turbo_attention_backend: xattention`` is served by PrimusTurboAttention itself: without the Turbo
     attention the run would train with another attention and say nothing. It is one backend for the whole
@@ -309,6 +329,75 @@ def validate_args_on_rocm(args):
         )
 
         validate_pipeline_prefetch(args)
+
+    # The two options' refusals, from here as well as from their patches: an exception raised
+    # here stops the run by itself, whatever the patch runner does with one raised in a patch.
+    if any(
+        getattr(args, name, None)
+        for name in (
+            "defer_output_wgrad_compute",
+            "defer_output_wgrad_check",
+            "defer_output_wgrad_microbatches",
+        )
+    ):
+        from primus.backends.megatron.patches.parallelism.output_wgrad_deferral_patches import (
+            validate_output_wgrad_deferral,
+        )
+
+        validate_output_wgrad_deferral(args)
+    if getattr(args, "combined_1f1b_head_prefix_layers", 0) or getattr(
+        args, "combined_1f1b_tail_defer_wgrad", False
+    ):
+        from primus.backends.megatron.patches.parallelism.combined_1f1b_edges_patches import (
+            validate_combined_1f1b_edges,
+        )
+
+        validate_combined_1f1b_edges(args)
+    if getattr(args, "turbo_fused_grouped_gemm_delay_wgrad", False):
+        from primus.backends.megatron.patches.moe_patches.deferred_expert_wgrad_patches import (
+            validate_turbo_fused_grouped_gemm_delay_wgrad,
+        )
+
+        validate_turbo_fused_grouped_gemm_delay_wgrad(args)
+    if any(
+        getattr(args, name, False)
+        for name in (
+            "turbo_fp8_output_layer",
+            "turbo_fp8_output_layer_fwd_only",
+            "turbo_fp8_output_layer_bwd_rowwise",
+            "turbo_fp8_output_layer_ce_fused_topout",
+        )
+    ):
+        from primus.backends.megatron.patches.turbo.fp8_output_layer_patches import (
+            validate_turbo_fp8_output_layer,
+        )
+
+        validate_turbo_fp8_output_layer(args)
+    if any(
+        getattr(args, name, None)
+        for name in (
+            "expert_fp8_param_gather",
+            "expert_fp8_param_gather_check",
+            "expert_fp8_gather_release_u8",
+        )
+    ):
+        from primus.backends.megatron.patches.parallelism.expert_fp8_gather_patches import (
+            validate_expert_fp8_gather,
+        )
+
+        validate_expert_fp8_gather(args)
+    if getattr(args, "expert_grad_reduce_fp8", None):
+        from primus.backends.megatron.patches.parallelism.expert_grad_reduce_fp8_patches import (
+            validate_expert_grad_reduce_fp8,
+        )
+
+        validate_expert_grad_reduce_fp8(args)
+    if getattr(args, "turbo_fp8_delayed_scaling", False):
+        from primus.backends.megatron.patches.turbo.fp8_delayed_scaling_patches import (
+            validate_turbo_fp8_delayed_scaling,
+        )
+
+        validate_turbo_fp8_delayed_scaling(args)
 
     # Primus-Turbo auto-tuning
     use_turbo_autotune = getattr(args, "use_turbo_autotune", False)
@@ -421,6 +510,7 @@ def validate_args_on_rocm(args):
     validate_turbo_grouped_gemm_without_padding(args)
     validate_turbo_grouped_gemm_with_muon(args)
     validate_turbo_fp8_permute(args)
+    validate_turbo_sync_free_moe_row_bounded(args)
     validate_turbo_attention_backend(args)
     # After sync-free MoE, which may auto-enable use_turbo_grouped_gemm.
     warn_turbo_grouped_gemm_without_expandable_segments(args)

@@ -5,9 +5,11 @@
 ###############################################################################
 from __future__ import annotations
 
+import copy
 import gc
 import inspect
 import os
+import types
 from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from functools import lru_cache
@@ -830,6 +832,27 @@ def _is_fp4_or_fp8_enabled():
     )
 
 
+def _turbo_fp8_delayed_scaling(module, quant_config) -> bool:
+    """``turbo_fp8_delayed_scaling``: the dense linears' tensorwise FP8 casts use delayed scales
+    (``turbo_fp8_delayed.py``). Off, outside FP8 tensorwise current scaling, or on a class that opts
+    out (the output layer), keeps the default path."""
+    if not quant_config.current_scaling() or not getattr(module, "fp8_delayed_scaling_capable", True):
+        return False
+    try:
+        return bool(getattr(get_args(), "turbo_fp8_delayed_scaling", False))
+    except AssertionError:  # Megatron's args are not initialized (e.g. a unit test)
+        return False
+
+
+def delayed_fp8_linear(*args):
+    # imported on use: the module reaches into Turbo's gemm_fp8 internals, which only this switch needs
+    from primus.backends.megatron.core.extensions.turbo_fp8_delayed import (
+        delayed_fp8_linear as impl,
+    )
+
+    return impl(*args)
+
+
 def _use_split_wgrad_op():
     args = get_args()
 
@@ -1636,7 +1659,16 @@ class PrimusTurboLinear(TELinear):
                     or quant_config.block_scaling()
                 ), "Turbo FP8 is enabled but quant config is not mxfp8, current scaling, or block scaling."
 
-                if get_num_microbatches() == 1:
+                if _turbo_fp8_delayed_scaling(self, quant_config):
+                    out = delayed_fp8_linear(
+                        self,
+                        x,
+                        weight,
+                        quant_config,
+                        _fuse_wgrad_accum_pattern(self.config, weight),
+                        is_first_microbatch,
+                    )
+                elif get_num_microbatches() == 1:
                     out = primus_turbo_torch.ops.gemm_fp8(
                         x,
                         weight,
@@ -1851,7 +1883,16 @@ class PrimusTurboRowParallelLinear(TERowParallelLinear):
                     or quant_config.block_scaling()
                 ), "Turbo FP8 is enabled but quant config is not mxfp8, current scaling, or block scaling."
 
-                if get_num_microbatches() == 1:
+                if _turbo_fp8_delayed_scaling(self, quant_config):
+                    out = delayed_fp8_linear(
+                        self,
+                        x,
+                        weight,
+                        quant_config,
+                        _fuse_wgrad_accum_pattern(self.config, weight),
+                        is_first_microbatch,
+                    )
+                elif get_num_microbatches() == 1:
                     out = primus_turbo_torch.ops.gemm_fp8(
                         x,
                         weight,
@@ -2065,7 +2106,16 @@ class PrimusTurboColumnParallelLinear(TEColumnParallelLinear):
                     or quant_config.block_scaling()
                 ), "Turbo FP8 is enabled but quant config is not mxfp8, current scaling, or block scaling."
 
-                if get_num_microbatches() == 1:
+                if _turbo_fp8_delayed_scaling(self, quant_config):
+                    out = delayed_fp8_linear(
+                        self,
+                        x,
+                        weight,
+                        quant_config,
+                        _fuse_wgrad_accum_pattern(self.config, weight),
+                        is_first_microbatch,
+                    )
+                elif get_num_microbatches() == 1:
                     out = primus_turbo_torch.ops.gemm_fp8(
                         x,
                         weight,
@@ -2179,6 +2229,491 @@ class PrimusTurboColumnParallelLinear(TEColumnParallelLinear):
             out = out + bias_tensor
 
         return out, None
+
+
+class PrimusTurboOutputLayer(PrimusTurboColumnParallelLinear):
+    """GPTModel's output layer on the Primus-Turbo GEMMs (``turbo_fp8_output_layer``).
+
+    Takes ``tensor_parallel.ColumnParallelLinear``'s output-layer arguments and runs
+    :class:`PrimusTurboColumnParallelLinear` inside the model's FP8 context, which the
+    output layer, called after the decoder's per-layer contexts, is otherwise outside of.
+    With ``fp8_recipe: tensorwise`` its three products (logits, input gradient, weight
+    gradient) are Turbo ``gemm_fp8`` with current scaling and BF16 outputs, as in the decoder
+    linears. Tensor parallel size 1 only. The checkpoint keys are ``ColumnParallelLinear``'s.
+
+    With ``turbo_fp8_output_layer_fwd_only`` (``fp8_forward_only``) only the logits are FP8, by the
+    same forward; the input and weight gradients are ``ColumnParallelLinear``'s BF16 backward on the
+    saved BF16 input and weight (:class:`_Fp8ForwardBf16Backward`).
+    """
+
+    # keeps current scaling under turbo_fp8_delayed_scaling (its scope is the decoder's linears)
+    fp8_delayed_scaling_capable = False
+
+    def __init__(
+        self,
+        input_size: int,
+        output_size: int,
+        *,
+        config: TransformerConfig,
+        init_method: Callable,
+        bias: bool = False,
+        gather_output: bool = False,
+        stride: int = 1,
+        keep_master_weight_for_test: bool = False,
+        skip_bias_add: bool = False,
+        skip_weight_param_allocation: bool = False,
+        embedding_activation_buffer=None,
+        grad_output_buffer=None,
+        is_expert: bool = False,
+        tp_comm_buffer_name: Optional[str] = None,
+        disable_grad_reduce: bool = False,
+        tp_group: Optional[torch.distributed.ProcessGroup] = None,
+    ):
+        unsupported = [
+            name
+            for name, value in (
+                ("bias", bias),
+                ("keep_master_weight_for_test", keep_master_weight_for_test),
+                (
+                    "skip_weight_param_allocation (tied embedding and output weights)",
+                    skip_weight_param_allocation,
+                ),
+                (
+                    "embedding_activation_buffer / grad_output_buffer (defer_embedding_wgrad_compute)",
+                    embedding_activation_buffer is not None or grad_output_buffer is not None,
+                ),
+                ("disable_grad_reduce", disable_grad_reduce),
+                ("is_expert", is_expert),
+            )
+            if value
+        ]
+        if unsupported:
+            raise ValueError("turbo_fp8_output_layer does not support: " + ", ".join(unsupported) + ".")
+        # The Turbo forward computes the weight gradient in its backward, like ColumnParallelLinear.
+        config = copy.copy(config)
+        config.delay_wgrad_compute = False
+        # gather_output is a no-op at tensor parallel size 1, which the parent requires.
+        super().__init__(
+            input_size,
+            output_size,
+            config=config,
+            init_method=init_method,
+            gather_output=False,
+            bias=False,
+            skip_bias_add=skip_bias_add,
+            is_expert=False,
+            tp_comm_buffer_name=tp_comm_buffer_name,
+            tp_group=tp_group,
+            stride=stride,
+        )
+        # Checkpoints written with ColumnParallelLinear may lack the extra-state key.
+        self._register_load_state_dict_pre_hook(
+            lambda state_dict, prefix, *args, **kwargs: state_dict.setdefault(f"{prefix}_extra_state")
+        )
+        self.fp8_forward_only = bool(getattr(get_args(), "turbo_fp8_output_layer_fwd_only", False))
+        self.fp8_bwd_rowwise = bool(getattr(get_args(), "turbo_fp8_output_layer_bwd_rowwise", False))
+        if self.fp8_bwd_rowwise and not self.fp8_forward_only:
+            raise ValueError("turbo_fp8_output_layer_bwd_rowwise requires turbo_fp8_output_layer_fwd_only.")
+        self.fp8_bwd_impl = getattr(get_args(), "turbo_fp8_output_layer_bwd_impl", None) or "turbo_ck"
+        if self.fp8_bwd_impl not in OUTPUT_BWD_IMPLS:
+            raise ValueError(f"turbo_fp8_output_layer_bwd_impl must be one of {OUTPUT_BWD_IMPLS}.")
+        self.ce_fused_topout = bool(getattr(get_args(), "turbo_fp8_output_layer_ce_fused_topout", False))
+        if self.ce_fused_topout and not (self.fp8_bwd_rowwise and self.fp8_bwd_impl == "hipblaslt_topout"):
+            raise ValueError(
+                "turbo_fp8_output_layer_ce_fused_topout requires turbo_fp8_output_layer_bwd_impl: hipblaslt_topout."
+            )
+        self._dgrad_weight_fp8 = None
+
+    _logged = False
+
+    def get_extra_state(self):
+        return None
+
+    def set_extra_state(self, state):
+        """Ignored: the layer keeps no extra state (ColumnParallelLinear's checkpoints have none)."""
+
+    def forward(
+        self,
+        input_: torch.Tensor,
+        weight: Optional[torch.Tensor] = None,
+        runtime_gather_output: Optional[bool] = None,
+    ):
+        if weight is not None and weight is not self.weight:
+            raise RuntimeError("turbo_fp8_output_layer does not support a runtime output weight.")
+        from primus.backends.megatron.core.fp8_utils import get_fp8_context
+
+        with get_fp8_context(self.config):
+            if not PrimusTurboOutputLayer._logged:
+                PrimusTurboOutputLayer._logged = True
+                quant = PrimusTurboLowPrecisionGlobalStateManager.get_turbo_quant_config()
+                warning_rank_0(
+                    "turbo_fp8_output_layer: output layer "
+                    f"{tuple(input_.shape)} x {tuple(self.weight.shape)} runs "
+                    + (
+                        f"Primus-Turbo gemm_fp8 ({quant.data().granularity.name}, {quant.data().format.name})"
+                        if PrimusTurboLowPrecisionGlobalStateManager.is_turbo_fp8_enabled()
+                        else "Primus-Turbo BF16 gemm (no Turbo FP8 context)"
+                    )
+                    + (", BF16 backward" if self.fp8_forward_only else "")
+                )
+            if not self.fp8_forward_only:
+                return super().forward(input_)
+            # The logits by the forward above, run without autograd: no FP8 copy of the input is kept.
+            run_forward = lambda x: super(PrimusTurboOutputLayer, self).forward(x)[0]  # noqa: E731
+            if self.fp8_bwd_rowwise:
+                # The weight's FP8 copy for the dgrad is made once a step (on the first micro-batch's
+                # backward), as the forward's FP8 weight cache is.
+                if self.is_first_microbatch:
+                    self._dgrad_weight_fp8 = None
+                slot = None
+                if self.ce_fused_topout:
+                    from .ce_fused_topout import CeTopOutSlot
+
+                    slot = CeTopOutSlot()
+                out = _Fp8ForwardRowwiseDgrad.apply(input_, self.weight, run_forward, self.config, self, slot)
+                if slot is not None:
+                    # read by the cross entropy (make_ce_fused_topout_cross_entropy): its backward leaves
+                    # the logits gradient's top-out cast here instead of writing it in BF16
+                    out._primus_ce_topout_slot = slot
+            else:
+                out = _Fp8ForwardBf16Backward.apply(input_, self.weight, run_forward, self.config)
+            return out, None
+
+
+class _Fp8ForwardBf16Backward(torch.autograd.Function):
+    """Logits from ``run_forward`` (the FP8 forward, called with autograd off); input and weight
+    gradients from ``ColumnParallelLinear``'s backward (``LinearWithGradAccumulationAndAsyncCommunication``,
+    as installed at run time) on the saved BF16 input and weight, with the arguments
+    ``ColumnParallelLinear.forward`` gives it at tensor parallel size 1. The weight gradient therefore
+    lands where the BF16 output layer's lands: ``main_grad`` with ``gradient_accumulation_fusion``,
+    ``weight.grad`` otherwise."""
+
+    @staticmethod
+    def forward(ctx, input_, weight, run_forward, config):
+        ctx.save_for_backward(input_, weight)
+        ctx.main_grad = getattr(weight, "main_grad", None)
+        ctx.gradient_accumulation_fusion = config.gradient_accumulation_fusion
+        return run_forward(input_.detach())
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        import inspect as _inspect
+
+        from megatron.core.tensor_parallel import layers as _layers
+
+        input_, weight = ctx.saved_tensors
+        bf16_ctx = types.SimpleNamespace(
+            saved_tensors=(input_, weight),
+            main_grad=ctx.main_grad,
+            weight_main_grad=ctx.main_grad,  # Primus' split-wgrad variant of the function
+            use_bias=False,
+            gradient_accumulation_fusion=ctx.gradient_accumulation_fusion,
+            allreduce_dgrad=False,
+            sequence_parallel=False,
+            grad_output_buffer=None,
+            wgrad_deferral_limit=None,
+            tp_group=None,
+            gtp_remat_size=1,
+        )
+        # The undecorated backward: the forward ran outside autocast, so custom_bwd would add nothing.
+        backward = _inspect.unwrap(_layers.LinearWithGradAccumulationAndAsyncCommunication.backward)
+        grad_input, grad_weight = backward(bf16_ctx, grad_output)[:2]
+        return grad_input, grad_weight, None, None
+
+
+# The rowwise dgrad's FP8 formats, GEMM backend, and whether each row's largest entry (the label's in
+# softmax - onehot) is taken out of the cast and added back exactly (b13_check.py measured the choice).
+ROWWISE_DGRAD_GRAD_DTYPE = "e4m3"
+ROWWISE_DGRAD_WEIGHT_DTYPE = "e4m3"
+ROWWISE_DGRAD_BACKEND = "CK"
+ROWWISE_DGRAD_TOP_OUT = True
+
+
+def rowwise_fp8_dgrad(
+    grad_2d, weight, weight_fp8, weight_scale_inv, grad_dtype=None, backend=None, top_out=None
+):
+    """``grad_2d @ weight`` on Turbo's rowwise FP8 GEMM: ``grad_2d`` [T, V] cast with one scale per token
+    (row), ``weight_fp8`` [V, H] the weight cast with one scale per column of H
+    (:func:`rowwise_fp8_dgrad_weight`). With ``top_out`` each row's largest-magnitude entry is left out of
+    the cast and added back after the GEMM as ``value * weight[index]`` (BF16 ``weight``). BF16 output."""
+    from primus_turbo.pytorch.core.backend import BackendType
+    from primus_turbo.pytorch.core.low_precision import float8_e5m2
+    from primus_turbo.pytorch.kernels.gemm.gemm_fp8_impl import gemm_fp8_impl
+
+    from ._triton.output_rowwise_dgrad import add_top_rows, cast_rows_top_out
+
+    dtype = {"e4m3": float8_e4m3, "e5m2": float8_e5m2}[grad_dtype or ROWWISE_DGRAD_GRAD_DTYPE]
+    top_out = ROWWISE_DGRAD_TOP_OUT if top_out is None else top_out
+    grad_fp8, grad_scale_inv, idx, val = cast_rows_top_out(grad_2d, dtype, take_top=top_out)
+    out = gemm_fp8_impl(
+        grad_fp8,
+        grad_scale_inv.view(_rowwise_scale_shape_template()),
+        False,
+        weight_fp8,
+        weight_scale_inv,
+        False,
+        grad_2d.dtype,
+        False,
+        granularity=ScalingGranularity.ROWWISE.value,
+        default_backend=getattr(BackendType, backend or ROWWISE_DGRAD_BACKEND).value,
+    )
+    if top_out:
+        add_top_rows(out, weight, idx, val)
+    return out
+
+
+@lru_cache(maxsize=None)
+def _rowwise_scale_shape_template():
+    """The shape Turbo's rowwise ``quantize_fp8`` gives the scale of a [rows, n] tensor along axis -1,
+    as ``(-1,)`` or ``(-1, 1)``: the layout its rowwise GEMM expects."""
+    from primus_turbo.pytorch.ops.quantization import quantize_fp8
+
+    _, s = quantize_fp8(
+        torch.ones(4, 32, device="cuda", dtype=torch.bfloat16),
+        float8_e4m3,
+        ScalingGranularity.ROWWISE,
+        axis=-1,
+    )
+    return (-1,) + tuple(s.shape[1:])
+
+
+def rowwise_fp8_dgrad_weight(weight, weight_dtype=None):
+    """The output weight [V, H] in FP8 with one scale per column of H, for :func:`rowwise_fp8_dgrad`."""
+    from primus_turbo.pytorch.core.low_precision import float8_e5m2
+    from primus_turbo.pytorch.ops.quantization import quantize_fp8
+
+    dtype = {"e4m3": float8_e4m3, "e5m2": float8_e5m2}[weight_dtype or ROWWISE_DGRAD_WEIGHT_DTYPE]
+    return quantize_fp8(weight.detach(), dtype, ScalingGranularity.ROWWISE, axis=-2)
+
+
+# turbo_fp8_output_layer_bwd_impl: which GEMMs of the rowwise backward run where. "turbo_ck" is the default
+# (Turbo's rowwise GEMM for the dgrad, BF16 wgrad); the two hipBLASLt modes run torch._scaled_mm.
+OUTPUT_BWD_IMPLS = ("turbo_ck", "hipblaslt_topout", "dgrad_hipblaslt_topout")
+
+
+def hipblaslt_dgrad_weight(weight):
+    """The output weight [V, H] in e4m3 with one scale per column of H, stored transposed ([H, V]
+    contiguous: ``.t()`` is the column-major B of ``torch._scaled_mm``), and its scale_inv [H]."""
+    from ._triton.output_rowwise_dgrad import cast_cols_t
+
+    return cast_cols_t(weight.detach(), float8_e4m3)
+
+
+def hipblaslt_topout_cast(grad_2d):
+    """The logits gradient [T, V] in e4m3 per token, each row's largest entry taken out:
+    (q, scale_inv [T], index [T], value [T])."""
+    from ._triton.output_rowwise_dgrad import cast_rows_top_out
+
+    return cast_rows_top_out(grad_2d, float8_e4m3, take_top=True)
+
+
+def hipblaslt_fp8_dgrad(cast, weight, weight_fp8_t, weight_scale_inv):
+    """dX [T, H] BF16 = (q @ Wq) * s_t * s_W on hipBLASLt, then the taken-out entries added back
+    exactly: ``dX[t] += value[t] * W[index[t]]``."""
+    from ._triton.output_rowwise_dgrad import add_top_rows
+
+    q, s_t, idx, val = cast
+    _pin_tuned_gemms()
+    out = torch._scaled_mm(
+        q,
+        weight_fp8_t.t(),
+        scale_a=s_t.view(-1, 1),
+        scale_b=weight_scale_inv.view(1, -1),
+        out_dtype=torch.bfloat16,
+    )
+    return add_top_rows(out, weight, idx, val)
+
+
+# PRIMUS_OUT_TUNED_GEMMS=1: the output layer's two e4m3 GEMMs on the hipBLASLt solutions TunableOp found for
+# them at the shapes in out_layer_tuned.csv (beside this file), read once, never tuned in the training. TunableOp
+# is enabled with tuning and recording off: a GEMM is looked up in the file, and every GEMM whose shape is not
+# there runs its default solution, as with TunableOp off. TunableOp is process-wide: any other GEMM of the
+# process with a shape and type listed in the file also runs the listed solution. With the switch off again
+# (a later training in the process), TunableOp is turned back off.
+_TUNED_READ = False
+
+
+_TUNABLE_BEFORE = {}  # TunableOp's settings before _pin_tuned_gemms changed them
+
+
+def unpin_tuned_gemms():
+    """TunableOp's settings back as they were, if ``_pin_tuned_gemms`` changed them."""
+    global _TUNED_READ
+    if _TUNED_READ:
+        tun = torch.cuda.tunable
+        tun.enable(_TUNABLE_BEFORE.get("enabled", False))
+        tun.tuning_enable(_TUNABLE_BEFORE.get("tuning", False))
+        _TUNED_READ = False
+
+
+def _pin_tuned_gemms():
+    global _TUNED_READ
+    on = os.environ.get("PRIMUS_OUT_TUNED_GEMMS", "0") == "1"
+    if not on:
+        unpin_tuned_gemms()
+    if not on or _TUNED_READ:
+        return
+    _TUNED_READ = True
+    tun = torch.cuda.tunable
+    _TUNABLE_BEFORE.update(enabled=tun.is_enabled(), tuning=tun.tuning_is_enabled())
+    tun.enable(True)
+    tun.tuning_enable(False)
+    if hasattr(tun, "record_untuned_enable"):
+        tun.record_untuned_enable(False)
+    tun.read_file(os.path.join(os.path.dirname(os.path.abspath(__file__)), "out_layer_tuned.csv"))
+
+
+@lru_cache(maxsize=4)
+def _ones_scale(n, device):
+    return torch.ones((n, 1), device=device, dtype=torch.float32)
+
+
+def hipblaslt_fp8_wgrad(cast, x_2d, accumulate_into=None, q_t=None):
+    """dW [V, H] = q^T @ (s_t * x) on hipBLASLt (q^T one FP8 transpose, or ``q_t`` when the caller has it;
+    s_t * x cast per column of H), then ``dW[index[t]] += value[t] * x[t]``. With ``accumulate_into``
+    (``main_grad``) both are added into it and it is returned; otherwise an FP32 dW is returned."""
+    from ._triton.output_rowwise_dgrad import cast_cols_t, transpose_2d
+
+    q, s_t, idx, val = cast
+    if q_t is None:
+        q_t = transpose_2d(q)
+    x_fp8_t, x_scale_inv = cast_cols_t(x_2d, float8_e4m3, row_scale=s_t)
+    out = torch._scaled_mm(
+        q_t,
+        x_fp8_t.t(),
+        scale_a=_ones_scale(q_t.shape[0], q_t.device),
+        scale_b=x_scale_inv.view(1, -1),
+        out_dtype=torch.bfloat16,  # hipBLASLt's rowwise _scaled_mm refuses FP32 output (ValueError)
+    )
+    del q_t, x_fp8_t
+    if accumulate_into is None and _topadd_rows():
+        return _add_top_rows_touched(out, x_2d, idx, val)
+    if accumulate_into is None:
+        accumulate_into = out.float()
+    else:
+        accumulate_into.add_(out)
+    del out
+    top = (x_2d.float() * val.view(-1, 1)).to(accumulate_into.dtype)
+    accumulate_into.index_add_(0, idx.long(), top)
+    return accumulate_into
+
+
+# PRIMUS_OUT_TOPADD_ROWS=1: the label-term correction of dW on the touched rows only. Without it the whole
+# [V, H] BF16 GEMM output is converted to FP32, the T label rows are index_added, and the [V, H] result is
+# converted back to BF16 (two [V, H] round trips). The rows no label touches come back unchanged from a
+# BF16 -> FP32 -> BF16 round trip, so only the touched rows need the FP32 add: the same association (the GEMM's
+# row first, then each label's term), the result bitwise equal. No host sync: the touched rows get one slot each
+# from the sorted labels, without torch.unique's count.
+def _topadd_rows():
+    """PRIMUS_OUT_TOPADD_ROWS, read at the call (a launcher or a config's env block may set it after import)."""
+    return os.environ.get("PRIMUS_OUT_TOPADD_ROWS", "0") == "1"
+
+
+def _add_top_rows_touched(out, x_2d, idx, val):
+    """``out`` [V, H] BF16; returns it with ``out[idx[t]] += val[t] * x[t]`` added in FP32 per touched row."""
+    idx = idx.long()
+    sidx, order = torch.sort(idx)
+    first = torch.ones_like(sidx, dtype=torch.bool)
+    first[1:] = sidx[1:] != sidx[:-1]
+    slot_sorted = torch.cumsum(first, 0) - 1
+    slot = torch.empty_like(slot_sorted)
+    slot[order] = slot_sorted
+    rows = out.index_select(0, sidx).float()  # duplicate labels write the same row into the same slot
+    acc = torch.zeros_like(rows)
+    acc.index_copy_(0, slot_sorted, rows)
+    acc.index_add_(0, slot, x_2d.float() * val.view(-1, 1))
+    out.index_copy_(0, sidx, acc.index_select(0, slot_sorted).to(out.dtype))
+    return out
+
+
+class _Fp8ForwardRowwiseDgrad(torch.autograd.Function):
+    """``turbo_fp8_output_layer_bwd_rowwise``. With ``turbo_fp8_output_layer_bwd_impl`` ``hipblaslt_topout``
+    the input and weight gradients run on hipBLASLt's scaled GEMM (:func:`hipblaslt_fp8_dgrad`,
+    :func:`hipblaslt_fp8_wgrad`, one top-out cast of the logits gradient shared by both);
+    ``dgrad_hipblaslt_topout`` runs the input gradient so and keeps the BF16 weight gradient below.
+    ``turbo_ck`` (the default): logits as :class:`_Fp8ForwardBf16Backward`; the input
+    gradient on Turbo's rowwise FP8 GEMM (:func:`rowwise_fp8_dgrad`, the weight's FP8 copy cached on
+    ``layer`` for the step); the weight gradient ``ColumnParallelLinear``'s BF16 one at tensor parallel
+    size 1 (the same GEMM calls, so the same bits): ``wgrad_gemm_accum_fp32/fp16`` into ``main_grad``
+    with ``gradient_accumulation_fusion``, ``dY^T @ x`` otherwise."""
+
+    @staticmethod
+    def forward(ctx, input_, weight, run_forward, config, layer, slot=None):
+        ctx.save_for_backward(input_, weight)
+        ctx.main_grad = getattr(weight, "main_grad", None)
+        ctx.gradient_accumulation_fusion = config.gradient_accumulation_fusion
+        ctx.layer = layer
+        ctx.slot = slot
+        return run_forward(input_.detach())
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        from megatron.core.tensor_parallel import layers as _layers
+
+        input_, weight = ctx.saved_tensors
+        layer = ctx.layer
+        impl = layer.fp8_bwd_impl
+        x_2d = input_.contiguous().view(-1, input_.shape[-1])
+        slot = ctx.slot
+        if slot is not None and slot.cast is not None:
+            # turbo_fp8_output_layer_ce_fused_topout: the cross entropy's backward made the top-out cast
+            # and its transpose; grad_output is a placeholder (an expanded zero), never read.
+            cast, q_t = slot.cast, slot.q_t
+            slot.cast = slot.q_t = None
+            del grad_output
+            if layer._dgrad_weight_fp8 is None:
+                layer._dgrad_weight_fp8 = hipblaslt_dgrad_weight(weight)
+            grad_input = hipblaslt_fp8_dgrad(cast, weight, *layer._dgrad_weight_fp8).view(input_.shape)
+            if ctx.gradient_accumulation_fusion:
+                hipblaslt_fp8_wgrad(cast, x_2d, ctx.main_grad, q_t=q_t)
+                grad_weight = _dummy_wgrad_after_main_grad(weight, ctx.main_grad, input_.dtype)
+            else:
+                grad_weight = hipblaslt_fp8_wgrad(cast, x_2d, q_t=q_t).to(input_.dtype)
+            return grad_input, grad_weight, None, None, None, None
+        grad_output = grad_output.contiguous()
+        grad_2d = grad_output.view(-1, grad_output.shape[-1])
+        if impl == "turbo_ck":
+            if layer._dgrad_weight_fp8 is None:
+                layer._dgrad_weight_fp8 = rowwise_fp8_dgrad_weight(weight)
+            grad_input = rowwise_fp8_dgrad(grad_2d, weight, *layer._dgrad_weight_fp8).view(input_.shape)
+        else:
+            if layer._dgrad_weight_fp8 is None:
+                layer._dgrad_weight_fp8 = hipblaslt_dgrad_weight(weight)
+            cast = hipblaslt_topout_cast(grad_2d)
+            grad_input = hipblaslt_fp8_dgrad(cast, weight, *layer._dgrad_weight_fp8).view(input_.shape)
+
+        if impl == "hipblaslt_topout":
+            del grad_2d, grad_output
+            if ctx.gradient_accumulation_fusion:
+                hipblaslt_fp8_wgrad(cast, x_2d, ctx.main_grad)
+                grad_weight = _dummy_wgrad_after_main_grad(weight, ctx.main_grad, input_.dtype)
+            else:
+                grad_weight = hipblaslt_fp8_wgrad(cast, x_2d).to(input_.dtype)
+        elif ctx.gradient_accumulation_fusion:
+            main_grad = ctx.main_grad
+            if main_grad.dtype == torch.float32:
+                _layers.fused_weight_gradient_mlp_cuda.wgrad_gemm_accum_fp32(x_2d, grad_2d, main_grad)
+            elif main_grad.dtype in (torch.float16, torch.bfloat16):
+                _layers.fused_weight_gradient_mlp_cuda.wgrad_gemm_accum_fp16(x_2d, grad_2d, main_grad)
+            else:
+                raise RuntimeError("Unsupported gradient type for gradient accumulation fusion")
+            grad_weight = _dummy_wgrad_after_main_grad(weight, main_grad, input_.dtype)
+        else:
+            grad_weight = grad_2d.t().matmul(x_2d)
+        return grad_input, grad_weight, None, None, None, None
+
+
+def _dummy_wgrad_after_main_grad(weight, main_grad, dtype):
+    """What ColumnParallelLinear returns as the weight gradient once it is in ``main_grad``."""
+    from megatron.core.tensor_parallel import layers as _layers
+
+    if not hasattr(weight, "grad_added_to_main_grad"):
+        return None
+    zero = getattr(weight, "zero_out_wgrad", False)
+    weight.grad_added_to_main_grad = True
+    if _layers.HAVE_TE:
+        return _layers.get_dummy_wgrad(list(main_grad.shape), dtype, zero=zero)
+    return (torch.zeros if zero else torch.empty)(main_grad.shape, dtype=dtype, device=main_grad.device)
 
 
 class PrimusTurboLayerNormColumnParallelLinear(TELayerNormColumnParallelLinear):
@@ -2317,7 +2852,16 @@ class PrimusTurboLayerNormColumnParallelLinear(TELayerNormColumnParallelLinear):
                     or quant_config.block_scaling()
                 ), "Turbo FP8 is enabled but quant config is not mxfp8, current scaling, or block scaling."
 
-                if get_num_microbatches() == 1:
+                if _turbo_fp8_delayed_scaling(self, quant_config):
+                    out = delayed_fp8_linear(
+                        self,
+                        inp,
+                        weight,
+                        quant_config,
+                        _fuse_wgrad_accum_pattern(self.config, weight),
+                        is_first_microbatch,
+                    )
+                elif get_num_microbatches() == 1:
                     out = primus_turbo_torch.ops.gemm_fp8(
                         inp,
                         weight,
@@ -3090,6 +3634,25 @@ class PrimusTurboDeepEPTokenDispatcher(MoETokenDispatcher):
             args, "moe_router_force_load_balancing_type", "uniform"
         )
         self.turbo_fp8_permute = getattr(args, "turbo_fp8_permute", False)
+        # Stage 2 with turbo_sync_free_moe_row_bounded (opt-in): the dispatched buffer has worst-case rows,
+        # the received ones first. Bound the permute's FP8 cast and the unpermute (both passes) by the
+        # received-row count the permute preprocessing keeps on the device. Without it, and at stage 3,
+        # Turbo's own path runs.
+        self.row_bounded_permute = getattr(args, "turbo_sync_free_moe_stage", 0) == 2 and bool(
+            getattr(args, "turbo_sync_free_moe_row_bounded", False)
+        )
+        # turbo_fused_permute_cast: the row-bounded FP8 permute casts in its load (no FP8 staging copy)
+        self.fused_permute_cast = bool(getattr(args, "turbo_fused_permute_cast", False))
+        # turbo_fp8_delayed_scaling: those two casts (tokens forward, combine gradient backward) use held
+        # scales and record the routed amax in the cast (turbo_fp8_delayed.py), no routed-amax pass
+        self.delayed_permute_cast = (
+            self.row_bounded_permute
+            and self.fused_permute_cast
+            and bool(getattr(args, "turbo_fp8_delayed_scaling", False))
+        )
+        self._fp8_delayed_scales = None
+        # the permute preprocessing token_dispatch issued for the next dispatch_postprocess
+        self._permute_preprocessed = None
 
     def _fp8_permute_dtypes(self):
         """(input, grad) FP8 dtypes the fused grouped MLP expects, or (None, None).
@@ -3179,6 +3742,20 @@ class PrimusTurboDeepEPTokenDispatcher(MoETokenDispatcher):
             A tuple of dispatched tokens and probabilities.
         """
         dispatched_tokens, dispatched_probs = self.deepep_dispatcher._exec_dispatch(hidden_states, probs)
+        if self.row_bounded_permute and self.deepep_dispatcher.permute_max_token_num <= 0:
+            # Count the permuted rows now, on the stream the dispatch ran on (in combined 1F1B, the comm
+            # stream), so that the permute waits for the dispatch only, not for the compute stream.
+            from primus.backends.megatron.core.extensions._triton.moe_row_bound import (
+                permute_preprocess_ahead,
+            )
+
+            d = self.deepep_dispatcher
+            self._permute_preprocessed = permute_preprocess_ahead(
+                d.dispatched_indices,
+                num_local_experts=d.num_local_experts,
+                num_topk=d.router_topk,
+                pad_multiple=d.pad_multiple,
+            )
         return dispatched_tokens, dispatched_probs
 
     def dispatch_postprocess(self, hidden_states: torch.Tensor, probs: torch.Tensor):
@@ -3195,7 +3772,11 @@ class PrimusTurboDeepEPTokenDispatcher(MoETokenDispatcher):
             A tuple of permuted tokens, token counts per expert, and permuted probabilities.
         """
         quantize_dtype, _ = self._fp8_permute_dtypes()
-        if quantize_dtype is None:
+        if self.row_bounded_permute:
+            permuted_input, tokens_per_expert, permuted_probs = self._post_dispatch_row_bounded(
+                hidden_states, probs, quantize_dtype
+            )
+        elif quantize_dtype is None:
             permuted_input, tokens_per_expert, permuted_probs = self.deepep_dispatcher._post_dispatch(
                 hidden_states, probs
             )
@@ -3214,13 +3795,106 @@ class PrimusTurboDeepEPTokenDispatcher(MoETokenDispatcher):
         by using the communication manager's restoration function.
         """
         _, grad_quantize_dtype = self._fp8_permute_dtypes()
-        if grad_quantize_dtype is None:
+        if self.row_bounded_permute:
+            hidden_states = self._pre_combine_row_bounded(hidden_states, grad_quantize_dtype)
+        elif grad_quantize_dtype is None:
             hidden_states = self.deepep_dispatcher._pre_combine(hidden_states)
         else:
             hidden_states = self.deepep_dispatcher._pre_combine(
                 hidden_states, grad_quantize_dtype=grad_quantize_dtype
             )
         return hidden_states
+
+    def _post_dispatch_row_bounded(self, hidden_states, probs, quantize_dtype):
+        """The Turbo dispatcher's ``_post_dispatch`` (worst-case mode) with the permute's FP8 cast bounded
+        by the received rows; keeps the received-row count for ``_pre_combine_row_bounded``."""
+        from primus_turbo.pytorch.core.backend import BackendType
+
+        from primus.backends.megatron.core.extensions._triton.moe_row_bound import (
+            row_bounded_permute,
+        )
+
+        d = self.deepep_dispatcher
+        needs = [
+            text
+            for bad, text in (
+                (d.tokens_per_expert.numel() != 0, "DeepEP's worst-case allocation mode"),
+                (getattr(d, "permute_backend", None) is not BackendType.TURBO, "Turbo's permute backend"),
+                (probs.dtype != torch.float32, "float32 routing probabilities"),
+            )
+            if bad
+        ]
+        if needs:
+            raise ValueError("turbo_sync_free_moe_row_bounded requires: " + "; ".join(needs) + ".")
+        num_permuted_tokens = -1
+        if d.permute_max_token_num > 0:
+            num_permuted_tokens = d.permute_max_token_num
+            if d.pad_multiple > 0:
+                num_permuted_tokens += d.num_local_experts * (d.pad_multiple - 1)
+        preprocessed, self._permute_preprocessed = self._permute_preprocessed, None
+        if preprocessed is not None and preprocessed.topk_indices is not d.dispatched_indices:
+            preprocessed = None  # issued for another dispatch: count with Turbo's .item()
+        d.hidden_shape_before_permute = hidden_states.shape
+        permuted, d.row_id_map, tokens_per_expert, self._received_rows, permuted_probs = row_bounded_permute(
+            hidden_states,
+            d.dispatched_indices,
+            probs,
+            num_local_experts=d.num_local_experts,
+            num_topk=d.router_topk,
+            pad_multiple=d.pad_multiple,
+            num_permuted_tokens=num_permuted_tokens,
+            quantize_dtype=quantize_dtype,
+            preprocessed=preprocessed,
+            fused_cast=self.fused_permute_cast,
+            delayed=self._delayed_cast(0, quantize_dtype, hidden_states),
+        )
+        if not d.deepep_use_cuda_num_tokens_per_expert:
+            tokens_per_expert = tokens_per_expert.cpu()
+        d.tokens_per_expert = None
+        return permuted, tokens_per_expert, permuted_probs
+
+    def _pre_combine_row_bounded(self, hidden_states, grad_quantize_dtype):
+        """The Turbo dispatcher's ``_pre_combine`` over the received rows only, its backward included."""
+        from primus.backends.megatron.core.extensions._triton.moe_row_bound import (
+            row_bounded_unpermute,
+        )
+
+        d = self.deepep_dispatcher
+        bound, self._received_rows = self._received_rows, None
+        assert bound is not None, (
+            "turbo_sync_free_moe_row_bounded: combine_preprocess without its dispatch_postprocess "
+            "(the received-row bound is consumed once per dispatch)"
+        )
+        return row_bounded_unpermute(
+            hidden_states,
+            d.row_id_map,
+            bound,
+            restore_shape=d.hidden_shape_before_permute,
+            num_local_experts=d.num_local_experts,
+            num_topk=d.router_topk,
+            pad_multiple=d.pad_multiple,
+            grad_quantize_dtype=grad_quantize_dtype,
+            fused_cast=self.fused_permute_cast,
+            delayed=self._delayed_cast(2, grad_quantize_dtype, hidden_states),
+        )
+
+    def _delayed_cast(self, track, dtype, like):
+        """``(scale, amax_slots, current)`` of a delayed-scale permute cast (track 0: the dispatched tokens,
+        2: the combine gradient), or None for the current-scaling cast."""
+        if not self.delayed_permute_cast or dtype is None:
+            return None
+        from primus.backends.megatron.core.extensions import turbo_fp8_delayed
+
+        st = self._fp8_delayed_scales
+        if st is None:
+            fwd, bwd = self._fp8_permute_dtypes()
+            fmax = (torch.finfo(fwd).max, torch.finfo(fwd).max, torch.finfo(bwd).max)
+            st = self._fp8_delayed_scales = turbo_fp8_delayed.DelayedScales(
+                like.device, fmax, tracks=(turbo_fp8_delayed.X, turbo_fp8_delayed.G)
+            )
+            turbo_fp8_delayed.registry().register(st)
+        current = st.current[track] and not torch.cuda.is_current_stream_capturing()
+        return st.scale[track], st.slots[track], current
 
     def token_combine(
         self,

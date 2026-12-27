@@ -16,6 +16,7 @@ from primus.backends.megatron.patches.args.rocm_arg_validation import (
     validate_turbo_fp8_permute,
     validate_turbo_grouped_gemm_with_muon,
     validate_turbo_grouped_gemm_without_padding,
+    validate_turbo_sync_free_moe_row_bounded,
     warn_turbo_grouped_gemm_without_expandable_segments,
 )
 
@@ -249,3 +250,52 @@ def test_expandable_segments_false_still_warns(captured_warnings, monkeypatch):
 def test_no_turbo_grouped_gemm_does_not_warn(captured_warnings, args):
     warn_turbo_grouped_gemm_without_expandable_segments(args)
     assert captured_warnings == []
+
+
+def _row_bounded_args(**overrides):
+    # the validated GPT-OSS-120B operating point's resolved arguments
+    values = {
+        "turbo_sync_free_moe_stage": 2,
+        "turbo_sync_free_moe_row_bounded": True,
+        "use_turbo_deepep": True,
+        "turbo_fp8_permute": True,
+        "turbo_fused_permute_cast": False,
+    }
+    values.update(overrides)
+    return SimpleNamespace(**values)
+
+
+@pytest.mark.parametrize("overrides", [{}, {"turbo_fused_permute_cast": True}])
+def test_row_bounded_accepts_stage_2_with_turbo_deepep(captured_warnings, overrides):
+    validate_turbo_sync_free_moe_row_bounded(_row_bounded_args(**overrides))
+    assert captured_warnings == []
+
+
+@pytest.mark.parametrize("stage", [0, 1, 3])
+def test_row_bounded_rejects_other_stages(stage):
+    with pytest.raises(ValueError, match=f"applies only at turbo_sync_free_moe_stage 2, not {stage}"):
+        validate_turbo_sync_free_moe_row_bounded(_row_bounded_args(turbo_sync_free_moe_stage=stage))
+
+
+def test_row_bounded_requires_turbo_deepep():
+    with pytest.raises(ValueError, match="requires use_turbo_deepep=True"):
+        validate_turbo_sync_free_moe_row_bounded(_row_bounded_args(use_turbo_deepep=False))
+
+
+def test_row_bounded_off_is_silent(captured_warnings):
+    validate_turbo_sync_free_moe_row_bounded(SimpleNamespace())
+    validate_turbo_sync_free_moe_row_bounded(_row_bounded_args(turbo_sync_free_moe_row_bounded=False))
+    assert captured_warnings == []
+
+
+@pytest.mark.parametrize("stage", [0, 2])
+def test_fused_permute_cast_without_row_bounded_warns(captured_warnings, stage):
+    validate_turbo_sync_free_moe_row_bounded(
+        _row_bounded_args(
+            turbo_sync_free_moe_stage=stage,
+            turbo_sync_free_moe_row_bounded=False,
+            turbo_fused_permute_cast=True,
+        )
+    )
+    assert len(captured_warnings) == 1
+    assert "has no effect without turbo_sync_free_moe_row_bounded=True" in captured_warnings[0]

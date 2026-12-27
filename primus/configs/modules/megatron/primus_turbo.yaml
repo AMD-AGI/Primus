@@ -94,6 +94,37 @@ turbo_gemm_wgrad_accum_fusion: null
 # where TE's MXFP8 recipe runs, they run TE MXFP8 instead. A list or a comma-separated string; null / empty keeps
 # every K3 linear on Turbo.
 turbo_gemm_k3_bf16_linears: null
+# GPTModel's output layer on the Primus-Turbo GEMMs inside the model's FP8 context: with
+# fp8_recipe tensorwise its logits, input-gradient and weight-gradient GEMMs run as gemm_fp8
+# (current scaling, BF16 logits) instead of BF16. A numerics change. Requires enable_primus_turbo,
+# fp8 with fp8_recipe tensorwise, model_type gpt, tensor parallel size 1 and
+# untie_embeddings_and_output_weights; refused with defer_output_wgrad_compute, fp8_output_proj,
+# fp8_output_proj_tensorwise, defer_embedding_wgrad_compute, enable_fused_linear_ce,
+# first_last_layers_bf16, multi-token prediction and the zero-bubble / V pipeline schedules.
+turbo_fp8_output_layer: false
+# The output layer with an FP8 forward and a BF16 backward: its logits are turbo_fp8_output_layer's
+# (Turbo gemm_fp8, tensorwise e4m3, bit for bit), while its input and weight gradients are Megatron's
+# BF16 ColumnParallelLinear backward on the saved BF16 input and weight (bit for bit, given the same
+# incoming gradient). Implies turbo_fp8_output_layer for the forward, with the same requirements and
+# refusals; setting both is allowed and gives this layer. A numerics change (the forward's).
+turbo_fp8_output_layer_fwd_only: false
+# With turbo_fp8_output_layer_fwd_only (required): the output layer's input gradient dY @ W on Turbo's
+# rowwise FP8 GEMM, dY cast per token (each row's largest entry, the label's, left out of the cast and
+# added back exactly) and W per column of the hidden size (e4m3), once a step for W.
+# With turbo_fp8_output_layer_bwd_impl: turbo_ck (the default), the logits and the BF16 weight gradient are
+# unchanged (bit for bit); hipblaslt_topout also runs the wgrad in e4m3 (below). A numerics change (the dgrad's).
+turbo_fp8_output_layer_bwd_rowwise: false
+# With turbo_fp8_output_layer_bwd_rowwise: where its GEMMs run, one of turbo_ck, hipblaslt_topout and
+# dgrad_hipblaslt_topout. turbo_ck: the dgrad on Turbo's rowwise
+# GEMM, BF16 wgrad (as above). hipblaslt_topout: dgrad and wgrad in e4m3 on hipBLASLt (torch._scaled_mm),
+# one top-out cast of dY per token shared by both, the label entry added back exactly to dX and dW.
+# dgrad_hipblaslt_topout: the dgrad so, the wgrad BF16 (bit for bit turbo_fp8_output_layer_fwd_only's).
+turbo_fp8_output_layer_bwd_impl: turbo_ck
+# With turbo_fp8_output_layer_bwd_impl: hipblaslt_topout: the cross entropy's backward writes the
+# per-token e4m3 top-out rows of dY, their transpose, scales and label entries directly (one fused
+# Triton pass over the logits, no BF16 dY), bit for bit what the switch off gives. Needs
+# cross_entropy_loss_fusion with cross_entropy_fusion_impl: te.
+turbo_fp8_output_layer_ce_fused_topout: false
 # Fuse the dense SwiGLU MLP chain (fc1 + GLU + fc2) into Primus-Turbo's
 # FlyDSL MXFP4 dense MLP op. Analog of turbo_fused_grouped_gemm for G=1.
 # Default off; Llama-3.1-8B opts in from the experiment YAML.
@@ -112,6 +143,11 @@ turbo_fused_grouped_gemm: false
 # gfx1250, it applies where Primus-Turbo's accumulate gate admits the main_grad (fp32, or bf16 from a
 # Primus-Turbo whose gate takes out_dtype, AMD-AGI/Primus-Turbo#735); other main_grads keep the separate add.
 turbo_grouped_gemm_wgrad_accum_fusion: null
+# Run the fused grouped MLP's two expert wgrad GEMMs (FP8 tensorwise, accumulating into main_grad) in the
+# combined-1F1B mlp node's backward_dw instead of its backward, so DeepEP's dispatch-backward starts after
+# the dgrad. Same GEMM calls, same order, same DDP hooks: bitwise-identical gradients. Requires
+# turbo_fused_grouped_gemm and overlap_moe_expert_parallel_comm; other recipes keep the default order.
+turbo_fused_grouped_gemm_delay_wgrad: false
 # Hand the fused grouped MLP its input and output gradient already in FP8 (tensorwise current
 # scaling only): the DeepEP dispatcher quantizes the dispatched tokens before permute, and the
 # combine gradient before un-permute's backward, instead of their topk-times larger permuted
@@ -123,6 +159,19 @@ turbo_fp8_permute: false
 # micro-batch per step. That costs one more quantization of both copies per micro-batch and layer and saves the
 # resident copies. Same scaling recipe, same wgrad accumulation. Only the FP8 grouped experts read it.
 turbo_grouped_gemm_cache_quantized_weights: true
+# FP8 tensorwise: the Turbo dense linears (QKV, out-projection) cast x, the weight and dY with scales
+# from the previous step(s), recording each tensor's abs-max in the cast's own read, instead of an
+# amax pass before every cast. Scale = fp8_max / max(the last turbo_fp8_amax_history_len amaxes),
+# updated before each step; the first step uses current scaling. A numerics change (delayed scales).
+# Requires enable_primus_turbo, use_turbo_gemm, fp8 with fp8_recipe tensorwise, and turbo_fp8_amax_history_len
+# an integer in 1..16.
+turbo_fp8_delayed_scaling: false
+turbo_fp8_amax_history_len: 1
+# With turbo_fp8_permute and turbo_sync_free_moe_row_bounded at turbo_sync_free_moe_stage 2: cast to FP8
+# in the permute's load, forward and combine-backward, instead of writing an FP8 copy of the received
+# tokens that the permute reads back. Bit-identical (same scale, same elementwise cast). Off keeps the
+# cast-then-permute chain.
+turbo_fused_permute_cast: false
 # let Turbo grouped GEMMs consume non-aligned expert token counts directly,
 # without TE Fp8Padding/Fp8Unpadding
 turbo_grouped_gemm_without_padding: false
@@ -140,6 +189,12 @@ turbo_deepep_use_comm_stream: false
 
 # ===== Sync-Free MoE =====
 turbo_sync_free_moe_stage: 0
+# At stage 2, bound the FP8 cast of the dispatched tokens (and of the combine gradient) and the unpermute
+# to the received rows of DeepEP's worst-case buffer, and count the permuted rows without a host sync of
+# the compute stream (moe_row_bound.py). Values on the received rows are bit-identical to Turbo's path.
+# Needs DeepEP's worst-case mode, Turbo's permute backend and float32 routing probabilities. Off: Turbo's
+# own path, as at stage 3.
+turbo_sync_free_moe_row_bounded: false
 
 # ===== Mega MoE =====
 # fused MegaMoE layer replacement (EP-only/TP=1/bf16)
