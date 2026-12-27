@@ -100,6 +100,9 @@ class MuseSparkVisionTransformerConfig(TransformerConfig):
     vision_fp32: bool = False
     """The tower stays fp32 through the model's bf16 cast and runs in fp32
     (``muse_spark_vision_fp32``; :class:`MuseSparkVisionEncoder`)."""
+    vision_flydsl_attention: bool = False
+    """The attention runs on Primus-Turbo's gfx1250 FlyDSL kernels
+    (``muse_spark_vision_flydsl_attention``; :class:`MuseSparkVisionCoreAttention`)."""
 
     def __post_init__(self):
         if self.vision_layer_types is None:
@@ -176,6 +179,7 @@ def vision_config_from_text_config(text_config, fields: Optional[dict] = None, *
         fields = cut_for_text_config(fields, text_config)  # the text model's width and eps
     kw.update(fields)
     kw["perception_norm_fused"] = config_flag(text_config, "muse_spark_fused_attn_norm", True)
+    kw["vision_flydsl_attention"] = config_flag(text_config, "muse_spark_vision_flydsl_attention", False)
     backend = getattr(text_config, "muse_spark_vision_linear_backend", None)
     if backend:
         kw["vision_linear_backend"] = backend

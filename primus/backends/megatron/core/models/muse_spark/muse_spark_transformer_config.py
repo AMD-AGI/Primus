@@ -216,6 +216,11 @@ class MuseSparkTransformerConfig(TransformerConfig):
     fragile in bf16: against fp32, HF's own bf16 tower gives 13 % feature error and a median
     92 % error in the tower's parameter gradients, so training it in bf16 trains it on rounding
     noise. About 1.9B parameters: weights 4 instead of 2 bytes each."""
+    muse_spark_vision_flydsl_attention: bool = False
+    """Run the vision tower's attention on Primus-Turbo's gfx1250 FlyDSL flash attention (with
+    ``muse_spark_vision``) instead of ``scaled_dot_product_attention``: bf16 kernels, so an fp32
+    tower (``muse_spark_vision_fp32``) casts q / k / v to bf16 and the output back. A segment
+    the kernels cannot take raises; there is no fallback."""
 
     muse_spark_vision_linear_backend: str = "local"
     """The vision tower's linears and norms: ``local`` (Megatron's column / row parallel
@@ -253,6 +258,7 @@ class MuseSparkTransformerConfig(TransformerConfig):
             "muse_spark_vision",
             "muse_spark_vision_trainable",
             "muse_spark_vision_fp32",
+            "muse_spark_vision_flydsl_attention",
             "muse_spark_mega_moe",
             "muse_spark_mega_moe_post_norm_overlap",
             "embedding_norm",
@@ -301,6 +307,10 @@ class MuseSparkTransformerConfig(TransformerConfig):
             self.muse_spark_vision_num_layers = parse_vision_num_layers(self.muse_spark_vision_num_layers)
         if self.muse_spark_vision_fp32 and not self.muse_spark_vision:
             raise ValueError("muse_spark_vision_fp32 needs muse_spark_vision: true (the tower is not built)")
+        if self.muse_spark_vision_flydsl_attention and not self.muse_spark_vision:
+            raise ValueError(
+                "muse_spark_vision_flydsl_attention needs muse_spark_vision: true (the tower is not built)"
+            )
         if self.muse_spark_vision_trainable and not self.muse_spark_vision:
             raise ValueError(
                 "muse_spark_vision_trainable needs muse_spark_vision: true (the tower is not built)"
