@@ -597,16 +597,22 @@ class TestWarmBackendCache:
         assert calls == []
         assert any("could not warm" in r.getMessage() for r in caplog.records)
 
-    def test_an_unknown_backend_name_fails_the_install(self, monkeypatch, turbo_backend):
-        """The same KeyError the first attention call would raise, before anything is rebound."""
+    def test_an_unknown_backend_name_stops_the_run_and_names_the_value(self, monkeypatch, turbo_backend):
+        """SystemExit, not KeyError: AutoModel runs its patches without ``stop_on_error``, so only a
+        ``BaseException`` reaches the run. It is raised before anything is rebound, and names the value."""
         module, _ = turbo_backend
 
         def get_attn_backend(precision):
             raise KeyError("NOPE")
 
         module.GlobalBackendManager.get_attn_backend = staticmethod(get_attn_backend)
-        with pytest.raises(KeyError):
+        monkeypatch.setenv("PRIMUS_TURBO_ATTN_BACKEND", "NOPE")
+        with pytest.raises(SystemExit, match="PRIMUS_TURBO_ATTN_BACKEND='NOPE'"):
             self.install_with_probe_only(monkeypatch).install("flash")
+
+    def test_a_known_backend_name_does_not_stop_the_run(self, monkeypatch, turbo_backend):
+        monkeypatch.setenv("PRIMUS_TURBO_ATTN_BACKEND", "AITER")
+        assert self.install_with_probe_only(monkeypatch).install("flash") is True
 
 
 class TestXAttention:
