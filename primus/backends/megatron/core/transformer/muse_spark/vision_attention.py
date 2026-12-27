@@ -16,8 +16,9 @@ and picks the one of its layer.
 The math is the eager reference (HF ``eager_attention_forward`` per segment):
 ``softmax(q k^T * scale) v`` with ``scale = head_dim ** -0.5`` (``softmax_scale`` when set),
 run per segment with ``torch.nn.functional.scaled_dot_product_attention`` (a fused kernel
-on GPU, the math kernel on CPU), or with Primus-Turbo's gfx1250 FlyDSL flash attention
-(``flydsl``, :func:`flydsl_attention`). No mask inside a segment, no dropout.
+on GPU, the math kernel on CPU), or, all segments of a layer in one launch, with
+Primus-Turbo's gfx1250 FlyDSL varlen flash attention (``flydsl``, :func:`flydsl_attention`).
+No mask inside a segment, no dropout.
 """
 
 from dataclasses import dataclass
@@ -84,8 +85,8 @@ def segment_attention(query, key, value, cu_seqlens, scale, checked=False, flyds
     as query heads (the tower has no GQA); returns ``[s, b, heads * head_dim]``.
     ``cu_seqlens``: a tensor or a list of ints, non-decreasing, from 0 to ``s``; with
     ``checked`` a list already checked by :func:`segment_bounds` (only its end is compared
-    with ``s``). Consecutive segments of one length run as one batched call: of
-    ``scaled_dot_product_attention``, or of :func:`flydsl_attention` with ``flydsl``."""
+    with ``s``). SDPA: consecutive segments of one length run as one batched call.
+    ``flydsl``: one :func:`flydsl_attention` call for every segment (the batch folded in)."""
     s, b, nh, hd = query.shape
     if key.shape[2] != nh or value.shape[2] != nh:
         raise ValueError(
@@ -111,17 +112,13 @@ def segment_attention(query, key, value, cu_seqlens, scale, checked=False, flyds
         bounds = segment_bounds(cu_seqlens, s)
     if s == 0:
         return query.new_zeros((0, b, nh * hd))
-    outs = []
     if flydsl:
-        for start, n, length in _equal_length_runs(bounds):
-            end = start + n * length
-            q, k, v = (
-                t[start:end].reshape(n, length, b, nh, hd).transpose(1, 2).reshape(n * b, length, nh, hd)
-                for t in (query, key, value)
-            )
-            o = flydsl_attention(q, k, v, scale)  # [n*b, len, h, d]
-            outs.append(o.view(n, b, length, nh * hd).transpose(1, 2).reshape(n * length, b, nh * hd))
-        return outs[0] if len(outs) == 1 else torch.cat(outs, dim=0)
+        # one packed sequence [b*s, h, d]: batch i's segments at offset i*s
+        q, k, v = (t.transpose(0, 1).reshape(b * s, nh, hd) for t in (query, key, value))
+        segments = [i * s + x for i in range(b) for x in bounds[:-1]] + [b * s]
+        o = flydsl_attention(q, k, v, segments, scale)  # [b*s, h, d]
+        return o.view(b, s, nh * hd).transpose(0, 1).reshape(s, b, nh * hd)
+    outs = []
     with _sdpa_backends():
         for start, n, length in _equal_length_runs(bounds):
             # n consecutive segments of one length: one call with the segments as the batch
@@ -163,32 +160,33 @@ def _flydsl_impl():
 
 class _FlyDSLAttention(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, q, k, v, scale):
-        o, lse = _flydsl_impl().flash_attn_flydsl_gfx1250_forward_impl(q, k, v, scale, causal=False)
+    def forward(ctx, q, k, v, segments, scale):
+        o, lse = _flydsl_impl().flash_attn_flydsl_gfx1250_varlen_forward_impl(q, k, v, segments, scale)
         ctx.save_for_backward(q, k, v, o, lse)
-        ctx.scale = scale
+        ctx.segments, ctx.scale = segments, scale
         return o
 
     @staticmethod
     def backward(ctx, do):
-        dq, dk, dv = _flydsl_impl().flash_attn_flydsl_gfx1250_backward_impl(
-            do, *ctx.saved_tensors, ctx.scale, causal=False
+        dq, dk, dv = _flydsl_impl().flash_attn_flydsl_gfx1250_varlen_backward_impl(
+            do, *ctx.saved_tensors, ctx.segments, ctx.scale
         )
-        return dq, dk, dv, None
+        return dq, dk, dv, None, None
 
 
-def flydsl_attention(q, k, v, scale):
-    """Bidirectional attention of ``[batch, len, heads, head_dim]`` q / k / v on Primus-Turbo's
-    gfx1250 FlyDSL kernels (any length; deterministic backward). The kernels are bf16: other
+def flydsl_attention(q, k, v, segments, scale):
+    """Bidirectional attention within each ``[segments[i], segments[i+1])`` of packed
+    ``[tokens, heads, head_dim]`` q / k / v, in one launch per kernel, on Primus-Turbo's gfx1250
+    FlyDSL varlen kernels (any lengths; deterministic backward). The kernels are bf16: other
     dtypes are cast to bf16 and the output back. Raises RuntimeError when the kernels cannot
-    take the shape: no silent fallback (Turbo's Triton attention backward is wrong at lengths
+    take the problem: no silent fallback (Turbo's Triton attention backward is wrong at lengths
     off its block size)."""
     dtype = q.dtype
     q, k, v = (t.to(torch.bfloat16).contiguous() for t in (q, k, v))
-    reason = _flydsl_impl().flydsl_gfx1250_unsupported_reason(q, k, v, causal=False)
+    reason = _flydsl_impl().flydsl_gfx1250_varlen_unsupported_reason(q, k, v, segments)
     if reason is not None:
         raise RuntimeError(f"vision attention on FlyDSL: {reason}")
-    return _FlyDSLAttention.apply(q, k, v, float(scale)).to(dtype)
+    return _FlyDSLAttention.apply(q, k, v, list(segments), float(scale)).to(dtype)
 
 
 def _sdpa_backends():
@@ -218,8 +216,7 @@ class MuseSparkVisionCoreAttention(MegatronModule):
     Cost: one ``scaled_dot_product_attention`` call per run of consecutive equal-length segments
     and layer (the segments of a run as its batch, :func:`segment_attention`), so an image's
     full 32x32 windows that sit side by side share one call, and each edge window and frame
-    takes its own. A varlen / flash kernel with per-token RoPE would take all segments of a
-    layer in one call."""
+    takes its own; with ``vision_flydsl_attention`` one varlen call per layer."""
 
     def __init__(
         self,
