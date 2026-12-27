@@ -245,6 +245,65 @@ def test_stop_ends_the_loop_after_the_evaluation_that_reached_the_target(
     assert [e["key"] for e in logger.events if e["kind"] == "end"][-1] == "run_stop"
 
 
+def test_every_evaluation_runs_inside_the_eval_scope_of_the_step_callbacks(
+    train_ds, val_ds, monkeypatch, fresh_options
+):
+    """A callback that keeps state an evaluation must not change (the A6W4 -> FP8 switch's delayed scales) joins each evaluation pass through
+    its optional ``eval_scope``: entered before ``evaluate``, left after it, once per evaluation."""
+    import contextlib
+
+    from primus.backends.diffusion.diffusers.protocols import BaseStepCallback
+
+    loop, cb, logger, *_ = build(train_ds, val_ds, steps=4)
+    events = []
+
+    class Scoped(BaseStepCallback):
+        @contextlib.contextmanager
+        def eval_scope(self, trainer):
+            assert trainer is loop
+            events.append("enter")
+            try:
+                yield
+            finally:
+                events.append("exit")
+
+    loop.ext.add_step_callback(Scoped())
+    monkeypatch.setattr(evaluation, "evaluate", lambda *a, **k: (events.append("evaluate"), 9.0)[1])
+    loop.run(resume=False)
+    assert loop.step == 4 and events == ["enter", "evaluate", "exit"] * 2  # the evaluations of steps 2 and 4
+
+
+def test_every_evaluation_batch_fires_on_eval_batch_end_inside_the_scope(train_ds, val_ds, fresh_options):
+    """A callback whose state advances per evaluation batch (the A6W4 -> FP8 switch's delayed scales: native steps them after each batch)
+    gets ``on_eval_batch_end`` after every validation batch, between its ``eval_scope`` enter and exit; a callback without it is skipped.
+    """
+    import contextlib
+
+    from primus.backends.diffusion.diffusers.protocols import BaseStepCallback
+
+    loop, cb, logger, *_ = build(train_ds, val_ds, steps=2)
+    events = []
+
+    class PerBatch(BaseStepCallback):
+        @contextlib.contextmanager
+        def eval_scope(self, trainer):
+            events.append("enter")
+            try:
+                yield
+            finally:
+                events.append("exit")
+
+        def on_eval_batch_end(self, trainer):
+            assert trainer is loop
+            events.append("batch")
+
+    loop.ext.add_step_callback(PerBatch())
+    loop.ext.add_step_callback(BaseStepCallback())  # no per-batch hook
+    loop.run(resume=False)
+    batches = -(-N // EVAL_BS)  # 64 samples in batches of 6: the last one is short
+    assert loop.step == 2 and events == ["enter"] + ["batch"] * batches + ["exit"]  # the evaluation of step 2
+
+
 # ------------------------------------------------------------------------------------------ warm-up
 def _snapshot(loop):
     eng = loop.engine

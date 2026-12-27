@@ -23,7 +23,7 @@ the LR schedule are untouched by construction, and the global RNGs are restored.
 from __future__ import annotations
 
 import random
-from typing import Any, Mapping, Optional
+from typing import Any, Callable, Mapping, Optional
 
 import numpy as np
 import torch
@@ -46,8 +46,13 @@ def evaluate(
     *,
     expected_samples: int,
     generator: Optional[torch.Generator] = None,
+    after_batch: Optional[Callable[[], None]] = None,
 ) -> float:
-    """The mean validation loss over every sample of ``source`` (all ranks), checked against ``expected_samples``."""
+    """The mean validation loss over every sample of ``source`` (all ranks), checked against ``expected_samples``.
+
+    ``after_batch`` is called with no argument after each batch's forward, before the next batch's: the hook of a callback whose state
+    advances per evaluation batch (the delayed quantization scales of the A6W4 forward switch, which step after each batch as the
+    native evaluation's do). It never sees a loss and adds no collective."""
     device = engine.config.device
     # [sum of loss x samples, samples] in fp64: one all-reduce and one host read for the whole evaluation
     acc = torch.zeros(2, device=device, dtype=torch.float64)
@@ -68,6 +73,8 @@ def evaluate(
             engine.infer_batch(batch, loss_fn, reduce_loss=False)
             acc[0] += local[0].to(device=device, dtype=torch.float64) * float(n)
             acc[1] += float(n)
+            if after_batch is not None:
+                after_batch()
     finally:
         source.close()
     group = engine.get_data_parallel_group()

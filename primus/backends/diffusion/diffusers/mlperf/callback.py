@@ -526,7 +526,7 @@ class MLPerfCallback(BaseStepCallback):
         if _rank() == 0:
             self._block_stop(step)
             self.log.event(c.EVAL_START, metadata={c.SAMPLES_COUNT: self._samples(step)})
-        with trainer.busy():  # a long validation is not a stalled step
+        with trainer.busy(), trainer.eval_scope():  # a long validation is not a stalled step; it leaves no scale state behind
             loss = evaluation.evaluate(
                 trainer.engine,
                 trainer.objective,
@@ -535,6 +535,7 @@ class MLPerfCallback(BaseStepCallback):
                 generator=evaluation.eval_generator(
                     _base_seed(trainer), trainer.engine.get_data_parallel_rank(), self.eval_count
                 ),
+                after_batch=getattr(trainer, "eval_batch_end", None),
             )
         self.eval_count += 1
         self.eval_losses.append((step, loss))
