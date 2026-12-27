@@ -164,6 +164,22 @@ off by default, and the module that implements it documents its remaining keys.
 | `primus_ideogram4.ac_every: n` | Ideogram-4: checkpoint every nth block instead of all |
 | `primus_ideogram4.zero1` | ZeRO-1 optimizer sharding on the DDP path. A ZeRO-1 run cannot save or resume: model checkpoint saving (`checkpoint.enabled`, which defaults to true) must be set to false, or the optimizer build raises. Single-rank and FSDP2 runs keep the plain optimizer, with a warning. Tested on a single node only. |
 
+### Numerics of the FLUX speed options
+
+Each speed option below carries one label: bit-identical by test (a short deterministic run matched its control bit for bit), not bit-identical, or not checked (no test has compared it).
+
+<!-- T4FB-NUMERICS-PLACEHOLDER -->
+
+| Option | Label |
+| --- | --- |
+| `primus_perf.flux_fused_qk_norm_rope` | not checked |
+| `primus_perf.flux_qkv_bias_in_op` | not checked; the bias gradient is summed in another order |
+| `primus_perf.flux_qk_rope_bf16_tables` | not bit-identical: changes the last digits of the loss |
+| `primus_turbo.nondeterministic_attention` | not bit-identical: the backward is non-deterministic by design, so two runs differ |
+| `primus_perf.inductor_coordinate_descent_tuning` | not checked |
+| `primus_perf.inductor_combo_kernels` | not bit-identical |
+| `NCCL_MAX_CTAS`, `NCCL_MIN_CTAS` in the example config's `env:` block | not checked |
+
 ## Ideogram-4 setup
 
 The transformer is randomly initialised from a weightless config directory, so no
