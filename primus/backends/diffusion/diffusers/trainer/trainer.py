@@ -726,7 +726,8 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
         return "cuda" if torch.cuda.is_available() else "cpu"
 
     def _build_parallel_mesh(self):
-        """``(dp_replicate, dp_shard, cp)`` from ``parallelism.{dp_replicate, sp_size}`` over the launched world."""
+        """``(dp_replicate, dp_shard, ring, ulysses)`` from ``parallelism.{dp_replicate, sp_size, ring_degree}`` over the
+        launched world."""
         import torch
         import torch.distributed as dist
 

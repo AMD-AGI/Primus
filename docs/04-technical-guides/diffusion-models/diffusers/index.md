@@ -15,6 +15,7 @@ native diffusion backend is untouched and remains the default; the package is
 | [model_breadth.md](model_breadth.md) | FLUX.2 / Klein and Mochi-1 adapters: conventions, limits, what ran |
 | [kept-turbo-ops.md](kept-turbo-ops.md) | keeping FFN outputs in selective AC (`keep_ffn_up_outputs`, `keep_qkv_outputs`, `ffn_down_fused`; the latter needs Primus-Turbo >= v0.8.0) and the fused Wan projections (`fused_qkv`) |
 | [varlen.md](varlen.md) | packed variable-length text batches: what changes, limits, refusals |
+| [context_parallel.md](context_parallel.md) | Ulysses / ring context parallelism: modes, YAML keys, constraints, supported models |
 | `primus/backends/diffusion/diffusers/README.md` | every option section, defaults and limits |
 | `examples/diffusion/configs/` | runnable configs per hardware (`MI355X/` recipes, `smoke/` end-to-end smokes) |
 

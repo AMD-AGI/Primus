@@ -40,6 +40,10 @@ def run(rank, world, port, dims_kw, device, variant, result_dir):
     os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port))
     if device == "cuda":
         torch.cuda.set_device(rank)
+    if device == "cpu":
+        # diffusers 0.43 takes ``rank % torch.accelerator.device_count()`` for its device under CP: a division by zero
+        # on a CPU-only host, where all ranks share "device 0"
+        torch.accelerator.device_count = lambda: 1
     dist.init_process_group("nccl" if device == "cuda" else "gloo", rank=rank, world_size=world)
     try:
         _run(rank, world, dims_kw, device, variant, result_dir)
@@ -89,6 +93,19 @@ def _run(rank, world, dims_kw, device, variant, result_dir):
         from torch.distributed.fsdp import FSDPModule
 
         assert isinstance(engine._base_model(), FSDPModule)
+        if device == "cpu" and dims_kw.get("cp", 1) > 1:
+            # under CP the reduce carries a custom divide factor, which gloo cannot run (PREMUL_SUM); this check is
+            # about the exported tensors, not the gradient scale (test_cp_wan_grad.py[fsdp-*] checks the scale)
+            for m in engine._base_model().modules():
+                if isinstance(m, FSDPModule):
+                    m.set_force_sum_reduction_for_comms(True)
+            from primus.backends.diffusion.diffusers.attention.cp import (
+                active_cp_degree,
+            )
+
+            assert (
+                active_cp_degree(engine._base_model()) == dims_kw["cp"]
+            ), "context parallelism is not enabled"
 
         if variant == "rank0":
             _check_rank0(engine, rank, init_state)
@@ -118,7 +135,7 @@ def _run(rank, world, dims_kw, device, variant, result_dir):
                 assert all(torch.equal(got[k].cpu(), init_state[k]) for k in init_state)
             for step in range(2):
                 engine.optimizer_zero_grad()
-                engine.forward_backward_batch(_sample(step * world + rank, device), _loss)
+                engine.forward_backward_batch(_sample(step * pm.dims.dp_size + pm.dp_rank, device), _loss)
                 engine.optimizer_step()
             x0, t, cond = tm.wan_batch()
             x0, t, cond = x0.to(device), t.to(device), {k: v.to(device) for k, v in cond.items()}

@@ -1,0 +1,91 @@
+work_group: ${PRIMUS_TEAM:local}
+user_name: ${PRIMUS_USER:local}
+exp_name: ${PRIMUS_EXP_NAME:wan2.1_t2v_14b_diffusers-synthetic-75600tok-cp16-pretrain}
+workspace: ${PRIMUS_WORKSPACE:./output}
+
+platform:
+  config: platform_local.yaml
+
+modules:
+  pre_trainer:
+    framework: diffusion
+    config: pre_trainer.yaml
+
+    # Wan 2.1 T2V 14B on the diffusers path with two-dimensional context parallelism (Ulysses x ring): random latents
+    # of a fixed shape (no dataset, no data wait), 720p 81 frames, FSDP2 over all GPUs, full activation checkpointing,
+    # one sample per context-parallel group. Latent 16 x 21 x 90 x 160 (patch 1 x 2 x 2) is 75,600 video tokens per
+    # sample; text 512 x 4096. Context-parallel degree 16 = Ulysses 8 x ring 2: 16 GPUs (two 8-GPU nodes, one
+    # context-parallel group). 75,600 tokens divide by 16; 480p 81 frames (32,760 tokens) does not, and the first step refuses
+    # it with a readable error. Wan 14B has 40 attention heads, so the Ulysses degree (sp_size / ring_degree) must divide 40.
+    # Not yet validated on GPUs.
+    model: wan2.1_t2v_14b_diffusers.yaml
+    overrides:
+      training:
+        steps: ${MAX_STEPS:40}
+        gradient_accumulation_steps: 1
+        # One directory per run: set OUTPUT_DIR to a unique path per run (the default under ./output is for a single local trial).
+        # The default is a placeholder that is only safe for a single local trial; run_summary.json and profile traces
+        # are written here.
+        output_dir: ${OUTPUT_DIR:./output/wan2.1_t2v_14b_diffusers-synthetic-75600tok-cp16-pretrain}
+        save_steps: 0
+        seed: 10007
+
+      # Measurement runs write nothing but run_summary.json (no end-of-run checkpoint, final/ weights or export) and
+      # never resume from an earlier run's checkpoint.
+      checkpoint:
+        resume: false
+        final_save: false
+
+      data:
+        source: synthetic_latents
+
+      optimizer:
+        lr: 1.0e-5
+        weight_decay: 0.01
+
+      lr_scheduler:
+        type: constant
+
+      parallelism:
+        # sp_size is the total context-parallel degree; ring_degree is the ring part of it, the rest is Ulysses.
+        # SP_SIZE must be even (ring_degree is 2) and SP_SIZE / 2 must divide 40.
+        sp_size: ${SP_SIZE:16}
+        ring_degree: 2
+
+      primus_diffusion_objective:
+        name: flow_matching
+        profile: wan_reference
+
+      # backend: flash selects the Primus-Turbo flash attention kernel (bf16); sdpa leaves the hook off and runs torch SDPA.
+      # An explicit flash needs Primus-Turbo; setup fails (nothing is silently downgraded) without it.
+      primus_diffusion_attention:
+        backend: flash
+
+      primus_diffusion_data:
+        batch_size: 1
+        seed: 0
+        synthetic:
+          latent_c: 16
+          latent_t: 21
+          latent_h: 90
+          latent_w: 160
+          text_len: 512
+          text_dim: 4096
+          per_step: false
+          device_resident: true  # the batch lives on the GPU: no unpinned host copy per step
+
+      # Perf-safe defaults: this is the conservative measurement recipe (today's behaviour). The `performance` variant is this file with
+      # `policy: performance` (bf16 gather for the blocks, optimizer.impl auto, the clip folded into the fused step; see
+      # the "Performance policy" section of primus/backends/diffusion/diffusers/README.md).
+      primus_diffusion_perf:
+        policy: conservative
+
+      primus_diffusion_parallel:
+        activation_checkpointing: true
+
+      # Peak memory (max over ranks, reduced every memory_interval steps and at the end). For a profile of 5 steps on
+      # rank 0 (with 1 warm-up step before it), add
+      #   profile: {start_step: 25, num_steps: 5, ranks: [0], warmup_steps: 1}
+      # (the trace goes to training.output_dir/profile/rank0/).
+      primus_diffusion_metrics:
+        memory: true
