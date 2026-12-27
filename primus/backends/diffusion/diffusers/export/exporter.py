@@ -16,14 +16,17 @@ arrives.
 Names:
 * full weights: the module's own state-dict names (diffusers names; ``model.export_map()`` renames when a model
   deviates), wrapper prefixes (``_checkpoint_wrapped_module.``) removed. PEFT models yield the *base* weights with
-  ``base_layer.`` removed, **not merged** with the adapter;
+  ``base_layer.`` removed, **not merged** with the adapter. A model whose live parameters are concatenations of diffusers
+  tensors (``export_splits()``: fused q/k/v) yields the stock pieces; one whose diffusers tensors are concatenations of
+  live parameters (``export_merges()``: a split ``proj_out``) yields the stock tensor once all its parts have been gathered
+  (a part is held back until its siblings are gathered);
 * LoRA only: diffusers LoRA layout ``transformer.<module>.lora_A.weight`` / ``lora_B.weight``, loadable by
   ``load_lora_adapter(..., prefix="transformer")`` of a stock diffusers model.
 """
 
 from __future__ import annotations
 
-from typing import Iterator, Mapping, Optional, Tuple
+from typing import Iterator, Mapping, Optional, Sequence, Tuple
 
 import torch
 
@@ -51,6 +54,23 @@ def _materialize(t: torch.Tensor, dtype: Optional[torch.dtype], to_cpu: bool) ->
 def named_state(model: torch.nn.Module) -> dict:
     """``state_dict()`` with wrapper prefixes removed; sharded weights stay DTensors (nothing is gathered)."""
     return {clean_name(k): v for k, v in model.state_dict().items()}
+
+
+def merge_pieces(
+    parts: Mapping[str, torch.Tensor], dim: int, pieces: Sequence[Tuple[str, int, int]]
+) -> torch.Tensor:
+    """The stock tensor of ``pieces`` (``(live name, offset, size)``): ``parts[name]`` concatenated along ``dim``. A new
+    tensor (safetensors refuses tensors that share storage) unless there is one piece, which is a rename and returned
+    as given. Raises ``ValueError`` for a missing part or a part of the wrong size."""
+    ordered = []
+    for name, _, size in pieces:
+        if name not in parts:
+            raise ValueError(f"cannot merge {', '.join(n for n, _, _ in pieces)}: {name} is missing")
+        part = parts[name]
+        if part.shape[dim] != size:
+            raise ValueError(f"{name} has {part.shape[dim]} along dim {dim}, expected {size}")
+        ordered.append(part)
+    return ordered[0] if len(ordered) == 1 else torch.cat(ordered, dim=dim)
 
 
 def _lora_rename(name: str, rename: Mapping[str, str]) -> str:
@@ -81,12 +101,27 @@ def export_tensors(
     Not supported: PEFT ``modules_to_save`` (trained copies of whole modules) and tied weights (a tied tensor is
     exported under each of its names).
     """
+    from primus.backends.diffusion.diffusers.distributed.flat_buckets import flat_of
+
+    flat = flat_of(model)
+    if flat is not None:
+        # sharding zero1_flat: the weights are views of the flat buckets and the last step's all-gathers are waited by
+        # the next forward's pre-hooks; no forward runs before an export, so wait here (before the first read). With the
+        # pre-quantized weight gather the weights have no resident bf16 copy: this also refreshes it from the masters.
+        flat.prepare_export()
     peft = is_peft(model)
     if lora_only is None:
         lora_only = peft
     state = named_state(model)
     base = model.get_base_model() if peft else model
     rename: Mapping[str, str] = (base.export_map() or {}) if hasattr(base, "export_map") else {}
+    splits: Mapping[str, list] = (
+        (base.export_splits() or {}) if hasattr(base, "export_splits") and not lora_only else {}
+    )
+    merges: Mapping[str, tuple] = (
+        (base.export_merges() or {}) if hasattr(base, "export_merges") and not lora_only else {}
+    )
+    merge_of = {live: stock for stock, (_, pieces) in merges.items() for live, _, _ in pieces}
     if lora_only:
         if not peft:
             raise ValueError("lora_only export needs a LoRA model")
@@ -105,17 +140,34 @@ def export_tensors(
             }
         else:
             selected = state
-        selected = {rename.get(k, k): v for k, v in selected.items()}
+        # a fused parameter (model.export_splits()) keeps its own name here and is split after it is gathered; the
+        # pieces get the export_map rename. The same for a part of a merged tensor (model.export_merges()), which is
+        # merged once its parts are gathered
+        selected = {(k if k in splits or k in merge_of else rename.get(k, k)): v for k, v in selected.items()}
     emit = True
     if rank0_only and torch.distributed.is_available() and torch.distributed.is_initialized():
         emit = torch.distributed.get_rank() == 0
+    held = {}  # stock name -> {live name: gathered part} of the merged tensors still waiting for a part
     for name, tensor in selected.items():
         full = _materialize(
             tensor, dtype, to_cpu and emit
         )  # a rank that drops the tensor skips the host copy
         if emit:
-            yield name, full
+            pieces = splits.get(name)
+            if name in merge_of:  # a part of a stock tensor: yielded when the last part has been gathered
+                stock = merge_of[name]
+                dim, parts = merges[stock]
+                held.setdefault(stock, {})[name] = full
+                if len(held[stock]) == len(parts):
+                    yield rename.get(stock, stock), merge_pieces(held.pop(stock), dim, parts)
+            elif pieces is None:
+                yield name, full
+            else:  # rows of a fused tensor -> stock names; cloned, safetensors refuses shared storage
+                for stock, off, rows in pieces:
+                    yield rename.get(stock, stock), full.narrow(0, off, rows).clone()
         del full
+    if held:
+        raise ValueError(f"cannot export {sorted(held)}: a part of each is not in the model's state")
 
 
 class DiffusersWeightExporter:

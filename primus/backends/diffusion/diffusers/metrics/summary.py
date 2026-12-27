@@ -23,6 +23,8 @@ Schema (``schema_version`` 1)::
     mem_peak_{allocated,reserved}_final_gb, max over ranks, whole run incl. saves),
     sync_census (null unless ``primus_diffusion_perf.sync_census`` is on: schema, mode, world, rank0 {violations, allowed,
     steady_state_skip2, steady_state_skip2_excl_tags}, files [sync_census_rank<r>.json]),
+    noise_ahead (null unless the objective runs with ``primus_diffusion_flux.noise_ahead``: its early_drawn / early_taken /
+    early_dropped counters, rank 0; early_taken = early_drawn - 1 and early_dropped = 0 when the key took effect),
     options (the loaded primus_diffusion_* sections: the policy fields that exist), run_config, perf_policy (the
     resolved perf-policy record: policy, effective value / source / note of every knob, pinned items; null when no
     policy was resolved, e.g. engine API runs),
@@ -171,6 +173,13 @@ class RunSummaryCallback(BaseStepCallback):
             "files": [census_mod.FILE_PATTERN.format(rank=r) for r in range(rec["world"])],
         }
 
+    @staticmethod
+    def _noise_ahead(trainer: Any) -> Optional[Dict[str, Any]]:
+        """The objective's early-draw counters (``noise_ahead_record``), ``None`` when it keeps none (key off, another objective)."""
+        record = getattr(getattr(trainer, "objective", None), "noise_ahead_record", None)
+        rec = record() if callable(record) else None
+        return rec if isinstance(rec, dict) else None
+
     def build(self, trainer: Any) -> Dict[str, Any]:
         run_config = dict(getattr(trainer, "run_config", {}) or {})
         loaded = options.loaded_sections()
@@ -225,6 +234,7 @@ class RunSummaryCallback(BaseStepCallback):
             "run_config": run_config,
             "perf_policy": getattr(getattr(trainer, "engine", None), "perf_record", None),
             "sync_census": self._sync_census(trainer),
+            "noise_ahead": self._noise_ahead(trainer),
             "steps": steps,
             "step_time_ms": {
                 "median": statistics.median(used) if used else None,

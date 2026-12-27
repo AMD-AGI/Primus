@@ -10,11 +10,11 @@ Resume contract
 ---------------
 ``state_dict()`` is ``{epoch, position, ...}``: the epoch and the number of batches of this data-parallel rank's
 slice that the training loop has **received** (a batch counts when ``next()`` returns it, not when the prefetch
-thread loaded it). The data order is a pure function of ``(seed, epoch)`` (see :mod:`.sampler`), so no other RNG
-state exists. ``iter(source)`` always starts from the current state: after ``load_state_dict`` it continues
-mid-epoch exactly, and calling it again after consuming N batches continues at batch N (the earlier iterator is
-closed; its prefetched batches are dropped). ``skip(n)`` moves the position forward in O(epochs crossed), without
-reading; rollback is "load, skip, iter".
+thread loaded it, and not when ``stage_next`` copied it to the device ahead of its step). The data order is a pure
+function of ``(seed, epoch)`` (see :mod:`.sampler`), so no other RNG state exists. ``iter(source)`` always starts
+from the current state: after ``load_state_dict`` it continues mid-epoch exactly, and calling it again after consuming
+N batches continues at batch N (the earlier iterator is closed; its prefetched and staged batches are dropped).
+``skip(n)`` moves the position forward in O(epochs crossed), without reading; rollback is "load, skip, iter".
 
 ``load_state_dict`` refuses a state saved with a different seed, batch size, dataset (fingerprint), size or plan
 option: such a resume could not reproduce the order, so it fails instead of silently diverging. A different
@@ -46,9 +46,11 @@ from typing import (
 )
 
 import numpy as np
+import torch
 
 from primus.backends.diffusion.diffusers.data.config import DataConfig
 from primus.backends.diffusion.diffusers.data.sampler import BucketPlan, Shape
+from primus.backends.diffusion.diffusers.objectives.h2d import to_device_async
 
 _LOG = logging.getLogger(__name__)
 T = TypeVar("T")
@@ -176,6 +178,11 @@ class BatchSource:
 
     def _received(self, batch: Mapping[str, Any]) -> None:
         """Runs in the consuming thread for every batch handed out (the online source fences its CUDA stream)."""
+
+    @property
+    def device_batches(self) -> bool:
+        """True when ``_build`` already returns device tensors (nothing for ``_Stream.stage_next`` to copy)."""
+        return False
 
     # ------------------------------------------------------------------ plan / state
     def _rank_len(self, epoch: int) -> int:
@@ -321,6 +328,32 @@ class BatchSource:
         raise AssertionError("unreachable")
 
 
+def lookahead_refusal(source: Any) -> Optional[str]:
+    """Why ``source`` cannot serve a device look-ahead (``primus_diffusion_data.device_lookahead``); ``None`` when it can."""
+    if not isinstance(source, BatchSource):
+        return (
+            f"{type(source).__name__} is not a BatchSource stream (it has no stage_next): only a source that reads its "
+            f"batches on the host can stage one ahead"
+        )
+    if source.device_batches:
+        return f"{type(source).__name__} already builds its batches on the device: there is no host copy to move ahead"
+    return None
+
+
+def to_device_tree(obj: Any, device: Any) -> Any:
+    """``obj`` with every CPU tensor in it copied to ``device`` asynchronously (pinned source, ``non_blocking``; dtype
+    kept), in the order of the batch's keys. Mappings and lists of tensors are rebuilt the way the engine's own
+    ``_to_device`` rebuilds them; everything else (flags, strings, tensors already on a device) is returned as it is.
+    """
+    if torch.is_tensor(obj):
+        return to_device_async(obj, torch.device(device), None) if obj.device.type == "cpu" else obj
+    if isinstance(obj, Mapping):
+        return {k: to_device_tree(v, device) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)) and obj and torch.is_tensor(obj[0]):
+        return type(obj)(to_device_tree(x, device) for x in obj)
+    return obj
+
+
 class _Stream:
     """One iterator over the source: optionally fed by a bounded-queue prefetch thread. The source's cursor moves
     when a batch is handed out here, so prefetched batches never count as consumed. An error (a read that failed
@@ -334,6 +367,9 @@ class _Stream:
         self._it = src._produce()
         self._stop = threading.Event()
         self._err: Optional[BaseException] = None
+        #: the batch ``stage_next`` took ahead of its step: ``(batch, epoch, position)``, ``_END`` or an exception, handed
+        #: out by the next ``next()``. The source's cursor has not moved for it.
+        self._staged: Any = None
         self.pool = _ReadPool(src.cfg.read_threads) if src.cfg.read_threads > 1 else None
         self._q: Optional[queue.Queue] = None
         self._thread: Optional[threading.Thread] = None
@@ -367,6 +403,8 @@ class _Stream:
         is mid-batch (possibly in a device or file operation) when the process exits. A thread stuck in a hung read
         is a daemon: it is left behind with a warning. Returns whether every thread ended."""
         self._stop.set()
+        # a staged batch dies with its stream (its device memory is free now, not at the next gc)
+        self._staged = None
         if self.pool is not None:
             self.pool.close()
         deadline = time.monotonic() + timeout
@@ -391,26 +429,23 @@ class _Stream:
     def _stale(self) -> bool:
         return self.gen != self.src._gen or self._stop.is_set()
 
-    def __next__(self):
-        if self._err is not None:
-            raise self._err
-        if self._stale():
-            raise StopIteration  # superseded by a newer iter(), a load_state_dict or skip()
+    def _fetch(self):
+        """The next raw item from the iterator (no prefetch thread) or the queue: a ``(batch, epoch, position)`` tuple,
+        ``_END`` or an exception. ``StopIteration`` when the stream is superseded while it waits."""
         if self._q is None:
             self.src._tls.pool = self.pool
             try:
-                item = next(self._it, self._END)
-            except BaseException as exc:
-                self._err = exc
-                raise
-        else:
-            while True:
-                try:
-                    item = self._q.get(timeout=0.1)
-                    break
-                except queue.Empty:
-                    if self._stale():
-                        raise StopIteration from None
+                return next(self._it, self._END)
+            except BaseException as exc:  # noqa: BLE001 - latched and re-raised by the hand-out
+                return exc
+        while True:
+            try:
+                return self._q.get(timeout=0.1)
+            except queue.Empty:
+                if self._stale():
+                    raise StopIteration from None
+
+    def _hand_out(self, item):
         if item is self._END:
             raise StopIteration
         if isinstance(item, BaseException):
@@ -419,6 +454,49 @@ class _Stream:
         batch, self.src.epoch, self.src.position = item
         self.src._received(batch)
         return batch
+
+    def __next__(self):
+        if self._err is not None:
+            raise self._err
+        if self._stale():
+            raise StopIteration  # superseded by a newer iter(), a load_state_dict or skip()
+        if self._staged is not None:
+            item, self._staged = self._staged, None
+        else:
+            item = self._fetch()
+        return self._hand_out(item)
+
+    def stage_next(self, device: Any) -> bool:
+        """Take the next batch off the loader now and copy its host tensors to ``device`` on the current stream (the
+        training thread's), so that the next ``next()`` hands out a batch that is already on the device
+        (``primus_diffusion_data.device_lookahead``). Returns whether a batch is held.
+
+        The cursor does not move: the source's ``epoch`` / ``position`` (what ``state_dict`` saves) change when the batch
+        is handed out, exactly as without staging, so a checkpoint, a resume and a rollback see the same positions. The
+        end of the data and a failed read are held as they are and raised by the ``next()`` that would have met them. A
+        staged batch dies with its stream: ``iter``, ``close``, ``load_state_dict`` and ``skip`` drop it. Staging an
+        already staged stream does nothing. Tensors already on a device are left where they are; the dtype is kept (the
+        engine casts at use, so the values are the unstaged run's)."""
+        why = lookahead_refusal(self.src)
+        if why:
+            raise ValueError(f"stage_next: {why}")
+        if self._err is not None or self._stale():
+            return False
+        if self._staged is not None:
+            return True
+        try:
+            item = self._fetch()
+        except StopIteration:
+            return False
+        if isinstance(item, BaseException) and not isinstance(item, Exception):
+            self._err = item  # an interrupt or an exit is raised now, not held
+            raise item
+        # held on the host first: an error while copying leaves a batch ``next()`` can still hand out
+        self._staged = item
+        if isinstance(item, tuple):
+            batch, epoch, position = item
+            self._staged = (to_device_tree(batch, device), epoch, position)
+        return True
 
     def __del__(self):
         self._stop.set()

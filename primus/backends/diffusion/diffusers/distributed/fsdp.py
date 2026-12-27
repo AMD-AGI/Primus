@@ -20,9 +20,10 @@ gather; ``true`` = every unit including the root) and gradients reduce in fp32. 
 from __future__ import annotations
 
 import logging
-from typing import Any, Optional
+from typing import Any, Optional, Sequence
 
 from primus.backends.diffusion.diffusers import options
+from primus.backends.diffusion.diffusers.distributed import sdma_all_gather
 from primus.backends.diffusion.diffusers.distributed.ddp import (
     FSDP_SHARDINGS,
     sharding_from_options,
@@ -46,6 +47,7 @@ options.declare(
     "keep_self_attention_outputs",  # with activation_checkpointing: save each self-attention output (default false)
     "keep_ffn_up_outputs",  # with activation_checkpointing: save each FFN up-projection output (default false)
     "activation_checkpointing_skip_last_blocks",  # with activation_checkpointing: the last N units run without it (0)
+    "param_dtype",  # parameter storage dtype: "float32" (default: fp32 master weights, bf16 autocast) | "bfloat16"
 )
 
 SKIP_LAST_KEY = "primus_diffusion_parallel.activation_checkpointing_skip_last_blocks"
@@ -71,6 +73,49 @@ def reduce_dtype_from_options() -> str:
             f"primus_diffusion_parallel.reduce_dtype must be one of {_REDUCE_DTYPES}, got {value!r}"
         )
     return value
+
+
+_PARAM_DTYPES = ("float32", "bfloat16")
+
+
+def param_dtype_from_options() -> str:
+    """``primus_diffusion_parallel.param_dtype`` (default ``float32``). ``bfloat16`` stores the parameters, the gradients and
+    the AdamW state in bf16 and runs without autocast (the NeMo AutoModel recipes' ``torch_dtype == compute_dtype`` setup);
+    ``float32`` keeps fp32 master weights under bf16 autocast, bit for bit as before the key existed."""
+    value = options.string("primus_diffusion_parallel.param_dtype", "float32").lower()
+    if value not in _PARAM_DTYPES:
+        raise ValueError(
+            f"primus_diffusion_parallel.param_dtype must be one of {_PARAM_DTYPES}, got {value!r}"
+        )
+    return value
+
+
+def check_uniform_param_dtype(model: Any) -> None:
+    """``param_dtype: bfloat16`` under FSDP2 needs every trainable parameter in one dtype: FSDP2 raises ``FSDP expects
+    uniform original parameter dtype`` at the first forward when a wrap unit mixes them. A model that keeps some modules
+    in fp32 inside a bf16 load (the Wan classes: ``scale_shift_table``, the time embedder, ``norm2``) does, so it is
+    refused here, naming the key and the fp32 parameters. Frozen parameters (the base weights under LoRA) do not count.
+    """
+    import torch
+
+    param_dtype = param_dtype_from_options()
+    if param_dtype == "float32":
+        return
+    by_dtype: dict = {}
+    for name, p in model.named_parameters():
+        if p.requires_grad:
+            by_dtype.setdefault(p.dtype, []).append(name)
+    if len(by_dtype) < 2:
+        return
+    wanted = getattr(torch, param_dtype)
+    odd = sorted(name for dtype, names in by_dtype.items() if dtype != wanted for name in names)
+    modules = sorted({name.rpartition(".")[0] or name for name in odd})
+    shown = ", ".join(modules[:4]) + (f", ... ({len(modules)} modules)" if len(modules) > 4 else "")
+    raise ValueError(
+        f"primus_diffusion_parallel.param_dtype: {param_dtype} cannot be used with FSDP for {type(model).__name__}: it keeps "
+        f"{len(odd)} trainable parameters in another dtype than {param_dtype} ({shown}), and FSDP2 needs one dtype per "
+        f"wrap unit. Use param_dtype: float32, or a model whose parameters all load in {param_dtype} (Flux does)"
+    )
 
 
 BF16_GATHER_MODES = ("off", "blocks", "all")
@@ -163,14 +208,21 @@ def apply_fsdp(
     reduce_dtype: str = "float32",
     reshard_root_after_forward: Optional[bool] = None,
     no_reshard_units: frozenset = frozenset(),
+    all_gather_backend: str = "nccl",
+    sdma_modules: Sequence[str] = (),
 ) -> Any:
-    """``fully_shard`` each wrap unit, then the root, over ``pmesh.fsdp_mesh`` (HSDP when dp_replicate > 1)."""
+    """``fully_shard`` each wrap unit, then the root, over ``pmesh.fsdp_mesh`` (HSDP when dp_replicate > 1).
+
+    ``all_gather_backend="rccl_sdma"`` gives the wrap units named by ``sdma_modules`` (module-path prefixes under the
+    model) the copy-engine all-gather (``distributed/sdma_all_gather.py``); the root and the other units keep the kernel
+    gather. The default ``nccl`` leaves the FSDP calls unchanged."""
     import torch
     import torch.distributed as dist
     from torch.distributed.device_mesh import init_device_mesh
     from torch.distributed.fsdp import FSDPModule, MixedPrecisionPolicy, fully_shard
 
     mode = bf16_gather_mode(bf16_all_gather)
+    sdma_all_gather.validate_options(all_gather_backend, tuple(sdma_modules))
 
     def make_policy(bf16: bool):
         return MixedPrecisionPolicy(
@@ -205,6 +257,7 @@ def apply_fsdp(
             if id(inner) in kept:
                 kept.discard(id(inner))
                 kept.add(id(module))
+    sharded_units = []
     for module in reversed(list(model.modules())):  # children first, so a nested unit keeps its own params
         if id(module) in wrapped:
             fully_shard(
@@ -213,6 +266,7 @@ def apply_fsdp(
                 mp_policy=block_policy,
                 reshard_after_forward=False if id(module) in kept else reshard_after_forward,
             )
+            sharded_units.append(module)
     # the root is the base model: a PEFT wrapper forwards ``predict`` to it, bypassing the wrapper's own hooks
     root = model.get_base_model() if hasattr(model, "get_base_model") else model
     fully_shard(
@@ -223,6 +277,12 @@ def apply_fsdp(
             reshard_after_forward if reshard_root_after_forward is None else reshard_root_after_forward
         ),
     )
+    if all_gather_backend == "rccl_sdma":
+        # after every fully_shard (a unit's parameter groups exist), before the first forward; the names are the
+        # units' dotted names under the root, in model order (the same on every rank: the twin groups are collective)
+        ids = {id(m) for m in sharded_units}
+        named_units = [(n, m) for n, m in root.named_modules() if id(m) in ids]
+        sdma_all_gather.attach(sdma_all_gather.select_units(named_units, tuple(sdma_modules)))
     if pmesh.dims.cp > 1:
         # the reduce group includes the CP ranks, whose gradients are partial sums over sequence shards:
         # sum over them, mean over data-parallel ranks, i.e. divide by the data-parallel size only. Without
@@ -257,7 +317,13 @@ class FsdpBuildHook:
         if not applies:
             ignored = [
                 k
-                for k in ("reduce_dtype", "reshard_root_after_forward", "no_reshard_units")
+                for k in (
+                    "reduce_dtype",
+                    "reshard_root_after_forward",
+                    "no_reshard_units",
+                    "all_gather_backend",
+                    "sdma_modules",
+                )
                 if options.explicit(f"primus_diffusion_parallel.{k}")
             ]
             if ignored:
@@ -268,6 +334,7 @@ class FsdpBuildHook:
         return applies
 
     def apply(self, model: Any, config: Any) -> Any:
+        check_uniform_param_dtype(model)
         no_reshard = no_reshard_units_from_options()
         if no_reshard and not options.explicit("primus_diffusion_parallel.no_reshard_units"):
             if not _units(
@@ -294,4 +361,6 @@ class FsdpBuildHook:
                 False if zero2 else options.flag("primus_diffusion_parallel.reshard_root_after_forward", None)
             ),
             no_reshard_units=no_reshard,
+            all_gather_backend=sdma_all_gather.all_gather_backend_from_options(),
+            sdma_modules=sdma_all_gather.sdma_modules_from_options(),
         )
