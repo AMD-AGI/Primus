@@ -1,4 +1,5 @@
-# FLUX.1-schnell T2I pretrain, AutoModel backend, MX linear. This config reads SYNTHETIC data, generated in
+# FLUX.1-schnell T2I pretrain at 256x256, AutoModel backend, MX linear with an MXFP8 forward and an MXFP4
+# backward (the MXFP8 in the name is the forward format). This config reads SYNTHETIC data, generated in
 # process, so a run needs no dataset. The `sq256` in the name is the resolution, 256 by 256 pixels.
 #
 # What it runs: `primus_turbo.mx_linear` swaps each eligible linear layer for the MX linear. Its forward GEMM
@@ -34,13 +35,13 @@
 #   USE_HIPBLASLT=1 TORCH_BLAS_PREFER_HIPBLASLT=1 HIP_FORCE_DEV_KERNARG=1 \
 #   GPUS_PER_NODE=8 PRIMUS_TURBO_DISPATCH_REPORT=./output/dispatch-{rank}.json \
 #   bash ./runner/primus-cli direct -- train pretrain \
-#       --config examples/automodel/configs/MI355X/diffusion/flux_1_schnell-sq256-mxfp8-mxfp4.yaml
+#       --config examples/automodel/configs/MI355X/diffusion/flux_1_schnell_sq256_synthetic-MXFP8-pretrain.yaml
 #
 # A THROUGHPUT config only: its samples are synthetic, so never use it for a convergence or
 # golden-loss run.
 work_group: ${PRIMUS_TEAM:amd}
 user_name: ${PRIMUS_USER:root}
-exp_name: ${PRIMUS_EXP_NAME:flux_1_schnell-sq256-mxfp8-mxfp4}
+exp_name: ${PRIMUS_EXP_NAME:flux_1_schnell_sq256_synthetic-MXFP8-pretrain}
 workspace: ${PRIMUS_WORKSPACE:./output}
 
 env:
