@@ -230,6 +230,7 @@ def mlp_fp6(
     w2,
     b2=None,
     config=None,
+    *,
     triton_colsum: bool = False,
     fuse_bgrad_accum_pattern: Optional[str] = None,
     wgrad_overwrite: Optional[Tuple[bool, bool, bool]] = None,
@@ -290,6 +291,7 @@ def mlp_proj_fp6(
     w_2,
     b_out=None,
     config=None,
+    *,
     merged_act_pack: bool = False,
     triton_colsum: bool = False,
     fuse_bgrad_accum_pattern: Optional[str] = None,
@@ -504,6 +506,7 @@ def _proj_with_pending(inner):
         w_2,
         b_out=None,
         config=None,
+        *,
         merged_act_pack: bool = False,
         triton_colsum: bool = False,
         fuse_bgrad_accum_pattern: Optional[str] = None,
@@ -516,8 +519,9 @@ def _proj_with_pending(inner):
                 fuse_bgrad_accum_pattern, wgrad_overwrite, bgrad_into_main_grad,
             )  # fmt: skip
         return inner(
-            x, w1, b1, o, w_o, w_2, b_out, config, merged_act_pack, triton_colsum,
-            fuse_bgrad_accum_pattern, wgrad_overwrite, bgrad_into_main_grad,
+            x, w1, b1, o, w_o, w_2, b_out, config, merged_act_pack=merged_act_pack, triton_colsum=triton_colsum,
+            fuse_bgrad_accum_pattern=fuse_bgrad_accum_pattern, wgrad_overwrite=wgrad_overwrite,
+            bgrad_into_main_grad=bgrad_into_main_grad,
         )  # fmt: skip
 
     return mlp_proj_fp6
@@ -619,6 +623,9 @@ def install(monkeypatch, *, wgrad_api: bool = True):
             raise AssertionError("not called")
 
         ops.gemm_fp6, ops.mlp_fp6 = old_gemm, old_mlp
+        # a real ``core.grad_ownership`` that an earlier test left in ``sys.modules`` (GPU visible) must not show behind the
+        # fake ``core`` package: an old Turbo has no such module
+        monkeypatch.delitem(sys.modules, "primus_turbo.pytorch.core.grad_ownership", raising=False)
     monkeypatch.setattr(fused_single_mlp, "taken", lambda hidden_states, dtype: True)
     monkeypatch.setattr(fused_mlp, "taken", lambda hidden_states, dtype: True)
     return sys.modules[__name__]
