@@ -74,6 +74,10 @@ gathers the root in fp32; FSDP2 reduce-scatters and re-gathers on every micro-ba
 memory layout differs (Megatron keeps a full bf16 parameter replica and a full-size gradient buffer). This has not been
 measured: a GPU A/B has not run yet.
 
+**`primus_diffusion_varlen.enable`** (default `false`): packed variable-length text batches for Wan 2.1 / 2.2 A14B and Qwen-Image (Flux is refused at setup); the
+text padding of a batch is ignored by attention. For Wan this changes the model function against the stock
+padding behaviour. Refused with context, tensor, pipeline and expert parallelism, `torch.compile`, fp8 attention and
+validation sampling. See `docs/04-technical-guides/diffusion-models/diffusers/varlen.md`.
 
 **`primus_diffusion_objective.profile`** (flow matching only; `dpo` and `flux_mlperf` refuse a profile other than `generic`):
 the recipe that draws the timestep and builds the noise, target and loss weight. It defaults to `generic` for every

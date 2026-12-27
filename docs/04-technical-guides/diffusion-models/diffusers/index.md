@@ -14,6 +14,7 @@ native diffusion backend is untouched and remains the default; the package is
 | [logging.md](logging.md) | metric sinks: MLflow, TensorBoard and W&B, the options and what they log |
 | [model_breadth.md](model_breadth.md) | FLUX.2 / Klein and Mochi-1 adapters: conventions, limits, what ran |
 | [kept-turbo-ops.md](kept-turbo-ops.md) | keeping FFN outputs in selective AC (`keep_ffn_up_outputs`, `keep_qkv_outputs`, `ffn_down_fused`; the latter needs Primus-Turbo >= v0.8.0) and the fused Wan projections (`fused_qkv`) |
+| [varlen.md](varlen.md) | packed variable-length text batches: what changes, limits, refusals |
 | `primus/backends/diffusion/diffusers/README.md` | every option section, defaults and limits |
 | `examples/diffusion/configs/` | runnable configs per hardware (`MI355X/` recipes, `smoke/` end-to-end smokes) |
 
