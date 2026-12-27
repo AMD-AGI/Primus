@@ -184,8 +184,26 @@ def _route_bwd_kernel(
     tl.store(DZ + off, dz, mask=m2)
 
 
+@triton.jit
+def _count_finish_kernel(SCR, TPE, E: tl.constexpr):
+    """``TPE += SCR`` rounded once to TPE's dtype (fp32 counts), then ``SCR = 0`` for the next call."""
+    cols = tl.arange(0, E)
+    c = tl.load(SCR + cols)
+    b = tl.load(TPE + cols).to(tl.float32)
+    tl.store(TPE + cols, (b + c).to(TPE.dtype.element_ty))
+    tl.store(SCR + cols, tl.zeros_like(c))
+
+
 _BLOCK_T = 8
 _TABLES = {}
+_SCRATCH = {}
+
+
+def _count_scratch(device, e):
+    t = _SCRATCH.get((device, e))
+    if t is None:
+        t = _SCRATCH[(device, e)] = torch.zeros(e, dtype=torch.float32, device=device)
+    return t
 
 
 def _bitonic_sort_order(keys, sort_size=32):
@@ -277,6 +295,11 @@ class FusedSigmoidTopK(torch.autograd.Function):
         ordv = torch.empty_like(top)
         w = torch.empty(n, topk, dtype=torch.float32, device=dev)
         count = tokens_per_expert is not None
+        # The counts go straight into an fp32 buffer (exact integers). Megatron's compiled _apply_expert_bias
+        # adds the micro-batch's counts into the buffer rounding once to its dtype (a bf16 buffer under
+        # Float16Module), so for any other dtype they are summed in an fp32 scratch and added by a second launch.
+        direct = count and tokens_per_expert.dtype == torch.float32 and tokens_per_expert.is_contiguous()
+        target = tokens_per_expert if direct else (_count_scratch(dev, e) if count else probs)
         ties_t, perm_t = _tables(dev, topk)
         _route_fwd_kernel[(triton.cdiv(n, _BLOCK_T),)](
             z,
@@ -289,7 +312,7 @@ class FusedSigmoidTopK(torch.autograd.Function):
             asc,
             ordv,
             w,
-            tokens_per_expert if count else probs,
+            target,
             n,
             float(mult),
             float(scale),
@@ -301,6 +324,8 @@ class FusedSigmoidTopK(torch.autograd.Function):
             # no FMA contraction: every product rounds on its own, as in the eager ops
             enable_fp_fusion=False,
         )
+        if count and not direct:
+            _count_finish_kernel[(1,)](target, tokens_per_expert, E=e, num_warps=4)
         ctx.save_for_backward(z, top, ordv)
         ctx.mult, ctx.scale = float(mult), float(scale)
         ctx.mark_non_differentiable(rmap, asc, ordv)

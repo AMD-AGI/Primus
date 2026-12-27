@@ -261,10 +261,11 @@ class MuseSparkTopKRouter(_FSDP2LayoutBase, _RouterBase):
         (``router_topk``: bit for bit the eager multiply and routing, its expert-bias token counts and its
         gradient), with the dispatchers' expert indices attached to the map (``DISPATCH_TOPK_ATTR``); None when
         the routing takes a step the kernel does not do (the caller runs the eager routing)."""
+        if not logits.is_cuda or padding_mask is not None or not _fused_topk_available():
+            return None
         c = self.config
         if (
-            padding_mask is not None
-            or self.score_function != "sigmoid"
+            self.score_function != "sigmoid"
             or self.routing_type != "none"
             or (c.moe_router_num_groups or 1) > 1
             or c.moe_router_group_topk
@@ -272,7 +273,6 @@ class MuseSparkTopKRouter(_FSDP2LayoutBase, _RouterBase):
             or getattr(self, "router_replay", None) is not None
             or c.moe_expert_capacity_factor is not None
             or (c.moe_z_loss_coeff is not None and self.training and torch.is_grad_enabled())
-            or not _fused_topk_available()
         ):
             return None
         if use_primus:
