@@ -16,6 +16,7 @@ from primus.backends.megatron.patches.te_patches.fused_adam_clip_patches import 
     _defer_ddp_scale_gradients,
     _defer_expert_grad_scaling,
     _deferred_passthrough_reduce_max,
+    _forget_scale_on_optimizer_zero_grad,
     _get_decoupled_grads_for_grad_norm,
     _get_grad_norm_tensor,
     _grad_prescale,
@@ -534,6 +535,37 @@ def test_zero_grad_buffer_forgets_the_deferred_scale(deferred_ddp):
     assert ddp.zeroed == 1
     assert _take_deferred_scale(_chunk_optimizer(ddp)) == 1.0
     assert ddp.scaled == []
+
+
+def test_optimizer_zero_grad_forgets_the_deferred_scale(deferred_ddp):
+    """A pass that is repeated before the optimizer steps (the rerun state machine) owes its own
+    factor only, also when a later patch replaced ``zero_grad_buffer`` (FP8 delayed scaling's
+    streamed zeroing replaces it, and with it the forgetting there)."""
+
+    class FakeDistributedOptimizer:
+        def __init__(self, *chunks):
+            self.model_chunks, self.zeroed = list(chunks), []
+
+        def zero_grad(self, set_to_none=True):
+            self.zeroed.append(set_to_none)
+
+    _forget_scale_on_optimizer_zero_grad(FakeDistributedOptimizer)
+    deferred_ddp.zero_grad_buffer = lambda self: None  # replaced after the patch: it forgets nothing
+    ddp, other = deferred_ddp(), deferred_ddp()
+    optimizer = FakeDistributedOptimizer(ddp)
+    chained = type("FakeChained", (), {"chained_optimizers": [optimizer]})()
+    for _ in range(2):  # the pass and its rerun
+        ddp.zero_grad_buffer()
+        optimizer.zero_grad(set_to_none=False)
+        ddp.scale_gradients(0.5)
+    assert optimizer.zeroed == [False, False]
+    assert _take_deferred_scale(chained) == 0.5
+    # the chunks of another optimizer keep what they owe
+    other.scale_gradients(0.25)
+    ddp.scale_gradients(0.5)
+    optimizer.zero_grad()
+    assert [kept[1] for kept in _DEFERRED_SCALE.values()] == [0.25]
+    assert ddp.scaled == [] and other.scaled == []
 
 
 def test_a_collected_chunk_owes_nothing(deferred_ddp):

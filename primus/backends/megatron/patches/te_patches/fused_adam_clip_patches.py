@@ -35,7 +35,10 @@ one MI455X). ``DistributedDataParallel.scale_gradients`` only remembers the
 factor; the chained optimizer step multiplies the global norm by it and Adam
 applies it together with the clip coefficient, in registers. The buffers hold
 unscaled gradients until Adam, and the update differs from the scaled-buffer one
-by the rounding of one fp32 multiply instead of two. A step the factor cannot
+by the rounding of one fp32 multiply instead of two. Zeroing the gradients at
+the start of a forward/backward pass (``zero_grad_buffer``, the distributed
+optimizer's ``zero_grad``) forgets a factor that no step took: a pass that the
+rerun state machine repeats starts from none. A step the factor cannot
 ride is scaled on the buffers as Megatron does, before its gradients are
 prepared: an optimizer that is not a chain of distributed optimizers over
 exactly the model chunks that deferred, chunks with different factors, a step
@@ -192,6 +195,25 @@ def _defer_ddp_scale_gradients(ddp_type) -> None:
 
     ddp_type.scale_gradients = patched_scale_gradients
     ddp_type.zero_grad_buffer = patched_zero_grad_buffer
+
+
+def _forget_scale_on_optimizer_zero_grad(optimizer_type) -> None:
+    """``optimizer_type.zero_grad`` forgets the factors its model chunks deferred, as their
+    ``zero_grad_buffer`` does. Megatron zeroes both at the start of every forward/backward pass,
+    also of one the rerun state machine repeats before the optimizer steps; a patch that
+    replaces ``zero_grad_buffer`` after this one (FP8 delayed scaling's streamed zeroing) takes
+    the forgetting there with it, and the repeated pass's factor would multiply the first's."""
+
+    original_zero_grad = optimizer_type.zero_grad
+
+    @wraps(original_zero_grad)
+    def patched_zero_grad(self, *args, **kwargs):
+        if _DEFERRED_SCALE:
+            for chunk in getattr(self, "model_chunks", None) or ():
+                _drop_deferred_scale(chunk)
+        return original_zero_grad(self, *args, **kwargs)
+
+    optimizer_type.zero_grad = patched_zero_grad
 
 
 def _settle_scale_before_prepare_grads(optimizer_type) -> None:
@@ -876,6 +898,7 @@ def _install_patch() -> None:
         )
 
         _defer_ddp_scale_gradients(ddp_type)
+        _forget_scale_on_optimizer_zero_grad(DistributedOptimizer)
         # every optimizer that prepares gradients itself (the chained one asks its children)
         seen, stack = set(), [MegatronOptimizer]
         while stack:
