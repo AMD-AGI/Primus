@@ -462,6 +462,17 @@ def test_fullgraph_compile_of_declined_calls_logs_nothing_and_does_not_break(
     torch._dynamo.reset()
     graphs = []
 
+    # The call counters of the fake ops are not counted while tracing (a counter in the graph would end it), so a compiled run cannot
+    # read "the op was not called" from ``calls``. Make a call raise instead: a declined call never reaches the op, and a call that
+    # does reach it fails the compile at trace time.
+    ops = sys.modules["primus_turbo.pytorch.ops"]
+
+    def reached(*args, **kwargs):
+        raise AssertionError("a declined call reached the op")
+
+    monkeypatch.setattr(ops, OP, reached, raising=False)
+    monkeypatch.setattr(ops, SPLIT_OP, reached, raising=False)
+
     def backend(gm, example_inputs):
         graphs.append(1)
         return aot_autograd(fw_compiler=lambda g, _: g.forward)(gm, example_inputs)
@@ -472,7 +483,7 @@ def test_fullgraph_compile_of_declined_calls_logs_nothing_and_does_not_break(
     chook.apply_compile(model, CompileConfig(enable=True, backend=backend, fullgraph=True, dynamic=False))
     model.train()
     run(model)
-    assert len(graphs) == 2 and calls[OP] == 0 and declines == []
+    assert len(graphs) == 2 and declines == []
 
 
 # ---- with fused_single_mlp (CPU, tiny 256-aligned Flux, exact fakes of the MXFP6 ops) ------------------------
