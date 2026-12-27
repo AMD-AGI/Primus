@@ -36,9 +36,9 @@ factor; the chained optimizer step multiplies the global norm by it and Adam
 applies it together with the clip coefficient, in registers. The buffers hold
 unscaled gradients until Adam, and the update differs from the scaled-buffer one
 by the rounding of one fp32 multiply instead of two. Zeroing the gradients at
-the start of a forward/backward pass (``zero_grad_buffer``, the distributed
-optimizer's ``zero_grad``) forgets a factor that no step took: a pass that the
-rerun state machine repeats starts from none. A step the factor cannot
+the start of a forward/backward pass (``zero_grad_buffer``, an optimizer's
+``zero_grad``) forgets a factor that no step took: a pass that the rerun state
+machine repeats starts from none. A step the factor cannot
 ride is scaled on the buffers as Megatron does, before its gradients are
 prepared: an optimizer that is not a chain of distributed optimizers over
 exactly the model chunks that deferred, chunks with different factors, a step
@@ -202,15 +202,21 @@ def _forget_scale_on_optimizer_zero_grad(optimizer_type) -> None:
     ``zero_grad_buffer`` does. Megatron zeroes both at the start of every forward/backward pass,
     also of one the rerun state machine repeats before the optimizer steps; a patch that
     replaces ``zero_grad_buffer`` after this one (FP8 delayed scaling's streamed zeroing) takes
-    the forgetting there with it, and the repeated pass's factor would multiply the first's."""
+    the forgetting there with it, and the repeated pass's factor would multiply the first's.
+    An optimizer that does not list its model chunks (Megatron's non-distributed ones, built
+    over every chunk of the model) forgets every factor."""
 
     original_zero_grad = optimizer_type.zero_grad
 
     @wraps(original_zero_grad)
     def patched_zero_grad(self, *args, **kwargs):
         if _DEFERRED_SCALE:
-            for chunk in getattr(self, "model_chunks", None) or ():
-                _drop_deferred_scale(chunk)
+            chunks = getattr(self, "model_chunks", None)
+            if chunks is None:
+                _DEFERRED_SCALE.clear()
+            else:
+                for chunk in chunks:
+                    _drop_deferred_scale(chunk)
         return original_zero_grad(self, *args, **kwargs)
 
     optimizer_type.zero_grad = patched_zero_grad
@@ -230,6 +236,25 @@ def _settle_scale_before_prepare_grads(optimizer_type) -> None:
         return original_prepare_grads(self, *args, **kwargs)
 
     optimizer_type.prepare_grads = patched_prepare_grads
+
+
+def _install_token_grad_scale(ddp_type, optimizer_base, chained_type) -> None:
+    """PRIMUS_FUSED_ADAM_TOKEN_GRAD_SCALE: ``ddp_type.scale_gradients`` is left to Adam, and every
+    optimizer class under ``optimizer_base`` that prepares or zeroes gradients itself settles or
+    forgets the factor there (``chained_type`` asks its children for both)."""
+
+    _defer_ddp_scale_gradients(ddp_type)
+    seen, stack = set(), [optimizer_base]
+    while stack:
+        optimizer_type = stack.pop()
+        stack.extend(optimizer_type.__subclasses__())
+        if optimizer_type in seen or optimizer_type is chained_type or optimizer_type is optimizer_base:
+            continue
+        seen.add(optimizer_type)
+        if "prepare_grads" in vars(optimizer_type):
+            _settle_scale_before_prepare_grads(optimizer_type)
+        if "zero_grad" in vars(optimizer_type):
+            _forget_scale_on_optimizer_zero_grad(optimizer_type)
 
 
 def _grad_prescale(optimizer) -> float:
@@ -897,18 +922,7 @@ def _install_patch() -> None:
             DistributedDataParallel as ddp_type,
         )
 
-        _defer_ddp_scale_gradients(ddp_type)
-        _forget_scale_on_optimizer_zero_grad(DistributedOptimizer)
-        # every optimizer that prepares gradients itself (the chained one asks its children)
-        seen, stack = set(), [MegatronOptimizer]
-        while stack:
-            optimizer_type = stack.pop()
-            stack.extend(optimizer_type.__subclasses__())
-            if optimizer_type in seen or optimizer_type is ChainedOptimizer:
-                continue
-            seen.add(optimizer_type)
-            if "prepare_grads" in vars(optimizer_type) and optimizer_type is not MegatronOptimizer:
-                _settle_scale_before_prepare_grads(optimizer_type)
+        _install_token_grad_scale(ddp_type, MegatronOptimizer, ChainedOptimizer)
 
     mark_patched(FusedAdam, _PATCH_KEY)
     log_rank_0(

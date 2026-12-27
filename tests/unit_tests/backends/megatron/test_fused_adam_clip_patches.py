@@ -20,6 +20,7 @@ from primus.backends.megatron.patches.te_patches.fused_adam_clip_patches import 
     _get_decoupled_grads_for_grad_norm,
     _get_grad_norm_tensor,
     _grad_prescale,
+    _install_token_grad_scale,
     _load_extension,
     _prepare_bf16_writeback,
     _settle_scale_before_prepare_grads,
@@ -566,6 +567,116 @@ def test_optimizer_zero_grad_forgets_the_deferred_scale(deferred_ddp):
     optimizer.zero_grad()
     assert [kept[1] for kept in _DEFERRED_SCALE.values()] == [0.25]
     assert ddp.scaled == [] and other.scaled == []
+
+
+def test_an_optimizer_without_model_chunks_forgets_every_deferred_scale(deferred_ddp):
+    """Megatron's non-distributed optimizers do not list their model chunks: the pass one of them
+    starts is every chunk's."""
+
+    class FakeFP32Optimizer:
+        def zero_grad(self, set_to_none=True):
+            return "zeroed"
+
+    _forget_scale_on_optimizer_zero_grad(FakeFP32Optimizer)
+    deferred_ddp.zero_grad_buffer = lambda self: None  # replaced after the patch: it forgets nothing
+    a, b = deferred_ddp(), deferred_ddp()
+    optimizer = FakeFP32Optimizer()
+    for _ in range(2):  # the pass and its rerun
+        a.zero_grad_buffer()
+        b.zero_grad_buffer()
+        assert optimizer.zero_grad() == "zeroed"
+        a.scale_gradients(0.5)
+        b.scale_gradients(0.5)
+    assert sorted(kept[1] for kept in _DEFERRED_SCALE.values()) == [0.5, 0.5]
+    optimizer.zero_grad()
+    assert not _DEFERRED_SCALE
+    assert a.scaled == [] and b.scaled == []
+
+
+def test_every_optimizer_class_settles_and_forgets_the_deferred_scale():
+    """The wiring of PRIMUS_FUSED_ADAM_TOKEN_GRAD_SCALE: each optimizer class under Megatron's base
+    that zeroes or prepares gradients itself is patched (the distributed one, those that do not
+    list their model chunks, a subclass through the method it inherits); the base and the chained
+    optimizer, which asks its children, are left as they are."""
+
+    class FakeDDP:
+        def __init__(self):
+            self.scaled = []
+
+        def scale_gradients(self, scaling_factor):
+            self.scaled.append(float(scaling_factor))
+
+        def zero_grad_buffer(self):
+            pass
+
+    class Base:
+        def zero_grad(self, set_to_none=True):
+            raise NotImplementedError
+
+        def prepare_grads(self):
+            raise NotImplementedError
+
+    class Distributed(Base):
+        def __init__(self, *chunks):
+            self.model_chunks = list(chunks)
+
+        def zero_grad(self, set_to_none=True):
+            return "distributed"
+
+        def prepare_grads(self):
+            return False
+
+    class Plain(Base):
+        def zero_grad(self, set_to_none=True):
+            return "plain"
+
+        def prepare_grads(self):
+            return False
+
+    class Inheriting(Plain):
+        pass
+
+    class Chained(Base):
+        def zero_grad(self, set_to_none=True):
+            return "chained"
+
+        def prepare_grads(self):
+            return "chained"
+
+    untouched = {
+        (cls, name): vars(cls)[name] for cls in (Base, Chained) for name in ("zero_grad", "prepare_grads")
+    }
+    _DEFERRED_SCALE.clear()
+    try:
+        _install_token_grad_scale(FakeDDP, Base, Chained)
+        assert all(vars(cls)[name] is method for (cls, name), method in untouched.items())
+        assert "zero_grad" not in vars(Inheriting) and "prepare_grads" not in vars(Inheriting)
+        FakeDDP.zero_grad_buffer = lambda self: None  # a later patch replaces it: it forgets nothing
+        a, b = FakeDDP(), FakeDDP()
+        # scale_gradients is left to Adam
+        a.scale_gradients(0.5)
+        b.scale_gradients(0.25)
+        assert a.scaled == [] and len(_DEFERRED_SCALE) == 2
+        # the distributed optimizer's zero_grad forgets its chunks' factors only
+        assert Distributed(a).zero_grad() == "distributed"
+        assert [kept[1] for kept in _DEFERRED_SCALE.values()] == [0.25]
+        # one that does not list its chunks forgets all of them
+        a.scale_gradients(0.5)
+        assert Inheriting().zero_grad() == "plain"
+        assert not _DEFERRED_SCALE
+        # prepare_grads outside the chained step scales the buffers by what is owed
+        a.scale_gradients(0.5)
+        assert Distributed(a).prepare_grads() is False
+        assert a.scaled == [0.5] and not _DEFERRED_SCALE
+        b.scale_gradients(0.25)
+        assert Inheriting().prepare_grads() is False
+        assert b.scaled == [0.25] and not _DEFERRED_SCALE
+        # the chained optimizer leaves both to its children
+        a.scale_gradients(0.5)
+        assert Chained().zero_grad() == "chained" and Chained().prepare_grads() == "chained"
+        assert len(_DEFERRED_SCALE) == 1 and a.scaled == [0.5]
+    finally:
+        _DEFERRED_SCALE.clear()
 
 
 def test_a_collected_chunk_owes_nothing(deferred_ddp):
