@@ -109,7 +109,9 @@ def install_rows_ops(monkeypatch, calls, seen=None, x_dtype=None):
         return _FakeAdaLNModulate.apply(x, _as_b1h(scale_p1, x), _as_b1h(shift, x), eps, True)
 
     def alias_op(x, scale_p1, shift, eps=1e-6, rows=None, res_rows=None):
-        calls[OP] += 1
+        # a Counter update is not traced: dynamo guards on the value, so the trace's own update would recompile each block
+        if not torch.compiler.is_compiling():
+            calls[OP] += 1
         y, xa = checked_alias(x, scale_p1, shift, eps, OP)
         if res_rows:  # (y, x[:, :T], x[:, T:])
             return y, xa[:, :res_rows], xa[:, res_rows:]
@@ -118,9 +120,10 @@ def install_rows_ops(monkeypatch, calls, seen=None, x_dtype=None):
     def split_op(x, scale_p1, shift, eps=1e-6, rows=None, res_rows=None):
         """(y_a, y_b, x): ``y_b`` an alias of ``y_a``; autograd sums the two consumers' gradients before the fake's backward.
         With ``res_rows=T``: (y_a, y_b, x[:, :T], x[:, T:])."""
-        calls[SPLIT_OP] += 1
-        if res_rows is not None:
-            calls[SPLIT_OP + "_res_rows"] = res_rows
+        if not torch.compiler.is_compiling():
+            calls[SPLIT_OP] += 1
+            if res_rows is not None:
+                calls[SPLIT_OP + "_res_rows"] = res_rows
         y, xa = checked_alias(x, scale_p1, shift, eps, SPLIT_OP)
         if res_rows:
             return y, y.view_as(y), xa[:, :res_rows], xa[:, res_rows:]
