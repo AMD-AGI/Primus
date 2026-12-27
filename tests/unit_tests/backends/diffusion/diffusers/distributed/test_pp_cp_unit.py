@@ -31,6 +31,9 @@ from primus.backends.diffusion.diffusers.interface import (  # noqa: E402
     Capabilities,
     PpPlan,
 )
+from tests.unit_tests.backends.diffusion.diffusers.fixtures.torch_caps import (  # noqa: E402
+    requires_torch_pipelining,
+)
 
 VIRTUAL = dict(
     pp=2,
@@ -396,6 +399,7 @@ def test_a_wildcard_over_something_that_is_no_list_of_modules_is_refused():
 # ------------------------------------------------------------------------------------------------ the slice runner at cp
 
 
+@requires_torch_pipelining
 def test_a_slice_whose_cp_differs_from_the_degree_its_model_was_hooked_at_is_refused():
     m = torch.nn.Module()
     m._parallel_config = types.SimpleNamespace(
