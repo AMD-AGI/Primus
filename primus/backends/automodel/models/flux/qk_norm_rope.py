@@ -205,11 +205,6 @@ def fused_eps_reason(attn, hidden_states, encoder_hidden_states, image_rotary_em
     return _norm_eps_reason([getattr(attn, n, None) for n in names], names)
 
 
-def fused_eps(attn, hidden_states, encoder_hidden_states, image_rotary_emb) -> Optional[float]:
-    """eps for the op if this call is one it computes exactly as diffusers does, else None."""
-    return fused_eps_reason(attn, hidden_states, encoder_hidden_states, image_rotary_emb)[0]
-
-
 def install() -> bool:
     """Make every FLUX attention module built from now on use ``PrimusFluxAttnProcessor``. Idempotent;
     edits no diffusers source. Declines, changing nothing in diffusers, when diffusers' default processor is not its
