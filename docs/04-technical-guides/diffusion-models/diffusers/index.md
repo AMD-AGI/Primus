@@ -9,8 +9,10 @@ native diffusion backend is untouched and remains the default; the package is
 | Page | What it answers |
 |---|---|
 | [support_matrix.md](support_matrix.md) | which model declares which capability (generated from the registry) |
+| [model_api.md](model_api.md) | adding a model from another package (entry point) and declaring its capabilities |
 | [dependencies.md](dependencies.md) | pinned versions, how they are installed, who owns what |
 | [logging.md](logging.md) | metric sinks: MLflow, TensorBoard and W&B, the options and what they log |
+| [model_breadth.md](model_breadth.md) | FLUX.2 / Klein and Mochi-1 adapters: conventions, limits, what ran |
 | `primus/backends/diffusion/diffusers/README.md` | every option section, defaults and limits |
 | `examples/diffusion/configs/` | runnable configs per hardware (`MI355X/` recipes, `smoke/` end-to-end smokes) |
 

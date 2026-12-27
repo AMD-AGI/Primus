@@ -1,0 +1,505 @@
+###############################################################################
+# Copyright (c) 2026, Advanced Micro Devices, Inc.
+#
+# See LICENSE for license information.
+###############################################################################
+
+"""FLUX.2 / Klein on the diffusers path: hooks, packing, conditioning, stock-diffusers parity, refusals, LoRA, fp8 swap,
+training through the trainer and export (CPU, tiny random configs; no released weights)."""
+
+import pytest
+
+torch = pytest.importorskip("torch")
+# requires-diffusers: collected only when diffusers imports (see conftest.py)
+pytest.importorskip("peft")
+
+from diffusers import Flux2Pipeline, Flux2Transformer2DModel  # noqa: E402
+
+from primus.backends.diffusion.diffusers import registry  # noqa: E402
+from primus.backends.diffusion.diffusers.attention import cp as cp_lib  # noqa: E402
+from primus.backends.diffusion.diffusers.engine import (  # noqa: E402
+    DiffusersEngine,
+    EngineConfig,
+    LoraConfig,
+)
+from primus.backends.diffusion.diffusers.metrics import flops as flops_lib  # noqa: E402
+from primus.backends.diffusion.diffusers.models.flux2.conditioning import (  # noqa: E402
+    flux2_ids,
+)
+from primus.backends.diffusion.diffusers.models.flux2.model import (  # noqa: E402
+    PrimusFlux2Transformer,
+)
+from tests.unit_tests.backends.diffusion.diffusers.models import (  # noqa: E402
+    breadth_common as bc,
+)
+
+# head_dim 16 = sum(axes_dims_rope); in_channels 16 = 4 * 4 VAE channels
+DEV = dict(
+    patch_size=1, in_channels=16, num_layers=2, num_single_layers=2, attention_head_dim=16, num_attention_heads=2,
+    joint_attention_dim=24, timestep_guidance_channels=32, axes_dims_rope=(4, 4, 4, 4), guidance_embeds=True,
+)  # fmt: skip
+KLEIN = dict(DEV, guidance_embeds=False, num_layers=1, num_single_layers=2)  # Klein: no guidance embedder
+
+
+def tiny(cfg=KLEIN, seed=0):
+    torch.manual_seed(seed)
+    return PrimusFlux2Transformer(**cfg)
+
+
+def raw_batch(i=0, b=2, h=4, w=6, text=5, ch=16):
+    g = torch.Generator().manual_seed(i)
+    return {
+        "latents": torch.randn(b, ch, h, w, generator=g),
+        "prompt_embeds": torch.randn(b, text, DEV["joint_attention_dim"], generator=g),
+    }
+
+
+def batch(model, i=0, **kw):
+    x, cond = model.conditioning_adapter().adapt(raw_batch(i, **kw))
+    t = torch.full((x.shape[0],), 0.4)
+    return x, t, cond
+
+
+def stock_forward(stock, x, t, cond, guidance=None):
+    return stock(
+        hidden_states=x, timestep=t, guidance=guidance, encoder_hidden_states=cond["encoder_hidden_states"],
+        img_ids=cond["img_ids"], txt_ids=cond["txt_ids"], return_dict=False,
+    )[0]  # fmt: skip
+
+
+def test_registered_and_capabilities():
+    assert registry.get_by_name("flux2").primus_cls is PrimusFlux2Transformer
+    assert registry.lookup(Flux2Transformer2DModel).name == "flux2"
+    m = tiny()
+    assert PrimusFlux2Transformer.capabilities.cp and PrimusFlux2Transformer.capabilities.lora
+    registry.validate_requests(m, {"cp": 2, "lora": True})
+    for unsupported in ({"fp8": True}, {"mx": True}, {"tp": 2}, {"ep": 2}):
+        with pytest.raises(registry.RegistryError):
+            registry.validate_requests(m, unsupported)
+    caps = PrimusFlux2Transformer.capabilities
+    assert not (caps.fp8 or caps.mx or caps.tp or caps.ep or caps.pp or caps.varlen)
+    assert not caps.reference_objective_profiles
+
+
+def test_fp8_is_withheld_and_a_request_names_the_capability():
+    """No gradient check against the real Primus-Turbo FP8 linear has run: ``fp8`` is not declared, so a ``linear: fp8``
+    or ``attention.backend: fp8`` request is refused at config validation with the capability named."""
+    with pytest.raises(
+        registry.RegistryError, match=r"does not declare support for: fp8 \(declares: cp, lora\)"
+    ):
+        registry.validate_requests(PrimusFlux2Transformer, {"fp8": True})
+    with pytest.raises(
+        ValueError, match=r"needs capabilities\.fp8=True, which PrimusFlux2Transformer does not declare"
+    ):
+        bc.fp8_swap(tiny(), declare_fp8=False)  # the swap itself refuses too
+
+
+def test_wrap_units_cover_every_block():
+    m = tiny(DEV)
+    units = m.fsdp_wrap_units()
+    assert len(units) == DEV["num_layers"] + DEV["num_single_layers"]
+    assert units[: DEV["num_layers"]] == list(m.transformer_blocks)
+    assert m.activation_checkpoint_units() == units
+
+
+def test_patchify_pack_match_the_pipeline_and_roundtrip():
+    m = tiny()
+    vae = torch.randn(2, 4, 8, 6)  # VAE layout: in_channels // 4 channels
+    packed = m.pack_latents(vae)
+    ref = Flux2Pipeline._pack_latents(Flux2Pipeline._patchify_latents(vae))
+    assert packed.shape == (2, 12, 16) and torch.equal(packed, ref)
+    grid = m.unpack_latents(packed, {"img_ids": flux2_ids(2, 4, 3, 5)[0]})
+    assert grid.shape == (2, 16, 4, 3)
+    assert torch.equal(m.unpatchify_latents(grid), vae)
+    assert torch.equal(m.unpatchify_latents(grid), Flux2Pipeline._unpatchify_latents(grid))
+    # a model-space input (already patchified) is only flattened
+    assert torch.equal(m.pack_latents(grid), packed)
+    with pytest.raises(ValueError, match="even"):
+        m.pack_latents(torch.randn(1, 4, 3, 4))
+    with pytest.raises(ValueError, match="neither|fit"):
+        m.pack_latents(torch.randn(1, 5, 4, 4))
+
+
+def test_unpack_grid_sources():
+    m = tiny()
+    x = torch.randn(1, 6, 16)
+    assert m.unpack_latents(x, {"packed_hw": (2, 3)}).shape == (1, 16, 2, 3)
+    assert m.unpack_latents(x, {"packed_hw": (3, 2)}).shape == (1, 16, 3, 2)
+    with pytest.raises(ValueError, match="square"):
+        m.unpack_latents(x, {})
+    with pytest.raises(ValueError, match="does not match"):
+        m.unpack_latents(x, {"packed_hw": (4, 4)})
+    assert m.unpack_latents(torch.randn(1, 9, 16), {}).shape == (1, 16, 3, 3)  # square fallback
+
+
+def test_unpack_prefers_packed_hw_over_ids():
+    m = tiny()
+    ids = flux2_ids(1, 2, 3, 4)[0]  # a 2x3 grid
+    assert m.unpack_latents(torch.randn(1, 6, 16), {"img_ids": ids}).shape[-2:] == (2, 3)
+    assert m.unpack_latents(torch.randn(1, 6, 16), {"img_ids": ids, "packed_hw": (3, 2)}).shape[-2:] == (3, 2)
+
+
+def test_conditioning_adapter_ids_match_the_pipeline():
+    m = tiny()
+    lat, cond = m.conditioning_adapter(vae_layout=True).adapt(raw_batch(h=8, w=6, ch=4))  # VAE layout
+    assert lat.shape == (2, 12, 16)
+    ref_img = Flux2Pipeline._prepare_latent_ids(torch.zeros(2, 16, 4, 3))
+    ref_txt = Flux2Pipeline._prepare_text_ids(cond["encoder_hidden_states"])
+    assert torch.equal(cond["img_ids"], ref_img) and torch.equal(cond["txt_ids"], ref_txt)
+    assert cond["img_ids"].shape == (2, 12, 4) and cond["txt_ids"].shape == (2, 5, 4)
+    # a model-space batch: the grid is the latent grid itself
+    lat2, cond2 = m.conditioning_adapter().adapt(raw_batch(h=4, w=3, ch=16))
+    assert torch.equal(cond2["img_ids"], ref_img) and lat2.shape == (2, 12, 16)
+
+
+def test_conditioning_adapter_refusals():
+    m = tiny()
+    ad = m.conditioning_adapter()
+    with pytest.raises(ValueError, match="model space"):
+        ad.adapt(raw_batch(ch=7))
+    with pytest.raises(ValueError, match=r"T == 1"):
+        ad.adapt({**raw_batch(), "latents": torch.zeros(2, 16, 2, 4, 4)})
+    with pytest.raises(ValueError, match=r"\[B, C, H, W\]"):
+        ad.adapt({**raw_batch(), "latents": torch.zeros(2, 16, 4)})
+    with pytest.raises(ValueError, match="prompt_embeds"):
+        ad.adapt({**raw_batch(), "prompt_embeds": torch.zeros(2, 5, 3)})
+    with pytest.raises(ValueError, match="prompt_embeds"):
+        ad.adapt({**raw_batch(), "prompt_embeds": torch.zeros(5, 24)})
+
+
+def test_vae_layout_latents_are_refused_for_datasets_and_kept_for_synthetic_latents():
+    """A VAE-layout tensor (``in_channels // 4`` channels) has not been batch-norm normalized: a dataset that holds it
+    is refused instead of trained on silently. The ``synthetic_latents`` source (random values) builds the adapter
+    with ``vae_layout=True``."""
+    from primus.backends.diffusion.diffusers.data.latents import resolve_adapter
+
+    m = tiny()
+    with pytest.raises(ValueError, match=r"VAE layout.*not batch-norm normalized"):
+        m.conditioning_adapter().adapt(raw_batch(h=8, w=6, ch=4))
+    with pytest.raises(ValueError, match=r"VAE layout"):  # the 5-D form the in-tree sources emit
+        raw = raw_batch(h=8, w=6, ch=4)
+        m.conditioning_adapter().adapt({**raw, "latents": raw["latents"][:, :, None]})
+    lat, cond = m.conditioning_adapter(vae_layout=True).adapt(raw_batch(h=8, w=6, ch=4))
+    assert lat.shape == (2, 12, 16) and cond["img_ids"].shape == (2, 12, 4)
+    with pytest.raises(ValueError, match=r"not in_channels=16 \(model space\) or in_channels // 4 = 4"):
+        m.conditioning_adapter(vae_layout=True).adapt(raw_batch(ch=7))
+    # the data sources pick the mode: datasets (latents, online, preference pairs) never accept the VAE layout
+    assert resolve_adapter(m, "auto").vae_layout is False
+    assert resolve_adapter(m, "auto", synthetic=True).vae_layout is True
+    assert resolve_adapter(m, "none", synthetic=True) is None
+    with pytest.raises(ValueError, match="VAE layout"):
+        resolve_adapter(m, "model").adapt(raw_batch(h=8, w=6, ch=4))
+
+    class OtherModel:  # a model whose adapter has no such mode is built as before
+        def conditioning_adapter(self):
+            return "adapter"
+
+    assert resolve_adapter(OtherModel(), "auto", synthetic=True) == "adapter"
+
+
+def test_predict_matches_stock_diffusers_klein_and_dev():
+    for cfg, guidance in ((KLEIN, None), (DEV, torch.full((2,), 3.5))):
+        m = tiny(cfg).eval()
+        stock = Flux2Transformer2DModel(**cfg).eval()
+        stock.load_state_dict(m.state_dict())
+        x, t, cond = batch(m)
+        with torch.no_grad():
+            got = m.predict(x, t, cond, guidance=guidance)
+            want = stock_forward(stock, x, t, cond, guidance)
+        assert torch.equal(got, want) and got.shape == x.shape  # timestep goes through unscaled
+
+
+def test_guidance_rules():
+    dev, klein = tiny(DEV).eval(), tiny(KLEIN).eval()
+    x, t, cond = batch(dev)
+    with pytest.raises(ValueError, match="guidance"):
+        dev.predict(x, t, cond)
+    with torch.no_grad():  # a model without a guidance embedder ignores it
+        assert torch.equal(
+            klein.predict(x, t, cond), klein.predict(x, t, cond, guidance=torch.full((2,), 9.0))
+        )
+        a = dev.predict(x, t, cond, guidance=torch.full((2,), 1.0))
+        b = dev.predict(x, t, cond, guidance=torch.full((2,), 4.0))
+    assert not torch.allclose(a, b)
+
+
+def test_predict_builds_missing_ids_from_the_grid():
+    m = tiny().eval()
+    x, t, cond = batch(m, h=6, w=6)  # 9 tokens: square
+    bare = {"encoder_hidden_states": cond["encoder_hidden_states"]}
+    with torch.no_grad():
+        assert torch.equal(m.predict(x, t, bare), m.predict(x, t, cond))
+        x2, _, cond2 = batch(m, h=4, w=6)
+        out = m.predict(x2, t, {"encoder_hidden_states": cond2["encoder_hidden_states"], "packed_hw": (4, 6)})
+        assert torch.equal(out, m.predict(x2, t, cond2))
+        with pytest.raises(ValueError, match="square"):
+            m.predict(x2, t, {"encoder_hidden_states": cond2["encoder_hidden_states"]})
+
+
+def test_gradients_are_finite():
+    for cfg in (KLEIN, DEV):
+        m = tiny(cfg)
+        x, t, cond = batch(m)
+        guidance = torch.full((2,), 3.5) if cfg["guidance_embeds"] else None
+        bc.assert_grads_finite(m, x, t, cond, guidance=guidance)
+
+
+def test_checkpoint_loads_in_stock_diffusers_and_back(tmp_path):
+    m = tiny().eval()
+    m.save_pretrained(tmp_path / "ckpt")
+    stock = Flux2Transformer2DModel.from_pretrained(tmp_path / "ckpt").eval()
+    primus = PrimusFlux2Transformer.load({"load_from_pretrained_path": str(tmp_path / "ckpt")}).eval()
+    x, t, cond = batch(m)
+    with torch.no_grad():
+        a = stock_forward(stock, x, t, cond)
+        assert torch.equal(a, primus.predict(x, t, cond)) and torch.equal(a, m.predict(x, t, cond))
+    assert isinstance(primus, PrimusFlux2Transformer)
+
+
+def test_load_picks_the_transformer_subfolder_of_a_pipeline_dir(tmp_path):
+    tiny().save_pretrained(tmp_path / "pipe" / "transformer")
+    (tmp_path / "pipe" / "model_index.json").write_text("{}")
+    loaded = PrimusFlux2Transformer.load({"load_from_pretrained_path": str(tmp_path / "pipe")})
+    assert isinstance(loaded, PrimusFlux2Transformer)
+
+
+def test_load_random_init_and_refusals():
+    a = PrimusFlux2Transformer.load({"arch": KLEIN, "seed": 3})
+    b = PrimusFlux2Transformer.load({"arch": KLEIN, "seed": 3})
+    c = PrimusFlux2Transformer.load({"arch": KLEIN, "seed": 4})
+    sa, sb, sc = a.state_dict(), b.state_dict(), c.state_dict()
+    assert all(torch.equal(sa[k], sb[k]) for k in sa) and any(not torch.equal(sa[k], sc[k]) for k in sa)
+    assert PrimusFlux2Transformer.load(
+        {"arch": KLEIN}, torch_dtype=torch.bfloat16
+    ).x_embedder.weight.dtype == (torch.bfloat16)
+    with pytest.raises(ValueError, match="load_from_pretrained_path"):
+        PrimusFlux2Transformer.load({})
+    with pytest.raises(ValueError, match="random init"):
+        PrimusFlux2Transformer.load({"load_from_pretrained_path": "/x", "arch": KLEIN})
+    with pytest.raises(ValueError, match="random init"):
+        PrimusFlux2Transformer.load({"load_from_pretrained_path": "/x", "seed": 1})
+
+
+def test_cp_plan_is_the_stock_plan_and_matches_the_model():
+    m = tiny()
+    plan = m.cp_plan()
+    assert plan is Flux2Transformer2DModel._cp_plan and cp_lib.resolve_plan(m) is plan
+    inputs = plan[""]
+    import inspect
+
+    params = set(inspect.signature(Flux2Transformer2DModel.forward).parameters)
+    assert set(inputs) <= params  # every split input is a forward argument
+    assert {"hidden_states", "encoder_hidden_states", "img_ids", "txt_ids"} == set(inputs)
+    assert all(v.split_dim == 1 and v.expected_dims == 3 for v in inputs.values())
+    assert dict(m.named_modules())["proj_out"] is not None and "proj_out" in plan
+    assert cp_lib.enable_context_parallel(m, 1) is m  # degree 1: no-op
+
+
+def _cp_options(opts, backend="sdpa", **parallel):
+    from primus.backends.diffusion.diffusers.distributed import (  # noqa: F401  (declare the keys)
+        ddp,
+        fsdp,
+    )
+
+    opts.load({"primus_diffusion_attention": {"backend": backend}, "primus_diffusion_parallel": parallel})
+
+
+def test_context_parallel_refuses_fp32_blocks_under_bf16_autocast_with_the_sdpa_backend(fresh_options):
+    """diffusers' native attention backward re-runs SDPA outside autocast and rejects the mixed float and bfloat16 q, k,
+    v that fp32 QK-norm weights produce: refused at build time, with the way out in the message."""
+    m = tiny()  # fp32 block parameters
+    _cp_options(fresh_options, "sdpa")
+    with pytest.raises(ValueError, match=r"backend: flash.*bf16_all_gather: blocks.*bf16"):
+        m.check_context_parallel(2, 1, torch.bfloat16)
+    m.check_context_parallel(2, 1, None)  # no autocast: nothing mixes
+    m.check_context_parallel(2, 1, torch.float32)
+    _cp_options(fresh_options, "flash")  # the Primus-Turbo flash backend does not take the native backward
+    m.check_context_parallel(2, 1, torch.bfloat16)
+    _cp_options(fresh_options, "sdpa")
+    tiny().to(torch.bfloat16).check_context_parallel(2, 1, torch.bfloat16)  # blocks loaded in bf16
+
+
+def test_context_parallel_bf16_gather_lifts_the_refusal_only_under_fsdp(fresh_options):
+    m = tiny()
+    for gather in ("blocks", True):
+        _cp_options(fresh_options, "sdpa", bf16_all_gather=gather, sharding="zero3")
+        m.check_context_parallel(2, 1, torch.bfloat16)  # FSDP2 gathers the blocks in bf16
+    _cp_options(fresh_options, "sdpa", bf16_all_gather=False, sharding="zero3")
+    with pytest.raises(ValueError, match="fp32 block parameters"):
+        m.check_context_parallel(2, 1, torch.bfloat16)
+    # ddp has no gather: the blocks stay fp32
+    _cp_options(fresh_options, "sdpa", bf16_all_gather="blocks", sharding="ddp")
+    with pytest.raises(ValueError, match="fp32 block parameters"):
+        m.check_context_parallel(2, 1, torch.bfloat16)
+
+
+def test_the_context_parallel_build_hook_refuses_before_the_plan_is_installed(fresh_options, monkeypatch):
+    from types import SimpleNamespace
+
+    _cp_options(fresh_options, "sdpa")
+    monkeypatch.setattr(cp_lib, "cp_degrees", lambda: (2, 1))
+    enabled = []
+    monkeypatch.setattr(
+        cp_lib, "enable_context_parallel", lambda model, u, r: enabled.append((u, r)) or model
+    )
+    hook, m = cp_lib.ContextParallelBuildHook(), tiny()
+    with pytest.raises(ValueError, match="fp32 block parameters"):  # the engine's autocast dtype is bf16
+        hook.apply(m, SimpleNamespace(autocast_dtype=torch.bfloat16))
+    assert enabled == []
+    assert hook.apply(m, SimpleNamespace(autocast_dtype=None)) is m and enabled == [(2, 1)]
+    _cp_options(fresh_options, "flash")
+    hook.apply(m, SimpleNamespace(autocast_dtype=torch.bfloat16))
+    assert enabled == [(2, 1), (2, 1)]
+
+
+def test_quant_filters_exclude_norm_and_modulation_names():
+    # The exclude is defensive: no block linear of the stock model carries these names, so name the filter directly.
+    f = tiny(DEV).quant_filters()
+    assert f.matches("transformer_blocks.0.attn.to_q")
+    for n in ("transformer_blocks.0.norm1.linear", "single_transformer_blocks.0.modulation.linear"):
+        assert not f.matches(n)
+
+
+def test_quant_filters_select_block_linears_only():
+    m = tiny(DEV)
+    expected = {n for n in bc.linears(m) if m.quant_filters().matches(n)}
+    swapped, report = bc.fp8_swap(m)
+    assert swapped == expected and expected != set(bc.linears(m)) and report.total == len(expected)
+    assert all(n.startswith(("transformer_blocks.", "single_transformer_blocks.")) for n in swapped)
+    assert any(n.startswith("single_transformer_blocks.") for n in swapped)
+    assert any(n.startswith("transformer_blocks.") for n in swapped)
+    for n in ("x_embedder", "context_embedder", "proj_out"):
+        assert n not in swapped
+    assert not any("modulation" in n or "norm" in n for n in swapped)
+    x, t, cond = batch(m)
+    bc.FakeLinear.calls = 0
+    m.predict(x, t, cond, guidance=torch.ones(2))
+    assert bc.FakeLinear.calls == len(expected)  # forward runs through the swapped linears
+
+
+def test_flops_rules_match_real_modules_and_scale():
+    m = tiny(DEV)
+    x, t, cond = batch(m)
+    f = m.flops_per_sample(x, cond)
+    assert f > 0 and f == m.flops_per_sample(x, cond)
+    x2, _, cond2 = batch(m, h=8, w=6)  # twice the image tokens (24 -> 48), same text
+    assert 1.5 * f < m.flops_per_sample(x2, cond2) < 2 * f
+    _, _, cond3 = batch(m, text=11)
+    assert m.flops_per_sample(x, cond3) > f
+    # every rule pattern of the model matches at least one module (a typo would silently count at image tokens)
+    import inspect
+    import re
+
+    src = inspect.getsource(PrimusFlux2Transformer.flops_per_sample)
+    patterns = re.findall(r'\("([^"]+)", (?:1|txt|img \+ txt)\)', src)
+    assert len(patterns) == 9
+    names = [n for n, _ in m.named_modules()]
+    for pat in patterns:
+        assert any(flops_lib._matches(flops_lib._clean(n), pat) for n in names), pat
+
+
+def test_flops_equal_an_independent_hand_count():
+    m = tiny(DEV)
+    x, t, cond = batch(m, h=4, w=6, text=5)
+    n, txt = 24, 5
+    total = 0
+    for name, mod in m.named_modules():
+        if isinstance(mod, torch.nn.Linear):
+            pos = n
+            if name.startswith(
+                ("time_guidance_embed", "double_stream_modulation", "single_stream_modulation", "norm_out")
+            ):
+                pos = 1
+            elif name == "context_embedder" or (
+                name.startswith("transformer_blocks.")
+                and (".attn.add_" in name or "to_add_out" in name or ".ff_context." in name)
+            ):
+                pos = txt
+            elif name.startswith("single_transformer_blocks."):
+                pos = n + txt
+            total += 3 * 2 * mod.in_features * mod.out_features * pos
+    blocks = DEV["num_layers"] + DEV["num_single_layers"]
+    total += 3 * blocks * 4 * (n + txt) ** 2 * DEV["num_attention_heads"] * DEV["attention_head_dim"]
+    assert m.flops_per_sample(x, cond) == total
+
+
+def _engine():
+    eng = DiffusersEngine(tiny(), EngineConfig(lr=1e-2, lora=LoraConfig(rank=4)))
+    eng.initialize()
+    return eng
+
+
+def test_lora_trains_only_the_adapter():
+    eng = _engine()
+    trainable = [n for n, p in eng.module.named_parameters() if p.requires_grad]
+    assert trainable and all("lora_" in n for n in trainable)
+    x, t, cond = batch(tiny())
+    before = {n: p.detach().clone() for n, p in eng.module.named_parameters()}
+    eng.optimizer_zero_grad()
+
+    def loss_fn(outputs, b):
+        return torch.nn.functional.mse_loss(outputs.prediction.float(), b["target"]), {}
+
+    eng.forward_backward_batch(
+        {"noisy_latents": x, "timesteps": t, "conditioning": cond, "target": torch.randn_like(x)}, loss_fn
+    )
+    eng.optimizer_step()
+    moved = [n for n, p in eng.module.named_parameters() if not torch.equal(p, before[n])]
+    assert moved and all("lora_" in n for n in moved)
+
+
+def test_trains_with_falling_loss_through_the_trainer_and_exports(tmp_path, fresh_options):
+    model = tiny()
+    losses, trainer, out = bc.run_trainer(tmp_path, "flux2", model, lambda i: raw_batch(i))
+    assert len(losses) == 30 and all(torch.isfinite(torch.tensor(v)) for v in losses)
+    assert sum(losses[-10:]) < sum(losses[:10])
+    stock = Flux2Transformer2DModel.from_pretrained(out / "final")  # the export loads in stock diffusers
+    assert isinstance(stock, Flux2Transformer2DModel)
+    x, t, cond = batch(model)
+    with torch.no_grad():
+        trained = trainer.engine._base_model().eval().cpu()  # the trainer leaves it on the GPU of a GPU node
+        assert torch.allclose(stock_forward(stock.eval(), x, t, cond), trained.predict(x, t, cond), atol=1e-4)
+
+
+def test_conditioning_adapter_accepts_t1_five_d_latents_like_the_in_tree_sources():
+    ad = tiny().conditioning_adapter()
+    raw = raw_batch()
+    five = {**raw, "latents": raw["latents"][:, :, None]}
+    (x4, c4), (x5, c5) = ad.adapt(raw), ad.adapt(five)
+    assert torch.equal(x4, x5) and all(torch.equal(c4[k], c5[k]) for k in c4)
+
+
+@pytest.mark.parametrize(
+    "latent_c,latent_hw", [(16, 4), (4, 8)]
+)  # model-space grid, and VAE layout (patchified here)
+def test_trains_through_the_in_tree_synthetic_latents_source(tmp_path, fresh_options, latent_c, latent_hw):
+    model = tiny()
+    shape = dict(
+        latent_c=latent_c,
+        latent_t=1,
+        latent_h=latent_hw,
+        latent_w=latent_hw,
+        text_len=5,
+        text_dim=DEV["joint_attention_dim"],
+    )
+    losses, _, _ = bc.run_trainer(tmp_path, "flux2", model, None, steps=3, synthetic=shape)
+    assert len(losses) == 3 and all(torch.isfinite(torch.tensor(v)) for v in losses)
+
+
+#: transformer/config.json of black-forest-labs/FLUX.2-klein-base-4B (the distilled klein-4B has the same values)
+KLEIN_4B = dict(
+    num_attention_heads=24, attention_head_dim=128, num_layers=5, num_single_layers=20, joint_attention_dim=7680,
+    in_channels=128, mlp_ratio=3.0, axes_dims_rope=(32, 32, 32, 32), rope_theta=2000,
+    timestep_guidance_channels=256, guidance_embeds=False,
+)  # fmt: skip
+
+
+def test_released_klein_4b_shape_builds_on_the_meta_device():
+    with torch.device("meta"):
+        m = PrimusFlux2Transformer.load({"arch": KLEIN_4B})
+    assert len(m.transformer_blocks) == 5 and len(m.single_transformer_blocks) == 20
+    assert len(m.fsdp_wrap_units()) == 25 and not m.config.guidance_embeds
+    assert (
+        3e9 < sum(p.numel() for p in m.parameters()) < 5e9
+    )  # a 4B-class model (read off the shape, not a checkpoint)
+    assert sum(1 for n, p in m.named_parameters() if n.startswith("transformer_blocks.")) > 0
