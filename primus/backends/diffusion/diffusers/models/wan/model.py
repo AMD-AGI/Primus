@@ -4,6 +4,25 @@
 # See LICENSE for license information.
 ###############################################################################
 
+# Adapted from Hugging Face diffusers
+# (src/diffusers/models/transformers/transformer_wan.py) (Apache License 2.0),
+# https://github.com/huggingface/diffusers
+# Modified by Advanced Micro Devices, Inc.
+#
+# Copyright 2025 The Wan Team and The HuggingFace Team. All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 """Wan 2.1 T2V on the diffusers path: a subclass of ``WanTransformer3DModel`` with the Primus hooks.
 
 ``predict`` takes the contract's ``timestep`` in ``[0, 1]`` and scales it by ``timestep_scale`` (default 1000, the
@@ -20,10 +39,12 @@ import json
 import os
 from typing import Any, Mapping, Optional
 
+import torch
 from diffusers import WanTransformer3DModel
 
 from primus.backends.diffusion.diffusers.interface import (
     Capabilities,
+    PpPlan,
     PrimusDiffusionModel,
     QuantFilters,
     TpHeadPlan,
@@ -45,6 +66,62 @@ SIDECAR = "primus_wan.json"
 NUM_TRAIN_TIMESTEPS = 1000
 
 
+def wan_stage_forward(model, blocks, carry, shape, first, last):
+    """One pipeline stage of ``WanTransformer3DModel.forward`` (T2V and I2V; ``distributed/pp.py`` installs it).
+
+    The model's own non-block glue, in the stock order and with the stock arithmetic, around the ``blocks`` this stage
+    owns: the first stage runs the preamble (rotary table, patch embedding, condition embedder, image/text context
+    concat), a middle stage only the block loop, the last stage the block loop and the epilogue (output norm,
+    projection, unpatchify). The block, attention and processor code is not copied; the prologue/epilogue glue is
+    adapted from diffusers (see the file header). ``carry`` is ``(latents, timestep, text
+    [, image])`` for the first stage and the previous stage's ``(hidden_states, encoder_hidden_states, timestep_proj,
+    temb)`` otherwise; a non-last stage returns the 4-tuple, the last stage the prediction. ``shape`` is the latent
+    shape ``(B, C, F, H, W)``: the rotary table reads only it, so every stage recomputes the table locally. The stage-glue test
+    compares the composed stages with the stock forward bit for bit, so a diffusers change to the glue fails there.
+    ``timestep`` must be ``[B]`` (Wan 2.2 TI2V's per-token ``[B, seq]`` timestep is not covered).
+    """
+    batch_size, _, num_frames, height, width = shape
+    p_t, p_h, p_w = model.config.patch_size
+    rotary_emb = model.rope(torch.empty(shape, device="meta"))  # reads only .shape
+    if first:
+        hidden_states, timestep, encoder_hidden_states, *image = carry
+        if timestep.ndim != 1:
+            raise ValueError(
+                f"pipeline parallelism covers a per-sample timestep [B]; got a timestep of shape "
+                f"{tuple(timestep.shape)} (Wan 2.2 TI2V per-token timesteps are not supported)"
+            )
+        hidden_states = model.patch_embedding(hidden_states)
+        hidden_states = hidden_states.flatten(2).transpose(1, 2)
+        hidden_states = hidden_states.contiguous()
+        temb, timestep_proj, encoder_hidden_states, encoder_hidden_states_image = model.condition_embedder(
+            timestep, encoder_hidden_states, image[0] if image else None, timestep_seq_len=None
+        )
+        timestep_proj = timestep_proj.unflatten(1, (6, -1))
+        if encoder_hidden_states_image is not None:
+            encoder_hidden_states = torch.concat([encoder_hidden_states_image, encoder_hidden_states], dim=1)
+    else:
+        hidden_states, encoder_hidden_states, timestep_proj, temb = carry
+    for block in blocks:
+        hidden_states = block(hidden_states, encoder_hidden_states, timestep_proj, rotary_emb)
+    if not last:
+        return hidden_states, encoder_hidden_states, timestep_proj, temb
+    shift, scale = (model.scale_shift_table + temb.unsqueeze(1)).chunk(2, dim=1)
+    hidden_states = (model.norm_out(hidden_states.float()) * (1 + scale) + shift).type_as(hidden_states)
+    hidden_states = model.proj_out(hidden_states)
+    hidden_states = hidden_states.reshape(
+        batch_size, num_frames // p_t, height // p_h, width // p_w, p_t, p_h, p_w, -1
+    )
+    hidden_states = hidden_states.permute(0, 7, 1, 4, 2, 5, 3, 6)
+    return hidden_states.flatten(6, 7).flatten(4, 5).flatten(2, 3)
+
+
+def wan_first_args(model, latents, timestep, conditioning):
+    """The first stage's positional arguments: what ``PrimusWanTransformer.predict`` passes to the stock forward."""
+    args = (latents, timestep * model.timestep_scale, conditioning["encoder_hidden_states"])
+    image = conditioning.get("encoder_hidden_states_image")
+    return args if image is None else args + (image,)
+
+
 @register_model(WanTransformer3DModel, name="wan")
 class PrimusWanTransformer(PrimusDiffusionModel, WanTransformer3DModel):
     INTERFACE_VERSION = 1
@@ -53,6 +130,7 @@ class PrimusWanTransformer(PrimusDiffusionModel, WanTransformer3DModel):
     capabilities = Capabilities(
         cp=True,
         tp=True,
+        pp=True,
         fp8=True,
         mx=True,
         lora=True,
@@ -73,6 +151,11 @@ class PrimusWanTransformer(PrimusDiffusionModel, WanTransformer3DModel):
 
         Under context parallelism the video tokens are split evenly over the CP ranks (the text context is not
         split); a latent shape whose token count does not divide by the CP degree is refused here, by name."""
+        if getattr(self, "pp_stage", None) is not None:
+            raise RuntimeError(
+                "this rank holds pipeline stage %d of %d: the model cannot predict on its own (use the pipeline engine)"
+                % self.pp_stage
+            )
         from primus.backends.diffusion.diffusers.attention.cp import require_even_split
 
         require_even_split(
@@ -142,7 +225,22 @@ class PrimusWanTransformer(PrimusDiffusionModel, WanTransformer3DModel):
         self.sidecar_objective_profile = saved.get("objective_profile")
 
     def fsdp_wrap_units(self):
-        return list(self.blocks)
+        # a pipeline stage keeps its blocks in an nn.ModuleDict (original index keys): iterate the modules, not the keys
+        return (
+            list(self.blocks.values()) if isinstance(self.blocks, torch.nn.ModuleDict) else list(self.blocks)
+        )
+
+    def pp_plan(self) -> PpPlan:
+        """Pipeline stages: blocks split contiguously, the embedders on the first stage, the output norm and
+        projection on the last, the parameter-free ``rope`` on every stage (it recomputes the rotary table locally).
+        """
+        return PpPlan(
+            blocks="blocks",
+            prologue=("patch_embedding", "condition_embedder"),
+            epilogue=("norm_out", "proj_out", "scale_shift_table"),
+            forward=wan_stage_forward,
+            first_args=wan_first_args,
+        )
 
     def _tp_attentions(self):
         """``(name, WanAttention)`` of every self- and cross-attention module."""
@@ -249,7 +347,8 @@ class PrimusWanTransformer(PrimusDiffusionModel, WanTransformer3DModel):
 
     def ac_ffn_up_linears(self):
         """Each block's FFN up-projection (``dim -> ffn_dim``), whose output selective AC can keep."""
-        return [block.ffn.net[0].proj for block in self.blocks]
+        blocks = self.blocks.values() if isinstance(self.blocks, torch.nn.ModuleDict) else self.blocks
+        return [block.ffn.net[0].proj for block in blocks]
 
     def ac_qkv_linears(self):
         """Each block's self-attention ``to_q``, ``to_k``, ``to_v`` (three per block, in block order; the one fused

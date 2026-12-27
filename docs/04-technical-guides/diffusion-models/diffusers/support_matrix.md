@@ -18,8 +18,8 @@ Model interface version 1. Rows: `model.name` in a config; the diffusers class i
 | `flux2` | `PrimusFlux2Transformer` | `Flux2Transformer2DModel` | yes | - | - | - | - | - | yes | - | - |
 | `mochi` | `PrimusMochiTransformer` | `MochiTransformer3DModel` | - | - | - | - | - | - | yes | - | - |
 | `qwen_image` | `PrimusQwenImageTransformer` | `QwenImageTransformer2DModel` | yes | yes | - | - | yes | - | yes | yes | - |
-| `wan` | `PrimusWanTransformer` | `WanTransformer3DModel` | yes | yes | - | - | yes | yes | yes | yes | yes |
-| `wan2_2_a14b` | `PrimusWan22A14BTransformer` | `WanTransformer3DModel` | yes | yes | - | - | yes | yes | yes | yes | - |
+| `wan` | `PrimusWanTransformer` | `WanTransformer3DModel` | yes | yes | - | yes | yes | yes | yes | yes | yes |
+| `wan2_2_a14b` | `PrimusWan22A14BTransformer` | `WanTransformer3DModel` | yes | yes | - | yes | yes | yes | yes | yes | - |
 
 <!-- END GENERATED: capabilities -->
 
@@ -32,6 +32,8 @@ is supported: TP 2 is supported for Wan 2.2 A14B (loss-curve check) and verified
 optimizer path, not training steps) and Qwen-Image (step-1 gradients on synthetic input, not training steps or real data), in the
 configurations listed in [tensor_parallel.md](tensor_parallel.md), "Support levels", and every other TP use is experimental (that
 section also has the opt-ins compile and sequence parallelism, and the refusals, which include `mx` linears under TP).
+`pp` is experimental: it is validated on CPU and on tiny models on GPU only (see
+[pipeline_parallel.md](pipeline_parallel.md)).
 
 ## Features every model has (not capability-gated)
 

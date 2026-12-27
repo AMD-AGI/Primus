@@ -11,6 +11,7 @@ from primus.backends.diffusion.diffusers.distributed import (
     flat_buckets,
     fsdp,
     mx6_prequant_gather,
+    pp,
     projection_fusion,
     tp,
 )
@@ -23,6 +24,7 @@ for _hook in (
     projection_fusion.ProjectionFusionBuildHook(),
     tp.TpBuildHook(),
     fsdp.ActivationCheckpointBuildHook(),
+    pp.PpBuildHook(),
     mx6_prequant_gather.MXFP6PrequantGatherBuildHook(),
     fsdp.FsdpBuildHook(),
     ddp.DdpBuildHook(),
