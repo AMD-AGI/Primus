@@ -1,0 +1,743 @@
+###############################################################################
+# Copyright (c) 2026, Advanced Micro Devices, Inc.
+#
+# See LICENSE for license information.
+###############################################################################
+
+"""The training loop. Framework-free (no Primus runtime), so tests and RL code can drive it.
+
+Everything else joins through ``ExtensionPoints``: step callbacks observe, state providers add to
+checkpoints (data position, RNG, anything a PR registers), model-build hooks ran at engine initialize.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import logging
+import os
+import re
+import time
+from typing import Any, Callable, Dict, List, Mapping, Optional
+
+import torch
+
+from primus.backends.diffusion.diffusers.engine import DiffusersEngine, objective_loss
+from primus.backends.diffusion.diffusers.protocols import ExtensionPoints
+
+
+class _RngState:
+    name = "rng"
+
+    def __init__(self, generator: torch.Generator):
+        self.generator = generator
+
+    def state_dict(self) -> Dict[str, Any]:
+        return {"generator": self.generator.get_state()}
+
+    def load_state_dict(self, state: Mapping[str, Any]) -> None:
+        self.generator.set_state(state["generator"])
+
+
+class _DataState:
+    name = "data"
+
+    def __init__(self, source):
+        self.source = source
+
+    def state_dict(self):
+        return self.source.state_dict()
+
+    def load_state_dict(self, state):
+        self.source.load_state_dict(state)
+
+
+_LOG = logging.getLogger(__name__)
+_STEP_DIR = re.compile(r"^step_(\d+)$")
+
+
+def latest_checkpoint(output_dir: str) -> Optional[str]:
+    """Newest ``step_N`` directory that finished writing (has the COMPLETE marker)."""
+    if not os.path.isdir(output_dir):
+        return None
+    steps = []
+    for name in os.listdir(output_dir):
+        m = _STEP_DIR.match(name)
+        if m and os.path.exists(os.path.join(output_dir, name, "COMPLETE")):
+            steps.append((int(m.group(1)), name))
+    return os.path.join(output_dir, max(steps)[1]) if steps else None
+
+
+class TrainerLoop:
+    def __init__(
+        self,
+        engine: DiffusersEngine,
+        objective: Any,
+        data: Any,
+        *,
+        steps: int,
+        grad_accum: int = 1,
+        save_steps: int = 0,
+        output_dir: Optional[str] = None,
+        seed: int = 0,
+        extension_points: Optional[ExtensionPoints] = None,
+        final_export: Optional[Callable[[str], Any]] = None,
+        keep_last_n: int = 0,
+        keep_every_n_steps: int = 0,
+        final_save: bool = True,
+        log: Optional[Callable[[int, Dict[str, float]], None]] = None,
+        sync_free: bool = False,
+        metrics_interval: int = 1,
+        census: Optional[Any] = None,
+        lagged_event: Optional[Callable[[], Any]] = None,
+    ):
+        self.engine = engine
+        self.objective = objective
+        self.data = data
+        self.steps = steps
+        self.grad_accum = max(1, grad_accum)
+        self.save_steps = save_steps
+        self.output_dir = output_dir
+        self.log = log
+        self.final_export = (
+            final_export  #: ``fn(output_dir)`` after the final save; a collective (every rank)
+        )
+        self.keep_last_n = keep_last_n  #: retention (resilience.retention); 0 keeps every checkpoint
+        self.keep_every_n_steps = keep_every_n_steps
+        self.final_save = final_save  #: False: no end-of-run checkpoint, ``final/`` weights or export
+        self.ext = extension_points if extension_points is not None else engine.extension_points
+        self._seed = seed
+        self.generator = torch.Generator().manual_seed(seed)
+        self.step = 0
+        self.history: List[Dict[str, float]] = []
+        self.history_steps: List[int] = (
+            []
+        )  #: the step of each ``history`` entry (the sync-free loop appends late)
+        self.last_batch: Any = None  #: the latest micro-batch (a reference; callbacks read shapes from it)
+        self.last_checkpoint: Optional[str] = None  #: path of the latest save (complete once waited for)
+        self.step_batches: List[Any] = []  #: this step's micro-batches on this rank (references)
+        self.last_data_wait_s = (
+            0.0  #: host time this step spent blocked in the data iterator (no device sync)
+        )
+        self.run_config: Dict[str, Any] = (
+            {}
+        )  #: resolved settings, set by the trainer; hashed into run_summary.json
+        self.rollbacks = 0
+        # a step guard asked to stop (``check_step`` returned ``"stop"``); the run ended there
+        self.stopped = False
+        self.busy_depth = (
+            0  #: >0 while the loop is in a long non-step operation (save, reload); watchdogs pause
+        )
+        self.last_progress_time = time.monotonic()
+        # state providers of this loop; registered per loop instance on a private copy of names
+        # sync-free mode (``primus_diffusion_perf.sync_free``): no host read of a device value between steps; the metrics
+        # of step k reach the host one step later, gated on a CUDA event (``sync_free.LaggedMetrics``)
+        self.sync_free = bool(sync_free)
+        self.metrics_interval = max(1, int(metrics_interval))
+        self.census = (
+            census  #: a ``SyncCensus`` (marked once per step), set by the trainer for ``sync_census``
+        )
+        self._lagged_event = (
+            lagged_event  #: event factory of the lagged read (tests inject a controllable one)
+        )
+        self.lagged: Optional[Any] = None  #: the ``LaggedMetrics`` of a sync-free run (None: the sync loop)
+        self._late_stop: Optional[int] = None  #: step whose lagged loss made a guard answer "stop"
+        self._late_rollback: Optional[int] = None  #: step whose lagged loss made a guard answer "rollback"
+        self._late_skip_warned = False
+        if self.sync_free:
+            blockers = engine.sync_free_blockers() if hasattr(engine, "sync_free_blockers") else []
+            if blockers:
+                raise ValueError("sync_free: " + "; ".join(blockers))
+            engine.config.sync_free = True
+        self._register("rng", _RngState(self.generator))
+        if hasattr(data, "state_dict") and hasattr(data, "load_state_dict"):
+            self._register("data", _DataState(data))
+
+    def _register(self, name: str, provider: Any) -> None:
+        """Register a loop-owned provider. A previous loop's provider is replaced; a provider registered
+        by another component under the same name (the data loader) wins and the loop's is skipped."""
+        existing = self.ext.state_providers.get(name)
+        if existing is not None:
+            if not getattr(existing, "_loop_owned", False):
+                return
+            self.ext.state_providers.pop(name)
+        provider._loop_owned = True
+        self.ext.add_state_provider(provider)
+
+    # ------------------------------------------------------------------ progress (for watchdogs)
+    def touch(self) -> None:
+        """Mark progress (a micro-batch done, a long operation finished)."""
+        self.last_progress_time = time.monotonic()
+
+    @contextlib.contextmanager
+    def busy(self):
+        """A long operation that is not a training step (checkpoint save or wait, reload, final export): a
+        stall watchdog does not trip inside it and counts its end as progress."""
+        self.busy_depth += 1
+        try:
+            yield
+        finally:
+            self.busy_depth -= 1
+            self.touch()
+
+    # ------------------------------------------------------------------ checkpoints
+    def save(self) -> Optional[str]:
+        """Save ``step_N``. With an async engine this returns once the state is staged; ``on_checkpoint`` then
+        fires with a path that is complete only after :meth:`wait_for_saves`.
+
+        Retention keeps ``keep_last_n`` complete checkpoints. A synchronous save is complete when it returns, so the
+        policy is applied right after it and the directory holds ``keep_last_n`` checkpoints. An async save is still
+        being written, and the retention barrier must not meet its collectives, so the policy is applied before the
+        next save starts: up to ``keep_last_n + 1`` checkpoints exist until then."""
+        if not self.output_dir:
+            return None
+        path = os.path.join(self.output_dir, f"step_{self.step}")
+        self._census_tag("save")
+        with self.busy():
+            # nothing is in flight here and the previous save is COMPLETE: the retention barrier cannot meet the
+            # async writer's collectives on the checkpoint group
+            self.wait_for_saves()
+            self.prune_checkpoints()
+            self.engine.save_checkpoint(
+                path, global_step=self.step, extra_state={"providers": self.ext.collect_state()}
+            )
+            self.last_checkpoint = path
+            in_flight = getattr(self.engine, "_pending_checkpoint", None) is not None
+            if not in_flight:  # a synchronous save is COMPLETE already
+                self.prune_checkpoints()
+        self.ext.fire("on_checkpoint", self, self.step, path)
+        return path
+
+    def _census_mark(self) -> None:
+        if self.census is not None:
+            self.census.mark_step(self.step)
+
+    def _census_tag(self, name: str) -> None:
+        if self.census is not None:
+            self.census.tag(name)
+
+    def prune_checkpoints(self) -> List[str]:
+        """Apply the retention policy: rank 0 deletes, then every rank waits for it (a collective).
+
+        Call it only with no async save in flight (the barrier uses the checkpoint group, which the background writer
+        also uses). Only checkpoints at or below the current step are candidates; only COMPLETE directories are candidates, so an in-flight async save is never touched; the newest complete
+        checkpoint and the rollback target (``last_checkpoint``) are always kept. A failed deletion is logged and
+        does not stop the run."""
+        if not self.output_dir or self.keep_last_n <= 0:
+            return []
+        from primus.backends.diffusion.diffusers.resilience.retention import prune
+
+        group_fn = getattr(self.engine, "_checkpoint_group", None)
+        group = group_fn() if group_fn else None
+        deleted: List[str] = []
+        if group is None or torch.distributed.get_rank() == 0:
+            try:
+                deleted = prune(
+                    self.output_dir,
+                    self.keep_last_n,
+                    self.keep_every_n_steps,
+                    protect=[self.last_checkpoint],
+                    max_step=self.step,
+                )
+            except Exception:  # noqa: BLE001 - retention must never fail a training run
+                _LOG.warning("checkpoint retention failed", exc_info=True)
+            if deleted:
+                _LOG.info("checkpoint retention removed %s", [os.path.basename(p) for p in deleted])
+        if group is not None:
+            torch.distributed.barrier(group=group)
+        return deleted
+
+    def _warn_newer_checkpoints(self) -> None:
+        """Checkpoints of steps beyond the current one are another run's (or an earlier trajectory's)."""
+        if not self.output_dir or not os.path.isdir(self.output_dir):
+            return
+        newer = sorted(
+            n
+            for n in os.listdir(self.output_dir)
+            if (m := _STEP_DIR.match(n)) and int(m.group(1)) > self.step
+        )
+        if newer:
+            _LOG.warning(
+                "%s holds checkpoints beyond the current step %d (%s): one run per output_dir; they are not "
+                "loaded and retention never deletes them, but a save at the same step overwrites it",
+                self.output_dir,
+                self.step,
+                ", ".join(newer[:5]),
+            )
+
+    def wait_for_saves(self) -> None:
+        """Block until an in-flight async save is complete (a no-op for engines without async saves)."""
+        wait = getattr(self.engine, "wait_for_checkpoint", None)
+        if wait is not None:
+            with self.busy():
+                wait()
+
+    def _agreed_latest(self) -> Optional[str]:
+        """The newest complete checkpoint as rank 0 sees it, broadcast so every rank loads the same one."""
+        path = latest_checkpoint(self.output_dir) if self.output_dir else None
+        group_fn = getattr(self.engine, "_checkpoint_group", None)
+        group = group_fn() if group_fn else None
+        if group is not None:
+            box = [path]
+            torch.distributed.broadcast_object_list(box, src=0, group=group)
+            path = box[0]
+        return path
+
+    def resume(self, path: Optional[str] = None) -> bool:
+        self.wait_for_saves()  # a pending save must be COMPLETE before we look for the latest checkpoint
+        path = path or self._agreed_latest()
+        if not path:
+            return False
+        with self.busy():
+            meta = self.engine.load_checkpoint(path)
+            self.ext.restore_state(meta["extra"].get("providers", {}))
+        self.step = int(meta["global_step"])
+        self.last_checkpoint = path
+        return True
+
+    def _rollback(self, bad_step: int):
+        """Loss-spike recovery: restore model, optimizer and schedule from the last complete checkpoint, then move
+        past the window that produced the spike so a replay cannot hit the same batch and noise.
+
+        The data source is restored to the checkpoint position and advanced over the batches of steps
+        ``checkpoint+1 .. bad_step`` (the window is dropped, not retrained), and the noise generator is reseeded
+        with an offset derived from the rollback count. Returns the new data iterator, or ``None`` when rollback
+        is impossible: no complete checkpoint yet, or a data source that cannot be repositioned (no
+        ``state_dict``/``load_state_dict``), in which case a rollback would silently restart the epoch.
+
+        The checkpoint is ``last_checkpoint``, which every rank knows, so the choice is rank-consistent."""
+        self._census_tag("rollback")
+        with self.busy():
+            self.wait_for_saves()
+            path = self.last_checkpoint
+            if path is None or not os.path.exists(os.path.join(path, "COMPLETE")):
+                return None
+            if "data" not in self.ext.state_providers:
+                _LOG.warning(
+                    "rollback needs a data source with state_dict/load_state_dict to reposition it: skipping instead"
+                )
+                return None
+            self.resume(path)
+            ckpt_step = self.step
+            while (
+                self.history_steps and self.history_steps[-1] > ckpt_step
+            ):  # the metrics of the rolled-back steps
+                self.history_steps.pop()
+                self.history.pop()
+            self.rollbacks += 1
+            self.generator.manual_seed(self._seed + 1_000_003 * self.rollbacks)
+            n_skip = (bad_step - ckpt_step) * self.grad_accum
+            skip = getattr(self.data, "skip", None)
+            if skip is not None:  # O(1): moves the position without reading the window
+                skip(n_skip)
+                it = iter(self.data)
+            else:
+                it = iter(self.data)
+                for _ in range(n_skip):
+                    try:
+                        next(it)
+                    except (
+                        StopIteration
+                    ):  # the window reaches the end of the data: the loop then ends cleanly
+                        break
+            self.ext.notify_rollback(ckpt_step)
+            _LOG.warning(
+                "rolled back from step %d to %s (step %d); skipped its %d batches and reseeded the noise",
+                bad_step,
+                path,
+                ckpt_step,
+                (bad_step - ckpt_step) * self.grad_accum,
+            )
+            return it
+
+    # ------------------------------------------------------------------ sync-free: lagged metrics
+    def _force_interval_for_guards(self) -> None:
+        if self.metrics_interval > 1 and self.ext.guards_need_loss():
+            # a window is sent every ``interval`` steps, so a guard would decide up to ``interval`` steps late
+            _LOG.warning(
+                "metrics log_interval %d is forced to 1: a step guard reads the loss, and with a larger interval its "
+                "decision would arrive up to %d steps late (sync-free loop)",
+                self.metrics_interval,
+                self.metrics_interval,
+            )
+            self.metrics_interval = 1
+
+    def _make_lagged(self):
+        from primus.backends.diffusion.diffusers.sync_free import LaggedMetrics
+
+        dist = torch.distributed
+        world = dist.get_world_size() if dist.is_available() and dist.is_initialized() else 1
+        rank = dist.get_rank() if world > 1 else 0
+        src = getattr(self.engine, "is_mp_src_rank_with_outputs", None)
+        self._force_interval_for_guards()
+        return LaggedMetrics(
+            interval=self.metrics_interval,
+            rank=rank,
+            world=world,
+            is_source=bool(src()) if src is not None else True,
+            **({"make_event": self._lagged_event} if self._lagged_event is not None else {}),
+        )
+
+    def _lag_keep(self) -> Optional[int]:
+        """``1`` when a decision can come out of the lagged read: a loss guard, or MLPerf mode (the engine does not skip a
+        non-finite step: the loop raises). Such a read must be rank-deterministic (``LaggedMetrics.poll(keep=1)``).
+        """
+        if self.ext.guards_need_loss() or not self.engine.config.skip_nonfinite_grad:
+            return 1
+        return None
+
+    def flush_lagged_metrics(self, include_current: bool = False) -> None:
+        """A blocking boundary (checkpoint, evaluation, train end): send the partial window, wait for every pending step
+        and process it. No-op in the sync loop. A non-finite step of an MLPerf-mode run raises here; a guard decision
+        (``stop`` / ``rollback``) is recorded and acted on by the loop at the next boundary it checks.
+
+        ``include_current``: called from ``on_step_end``, where the step being ended is not yet in a window. In a run that
+        does not skip a non-finite step (MLPerf mode) its finite flag is read here too (one scalar, at a boundary that
+        blocks anyway), so an evaluation of this step never runs, and never logs, after a non-finite step."""
+        if self.lagged is None:
+            return
+        self._census_tag("flush")
+        if include_current:
+            self._census_tag("eval")
+        self._consume(self.lagged.flush())
+        if include_current and not self.engine.config.skip_nonfinite_grad:
+            self._check_current_step()
+
+    def _check_current_step(self) -> None:
+        rec = self.lagged._current
+        if rec is None or rec.ok is None:
+            return
+        from primus.backends.diffusion.diffusers.sync_free.census import boundary
+
+        with boundary("current_step_check"):
+            finite = bool(rec.ok)
+        if not finite:
+            raise FloatingPointError(
+                f"non-finite gradient norm at step {rec.step}, read 0 step(s) later (sync-free loop, evaluation boundary): "
+                "this run does not skip such steps. The update of that step was gated off on the device, so the weights "
+                "are those before it; no evaluation was run for it"
+            )
+
+    def _consume(self, resolved, decide: bool = True) -> None:
+        """Process steps whose numbers just reached the host, in step order: the MLPerf raise, the loss guards (with the
+        real loss, one step late), the history, the log line and ``on_metrics``.
+
+        Lagged guard semantics (the update of the step is already applied, and usually the next step is enqueued):
+
+        * ``stop``: the loop ends at the next boundary. Weights saved are those after the last *enqueued* step (the one
+          being completed when the decision arrived), not those of the step that triggered it; a guard that decides
+          without the loss (stop-at-target) is asked before the update and keeps the sync loop's semantics.
+        * ``rollback``: the last complete checkpoint is restored, the window up to and including the step is skipped on the
+          data (steps after it are replayed, they were never saved), the pending metrics are dropped. A periodic save
+          at a boundary is made only after the flush, so it never holds weights a guard rejected; with a rollback decided
+          in that flush the save is skipped.
+        * ``skip``: cannot be undone (the update is applied); it is logged once and counted in ``metrics["skip_late"]``.
+          A non-finite step needs no guard: it is gated on the device. ``primus_diffusion_resilience.spike_action: skip``
+          is refused with a sync-free run for this reason.
+        """
+        needs_loss = decide and self.ext.guards_need_loss()
+        for r in resolved:
+            if r.nonfinite and not self.engine.config.skip_nonfinite_grad:
+                raise FloatingPointError(
+                    f"non-finite gradient norm ({r.grad_norm}) at step {r.step}, read {self.step - r.step} step(s) later "
+                    "(sync-free loop, lagged raise): this run does not skip such steps. The update of that step was "
+                    "gated off on the device, so the weights are those before it"
+                )
+            if needs_loss and self._late_stop is None:
+                action = self.ext.check_step(self, r.step, r.loss, needs_loss=True)
+                if action == "stop":
+                    self._late_stop = r.step
+                elif action == "rollback" and self._late_rollback is None:
+                    self._late_rollback = r.step
+                elif action == "skip" and not r.skipped:
+                    r.metrics["skip_late"] = 1.0
+                    if not self._late_skip_warned:
+                        self._late_skip_warned = True
+                        _LOG.warning(
+                            "a step guard asked to skip step %d, but its update was already applied (sync-free loop: the "
+                            "loss reaches the host a step late); recorded as skip_late",
+                            r.step,
+                        )
+                if self._late_rollback is not None and self._late_stop is None:
+                    return  # the rest of the window is replayed after the rollback: not recorded
+            self.history.append(r.metrics)
+            self.history_steps.append(r.step)
+            if self.log:
+                self.log(r.step, r.metrics)
+            self.ext.fire_if_present("on_metrics", self, r.step, r.metrics)
+
+    def _handle_late(self, it):
+        """Act on a guard decision taken from a lagged loss. Returns ``"stop"``, a new data iterator (rolled back) or
+        ``None`` (nothing to do)."""
+        if self._late_stop is not None:
+            self.stopped = True
+            _LOG.info(
+                "a step guard asked to stop at step %d (decided from its lagged loss at step %d): ending the run",
+                self._late_stop,
+                self.step,
+            )
+            self._late_stop = None
+            return "stop"
+        if self._late_rollback is not None:
+            bad, self._late_rollback = self._late_rollback, None
+            self.lagged.drop()  # the steps after the bad one are replayed
+            new_it = self._rollback(bad)
+            if new_it is None:
+                _LOG.warning("rollback is not possible here: the step's update stays (sync-free loop)")
+            return new_it
+        return None
+
+    # ------------------------------------------------------------------ loop
+    def run(self, resume: bool = True) -> List[Dict[str, float]]:
+        try:
+            return self._run(resume)
+        except BaseException as exc:
+            if self.lagged is not None:
+                # a rank-local failure: no collective, nothing is read. SystemExit (an orderly exit) still resolves the
+                # windows already sent AND already complete (a non-blocking poll): a blocking wait could hang on an
+                # all-reduce a peer that did not exit never joins. The rest and the partial window are dropped
+                if isinstance(exc, SystemExit):
+                    try:
+                        self._consume(self.lagged.poll(), decide=False)
+                    except Exception:  # noqa: BLE001 - the exit must not be masked
+                        _LOG.warning("flushing the pending metrics at exit failed", exc_info=True)
+                self.lagged.drop()
+            self.ext.fire_optional(
+                "on_train_abort", self
+            )  # stop watchdogs, close tracking runs; no collectives
+            raise
+        finally:
+            close = getattr(self.data, "close", None)
+            if close is not None:  # stop the prefetch / read threads (the data state is kept)
+                try:
+                    close()
+                except Exception:  # noqa: BLE001 - closing must not mask the run's own outcome
+                    _LOG.warning("closing the data source failed", exc_info=True)
+
+    def _run(self, resume: bool) -> List[Dict[str, float]]:
+        if resume:
+            self.resume()
+        self._warn_newer_checkpoints()
+        loss_fn = objective_loss(self.objective, self.generator)
+        sf = self.sync_free
+        self.lagged = self._make_lagged() if sf else None  # on_train_begin callbacks declare their keys on it
+        self._late_stop = self._late_rollback = None
+        self.ext.fire("on_train_begin", self)
+        if self.lagged is not None:
+            # a guard learns whether it needs the loss in on_train_begin (the spike factor comes from the YAML), so
+            # the interval is checked again now
+            self._force_interval_for_guards()
+            self.lagged.interval = self.metrics_interval
+        # the iterator (and its prefetch thread) starts after on_train_begin: callbacks there time INIT_STOP /
+        # RUN_START (MLPerf warm-up) and no data may be read before them
+        it = iter(self.data)
+        while True:
+            if self.step >= self.steps:
+                if not sf:
+                    break
+                self.flush_lagged_metrics()  # the train end: the last steps' numbers, and any decision they carry
+                if self._late_stop is None and self._late_rollback is None:
+                    break
+                outcome = self._handle_late(it)
+                if outcome is None or outcome == "stop":
+                    break
+                it = outcome
+                continue
+            self.ext.fire("on_step_begin", self, self.step)
+            with self.engine.train_mode():
+                self.engine.optimizer_zero_grad()
+                loss_sum = None if sf else 0.0
+                metrics: Dict[str, Any] = {}
+                dev_metrics: Dict[str, Any] = {}
+                self.step_batches = []
+                exhausted = False
+                self.last_data_wait_s = 0.0
+                for micro in range(self.grad_accum):
+                    t_wait = time.perf_counter()
+                    try:
+                        batch = next(it)
+                    except StopIteration:
+                        exhausted = True
+                        break
+                    finally:
+                        self.last_data_wait_s += time.perf_counter() - t_wait
+                    self.last_batch = batch
+                    self.step_batches.append(batch)
+                    # DDP: only the final micro-batch all-reduces (an engine without no_sync reduces every time)
+                    no_sync = getattr(self.engine, "no_sync", None)
+                    with (
+                        no_sync()
+                        if (no_sync is not None and micro < self.grad_accum - 1)
+                        else contextlib.nullcontext()
+                    ):
+                        out = self.engine.forward_backward_batch(
+                            batch, loss_fn, loss_scale=1.0 / self.grad_accum
+                        )
+                    self.touch()  # a long gradient accumulation is progress, micro-batch by micro-batch
+                    if sf:
+                        # fp64 on the device: the same arithmetic as the host float sum of the sync loop
+                        term = out["loss"].to(torch.float64) / self.grad_accum
+                        loss_sum = term if loss_sum is None else loss_sum + term
+                        dev_metrics.update(out["metrics"])
+                    else:
+                        loss_sum += out["loss"] / self.grad_accum
+                        metrics.update(out["metrics"])
+                if (
+                    exhausted
+                ):  # the data ended (epochs reached): an incomplete accumulation is dropped, not stepped
+                    self.engine.optimizer_zero_grad()
+                    _LOG.warning(
+                        "data exhausted at step %d of %d: ending the run (final save and export follow)",
+                        self.step, self.steps,
+                    )  # fmt: skip
+                    break
+                if sf:
+                    # the guards that decide without the loss (stop at target) keep the sync loop's timing: before the
+                    # update. The loss guards are asked when the loss reaches the host (``_consume``).
+                    action = self.ext.check_step(self, self.step + 1, float("nan"), needs_loss=False)
+                else:
+                    action = self.ext.check_step(self, self.step + 1, loss_sum)
+                if action == "stop":
+                    # e.g. a target was reached: this step's gradients are dropped, no update
+                    self.engine.optimizer_zero_grad()
+                    self.stopped = True
+                    _LOG.info("a step guard asked to stop after step %d: ending the run", self.step)
+                    break
+                if action == "rollback":
+                    if sf:
+                        self.lagged.drop()
+                    new_it = self._rollback(self.step + 1)
+                    if new_it is not None:
+                        it = new_it
+                        continue
+                    _LOG.warning("rollback is not possible here: skipping the step instead")
+                    action = "skip"
+                grad_norm = ok = None
+                if action == "skip":
+                    self.engine.skip_step()
+                    metrics["grad_norm"] = float("nan")
+                else:
+                    grad_norm = self.engine.optimizer_step()
+                    if sf:
+                        ok = self.engine.last_step_ok
+                    else:
+                        metrics["grad_norm"] = grad_norm
+                metrics["lr"] = self.engine.lr_scheduler_step()
+            if not sf:
+                if action == "skip" or getattr(self.engine, "_skipped", False):
+                    metrics["skipped"] = 1.0
+                metrics["loss"] = loss_sum
+            self.step += 1
+            if sf:
+                self._end_step_lagged(
+                    metrics, loss_sum, grad_norm, ok, dev_metrics, host_skipped=action == "skip"
+                )
+                outcome = self._handle_late(it)
+                if outcome == "stop":
+                    # the step just completed is the last one: its periodic save (if due) has not happened yet, and the
+                    # final-save condition below assumes it did
+                    if self.save_steps and self.step % self.save_steps == 0:
+                        saved_step = self.step
+                        self.flush_lagged_metrics()
+                        late = self._handle_late(
+                            it
+                        )  # the flush can bring a rollback: its weights are not saved
+                        if late is not None and late != "stop":
+                            # a stop was already asked for and outranks the rollback: the weights are restored, but
+                            # the run ends here (``self.stopped`` stays True) instead of training on to ``steps``
+                            if self.census is not None:
+                                self.census.mark_step(saved_step)
+                            break
+                        self.save()
+                    self._census_mark()
+                    break
+                if outcome is not None:
+                    it = outcome
+                    continue
+            else:
+                self.history.append(metrics)
+                self.history_steps.append(self.step)
+                self.ext.fire("on_step_end", self, self.step, metrics)
+                if self.log:
+                    self.log(self.step, metrics)
+            if self.save_steps and self.step % self.save_steps == 0:
+                # the step's census bucket closes AFTER the save, so the save's reads (and its ``save`` tag) belong to
+                # the step that saved, not to the next one
+                if sf:
+                    saved_step = self.step
+                    self.flush_lagged_metrics()  # the saved step's metrics, and any guard decision, come first
+                    outcome = self._handle_late(it)
+                    if outcome is not None and outcome != "stop":
+                        it = outcome  # rolled back: this step's weights are not saved
+                        if (
+                            self.census is not None
+                        ):  # ``self.step`` is the restored step now: close the step that saved
+                            self.census.mark_step(saved_step)
+                        continue
+                    self.save()
+                    self._census_mark()
+                    if outcome == "stop":
+                        break
+                    continue
+                self.save()
+                self._census_mark()
+            else:
+                self._census_mark()
+        if sf:
+            self._finish_lagged()
+        if self.output_dir and not self.final_save:
+            self.wait_for_saves()  # periodic saves still finish; nothing else is written
+        elif self.output_dir:
+            with self.busy():
+                already = self.last_checkpoint is not None and os.path.realpath(
+                    self.last_checkpoint
+                ) == os.path.realpath(os.path.join(self.output_dir, f"step_{self.step}"))
+                if (
+                    not (self.save_steps and self.step % self.save_steps == 0)
+                    and self.step > 0
+                    and not already
+                ):
+                    # final checkpoint when steps is not a multiple of save_steps; not again when this step was
+                    # saved or resumed from (a finished run relaunched: a rewrite would un-complete the only copy)
+                    self.save()
+                self.wait_for_saves()
+                self.prune_checkpoints()  # the final save is complete now: apply the policy to it as well
+                self.engine.save_pretrained(os.path.join(self.output_dir, "final"))
+                if self.final_export is not None:
+                    self.final_export(os.path.join(self.output_dir, "export"))
+        # on an error the loop does not wait for a pending save (a collective could hang on dead peers); its
+        # step directory has no COMPLETE marker and the restart wrapper sets it aside
+        if self.census is not None:
+            self.census.mark_train_end()  # before on_train_end: run_summary.json carries the census
+        self.ext.fire("on_train_end", self)
+        return self.history
+
+    def _end_step_lagged(self, metrics, loss_sum, grad_norm, ok, dev_metrics, host_skipped: bool) -> None:
+        """The sync-free end of a step: the callbacks see the host part of the metrics now, the device values are read a
+        step later (``LaggedMetrics.poll``, gated on an event: never blocks). When a decision can come out of the read
+        (a loss guard, or MLPerf mode where a non-finite step raises) the read is held to exactly one step behind, by
+        step number and not by event timing (``poll(keep=1)``), so every rank acts at the same step."""
+        from primus.backends.diffusion.diffusers.sync_free import Record
+
+        dev = {k: v for k, v in dev_metrics.items() if k != "loss" and torch.is_tensor(v)}
+        host_extra = {k: v for k, v in dev_metrics.items() if k != "loss" and not torch.is_tensor(v)}
+        metrics.update(host_extra)
+        self.lagged.record(Record(self.step, metrics, loss_sum, grad_norm, ok, dev, host_skipped))
+        self.ext.fire("on_step_end", self, self.step, metrics)
+        self.lagged.commit()
+        self._consume(self.lagged.poll(keep=self._lag_keep()))
+
+    def _finish_lagged(self) -> None:
+        """After the loop (it ended by a stop, exhausted data or the last step): resolve what is pending and bring the
+        engine's device counters to the host. A guard decision that arrives only now cannot be acted on."""
+        if self.lagged is not None:  # no more decisions: the run is over (a stop or the last step)
+            self._consume(self.lagged.flush(), decide=False)
+        if self._late_rollback is not None:
+            _LOG.warning(
+                "a rollback decided for step %d arrived after the loop ended and is not performed",
+                self._late_rollback,
+            )
+            self._late_rollback = None
+        self._late_stop = None
+        flush = getattr(self.engine, "flush_counters", None)
+        if flush is not None:
+            flush()

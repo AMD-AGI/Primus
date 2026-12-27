@@ -1,0 +1,249 @@
+###############################################################################
+# Copyright (c) 2026, Advanced Micro Devices, Inc.
+#
+# See LICENSE for license information.
+###############################################################################
+
+"""The model contract of the diffusers path (``INTERFACE_VERSION = 1``).
+
+A model class on this path subclasses a stock diffusers model and mixes in
+:class:`PrimusDiffusionModel`::
+
+    @register_model(WanTransformer3DModel, name="wan")
+    class PrimusWanTransformer(PrimusDiffusionModel, WanTransformer3DModel):
+        INTERFACE_VERSION = 1
+        capabilities = Capabilities(cp=True, fp8=True, mx=True, lora=True)
+
+        def predict(self, latents, timestep, conditioning, guidance=None): ...
+        def fsdp_wrap_units(self): return list(self.blocks)
+
+Everything else in Primus (trainer, engine, parallelism, quantization, export) talks to
+a model only through these hooks, so adding a model never edits those packages.
+
+The hooks never compute a loss: ``predict`` returns the raw model output, and the
+objective (``protocols.Objective``) turns it into a loss. That keeps one model usable
+for pretraining, preference tuning and RL.
+
+This module must stay import-light (no torch, no diffusers at import time).
+"""
+
+from __future__ import annotations
+
+import fnmatch
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any, ClassVar, Mapping, Optional, Sequence
+
+if TYPE_CHECKING:  # pragma: no cover
+    import torch
+    import torch.nn as nn
+
+#: Bumped on any breaking change to the hooks below. Registered models must match it.
+INTERFACE_VERSION = 1
+
+#: Model-specific conditioning tensors (text embeddings, masks, image latents, ...), keyed
+#: by the names the model's ``predict`` reads. Built by the model's conditioning adapter.
+Conditioning = Mapping[str, Any]
+
+
+class ConditioningAdapter:
+    """Turns a raw data batch into :data:`Conditioning` (and the clean latents) for one model.
+
+    Owned by the model: it knows which text-encoder outputs, masks, image latents and ids the
+    model's ``predict`` reads. ``adapt`` returns ``(latents, conditioning)`` where ``latents`` are the
+    clean model-space latents (normalized and packed as the model expects).
+    """
+
+    def adapt(self, batch: Mapping[str, Any]) -> "tuple[torch.Tensor, Conditioning]":
+        raise NotImplementedError
+
+
+@dataclass(frozen=True)
+class Capabilities:
+    """What a model supports. Config validation checks requests against this."""
+
+    cp: bool = False  #: context (sequence) parallelism
+    tp: bool = False  #: tensor parallelism
+    ep: bool = False  #: expert parallelism
+    pp: bool = False  #: pipeline parallelism
+    fp8: bool = False  #: FP8 linears / attention
+    mx: bool = False  #: MXFP8 / MXFP4 linears
+    lora: bool = False  #: PEFT LoRA on the diffusers modules
+    varlen: bool = False  #: packed variable-length batches
+    reference_objective_profiles: bool = (
+        False  #: ``primus_diffusion_objective.profile: wan_reference`` (Wan 2.1 T2V only)
+    )
+
+
+#: Capability request keys: parallel degrees (``> 1`` means requested) and boolean flags.
+DEGREE_REQUESTS = ("cp", "tp", "ep", "pp")
+FLAG_REQUESTS = ("fp8", "mx", "lora", "varlen")
+_TRUE_TEXT = frozenset({"1", "true", "yes", "on"})
+_FALSE_TEXT = frozenset({"0", "false", "no", "off", "none", "null", ""})
+
+
+def as_flag(value: Any) -> bool:
+    """A boolean request; ``None`` and the strings ``"false"``/``"0"``/``"off"`` are False, unknown text raises."""
+    if value is None or isinstance(value, bool):
+        return bool(value)
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text in _TRUE_TEXT:
+            return True
+        if text in _FALSE_TEXT:
+            return False
+        raise ValueError(f"capability request must be true or false, got {value!r}")
+    return bool(value)
+
+
+def as_degree(value: Any) -> int:
+    """A degree request as an int; ``None``, booleans and text count as 0/1 (``"false"``/empty 0, ``"true"`` 1)."""
+    if value is None:
+        return 0
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text in _FALSE_TEXT:
+            return 0
+        if text in _TRUE_TEXT and not text.isdigit():
+            return 1
+        try:
+            return int(text)
+        except ValueError:
+            raise ValueError(f"capability degree must be an integer or true/false, got {value!r}") from None
+    return int(value)
+
+
+@dataclass(frozen=True)
+class QuantFilters:
+    """Which ``nn.Linear`` modules a quantization swap may touch, by fully qualified name.
+
+    A module is swapped when it matches an ``include`` glob and no ``exclude`` glob. The
+    default includes everything; models exclude embeddings, norms-adjacent projections and
+    the final output layer as their numerics require.
+    """
+
+    include: Sequence[str] = ("*",)
+    exclude: Sequence[str] = field(default_factory=tuple)
+
+    def matches(self, module_name: str) -> bool:
+        if any(fnmatch.fnmatchcase(module_name, pat) for pat in self.exclude):
+            return False
+        return any(fnmatch.fnmatchcase(module_name, pat) for pat in self.include)
+
+
+class PrimusDiffusionModel:
+    """Mixin implemented by every model class of the diffusers path.
+
+    Put it first in the bases so its hooks win: ``class M(PrimusDiffusionModel, DiffusersCls)``.
+    ``predict`` and ``fsdp_wrap_units`` are required; the other hooks have safe defaults.
+    """
+
+    INTERFACE_VERSION: ClassVar[int] = INTERFACE_VERSION
+    capabilities: ClassVar[Capabilities] = Capabilities()
+
+    def predict(
+        self,
+        latents: "torch.Tensor",
+        timestep: "torch.Tensor",
+        conditioning: Conditioning,
+        guidance: Optional["torch.Tensor"] = None,
+    ) -> "torch.Tensor":
+        """Run the model and return its output (velocity, noise or x0 prediction). Never a loss.
+
+        Conventions (the same for every model, so objectives and samplers need no per-model code):
+
+        * ``timestep`` is a float tensor ``[batch]`` in ``[0, 1]`` (flow-matching sigma, 1 = pure noise).
+          A model whose network wants another range (Wan: 0..1000) converts inside ``predict``.
+        * ``latents`` are in the layout and normalization the model's ``pack_latents`` /
+          ``normalize_latents`` produce.
+        """
+        raise NotImplementedError(f"{type(self).__name__}.predict is not implemented")
+
+    # ---- latent and loading hooks (identity / stock-diffusers defaults) -------------------------
+    def normalize_latents(self, latents: "torch.Tensor") -> "torch.Tensor":
+        """VAE latents -> model space (Flux scale/shift, Wan per-channel mean/std). Default: identity."""
+        return latents
+
+    def denormalize_latents(self, latents: "torch.Tensor") -> "torch.Tensor":
+        """Inverse of :meth:`normalize_latents`. Default: identity."""
+        return latents
+
+    def pack_latents(self, latents: "torch.Tensor") -> "torch.Tensor":
+        """VAE layout -> the layout ``predict`` reads (Flux/Qwen 2x2 packing). Default: identity."""
+        return latents
+
+    def unpack_latents(self, latents: "torch.Tensor", conditioning: Conditioning) -> "torch.Tensor":
+        """Inverse of :meth:`pack_latents`; ``conditioning`` carries the shapes. Default: identity."""
+        return latents
+
+    def conditioning_adapter(self) -> ConditioningAdapter:
+        """The adapter building ``(latents, conditioning)`` from a data batch (required for training)."""
+        raise NotImplementedError(f"{type(self).__name__}.conditioning_adapter is not implemented")
+
+    @classmethod
+    def load(cls, config: Mapping[str, Any], torch_dtype: Any = None) -> "PrimusDiffusionModel":
+        """Build the model from ``model.config``. Default: ``from_pretrained`` on
+        ``load_from_pretrained_path`` (a diffusers-format directory or hub id), so a checkpoint saved
+        by this path loads in stock diffusers and back. Override for random init or weight conversion."""
+        path = config.get("load_from_pretrained_path")
+        if not path:
+            raise ValueError("model.config.load_from_pretrained_path is required by the default load()")
+        kwargs = {"torch_dtype": torch_dtype} if torch_dtype is not None else {}
+        return cls.from_pretrained(path, subfolder=config.get("subfolder"), **kwargs)  # type: ignore[attr-defined]
+
+    # ---- parallelism / quantization hooks -------------------------------------------------------
+    def fsdp_wrap_units(self) -> Sequence["nn.Module"]:
+        """Modules to wrap individually with FSDP2/HSDP (usually the transformer blocks)."""
+        raise NotImplementedError(f"{type(self).__name__}.fsdp_wrap_units is not implemented")
+
+    def activation_checkpoint_units(self) -> Sequence["nn.Module"]:
+        """Modules to checkpoint. Defaults to the FSDP wrap units."""
+        return self.fsdp_wrap_units()
+
+    def cp_plan(self) -> Optional[Mapping[str, Any]]:
+        """A diffusers ``_cp_plan`` for this model, or ``None`` when it has none.
+
+        Models with a built-in ``_cp_plan`` return it; models without one (Mochi) return
+        ``None`` and are expected to use a forward-hook installer.
+        """
+        return getattr(self, "_cp_plan", None)
+
+    def tp_plan(self) -> Optional[Mapping[str, Any]]:
+        """Tensor-parallel plan, or ``None`` (default; ``capabilities.tp`` must then be False)."""
+        return None
+
+    def quant_filters(self) -> QuantFilters:
+        """Which linears quantization swaps may touch."""
+        return QuantFilters()
+
+    def flops_per_sample(self, latents: "torch.Tensor", conditioning: Conditioning) -> Optional[float]:
+        """Model FLOPs of one training sample (forward + backward), or ``None`` when unknown (default).
+
+        ``latents`` and ``conditioning`` are what ``predict`` receives (model space, with the batch dimension;
+        only their shapes are read). Count matmul/conv/attention FLOPs as 3x the forward (backward = 2x), and
+        do **not** add the forward recompute of activation checkpointing: this is *model* FLOPs, not hardware FLOPs.
+        """
+        return None
+
+    def sigma_window(self) -> "Optional[tuple[float, float]]":
+        """``(sigma_min, sigma_max)`` the timestep sampler must stay inside for this model, or ``None`` for the whole
+        ``[0, 1]`` (default). A timestep-expert model (Wan 2.2 A14B: one expert per noise range) returns the range
+        of its expert; the trainer samples sigma only inside it (truncated, not clamped)."""
+        return None
+
+    def runtime_state(self) -> Mapping[str, Any]:
+        """Settings outside the weights that a checkpoint must be resumed with (default: none). Saved with every
+        checkpoint; :meth:`check_resume_state` compares them on resume."""
+        return {}
+
+    def check_resume_state(self, saved: Optional[Mapping[str, Any]]) -> None:
+        """Raise ``ValueError`` when ``saved`` (the ``runtime_state`` of the run that wrote the checkpoint, ``None`` for
+        a checkpoint that predates the hook) does not match this model. Default: accept anything."""
+        return None
+
+    def export_map(self) -> Optional[Mapping[str, str]]:
+        """Primus parameter name -> diffusers name, when they differ; ``None`` when identical.
+
+        A model that keeps diffusers names (the default for subclasses of diffusers models)
+        returns ``None``.
+        """
+        return None

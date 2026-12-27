@@ -83,6 +83,7 @@ Deep technical topics for advanced users.
 - [Fault tolerance and elastic training](./04-technical-guides/fault-tolerance-and-elastic-training.md): graceful exit, auto-resume, in-process restart, torchft
 - [Determinism and reproducibility](./04-technical-guides/determinism-and-reproducibility.md): deterministic mode, seeds, trade-offs
 - [Diffusion models](./04-technical-guides/diffusion-models/README.md): Flux diffusion architecture, data pipeline, and FP8 / MXFP4 training
+- [Diffusion models with diffusers](./04-technical-guides/diffusion-models/diffusers/index.md): train diffusers transformer classes (Flux, Wan, Qwen-Image) with FSDP2, context parallelism, Primus-Turbo kernels and FP8 / MXFP linears (`model.impl: diffusers`)
 - [Recommendation models](./04-technical-guides/recommendation/README.md): DLRMv4 (HSTU on yambda-5b) MLPerf training
 - [Native SFT and LoRA](./04-technical-guides/native-sft-lora.md): Megatron-native SFT/LoRA runbook (BF16 / FP8 / FP4), no Megatron-Bridge dependency
 - [SpecForge](./04-technical-guides/specforge/introduction.md): speculative-decoding draft training — capture, offline train, and online train through `primus-cli`
@@ -141,6 +142,7 @@ Long-form articles on the reasoning behind Primus features, most of them publish
 | Train a Mixture-of-Experts model | [MoE training deep-dive](./04-technical-guides/moe-training.md); with JAX MaxText: [DeepEP expert parallelism for JAX MaxText](./04-technical-guides/jax-maxtext-deepep.md) |
 | Use the fused MegaMoE layer | [MegaMoE fused MoE layer](./04-technical-guides/mega-moe.md) |
 | Train a diffusion (Flux) model | [Diffusion models](./04-technical-guides/diffusion-models/README.md) |
+| Train a diffusers model (Wan, Qwen-Image, Flux) | [Diffusers path](./04-technical-guides/diffusion-models/diffusers/index.md) |
 | Fine-tune with native SFT / LoRA | [Native SFT and LoRA](./04-technical-guides/native-sft-lora.md) |
 | Auto-tune my training configuration | [Tuning agent](./02-user-guide/tuning-agent.md) |
 | Profile a training run | [Profiling and observability](./04-technical-guides/profiling-and-observability.md) |

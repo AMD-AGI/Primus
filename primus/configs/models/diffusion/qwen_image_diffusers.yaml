@@ -1,0 +1,9 @@
+# Qwen-Image 20B on the diffusers path (model.impl: diffusers). The path is a diffusers-format
+# directory (or hub id). Subfolder: explicit model.config.subfolder ('' = root) wins; config.json at the root loads
+# from the root; model_index.json or transformer/config.json selects "transformer"; any other existing directory is
+# an error; a path that does not exist is a hub id ("transformer").
+model:
+  name: qwen_image
+  impl: diffusers
+  config:
+    load_from_pretrained_path: ${PRETRAINED_PATH:Qwen/Qwen-Image}

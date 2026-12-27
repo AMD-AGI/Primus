@@ -1,0 +1,63 @@
+work_group: ${PRIMUS_TEAM:local}
+user_name: ${PRIMUS_USER:local}
+exp_name: ${PRIMUS_EXP_NAME:wan2.1_t2v_14b_diffusers-pretrain}
+workspace: ${PRIMUS_WORKSPACE:./output}
+
+platform:
+  config: platform_local.yaml
+
+modules:
+  pre_trainer:
+    framework: diffusion
+    config: pre_trainer.yaml
+
+    # Diffusers path (model.impl: diffusers); the native Wan example is wan2.1_t2v_1.3b-pretrain.yaml.
+    model: wan2.1_t2v_14b_diffusers.yaml
+    overrides:
+      training:
+        steps: ${MAX_STEPS:50}
+        gradient_accumulation_steps: 1
+        output_dir: ${OUTPUT_DIR:./output/wan2.1_t2v_14b_diffusers-pretrain}
+        save_steps: 0
+        seed: 10007
+
+      # Precomputed latents + UMT5 embeddings, read by a registered data source.
+      data:
+        source: ${DATA_SOURCE:latents}
+        path: ${DATASET_PATH:/data/openvid_1m/encoded/wan2.1_t2v_480x832_81f}
+
+      optimizer:
+        lr: 1.0e-5
+        weight_decay: 0.01
+
+      lr_scheduler:
+        type: constant
+
+      parallelism:
+        sp_size: ${SP_SIZE:1}
+
+      # Wan 2.1 reference recipe (profile wan_reference, the default for the Wan 2.1 presets; the Wan authors' /
+      # DiffSynth recipe): uniform index on the 1000-step grid with shift 5, BSMNTW loss weights (mean 1), fp32
+      # noise and target, model timestep = sigma * 1000. Do not set timestep_scheme, weighting, logit_mean or
+      # logit_std next to it (setup fails); only shift may be overridden. One timestep is drawn per batch
+      # (timestep_draw: per_sample draws one per sample instead). Use profile: generic for the logit-normal recipe.
+      primus_diffusion_objective:
+        name: flow_matching
+        profile: wan_reference
+
+      # Primus-Turbo flash attention (bf16). The default (sdpa) leaves the Turbo hook off and runs torch SDPA.
+      # Needs Primus-Turbo; setup
+      # fails (nothing is silently downgraded) without it.
+      primus_diffusion_attention:
+        backend: flash
+
+      # Perf-safe defaults (bf16 gather for the blocks with an fp32 root, root and last unit not resharded,
+      # optimizer.impl auto, the clip folded into the fused step). `conservative` restores the old behaviour; an option set
+      # below always wins over the policy. A run without this key is `conservative`; this preset uses `performance`.
+      # The policy also turns on per-block compile (CP = 1, FSDP);
+      # set `primus_diffusion_compile.enable: false` to opt out.
+      primus_diffusion_perf:
+        policy: performance
+        # Sync-free is pinned off here: sync-free + compile have never run together and sync-free never at real size
+        # (not validated). Remove this line once that is validated.
+        sync_free: false

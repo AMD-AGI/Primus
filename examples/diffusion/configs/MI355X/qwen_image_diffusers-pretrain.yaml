@@ -1,0 +1,41 @@
+work_group: ${PRIMUS_TEAM:local}
+user_name: ${PRIMUS_USER:local}
+exp_name: ${PRIMUS_EXP_NAME:qwen_image_diffusers-pretrain}
+workspace: ${PRIMUS_WORKSPACE:./output}
+
+platform:
+  config: platform_local.yaml
+
+modules:
+  pre_trainer:
+    framework: diffusion
+    config: pre_trainer.yaml
+
+    # Diffusers path (model.impl: diffusers); the native backend has no Qwen-Image.
+    model: qwen_image_diffusers.yaml
+    overrides:
+      training:
+        steps: ${MAX_STEPS:50}
+        gradient_accumulation_steps: 1
+        output_dir: ${OUTPUT_DIR:./output/qwen_image_diffusers-pretrain}
+        save_steps: 0
+        seed: 10007
+
+      # Precomputed packed-VAE latents + Qwen2.5-VL embeddings, read by a registered data source.
+      data:
+        source: ${DATA_SOURCE:latents}
+        path: ${DATASET_PATH:/data/qwen_image/encoded}
+
+      optimizer:
+        lr: 1.0e-5
+        weight_decay: 0.01
+
+      lr_scheduler:
+        type: constant
+
+      parallelism:
+        sp_size: ${SP_SIZE:1}
+
+      primus_diffusion_objective:
+        timestep_scheme: logit_normal
+        shift: 1.0  # Qwen-Image inference uses a resolution-dependent shift (about 1.6-3.2); tune for your resolution

@@ -58,6 +58,16 @@ def pytest_addoption(parser):
         default=False,
         help="run only the multi-process tests, which xdist workers skip",
     )
+    parser.addoption(
+        "--require-diffusers",
+        action="store_true",
+        default=False,
+        help=(
+            "fail collection, instead of skipping the modules marked requires-diffusers with a warning, "
+            "when diffusers is missing or an installed package does not satisfy "
+            "primus/backends/diffusion/diffusers/requirements.txt"
+        ),
+    )
 
 
 def pytest_configure(config):

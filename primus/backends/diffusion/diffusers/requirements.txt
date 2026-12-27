@@ -1,0 +1,7 @@
+diffusers==0.43.0
+transformers>=5.10,<6
+# diffusers 0.43.0 needs torchao.quantization.FqnToConfig (torchao>=0.16) to load models whenever torchao is installed;
+# the rocm/primus:v26.8 image ships 0.15.0 dev, on which loading a model fails.
+torchao>=0.16.0
+# LoRA export needs peft>=0.22.0.
+peft>=0.22.0

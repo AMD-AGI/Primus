@@ -1,0 +1,17 @@
+# Wan 2.2 T2V A14B on the diffusers path (model.impl: diffusers): ONE of the two timestep experts per run.
+#
+#   stage: high_noise -> trains `transformer`   on sigma in [boundary_ratio, 1]
+#   stage: low_noise  -> trains `transformer_2` on sigma in [0, boundary_ratio]
+#
+# Set the other expert with `overrides: model: config: stage: low_noise` in the example config. The unused expert is
+# never loaded. The path is the Wan 2.2 A14B diffusers pipeline directory (or hub id), or a bare expert directory
+# written by an earlier run (final/; its primus_wan.json records stage and boundary_ratio). `boundary_ratio` is
+# required here: a hub id has no model_index.json to read it from; 0.875 is what Wan2.2-T2V-A14B-Diffusers ships.
+# Combine the two trained experts with models.wan.a14b.assemble_pipeline (see the README).
+model:
+  name: wan2_2_a14b
+  impl: diffusers
+  config:
+    load_from_pretrained_path: ${PRETRAINED_PATH:Wan-AI/Wan2.2-T2V-A14B-Diffusers}
+    stage: high_noise
+    boundary_ratio: 0.875
