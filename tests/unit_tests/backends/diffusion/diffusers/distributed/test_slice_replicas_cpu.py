@@ -20,6 +20,9 @@ torch = pytest.importorskip("torch")
 from tests.unit_tests.backends.diffusion.diffusers.distributed import (  # noqa: E402
     slice_replicas_worker as srw,
 )
+from tests.unit_tests.backends.diffusion.diffusers.fixtures.torch_caps import (  # noqa: E402
+    requires_torch_pipelining,
+)
 
 
 @pytest.fixture
@@ -27,6 +30,7 @@ def result_dir(tmp_path):
     return tmp_path
 
 
+@requires_torch_pipelining
 @pytest.mark.parametrize("case", sorted(srw.CASES))
 def test_the_slice_all_reduces_what_hsdp_replicate_all_reduces(case, result_dir):
     srw.spawn_case(

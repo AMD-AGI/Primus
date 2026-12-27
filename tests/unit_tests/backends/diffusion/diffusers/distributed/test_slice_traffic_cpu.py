@@ -18,6 +18,9 @@ torch = pytest.importorskip("torch")
 from tests.unit_tests.backends.diffusion.diffusers.distributed import (  # noqa: E402
     slice_traffic_worker as stw,
 )
+from tests.unit_tests.backends.diffusion.diffusers.fixtures.torch_caps import (  # noqa: E402
+    requires_torch_pipelining,
+)
 
 
 @pytest.fixture
@@ -25,6 +28,7 @@ def result_dir(tmp_path):
     return str(tmp_path)
 
 
+@requires_torch_pipelining
 @pytest.mark.parametrize("case", sorted(stw.CASES))
 def test_traffic_neighbours_move_the_real_pipelines_messages_and_carry_no_numerics(case, result_dir):
     stw.spawn_case(case, result_dir)
