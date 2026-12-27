@@ -195,6 +195,8 @@ def _grad_free(engine):
 
 def _arm_run(name, rank, world, dtype, device, spec, model):
     from primus.backends.diffusion.diffusers.distributed.mesh import (
+        ParallelDims,
+        ParallelMesh,
         build_mesh,
         resolve_dims,
     )
@@ -210,7 +212,8 @@ def _arm_run(name, rank, world, dtype, device, spec, model):
     dp = pm.dp_size
     dev = f"cuda:{torch.cuda.current_device()}" if device == "cuda" else "cpu"
     sample = lambda i: _sample(i, device=dev, model=model)  # noqa: E731
-    ref = _engine(None, dtype, dev, model)
+    # the reference has no device mesh, so no hook wraps; the engine still wants a layout when it runs on several ranks
+    ref = _engine(ParallelMesh(ParallelDims(), None), dtype, dev, model)
     free = _grad_free(ref)
     expected = sorted(
         _name(n)
