@@ -509,16 +509,60 @@ class PrimusWanTransformer(PrimusDiffusionModel, WanTransformer3DModel):
             normalize_fn=self.normalize_latents if normalize_latents else None,
         )
 
+    def meta_init_module(self, name, module, generator) -> bool:
+        """Seeded init of the parameters ``reset_parameters`` does not cover: the modulation tables
+        (``scale_shift_table``, ``randn / dim ** 0.5`` as diffusers draws them)."""
+        table = module._parameters.get("scale_shift_table")
+        if table is None:
+            return False
+        with torch.no_grad():
+            table.copy_(torch.randn(tuple(table.shape), generator=generator) / table.shape[-1] ** 0.5)
+        for key, p in module._parameters.items():
+            if key != "scale_shift_table" and p is not None:
+                return False  # a module with other own parameters is not a pure table holder
+        return True
+
     @classmethod
-    def load(cls, config, torch_dtype=None) -> "PrimusWanTransformer":
+    def load(cls, config, torch_dtype=None, meta=False) -> "PrimusWanTransformer":
         """``from_pretrained`` on a diffusers-format directory or hub id. ``subfolder``: see
-        :func:`resolve_subfolder` (an explicit value, ``''`` for none, wins)."""
+        :func:`resolve_subfolder` (an explicit value, ``''`` for none, wins).
+
+        Without ``load_from_pretrained_path``: a random-init model from ``arch`` (``WanTransformer3DModel`` constructor
+        overrides) and ``seed`` (both required). Every module draws from a generator seeded by ``(seed, module name)``
+        (``models/meta_build.py``), so the weights are the same for any pipeline layout.
+
+        ``meta`` (the trainer under ``pp_size > 1``; ``True`` or ``"meta"`` = strict): build on the meta device and let the
+        build hooks allocate and fill only the stage's blocks; a checkpoint that is not a local safetensors directory is built
+        in full unless ``meta == "meta"``."""
         import os
+
+        from primus.backends.diffusion.diffusers.models import meta_build
 
         path = config.get("load_from_pretrained_path")
         if not path:
-            raise ValueError("model.config.load_from_pretrained_path is required")
+            arch, seed = config.get("arch"), config.get("seed")
+            if arch is None or seed is None:
+                raise ValueError(
+                    "model.config.load_from_pretrained_path is required (or arch and seed, for a random-init model)"
+                )
+            factory = lambda: cls(**dict(arch))  # noqa: E731
+            if meta:
+                return meta_build.build_on_meta(factory, meta_build.MetaBuild(seed=int(seed)), torch_dtype)
+            return meta_build.build_seeded(factory, int(seed), "cpu", torch_dtype)
+        given = [k for k in ("arch", "seed") if k in config]
+        if given:
+            raise ValueError(
+                f"model.config {given} apply to random init, but load_from_pretrained_path is set: remove them"
+            )
         subfolder = resolve_subfolder(path, config.get("subfolder"))
+        if meta:
+            model = meta_build.pretrained_on_meta(cls, path, subfolder, torch_dtype, meta)
+            if model is not None:
+                sidecar = os.path.join(str(path), subfolder or "", SIDECAR)
+                if os.path.isfile(sidecar):
+                    with open(sidecar) as f:
+                        model._apply_sidecar(json.load(f))
+                return model
         kwargs = {"torch_dtype": torch_dtype} if torch_dtype is not None else {}
         model = cls.from_pretrained(path, subfolder=subfolder, **kwargs)
         sidecar = os.path.join(str(path), subfolder or "", SIDECAR)

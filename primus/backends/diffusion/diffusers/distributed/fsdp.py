@@ -20,7 +20,7 @@ gather; ``true`` = every unit including the root) and gradients reduce in fp32. 
 from __future__ import annotations
 
 import logging
-from typing import Any, Optional, Sequence
+from typing import Any, Dict, Optional, Sequence
 
 from primus.backends.diffusion.diffusers import options
 from primus.backends.diffusion.diffusers.distributed import sdma_all_gather
@@ -159,7 +159,14 @@ def no_reshard_units_from_options() -> frozenset:
 
 
 def _units(model: Any, name: str):
-    return list(getattr(model, name)())
+    import torch.nn as nn
+
+    units = list(getattr(model, name)())
+    bad = [type(u).__name__ for u in units if not isinstance(u, nn.Module)]
+    if bad:
+        # units are matched by identity among model.modules(): a non-module entry would silently wrap nothing
+        raise TypeError(f"{type(model).__name__}.{name}() must return nn.Module objects, got {bad}")
+    return units
 
 
 def apply_activation_checkpointing(model: Any) -> Any:
@@ -198,12 +205,29 @@ def apply_activation_checkpointing(model: Any) -> Any:
             keep_qkv=keep_qkv,
         )
     unit_ids = {id(u) for u in units}
+    from primus.backends.diffusion.diffusers.distributed.ep_token_choice import (
+        has_token_choice_gate,
+        require_backward_detection,
+        routed_checkpoint,
+    )
+
+    routed = {
+        id(u) for u in units if has_token_choice_gate(u)
+    }  # a token-choice router saves its top-k in its checkpoint frame
+    if routed:
+        require_backward_detection()  # the recompute test must exist in this torch: an error here, not a silent fallback
+    if routed and extra:
+        raise ValueError(
+            "a token-choice MoE under activation checkpointing is refused with keep_self_attention_outputs / "
+            "keep_ffn_up_outputs: the router's saved top-k and the selective-AC policy are not combined"
+        )
     parents = [m for m in model.modules() if any(id(c) in unit_ids for c in m.children())]
     for parent in parents:
         for name, child in list(parent.named_children()):
             if id(child) in unit_ids:
+                kwargs = {"checkpoint_fn": routed_checkpoint} if id(child) in routed else extra
                 parent.register_module(
-                    name, checkpoint_wrapper(child, checkpoint_impl=CheckpointImpl.NO_REENTRANT, **extra)
+                    name, checkpoint_wrapper(child, checkpoint_impl=CheckpointImpl.NO_REENTRANT, **kwargs)
                 )
     if extra:
         extra["context_fn"].blocks = len(units)
@@ -326,6 +350,8 @@ class FsdpBuildHook:
     def applies(self, model: Any, config: Any) -> bool:
         if sharding_from_options() not in FSDP_SHARDINGS:  # ddp / zero1: the DDP hook (distributed/ddp.py)
             return False
+        if is_slice_stage(model):  # the slice's chunks are the FSDP2 roots, not the model
+            return False
         pmesh = get_parallel_mesh()
         applies = pmesh is not None and pmesh.mesh is not None
         if not applies:
@@ -349,32 +375,41 @@ class FsdpBuildHook:
 
     def apply(self, model: Any, config: Any) -> Any:
         check_uniform_param_dtype(model)
-        no_reshard = no_reshard_units_from_options()
-        if no_reshard and not options.explicit("primus_diffusion_parallel.no_reshard_units"):
-            if not _units(
-                model, "fsdp_wrap_units"
-            ):  # a policy default (the last unit) of a model without units
-                _LOG.warning(
-                    "perf policy: no_reshard_units (last unit) dropped: the model has no fsdp_wrap_units()"
-                )
-                no_reshard = frozenset()
-        zero2 = (
-            sharding_from_options() == "zero2"
-        )  # no reshard after forward: the unit and the root stay gathered
-        return apply_fsdp(
-            model,
-            get_parallel_mesh(),
-            autocast_dtype=getattr(config, "autocast_dtype", None),
-            reshard_after_forward=(
-                False if zero2 else options.flag("primus_diffusion_parallel.reshard_after_forward", True)
-            ),
-            bf16_all_gather=bf16_gather_mode_from_options(),
-            reduce_dtype=reduce_dtype_from_options(),
-            # a blank value is unset (same as reshard_after_forward), not an explicit False
-            reshard_root_after_forward=(
-                False if zero2 else options.flag("primus_diffusion_parallel.reshard_root_after_forward", None)
-            ),
-            no_reshard_units=no_reshard,
-            all_gather_backend=sdma_all_gather.all_gather_backend_from_options(),
-            sdma_modules=sdma_all_gather.sdma_modules_from_options(),
-        )
+        return apply_fsdp(model, get_parallel_mesh(), **fsdp_kwargs(model, config))
+
+
+def is_slice_stage(model: Any) -> bool:
+    """The model is the stage of a slice runner (``pp.build_virtual_stage``: ``pp_stages``): its chunks, not the model, are the
+    FSDP2 roots, and the slice's own build hook shards them."""
+    return getattr(model, "pp_stages", None) is not None
+
+
+def fsdp_kwargs(model: Any, config: Any) -> Dict[str, Any]:
+    """The policy arguments of :func:`apply_fsdp` for ``model`` (anything with ``fsdp_wrap_units()``: the stage model, or a slice
+    runner's chunk), resolved from the options and the engine config. One function for the engine's FSDP hook and the slice's, so
+    a stage is sharded with the same policy on both."""
+    no_reshard = no_reshard_units_from_options()
+    if no_reshard and not options.explicit("primus_diffusion_parallel.no_reshard_units"):
+        if not _units(model, "fsdp_wrap_units"):  # a policy default (the last unit) of a model without units
+            _LOG.warning(
+                "perf policy: no_reshard_units (last unit) dropped: the model has no fsdp_wrap_units()"
+            )
+            no_reshard = frozenset()
+    zero2 = (
+        sharding_from_options() == "zero2"
+    )  # no reshard after forward: the unit and the root stay gathered
+    return dict(
+        autocast_dtype=getattr(config, "autocast_dtype", None),
+        reshard_after_forward=(
+            False if zero2 else options.flag("primus_diffusion_parallel.reshard_after_forward", True)
+        ),
+        bf16_all_gather=bf16_gather_mode_from_options(),
+        reduce_dtype=reduce_dtype_from_options(),
+        # a blank value is unset (same as reshard_after_forward), not an explicit False
+        reshard_root_after_forward=(
+            False if zero2 else options.flag("primus_diffusion_parallel.reshard_root_after_forward", None)
+        ),
+        no_reshard_units=no_reshard,
+        all_gather_backend=sdma_all_gather.all_gather_backend_from_options(),
+        sdma_modules=sdma_all_gather.sdma_modules_from_options(),
+    )

@@ -146,16 +146,26 @@ def test_unknown_public_key_raises_with_a_hint(clean_options, section, key, hint
     "key",
     [
         "tp_degree",
-        "ep_size",
         "tensor_model_parallel_size",
-        "expert_model_parallel_size",
+        "etp_size",
+        "expert_tensor_parallel_size",
     ],
 )
-def test_ep_and_other_tensor_keys_are_rejected_as_unsupported(clean_options, key):
+def test_etp_and_other_tensor_keys_are_rejected_as_unsupported(clean_options, key):
     with pytest.raises(
         ValueError,
-        match="expert parallelism \\(EP\\), interleaved pipeline schedules and tensor-parallel keys other than tp_size",
+        match="expert-tensor parallelism \\(ETP\\), interleaved pipeline schedules and tensor-parallel keys other than tp_size",
     ):
+        _build(_params(parallelism={key: 2}))
+
+
+def test_ep_size_is_a_public_parallelism_key(clean_options):
+    _validated(_params(parallelism={"ep_size": 2}))
+
+
+@pytest.mark.parametrize("key", ["expert_parallel_size", "expert_model_parallel_size", "ep_degree"])
+def test_expert_aliases_point_at_ep_size(clean_options, key):
+    with pytest.raises(ValueError, match=f"parallelism.{key}: not a setting of this path; use"):
         _build(_params(parallelism={key: 2}))
 
 
@@ -174,6 +184,19 @@ def test_pipeline_aliases_point_at_pp_size(clean_options, key):
 def test_virtual_pipeline_is_rejected_as_unsupported(clean_options):
     with pytest.raises(ValueError, match="interleaved pipeline schedules"):
         _build(_params(parallelism={"virtual_pipeline_model_parallel_size": 2}))
+
+
+@pytest.mark.parametrize(
+    "key", ["virtual_pipeline_model_parallel_size", "num_layers_per_virtual_pipeline_stage"]
+)
+def test_virtual_pipeline_keys_point_at_virtual_stages(clean_options, key):
+    with pytest.raises(ValueError, match="primus_diffusion_pp.virtual_stages"):
+        _build(_params(parallelism={key: 2}))
+
+
+@pytest.mark.parametrize("build", ["auto", "meta", "full"])
+def test_pp_build_is_a_declared_pipeline_option(clean_options, build):
+    _validated(_params(parallelism={"pp_size": 2}, primus_diffusion_pp={"build": build}))
 
 
 def test_tp_size_is_a_public_parallelism_key(clean_options):
@@ -467,7 +490,7 @@ def test_pp_configs_load_and_validate_without_output_dir(clean_options, tmp_path
     monkeypatch.delenv("OUTPUT_DIR", raising=False)
     root = Path(__file__).resolve().parents[5]
     files = sorted((root / "examples/diffusion/configs/MI355X/pp").glob("*.yaml"))
-    assert len(files) == 6  # a vanished glob must not pass
+    assert len(files) == 7  # a vanished glob must not pass
     for path in files:
         params = _as_dict(_preset_params(f"pp/{path.name}", "pre_trainer"))
         _validated(copy.deepcopy(params))

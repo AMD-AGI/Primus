@@ -28,6 +28,29 @@ to diffusers' ``ContextParallelConfig`` (no second CP mesh exists). The CP ranks
   over ``dp_shard x cp`` sums those partials; the divide factor is the *data-parallel* size, so the result
   is the mean over samples, not over sequence shards.
 
+**Expert parallelism (``ep``)** is not an axis of this mesh. The expert mesh ``(ep_shard, ep)`` is carved, **per pipeline stage and per
+tensor-parallel coordinate**, from the **data-parallel and context-parallel ranks together** (AutoModel ``_create_moe_mesh`` flattens
+``dp_replicate, dp_shard, cp`` and unflattens it into ``(ep_shard, ep)``; here the flattened ``dp_cp`` dimension of the main mesh is
+unflattened, so the groups never leave a stage or a TP coordinate): within one stage the flat order is the rank order above, ``ep`` is the
+inner axis, so an EP group is ``ep`` consecutive fold indices (consecutive ranks when ``tp = 1``) and ``ep_shard = fold / ep``, where the fold is
+the ``dp x cp`` ranks of the stage (the whole world when ``pp = tp = 1``). ``ep`` must divide ``dp_size * cp`` and may exceed ``dp_shard`` when CP ranks are
+folded in. The global rank of fold index ``f`` at stage ``p`` and TP coordinate ``t`` is ``p * stage_size + f * tp + t``; ``ep_rank = f % ep``. The EP ranks of a group may be different samples (data-parallel peers), different sequence shards of one sample (CP peers),
+or both; the dispatch does not care, every rank routes the tokens it holds. Example, world 8 (``rank = dp * cp + cp_rank``)::
+
+    dp=2 x cp=4          rank:   0  1  2  3 | 4  5  6  7
+    sample (dp_rank)             0  0  0  0 | 1  1  1  1
+    sequence shard (cp_rank)     0  1  2  3 | 0  1  2  3
+    ep=4 -> ep_rank              0  1  2  3 | 0  1  2  3     EP groups {0-3} {4-7}   ep_shard groups {0,4} {1,5} {2,6} {3,7}
+    ep=8 -> ep_rank              0  1  2  3   4  5  6  7     one EP group; ep_shard size 1
+    ep=2 -> ep_rank              0  1  0  1 | 0  1  0  1     EP groups {0,1} {2,3} {4,5} {6,7}  ep_shard groups {0,2,4,6} {1,3,5,7}
+
+Gradient rules in the folded layout (every rank of the fold holds ``1/fold`` of the stage's tokens; a rank's loss is its shard's tokens divided by the
+sample's full token count, so the sum over the CP ranks of a sample is that sample's loss): the experts' gradient of EP rank ``g`` is
+summed over its EP group by the backward all-to-all and over ``ep_shard`` by FSDP2, i.e. over **all ranks of the fold** (each token of the stage
+is processed exactly once); the divide factor is ``dp_size`` (not ``ep_shard`` nor ``dp_size * cp``). A replicated parameter (router,
+shared expert, attention) is summed over ``dp_shard x cp`` (and averaged over ``dp_replicate``) by its FSDP unit with the same
+divide factor. Expert-choice routing is refused with ``cp > 1`` (its per-token choice needs the whole sequence); token-choice is allowed.
+
 ``ParallelDims`` and the rank arithmetic need no process group (shape tests run anywhere);
 ``build_mesh`` creates the ``DeviceMesh``.
 """
@@ -53,11 +76,20 @@ class ParallelDims:
     pp: int = (
         1  #: pipeline-parallel degree (stages), the outermost mesh dimension; present in the mesh only when > 1
     )
+    ep: int = (
+        1  #: expert-parallel degree: not an axis of the main mesh; the ``(ep_shard, ep)`` expert mesh re-uses the dp x cp ranks of each stage
+    )
 
     def __post_init__(self) -> None:
-        for name in ("dp_replicate", "dp_shard", "cp", "cp_ring", "tp", "pp"):
+        for name in ("dp_replicate", "dp_shard", "cp", "cp_ring", "tp", "pp", "ep"):
             if getattr(self, name) < 1:
                 raise ValueError(f"{name} must be >= 1, got {getattr(self, name)}")
+        if self.ep > 1 and self.ep_fold_size % self.ep:
+            raise ValueError(
+                f"parallelism.ep_size ({self.ep}) must divide the data-parallel size dp_replicate x dp_shard "
+                f"({self.dp_size}) x cp ({self.cp}) = {self.ep_fold_size}: the expert-parallel group is carved from the "
+                "data-parallel and context-parallel ranks of each pipeline stage"
+            )
         if self.cp % self.cp_ring:
             raise ValueError(
                 f"parallelism.ring_degree ({self.cp_ring}) must divide parallelism.sp_size ({self.cp}); "
@@ -77,6 +109,12 @@ class ParallelDims:
     def dp_size(self) -> int:
         """Ranks that read different samples."""
         return self.dp_replicate * self.dp_shard
+
+    @property
+    def ep_fold_size(self) -> int:
+        """Ranks the expert mesh is carved from, per pipeline stage and tensor-parallel coordinate: ``dp_replicate x dp_shard x cp``
+        (the whole world when ``pp = tp = 1``)."""
+        return self.dp_size * self.cp
 
     def coords(self, rank: int) -> Tuple[int, int, int, int]:
         """``(replicate, shard, cp_rank, tp_rank)`` of a global rank within its pipeline stage (``pp_rank`` is separate)."""
@@ -123,8 +161,10 @@ def resolve_dims(
     tp: int = 1,
     tp_sequence_parallel: bool = False,
     pp: int = 1,
+    ep: int = 1,
 ) -> ParallelDims:
-    """Fill in ``dp_shard`` (the remainder of the world) and check the product."""
+    """Fill in ``dp_shard`` (the remainder of the world) and check the product (``ep`` re-uses the data-parallel ranks and
+    does not enter it)."""
     if dp_replicate < 1 or cp < 1 or tp < 1 or pp < 1:
         raise ValueError("dp_replicate, cp, tp and pp must be >= 1")
     if dp_shard is None or dp_shard <= 0:
@@ -134,7 +174,7 @@ def resolve_dims(
                 f"x tp ({tp}) x pp ({pp})"
             )
         dp_shard = world_size // (dp_replicate * cp * tp * pp)
-    dims = ParallelDims(dp_replicate, dp_shard, cp, cp_ring, tp, tp_sequence_parallel, pp)
+    dims = ParallelDims(dp_replicate, dp_shard, cp, cp_ring, tp, tp_sequence_parallel, pp, ep)
     if dims.world_size != world_size:
         raise ValueError(
             f"dp_replicate ({dp_replicate}) x dp_shard ({dp_shard}) x cp ({cp}) x tp ({tp}) x pp ({pp}) = "
@@ -148,6 +188,12 @@ class ParallelMesh:
     dims: ParallelDims
     mesh: Any  # DeviceMesh with dims ([pp,] dp_replicate, dp_shard, ring, ulysses, tp) and the flattened cp, dp_shard_cp, dp; None for one rank
     rank: int = 0
+    ep_mesh: Any = (
+        None  #: 2-D DeviceMesh ``(ep_shard, ep)`` over this rank's dp x cp fold (its stage and TP coordinate; ``ep`` innermost); only when ``ep > 1``
+    )
+    dp_cp_mesh: Any = (
+        None  #: flattened ``dp_cp`` mesh of this rank's stage and TP coordinate; built only with ep, pp or tp > 1
+    )
 
     @property
     def dp_rank(self) -> int:
@@ -206,6 +252,29 @@ class ParallelMesh:
     def dp_group(self) -> Any:
         return None if self.mesh is None else self.mesh["dp"].get_group()
 
+    @property
+    def data_cp_group(self) -> Any:
+        """The process group of every rank that holds tokens of the same global batch and the same pipeline stage and TP
+        coordinate: ``dp_replicate x dp_shard x cp`` (the whole world when ``pp = tp = 1``). Per-step statistics of a
+        token-level router (expert loads) are summed over it."""
+        if self.mesh is None:
+            return None
+        if self.dp_cp_mesh is None:  # pp = tp = 1: the fold is the whole world
+            import torch.distributed as dist
+
+            return dist.group.WORLD
+        return self.dp_cp_mesh.get_group()
+
+    @property
+    def ep_shard_mesh(self) -> Any:
+        """The 1-D ``ep_shard`` slice of the expert mesh (FSDP2 shards the experts over it); ``None`` without EP."""
+        return None if self.ep_mesh is None else self.ep_mesh["ep_shard"]
+
+    @property
+    def ep_group(self) -> Any:
+        """The process group of this rank's expert-parallel peers (consecutive fold indices of its stage's dp x cp layout)."""
+        return None if self.ep_mesh is None else self.ep_mesh["ep"].get_group()
+
 
 def build_mesh(dims: ParallelDims, device_type: str = "cuda") -> ParallelMesh:
     import torch.distributed as dist
@@ -231,4 +300,28 @@ def build_mesh(dims: ParallelDims, device_type: str = "cuda") -> ParallelMesh:
     mesh["ring", "ulysses"]._flatten("cp")
     mesh["dp_shard", "ring", "ulysses"]._flatten("dp_shard_cp")
     mesh["dp_replicate", "dp_shard"]._flatten("dp")
-    return ParallelMesh(dims, mesh, rank)
+    # the data-parallel and context-parallel ranks of one stage and TP coordinate (the expert fold). Built only when it
+    # is needed: with EP, or with pp / tp > 1 where ``data_cp_group`` is a proper subgroup of the world. With pp = tp = 1
+    # and no EP the fold is the world and no extra group is created.
+    flat = None
+    if dims.ep > 1 or dims.pp > 1 or dims.tp > 1:
+        flat = mesh["dp_replicate", "dp_shard", "ring", "ulysses"]._flatten("dp_cp")
+    ep_mesh = _expert_mesh(dims, flat, device_type) if dims.ep > 1 else None
+    return ParallelMesh(dims, mesh, rank, ep_mesh, flat)
+
+
+def _expert_mesh(dims: ParallelDims, flat: Any, device_type: str) -> Any:
+    """``(ep_shard, ep)`` over the fold of this rank's ``(pp_rank, tp_rank)`` coordinate. ``ep_shard`` and ``ep`` are slices of
+    ONE 2-D mesh: FSDP2 concatenates the expert parameters' ``ep`` placement with its own ``ep_shard`` mesh, which needs a
+    common root. ``ep`` is the inner axis, so an expert-parallel group is made of consecutive fold indices (node-local up to 8
+    when ``tp = 1``)."""
+    shape, names = (dims.ep_fold_size // dims.ep, dims.ep), ("ep_shard", "ep")
+    if hasattr(flat, "_unflatten"):
+        return flat._unflatten(0, shape, names)
+    # public API only: a 4-D mesh with the stage and TP dimensions kept apart gives the same groups
+    from torch.distributed.device_mesh import init_device_mesh
+
+    full = init_device_mesh(
+        device_type, (dims.pp, shape[0], shape[1], dims.tp), mesh_dim_names=("pp_e", "ep_shard", "ep", "tp_e")
+    )
+    return full["ep_shard", "ep"]

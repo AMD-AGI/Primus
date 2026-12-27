@@ -79,3 +79,9 @@ run evaluated the same way, `--census` a census directory, `--perturb BASELINE P
 
 Verdict words of the lockstep analysis: `PASS` / `PASS-STRICT` (P and S rules hold), `PASS-BASE only` (P rules hold),
 `FAIL-DRIFT`, `INCONCLUSIVE (floor >= 0.5%)`, `STOP`, `FAIL-EARLY`, `FAIL-D0`.
+
+## EP band gate
+
+`ep_band_gate.py` judges expert-parallel trainer runs against the run-to-run band of two identical EP1 runs instead of a
+fixed first-step 1e-3 grad-norm gate (see the module docstring and the "Expert parallelism" section of
+`primus/backends/diffusion/diffusers/README.md`). Tests: `tools/diffusion_parity/tests/test_ep_band_gate.py`.
