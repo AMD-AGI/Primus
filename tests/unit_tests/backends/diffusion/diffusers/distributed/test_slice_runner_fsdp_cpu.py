@@ -17,6 +17,11 @@ torch = pytest.importorskip("torch")
 from tests.unit_tests.backends.diffusion.diffusers.distributed import (  # noqa: E402
     slice_fsdp_worker,
 )
+from tests.unit_tests.backends.diffusion.diffusers.fixtures.torch_caps import (  # noqa: E402
+    requires_torch_pipelining,
+)
+
+pytestmark = requires_torch_pipelining
 
 
 @pytest.fixture

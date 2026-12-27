@@ -31,6 +31,9 @@ from primus.backends.diffusion.diffusers.distributed import (  # noqa: E402
     slice_runner as sr,
 )
 from primus.backends.diffusion.diffusers.distributed.pp import validate_pp  # noqa: E402
+from tests.unit_tests.backends.diffusion.diffusers.fixtures.torch_caps import (  # noqa: E402
+    requires_torch_pipelining,
+)
 
 VIRTUAL = dict(
     pp=2,
@@ -581,6 +584,7 @@ def _records(tmp_path, warmup, stage, **kw):
     return records
 
 
+@requires_torch_pipelining
 def test_the_real_recorder_keeps_no_device_tensor_once_the_step_has_run(tmp_path):
     """The recorded step is copied to the host and the recorder's device clones are dropped: the stage does not carry the recorded
     step's tensors (a micro-batch's activation and gradient each) in its memory for the rest of the run."""
@@ -599,6 +603,7 @@ def test_the_real_recorder_keeps_no_device_tensor_once_the_step_has_run(tmp_path
     assert (snap.step, snap.dp_size, snap.ep) == (1, 2, 2)
 
 
+@requires_torch_pipelining
 def test_the_real_recorder_writes_one_file_per_step_after_the_warm_up(tmp_path):
     stage = _RecordedStage(1, lambda n: torch.full((2,), float(n)))
     records = _records(tmp_path, 1, stage)

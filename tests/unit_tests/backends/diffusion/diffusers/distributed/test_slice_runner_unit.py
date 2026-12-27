@@ -23,6 +23,9 @@ from primus.backends.diffusion.diffusers import options  # noqa: E402
 from primus.backends.diffusion.diffusers.distributed import (  # noqa: E402
     slice_runner as sr,
 )
+from tests.unit_tests.backends.diffusion.diffusers.fixtures.torch_caps import (  # noqa: E402
+    requires_torch_pipelining,
+)
 
 BASE = dict(pp=4, V=2, rank=1, microbatches=8)
 
@@ -80,6 +83,7 @@ def test_the_required_keys_are_named():
         sr.SliceConfig.from_mapping("synthetic")
 
 
+@requires_torch_pipelining
 def test_dp_replicas_is_validated_by_the_section_and_refused_by_the_runner():
     assert _cfg(dp_replicas=4).dp_replicas == 4
     with pytest.raises(NotImplementedError, match="dp_replicas: 4"):
@@ -100,12 +104,14 @@ def test_traffic_neighbours_are_not_supported_yet():
         sr.TrafficNeighbours()
 
 
+@requires_torch_pipelining
 def test_timing_replay_refuses_for_now():
     cfg = _cfg(timing="replay")
     with pytest.raises(NotImplementedError, match="timing: replay"):
         sr.SliceRunner(cfg, torch.nn.Module())
 
 
+@requires_torch_pipelining
 def test_neighbours_traffic_refuses_at_the_runner():
     with pytest.raises(NotImplementedError, match="not supported yet"):
         sr.SliceRunner(_cfg(neighbours="traffic"), torch.nn.Module())
@@ -114,6 +120,7 @@ def test_neighbours_traffic_refuses_at_the_runner():
 # ------------------------------------------------------------------------------------------------ torch's pipelining members
 
 
+@requires_torch_pipelining
 def test_the_torch_in_use_has_every_pipelining_member_the_runner_calls():
     sr.require_torch_pipelining()
 
@@ -152,6 +159,7 @@ def test_the_runner_and_the_recorder_check_torch_at_setup(monkeypatch):
 # ------------------------------------------------------------------------------------------------ torch's action lists
 
 
+@requires_torch_pipelining
 @pytest.mark.parametrize(
     "schedule,types", [("interleaved", {"F": 16, "B": 16}), ("zbv", {"F": 16, "I": 16, "W": 16})]
 )
@@ -176,12 +184,14 @@ def test_every_stage_of_the_rank_runs_every_micro_batch_once_per_action_type(sch
             assert pos[("I", s, m)] < i
 
 
+@requires_torch_pipelining
 @pytest.mark.parametrize("micro", [2, 4])
 def test_zbv_runs_fewer_micro_batches_than_the_pipeline_is_deep(micro):
     order = sr.torch_pipeline_order("zbv", 4, 2, micro, 0)
     assert {m for _, _, m in order} == set(range(micro)) and len(order) == 3 * 2 * micro
 
 
+@requires_torch_pipelining
 def test_interleaved_refuses_micro_batches_that_do_not_fill_its_rounds():
     with pytest.raises(ValueError, match="multiple of its rounds"):
         sr.torch_pipeline_order("interleaved", 4, 2, 9, 0)
@@ -198,6 +208,7 @@ def test_1f1b_has_one_chunk_per_rank():
         sr.SliceConfig.from_mapping(dict(pp=4, V=2, rank=2, microbatches=8, schedule="1f1b"))
 
 
+@requires_torch_pipelining
 def test_1f1b_refuses_fewer_micro_batches_than_stages_as_torch_does():
     with pytest.raises(ValueError, match="microbatches >= pp"):
         sr.SliceConfig.from_mapping(dict(pp=4, V=1, rank=2, microbatches=2, schedule="1f1b"))
@@ -209,6 +220,7 @@ def test_1f1b_refuses_fewer_micro_batches_than_stages_as_torch_does():
     )
 
 
+@requires_torch_pipelining
 @pytest.mark.parametrize("rank", [0, 1, 2, 3])
 @pytest.mark.parametrize("micro", [4, 6, 8])
 def test_1f1b_order_is_the_step_order_of_torch_with_the_reduction_at_the_end(rank, micro):
@@ -229,6 +241,7 @@ def test_1f1b_order_is_the_step_order_of_torch_with_the_reduction_at_the_end(ran
     )
 
 
+@requires_torch_pipelining
 @pytest.mark.parametrize("rank", [0, 1, 2])
 def test_1f1b_order_equals_the_pipeline_order_torch_models_where_that_model_is_exact(rank):
     """``Schedule1F1B.pipeline_order`` numbers the first forward of the last stage 1, so the last stage is not compared."""
@@ -238,6 +251,7 @@ def test_1f1b_order_equals_the_pipeline_order_torch_models_where_that_model_is_e
     assert modelled == sr.torch_lowered_actions("1f1b", 4, 1, 8, rank)
 
 
+@requires_torch_pipelining
 @pytest.mark.parametrize("schedule", ["interleaved", "zbv"])
 @pytest.mark.parametrize("rank", [0, 1, 3])
 def test_the_lowered_list_places_unshard_reshard_and_the_reduction_as_torch_does(schedule, rank):
@@ -258,6 +272,7 @@ def test_the_lowered_list_places_unshard_reshard_and_the_reduction_as_torch_does
         assert sum(1 for k in kinds if k == "UNSHARD") == sum(1 for k in kinds if k == "RESHARD")
 
 
+@requires_torch_pipelining
 def test_order_from_actions_keeps_the_fsdp_actions_and_refuses_what_it_does_not_run():
     from torch.distributed.pipelining.schedules import _Action, _ComputationType
 
@@ -293,6 +308,7 @@ def _mesh(ep=False, **dims):
     return SimpleNamespace(dims=SimpleNamespace(**dict(base, **dims)), ep_mesh=object() if ep else None)
 
 
+@requires_torch_pipelining
 @pytest.mark.parametrize(
     "kw,match",
     [
@@ -309,6 +325,7 @@ def test_the_runner_refuses_fsdp_on_a_mesh_it_does_not_shard_for(kw, match):
         sr.SliceRunner(cfg, torch.nn.Module(), fsdp={"pmesh": _mesh(**kw)})
 
 
+@requires_torch_pipelining
 def test_a_runner_on_an_fsdp2_model_wants_fsdp_and_an_unwrapped_model(world_of_one):
     """The runner shards the chunks itself: a model with FSDP2 units is refused, and ``fsdp`` needs the mesh."""
     from torch.distributed.fsdp import fully_shard
@@ -388,6 +405,7 @@ def test_a_recording_keeps_none_gradient_slots_in_place(tmp_path):
     assert got[0] is None and torch.equal(got[1], rec.backward[(1, 0)][1])
 
 
+@requires_torch_pipelining
 def test_the_recorder_keeps_the_position_of_a_none_gradient():
     class FakeStage:
         stage_index = 0
@@ -544,6 +562,7 @@ def test_a_replay_on_the_cpu_is_an_independent_copy_equal_to_the_recorded_bits(t
     assert torch.equal(rec.forward[(1, 0)][0], before)
 
 
+@requires_torch_pipelining
 @pytest.mark.parametrize("device", ["cpu", "cuda"])
 def test_a_slice_runner_pins_the_recording_it_reads_itself_on_a_cuda_device_only(
     tmp_path, monkeypatch, device
@@ -597,6 +616,7 @@ def test_a_replayed_receive_on_a_gpu_equals_the_old_copy_and_does_not_synchronis
                 assert g.device == o.device and g.dtype == o.dtype and torch.equal(g, o)
 
 
+@requires_torch_pipelining
 def test_a_recording_of_another_layout_is_refused():
     rec = sr.Recording(4, 2, 2, "interleaved", 8)  # rank 2's recording for a slice of rank 1
     cfg = _cfg(neighbours={"mode": "replay", "path": "unused"})
@@ -625,6 +645,7 @@ def world_of_one():
         dist.destroy_process_group()
 
 
+@requires_torch_pipelining
 @pytest.mark.parametrize("schedule", ["interleaved", "zbv"])
 def test_a_synthetic_slice_of_a_middle_rank_runs_on_a_world_of_one(world_of_one, schedule):
     """Virtual rank 2 of PP4 x V2 (no stage 0, no recording: the carry signature comes from a meta model), neighbours made up: it runs
@@ -679,6 +700,7 @@ def _fsdp_slice_of_rank_0(schedule, reshard, route="fsdp", **policy):
     return spec, cfg, model, runner, sw
 
 
+@requires_torch_pipelining
 @pytest.mark.parametrize("route", ["fsdp", "chunks"])
 def test_zbv_refuses_fsdp2_units_that_reshard_after_forward(world_of_one, route):
     """Torch's input / weight backward split finds no parameters to differentiate in a unit that resharded after its forward: the loss
@@ -691,6 +713,7 @@ def test_zbv_refuses_fsdp2_units_that_reshard_after_forward(world_of_one, route)
         assert f"primus_diffusion_parallel.{key}" in str(err.value)
 
 
+@requires_torch_pipelining
 @pytest.mark.parametrize("route", ["fsdp", "chunks"])
 def test_zbv_refusal_names_the_chunk_root_when_only_the_root_reshards(world_of_one, route):
     """The wrap units stay gathered (``reshard_after_forward`` false) and the root is told to reshard: the root alone is refused. With
@@ -705,6 +728,7 @@ def test_zbv_refusal_names_the_chunk_root_when_only_the_root_reshards(world_of_o
     )
 
 
+@requires_torch_pipelining
 @pytest.mark.parametrize("schedule,reshard", [("zbv", False), ("interleaved", True), ("interleaved", False)])
 def test_an_fsdp2_slice_gives_every_parameter_a_gradient(world_of_one, schedule, reshard):
     """The configurations the runner accepts: a stage whose units stay gathered (the V schedule) or whose backward is not split
@@ -764,6 +788,7 @@ def test_action_timer_on_the_cpu_uses_the_clock():
     assert timer.seconds() == [(("F", 0, 0), 3.0), (("W", 0, 0), 0.5)]
 
 
+@requires_torch_pipelining
 def test_the_receive_is_not_part_of_an_action_time(world_of_one, monkeypatch):
     """Every receive of the synthetic neighbours sleeps; the step takes at least that long, the recorded action times do not contain it."""
     import time
@@ -870,6 +895,7 @@ def test_the_carry_from_the_prologue_is_the_cp_local_shape_on_a_tiny_nucleus_vid
     assert [s for s, _ in got] == [(1, 32 // cp, 64), (1, 8, 48), (1, 64)]
 
 
+@requires_torch_pipelining
 @pytest.mark.parametrize("cp", [1, 2])
 def test_the_dry_run_of_chunk_zero_gives_the_cp_local_signature(world_of_one, cp):
     """A rank that owns stage 0 finds its carry signature from the first chunk's dry run on the full-sequence inputs."""
@@ -889,11 +915,13 @@ def test_the_dry_run_of_chunk_zero_gives_the_cp_local_signature(world_of_one, cp
     assert runner._carry_meta[0][0][1] == full[0][0][1] // cp and runner._carry_meta[2][0] == full[2][0]
 
 
+@requires_torch_pipelining
 def test_a_cp_slice_needs_the_split_axes_when_it_has_to_find_the_signature():
     with pytest.raises(ValueError, match="cp_split_dims"):
         sr.SliceRunner(_cfg(cp=2), torch.nn.Module())
 
 
+@requires_torch_pipelining
 def test_the_dry_run_of_chunk_zero_carries_the_text_whole_even_when_cp_does_not_divide_it(world_of_one):
     from tests.unit_tests.backends.diffusion.diffusers.distributed import (
         slice_worker as sw,
@@ -965,6 +993,7 @@ def test_the_models_bare_parameter_is_the_chunks_after_the_chunk_replaces_it(wor
     }
 
 
+@requires_torch_pipelining
 def test_a_runner_takes_chunks_the_caller_made_and_checks_their_stages(world_of_one):
     from tests.unit_tests.backends.diffusion.diffusers.distributed import (
         slice_worker as sw,
@@ -984,6 +1013,7 @@ def test_a_runner_takes_chunks_the_caller_made_and_checks_their_stages(world_of_
     assert list(runner.chunks.values()) == chunks
 
 
+@requires_torch_pipelining
 def test_three_steps_run_the_same_actions_and_keep_no_state_of_the_last(world_of_one):
     """The runner clears the stages' runtime state at the start of every step, as torch's schedule does: the action list of step 2 and 3
     equals step 1's, and the last stage's cached outputs are one step's worth, not three."""
@@ -1006,6 +1036,7 @@ def test_three_steps_run_the_same_actions_and_keep_no_state_of_the_last(world_of
     assert {n: id(p) for n, p in model.named_parameters()} == {n: id(p) for n, p in runner.named_parameters()}
 
 
+@requires_torch_pipelining
 def test_a_runner_points_the_models_bare_parameter_at_the_chunks_after_set_up_and_after_every_step(
     world_of_one,
 ):
@@ -1046,6 +1077,7 @@ def test_a_runner_points_the_models_bare_parameter_at_the_chunks_after_set_up_an
         }
 
 
+@requires_torch_pipelining
 def test_use_recording_replays_another_recording_from_the_next_step_and_checks_it(world_of_one):
     """A trainer takes the recording of each step of the real run: ``use_recording`` swaps the replayed tensors between steps."""
     from tests.unit_tests.backends.diffusion.diffusers.distributed import (
