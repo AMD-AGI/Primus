@@ -382,8 +382,10 @@ def test_the_vision_choice_reaches_the_converter(monkeypatch):
     seen = []
 
     class _Conv:
-        def __init__(self, log=None, num_layers=None, vision=False, vision_num_layers=None):
-            seen.append((vision, vision_num_layers))
+        def __init__(
+            self, log=None, num_layers=None, vision=False, vision_num_layers=None, turbo_attention=False
+        ):
+            seen.append((vision, vision_num_layers, turbo_attention))
 
         def convert(self, *a, **kw):
             return "ok"
@@ -392,7 +394,9 @@ def test_the_vision_choice_reaches_the_converter(monkeypatch):
     monkeypatch.setattr(conv, "refuse_existing_output", lambda d: (None, None))
     assert conv.convert("/hf", "/nonexistent-out", vision=True, vision_num_layers=4) == "ok"
     assert conv.convert("/hf", "/nonexistent-out") == "ok"
-    assert seen == [(True, 4), (False, None)]  # text only by default
+    assert conv.convert("/hf", "/nonexistent-out", turbo_attention=True) == "ok"
+    # text only and TE attention by default
+    assert seen == [(True, 4, False), (False, None, False), (False, None, True)]
 
 
 def _train_ctx(config, argv=()):
