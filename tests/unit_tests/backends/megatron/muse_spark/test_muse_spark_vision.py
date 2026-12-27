@@ -1569,6 +1569,17 @@ def test_inputs_of_two_sizes_in_one_step_keep_their_weight_gradients(bf16x3, mon
         vl.bf16x3_linear(holder, x, fsdp).backward(seeds[len(x)])
     assert fsdp.grad_added_to_main_grad is False and not fsdp.main_grad.any()
     assert close(fsdp.grad, ref[6] + ref[2])
+    # a ``zero_out_wgrad`` weight: DDP's hook adds what autograd gives it whatever the flag says,
+    # so autograd carries the gradient there (this module's filler would be added otherwise)
+    shared = torch.nn.Parameter(w.detach().clone())
+    shared.zero_out_wgrad = True
+    zero_shared = _megatron_ddp(monkeypatch, [shared])
+    for order in ((big, small), (small, big)):
+        zero_shared()
+        for x in order:
+            vl.bf16x3_linear(holder, x, shared).backward(seeds[len(x)])
+            assert shared.grad is None and shared.grad_added_to_main_grad is False
+        assert close(shared.main_grad, ref[6] + ref[2])
 
 
 def test_the_bf16x1_backward_uses_the_leading_pieces(bf16x3, monkeypatch):

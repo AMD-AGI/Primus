@@ -54,7 +54,9 @@ when it zeroes its buffers, once per optimizer step, so a gradient that a later 
 the step (a smaller image) left to autograd would be dropped with it. A weight therefore has
 one way only (:func:`_own_main_grad` reads the weight, never the input), and any backward
 through these functions adds into ``main_grad`` (``torch.autograd.grad`` too), as Megatron's
-fused weight-gradient GEMMs do.
+fused weight-gradient GEMMs do. Two kinds of weight keep autograd's way whatever buffer they
+have: a Megatron-FSDP parameter, and one with ``zero_out_wgrad`` (DDP's hook adds what
+autograd gives that one even with the flag set).
 """
 
 import logging
@@ -210,7 +212,10 @@ def _own_main_grad(weight):
         accum_target,
     )
 
-    if hasattr(weight, "__fsdp_param__"):  # Megatron-FSDP hands out its gradient buffers itself
+    # Megatron-FSDP hands out its gradient buffers itself. DDP's hook adds what autograd gives a
+    # ``zero_out_wgrad`` weight (a shared embedding) whatever the flag says: that has to be the
+    # gradient, not the uninitialized tensor this module hands over.
+    if hasattr(weight, "__fsdp_param__") or getattr(weight, "zero_out_wgrad", False):
         return None
     main = accum_target(weight)
     return main if main is not None and main.dtype == torch.float32 else None
