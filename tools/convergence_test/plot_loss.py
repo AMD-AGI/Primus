@@ -6,8 +6,9 @@
 
 """Turn a Primus training log into a loss curve, a CSV, and a health summary.
 
-Reads Megatron and MaxText runs, and the CSVs this script writes, so an archived
-run can be compared against a new one without its logs.
+Reads Megatron, MaxText, native diffusion and diffusers backend runs, and the CSVs
+this script writes, so an archived run can be compared against a new one without
+its logs.
 
 Megatron: Primus emits the per-iteration line at DEBUG, and on a single node
 forwards it to the console, so a console log holds it with
@@ -22,6 +23,16 @@ carries the loss to three decimals and no learning rate or grad norm; pass
 ``--tensorboard <base_output_directory>/<run_name>`` to take those, and
 full-precision losses, from MaxText's TensorBoard file. MaxText counts steps
 from 0; they are reported as iterations from 1 so both backends line up.
+
+Diffusion: the native diffusion trainer's step line (``step=N loss=X ...``) and the
+diffusers backend's (``[diffusers] step N key=value ...``, N from 1) are read
+too. The diffusers line carries the loss, the gradient norm and the learning rate,
+which are read by key name because the key order depends on the trainer path. A step that
+also prints ``eval_loss=`` (an MLPerf evaluation step) gives a validation point
+at that step as well as the training loss. Neither line carries a step time,
+tokens/s or the total iteration count, so ``--budget-hours`` has no timing to
+work from, the throughput panels stay empty and the summary shows no "(of N)":
+pass ``--expect-iters`` to check that the run finished.
 
 Re-running an experiment appends to the same log, so the file usually holds
 several runs. Runs are split on the iteration counter resetting and the last one
@@ -65,6 +76,25 @@ VALID_RE = re.compile(
 MEM_RE = re.compile(r"max mem usage/usage_ratio:\s*([\d.]+)GB/([\d.]+)%")
 NUM_RE = re.compile(r"[-+]?\d*\.?\d+(?:[Ee][-+]?\d+)?")
 
+# Native diffusion base trainer: "step=N loss=X mem=...". The lookbehind keeps
+# "global_step=", "max_step=" and "train.step=" fields out; mlperf_validation
+# lines (validation loss) are skipped in parse_diffusion_line. The loss capture
+# is numeric (or nan/inf) so "loss=0.43," is kept and "loss=n/a" is skipped.
+DIFF_RE = re.compile(
+    r"(?<![\w.])step=(\d+)\s+loss=([-+]?(?:\d*\.?\d+(?:[Ee][-+]?\d+)?|(?:nan|inf)\b))", re.IGNORECASE
+)
+
+# Diffusers backend trainer: "[diffusers] step N key=value ...", N counted from 1.
+# The field order depends on the trainer path (loss first with sync-free on, grad_norm
+# and lr before loss with it off), so the fields are read by name. The "[diffusers] "
+# tag keeps the validation lines of other emitters out.
+DIFFUSERS_RE = re.compile(r"\[diffusers\]\s+step\s+(\d+)\b", re.IGNORECASE)
+# A bare word that starts with val or eval ("validation loss=0.5") marks a validation line: its loss is not a
+# training loss, so the line is skipped. key=value pairs ("eval_loss=0.29") do not match: an MLPerf evaluation step
+# prints eval_loss= on its training step line, and the training fields of that line are kept.
+DIFFUSERS_VALID_RE = re.compile(r"(?<![\w.])(?:val|valid[a-z]*|eval[a-z]*)(?![\w=])", re.IGNORECASE)
+DIFFUSERS_FIELD_RE = re.compile(r"(?<![\w.])(loss|grad_norm|lr|eval_loss)=([-+\w.]+)")
+
 # MaxText
 MT_TRAIN_RE = re.compile(r"completed (?:profiler activation/deactivation )?step: (\d+),(.*)")
 MT_EVAL_RE = re.compile(r"Completed eval after train step (\d+), loss=([^,\s]+)")
@@ -74,6 +104,7 @@ MT_STEPS_RE = re.compile(r"Config param steps: (\d+)")
 # are kept; everything else in the line is log-framing noise.
 FIELDS = {
     "lm loss": "loss",
+    "reduced_train_loss": "loss",  # Megatron Flux / Wan diffusion trainers
     "learning rate": "lr",
     "grad norm": "grad_norm",
     "global batch size": "global_batch_size",
@@ -133,9 +164,28 @@ class NoIterations(Exception):
     """The input holds no training iterations at all."""
 
 
+def _may_hold_a_step(raw):
+    """Cheap test before the regex parsers: every training line they read has "iteration" (Megatron) or "step"
+    (MaxText "completed step:", "step=" of the native trainer, "[diffusers] step N"). The two regexes that match
+    case-insensitively are why the line is lowered first."""
+    low = raw.lower()
+    return "iteration" in low or "step" in low
+
+
 def _count_iteration_lines(path):
     with open(path, errors="ignore") as handle:
-        return sum(1 for line in handle if "lm loss:" in line or "completed step:" in line)
+        return sum(
+            1
+            for raw in handle
+            if _may_hold_a_step(raw)
+            and (line := ANSI_RE.sub("", raw))
+            and (
+                parse_megatron_line(line)
+                or parse_maxtext_line(line)
+                or parse_diffusers_line(line)
+                or parse_diffusion_line(line)
+            )
+        )
 
 
 def resolve_log(path):
@@ -170,7 +220,7 @@ def _float(text):
 
 def parse_megatron_line(line):
     match = ITER_RE.search(line)
-    if not match or "lm loss:" not in line:
+    if not match or ("lm loss:" not in line and "reduced_train_loss:" not in line):
         return None
     record = {"iteration": int(match.group(1)), "total_iters": int(match.group(2))}
     for segment in line.split("|"):
@@ -206,12 +256,48 @@ def parse_maxtext_line(line):
     return record if "loss" in record else None
 
 
+def parse_diffusion_line(line):
+    if "mlperf_validation" in line:
+        return None
+    match = DIFF_RE.search(line)
+    loss = _float(match.group(2)) if match else None
+    if loss is None:
+        return None
+    return {"iteration": int(match.group(1)), "loss": loss}
+
+
+def parse_diffusers_line(line):
+    match = DIFFUSERS_RE.search(line)
+    if not match or DIFFUSERS_VALID_RE.search(line[match.end() :]):
+        return None
+    # Step time is not read: with sync-free steps step_time_s is the host enqueue
+    # time, not the step period (step_period_ms, which lags by one step).
+    # eval_loss is returned with the training fields; parse_log moves it to the validation points.
+    fields = {}
+    for key, value in DIFFUSERS_FIELD_RE.findall(line[match.end() :]):
+        number = _float(value)
+        if number is not None:
+            fields.setdefault(key, number)
+    if "loss" not in fields:
+        return None
+    return {"iteration": int(match.group(1)), **fields}
+
+
+def _is_duplicate_diffusers_step(line, record, previous):
+    if not DIFFUSERS_RE.search(line) or record["iteration"] != previous["iteration"]:
+        return False
+    a, b = record["loss"], previous["loss"]
+    return a == b or (math.isnan(a) and math.isnan(b))
+
+
 def parse_log(path):
     """Return a list of runs; each run is (train_records, valid_records).
 
     A run ends when the iteration counter goes backwards. MaxText logs an
     evaluation *before* the step it follows, so an evaluation that lands behind
-    the current run's last step also starts a new run.
+    the current run's last step also starts a new run. A step equal to the last
+    one also starts a new run (a resume from a checkpoint older than the last
+    logged step); a resume that continues right after it is one run.
     """
     runs = []
     train, valid = [], []
@@ -227,14 +313,24 @@ def parse_log(path):
     with open(path, errors="ignore") as handle:
         for raw in handle:
             line = ANSI_RE.sub("", raw)
-            record = parse_megatron_line(line) or parse_maxtext_line(line)
+            record = (
+                parse_megatron_line(line)
+                or parse_maxtext_line(line)
+                or parse_diffusers_line(line)
+                or parse_diffusion_line(line)
+            )
             if record:
+                if train and _is_duplicate_diffusers_step(line, record, train[-1]):
+                    continue
                 if record["iteration"] <= last_iteration and train:
                     flush()
                 if "total_iters" not in record and total_iters:
                     record["total_iters"] = total_iters
                 last_iteration = record["iteration"]
+                eval_loss = record.pop("eval_loss", None)  # a diffusers step line that also evaluated
                 train.append(record)
+                if eval_loss is not None:
+                    valid.append({"iteration": record["iteration"], "loss": eval_loss})
                 continue
             match = VALID_RE.search(line)
             if match:
