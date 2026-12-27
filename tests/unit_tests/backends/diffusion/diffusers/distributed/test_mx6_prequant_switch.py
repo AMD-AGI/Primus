@@ -69,6 +69,8 @@ def switch_turbo(fake_turbo, monkeypatch):
     monkeypatch.setattr(shard_mod, "_TURBO_FP8", fake8.fake_ops())
     monkeypatch.setattr(shard_mod, "_TURBO_DIST", _ResetStub())
     monkeypatch.setattr(shard_mod, "_FP8_GATHER", weakref.WeakKeyDictionary())
+    # the build hooks only test ``AllGatherInput is not None``: a stand-in runs these CPU tests on a torch without the records too
+    monkeypatch.setattr(shard_mod, "AllGatherInput", g._Record)
     for cls in (fake4.FakeA6W4ShardPacker, fake8.FakeFP8H16ShardPacker):
         cls.instances.clear()
     fake8.FakeFP8GatheredWeight.built = fake8.FakeFP8GatheredWeight.refilled = 0
