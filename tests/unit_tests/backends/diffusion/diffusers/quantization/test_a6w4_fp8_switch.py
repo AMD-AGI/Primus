@@ -22,6 +22,7 @@ and ``ops.gemm_fp8``; nothing here computes a quantized GEMM (that is for a GPU 
 native recipe). Evaluation after the switch is in ``test_a6w4_fp8_eval_scope.py``.
 """
 
+import contextlib
 import dataclasses
 import enum
 import logging
@@ -457,6 +458,64 @@ def test_step_end_steps_the_recipe_once_per_step_from_the_switch_on_and_not_befo
         sched.on_step_end(trainer, step, {})
         assert sched.recipe.steps == step - 2, step
     assert sched._stepped
+
+
+def test_gradient_accumulation_above_one_steps_the_recipe_once_per_optimizer_step(monkeypatch):
+    """Through the real loop with ``grad_accum`` 2: every micro-batch runs the forward, and the casts of one optimizer step fold into one recorded
+    maximum per operand, but the recipe steps once per optimizer step, after its last micro-batch, not once per micro-batch.
+    """
+    from primus.backends.diffusion.diffusers.protocols import ExtensionPoints
+    from primus.backends.diffusion.diffusers.trainer import TrainerLoop
+
+    model = swapped(monkeypatch, **SWITCH)
+    fds.reset_log()
+    sched, ext = FpropSwitchSchedule(), ExtensionPoints()
+    ext.add_step_callback(sched)
+    seen, recipes = (
+        [],
+        [],
+    )  # (optimizer step, recipe steps so far) at each micro-batch; the run's recipe, which the schedule drops at the end
+
+    class Engine:
+        module = model
+        config = SimpleNamespace(skip_nonfinite_grad=True)
+
+        @contextlib.contextmanager
+        def train_mode(self):
+            yield
+
+        def optimizer_zero_grad(self):
+            pass
+
+        def forward_backward_batch(self, batch, loss_fn, loss_scale=1.0):
+            model.a(batch)
+            seen.append((loop.step, sched.recipe.steps))
+            recipes.append(sched.recipe)
+            return {"loss": torch.tensor(1.0), "metrics": {}}
+
+        def optimizer_step(self):
+            return 0.0
+
+        def skip_step(self):
+            pass
+
+        def lr_scheduler_step(self):
+            return 1e-3
+
+    batches = [torch.full((300, 1024), v) for v in (2.0, 6.0)] * 6  # two micro-batches per step, 6 steps
+    loop = TrainerLoop(Engine(), object(), batches, steps=6, grad_accum=2, extension_points=ext)
+    loop.run(resume=False)
+    (recipe,) = {id(r): r for r in recipes}.values()  # one recipe for the whole run
+    assert loop.step == 6 and len(seen) == 12
+    # steps 0-2 are the A6W4 forward (nothing records, nothing is stepped); steps 3, 4, 5 are FP8 and step the recipe once each, after
+    # both micro-batches: the two micro-batches of a step always see the same count
+    assert seen == [(s, max(0, s - 3)) for s in range(6) for _ in range(2)]
+    assert recipe.steps == 3
+    # the first FP8 step casts each micro-batch with its own maximum; after its single step() the scale comes from the larger of the two
+    assert [c[2] for c in fds.casts if c[1] == "input"] == [
+        pytest.approx(448 / 2),
+        pytest.approx(448 / 6),
+    ] + [pytest.approx(448 / 6)] * 4
 
 
 def test_a_step_the_guard_skipped_still_steps_the_recipe(monkeypatch):
