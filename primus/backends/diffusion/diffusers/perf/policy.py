@@ -22,8 +22,9 @@ knob                                   ``performance``
 ``perf.fold_grad_clip``                ``true``: the clip coefficient is the fused step's ``grad_scale``
 ``compile.enable``                     ``true`` for CP = 1 and FSDP (``COMPILE_DEFAULT_ON``); pinned off
                                        under ``parallel.sharding`` ``ddp`` / ``zero1`` (an explicit ``true`` is refused),
-                                       when ``keep_ffn_up_outputs`` is set (selective AC cannot see a compiled GEMM) or a quantized linear / fp8 attention
-                                       is active (never run under fullgraph; explicit ``true`` still honoured)
+                                       when ``keep_ffn_up_outputs`` is set (selective AC cannot see a compiled GEMM) or when a quantized linear / fp8
+                                       attention is active unless every active mode has compile evidence (``COMPILE_EVIDENCE_MODES``: ``mxfp6`` only;
+                                       explicit ``true`` still honoured)
 ``perf.sync_free``                     ``true`` (``SYNC_FREE_DEFAULT_ON``): the loop keeps the
                                        loss, the gradient norm and the finite check on the device and reads the metrics a step
                                        late; pinned off with ``optimizer.impl: torch`` (no ``found_inf`` gate), ``parallel.sharding`` ``ddp`` / ``zero1``, a spike guard
@@ -51,7 +52,7 @@ The record's ``sources`` field tells injected values from user values (``run_sum
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from primus.backends.diffusion.diffusers import options
 
@@ -70,6 +71,16 @@ DEFAULT_POLICY = "conservative"
 #: The ``performance`` compile default (per-block compile for CP = 1 under FSDP). It assumes that the model's blocks
 #: compile without graph breaks or recompiles. ``False`` makes ``performance`` resolve ``compile.enable`` to false.
 COMPILE_DEFAULT_ON = True
+
+#: The quantized linear modes whose per-block fullgraph compile has been run: ``mxfp6`` (Flux, MXFP6
+#: forward + MXFP4 backward through Turbo's ``gemm_fp6``: every block compiled with fullgraph, no recompile, no graph break,
+#: plus the single-block fullgraph test). The policy keys on the mode name only, so every mxfp6 variant takes the
+#: compile default without a compile run of its own: ``mxfp6_backward: mxfp6`` (the same ``gemm_fp6`` function with
+#: another ``Float6QuantConfig``), each ``mxfp6_backend``, and any variant a later change adds to the mxfp6 linear
+#: (an MXFP4 forward weight, for one). ``fp8`` / ``mxfp8`` / ``mxfp4`` linears, the fp8 attention
+#: backend and a run that mixes ``mxfp6`` with one of them (``groups``) have no compile run on this backend, so the
+#: ``performance`` compile default stays pinned off for them (an explicit ``enable: true`` is honoured).
+COMPILE_EVIDENCE_MODES = frozenset({"mxfp6"})
 
 #: The ``performance`` sync-free default. It assumes that a run without a failed safety condition (see
 #: ``_resolve_sync_free``) can keep its step metrics on the device and read them a step late. The default is pinned off while
@@ -113,6 +124,10 @@ class Facts:
     fsdp: bool  #: an FSDP2 mesh is built (world size > 1 and ``sharding`` zero2 / zero3)
     cp: int = 1
     quantized: bool = False  #: a low-precision linear or attention backend reads the parameters directly
+    quant_modes: Tuple[str, ...] = (
+        ()
+    )  #: the linear modes some linear may run in (``primus_diffusion_precision.linear`` and the ``groups`` modes), bf16 omitted
+    fp8_attention: bool = False  #: ``primus_diffusion_attention.backend: fp8``
     has_wrap_units: bool = True  #: the model class has ``fsdp_wrap_units``
     spike_skip: bool = (
         False  #: a loss-spike guard with ``spike_action: skip`` is on (it needs the loss before the update)
@@ -120,6 +135,17 @@ class Facts:
     sharding: str = (
         "zero3"  #: ``primus_diffusion_parallel.sharding`` on a multi-rank run (zero3 | zero2 | zero1 | ddp)
     )
+
+    @property
+    def compile_evidence(self) -> bool:
+        """Every linear mode of the run is in :data:`COMPILE_EVIDENCE_MODES`. The mode name is all that is compared, so
+        a variant of an ``mxfp6`` linear counts without a compile run of its own (the run behind the mode is MXFP6
+        forward with MXFP4 backward)."""
+        return (
+            bool(self.quant_modes)
+            and not self.fp8_attention
+            and set(self.quant_modes) <= COMPILE_EVIDENCE_MODES
+        )
 
 
 @dataclass
@@ -187,6 +213,17 @@ def census_mode() -> str:
     if mode not in CENSUS_MODES:
         raise ValueError(f"{SECTION}.sync_census must be one of {CENSUS_MODES}, got {mode!r}")
     return mode
+
+
+def quant_modes_from_options() -> Tuple[str, ...]:
+    """The linear modes some linear may run in: ``primus_diffusion_precision.linear`` and the modes of ``groups``
+    (``bf16`` omitted). Read raw; the values are validated by the precision section, and an unknown one is never in
+    :data:`COMPILE_EVIDENCE_MODES`."""
+    modes = [options.string("primus_diffusion_precision.linear", "bf16").lower()]
+    groups = options.get("primus_diffusion_precision.groups")
+    if isinstance(groups, dict):
+        modes += [str(m).strip().lower() for m in groups.values()]
+    return tuple(dict.fromkeys(m for m in modes if m != "bf16"))
 
 
 def _explicit(path: str, public: Optional[Dict[str, Any]] = None) -> Any:
@@ -313,10 +350,12 @@ def resolve(facts: Facts, public_sections: Optional[Dict[str, Any]] = None) -> R
                 "single process (no FSDP): compile is off without FSDP (no single-process compile evidence); "
                 "set primus_diffusion_compile.enable: true to force it"
             )
-        elif facts.quantized:
+        elif facts.quantized and not facts.compile_evidence:
             reason = (
-                "a quantized linear / fp8 attention backend is active: per-block compile with fullgraph over the Turbo "
-                "quantization ops has never run (awaits a compile check); set primus_diffusion_compile.enable: true "
+                "a quantized linear / fp8 attention backend is active "
+                f"(modes {list(facts.quant_modes) or 'unknown'}{', fp8 attention' if facts.fp8_attention else ''}): "
+                "per-block compile with fullgraph over those Turbo quantization ops has no run on this backend (only "
+                f"{sorted(COMPILE_EVIDENCE_MODES)} has a compile run); set primus_diffusion_compile.enable: true "
                 "explicitly to compile anyway"
             )
         elif _keep_ffn_up_requested():

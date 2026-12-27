@@ -120,6 +120,7 @@ def test_objective_options_the_mlperf_objective_ignores_are_refused(fresh_option
         ("mxfp8", "fp8", True, "float32", ("fp8", "fp8", "bfloat16")),
         ("mxfp4", "flash", True, "float32", ("mxfp4", "bfloat16", "bfloat16")),
         ("mxfp4", "flash", False, "float32", ("mxfp4", "bfloat16", "fp32")),
+        ("mxfp6", "flash", True, "float32", ("mxfp6", "bfloat16", "bfloat16")),
     ],
 )
 def test_lowest_precisions_are_derived_from_the_run_options(linear, attn, bf16_ag, dtype, want):
@@ -128,6 +129,12 @@ def test_lowest_precisions_are_derived_from_the_run_options(linear, attn, bf16_a
     assert set(got.values()) <= ml.ALLOWED_NUMERICAL_PRECISIONS
     with pytest.raises(ValueError, match="unknown"):
         ml.derived_precisions("int3", "flash", True)
+
+
+def test_an_mxfp4_backward_makes_mxfp4_the_lowest_linear_precision():
+    got = ml.derived_precisions("mxfp6", "flash", True, "float32", "mxfp4")
+    assert got["linear"] == "mxfp4" and set(got.values()) <= ml.ALLOWED_NUMERICAL_PRECISIONS
+    assert {"mxfp6_backward", "mxfp6_backend"} <= ml.UNDERSTOOD_KEYS["primus_diffusion_precision"]
 
 
 def test_an_unknown_parameter_dtype_is_refused_not_guessed():

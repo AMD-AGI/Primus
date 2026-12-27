@@ -64,9 +64,11 @@ env:
   # layout (#731, #732), the FP8 Triton sliding-window backward (#730), sparse-MLA
   # buffers of 4 GiB and more (#756) and the MXFP4 scale-layout / stochastic-rounding
   # seed fixes (#750); plus the fused DiT block ops (#745), MXFP6 (#749), flex
-  # attention (#564), Gluon attention backwards (#740, #746) and the opt-in bf16 v4
-  # attention forward (#759).
-  PRIMUS_TURBO_COMMIT: f7665ce8e4ecfbece8a447e906d46397edc290f3
+  # attention (#564), Gluon attention backwards (#740, #746), the opt-in bf16 v4
+  # attention forward (#759), the public check_mxfp6_support (#827) and the FLYDSL_HYBRID
+  # MXFP6 backend with the MXFP4 backward directions (#842).
+  # Same aiter release as before: PRIMUS_TURBO_AITER_COMMIT stays.
+  PRIMUS_TURBO_COMMIT: 05bc1cb89bf832c4e94a31866ef32b7fee3baa0b
   PRIMUS_TURBO_AITER_COMMIT: 04896172e283ecc389f0dfff6479c3379ed63fa1 # AITER v0.1.24.post1 (tag commit) — required by Primus-Turbo main aiter_utils.py
   #ROCSHMEM_COMMIT: 17ff985c026f9f97f85068647e863ab541dd5645 # Update version to 3.2.0 for 7.2.0 rocm release (#351) (#355)
   UCCL_COMMIT: 5afb4117893c58cc0c8557d9286336141a301053 # [EP]: fix fp8 error of internode_ll on amd gfx950 arch. (#710)
