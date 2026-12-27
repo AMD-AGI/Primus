@@ -679,8 +679,8 @@ def _g1b(rank, pm, spec, measured):
 def _install_standin_turbo():
     """Host rehearsal of the Turbo usp path: fake ``primus_turbo`` modules in ``sys.modules`` whose usp kernel is the Ulysses contract in
     plain torch (the keys and values of every rank, gathered in rank order, against this rank's queries; the gradient of the gather is
-    the sum over ranks), a usp helper with the separate key length the capability check looks for, and fp32 accepted by the override
-    (the real kernels take bf16 / fp16). Returns the undo function."""
+    the sum over ranks), a usp helper with the separate key length the capability check looks for, and fp32 and CPU tensors accepted by the
+    override (the real kernels take bf16 / fp16 on a device). Returns the undo function."""
     import functools
     import types
 
@@ -759,11 +759,12 @@ def _install_standin_turbo():
     for child, parent in zip(names[1:], names[:-1]):
         setattr(mods[parent], child.rsplit(".", 1)[1], mods[child])
     sys.modules.update(mods)
-    orig_dtypes = db._supported_dtypes
+    orig_dtypes, orig_on_gpu = db._supported_dtypes, db._on_gpu
     db._supported_dtypes = lambda fp8: (torch.float32, torch.bfloat16, torch.float16)
+    db._on_gpu = lambda t: True  # the CPU workers stand in for device tensors
 
     def undo():
-        db._supported_dtypes = orig_dtypes
+        db._supported_dtypes, db._on_gpu = orig_dtypes, orig_on_gpu
         for n, m in saved.items():
             if m is None:
                 sys.modules.pop(n, None)
