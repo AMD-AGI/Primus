@@ -821,6 +821,44 @@ def test_segment_attention_batches_equal_length_runs():
         torch.testing.assert_close(got_grad, qkv.grad, rtol=0, atol=1e-12)
 
 
+def test_segment_attention_on_flydsl_is_one_varlen_call(monkeypatch):
+    # flydsl=True hands every segment of the layer to flydsl_attention in one call on the packed
+    # [b * s, heads, head_dim] sequence, batch i's segments at offset i * s (here a reference
+    # stand-in, as the kernels need gfx1250): the result and the gradients are those of SDPA
+    pytest.importorskip("megatron.core")
+    from primus.backends.megatron.core.transformer.muse_spark import (
+        vision_attention as va,
+    )
+
+    calls = []
+
+    def reference(q, k, v, segments, scale):
+        calls.append((tuple(q.shape), list(segments)))
+        outs = [
+            torch.nn.functional.scaled_dot_product_attention(
+                *(t[a:e].transpose(0, 1) for t in (q, k, v)), scale=scale
+            ).transpose(0, 1)
+            for a, e in zip(segments[:-1], segments[1:])
+            if e > a
+        ]
+        return torch.cat(outs)
+
+    monkeypatch.setattr(va, "flydsl_attention", reference)
+    torch.manual_seed(0)
+    bounds = [0, 16, 32, 32, 48, 60, 76, 92, 100]
+    qkv = torch.randn(100, 2, 3, 24, dtype=torch.float64, requires_grad=True)
+    q, k, v = qkv.split(8, dim=-1)
+    g = torch.randn(100, 2, 24, dtype=torch.float64)
+    got = va.segment_attention(q, k, v, bounds, 0.3, flydsl=True)
+    (got * g).sum().backward()
+    got_grad, qkv.grad = qkv.grad.clone(), None
+    want = va.segment_attention(q, k, v, bounds, 0.3)
+    (want * g).sum().backward()
+    assert calls == [((200, 3, 8), bounds[:-1] + [100 + x for x in bounds[:-1]] + [200])]
+    torch.testing.assert_close(got, want, rtol=0, atol=1e-12)
+    torch.testing.assert_close(got_grad, qkv.grad, rtol=0, atol=1e-12)
+
+
 def test_segment_attention_guards():
     pytest.importorskip("megatron.core")
     from primus.backends.megatron.core.transformer.muse_spark.vision_attention import (
@@ -918,6 +956,12 @@ def test_vision_config_from_text_config():
         _text_config(muse_spark_vision_fields=small, muse_spark_vision_linear_backend="te")
     )
     assert te.vision_linear_backend == "te"
+    # the FlyDSL attention switch: off unless the text config turns it on
+    assert c.vision_flydsl_attention is False
+    fly = vision_config_from_text_config(
+        _text_config(muse_spark_vision_fields=small, muse_spark_vision_flydsl_attention="true")
+    )
+    assert fly.vision_flydsl_attention is True
     with pytest.raises(ValueError, match="unknown Muse Spark vision config fields"):
         vision_config_from_text_config(_text_config(), dict(small, bogus=1))
 

@@ -20,6 +20,7 @@ export TEXTVQA_DIR=${TEXTVQA_DIR:-/data/textvqa}
 export PRIMUS_NUM_LAYERS=${PRIMUS_NUM_LAYERS:-1}
 # the vision tower in fp32 (the MI355X experiment's choice), or bf16 with false
 export PRIMUS_MUSE_VISION_FP32=${PRIMUS_MUSE_VISION_FP32:-true}
+export PRIMUS_MUSE_VISION_FLYDSL_ATTN=${PRIMUS_MUSE_VISION_FLYDSL_ATTN:-false}
 
 # schedule: a short run that shows the loss falling and the accuracy moving
 export PRIMUS_TRAIN_ITERS=${PRIMUS_TRAIN_ITERS:-100}
