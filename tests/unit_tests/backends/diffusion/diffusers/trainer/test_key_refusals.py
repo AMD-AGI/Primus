@@ -73,6 +73,14 @@ def test_the_table_lists_the_wan_projection_ffn_and_head_tail_keys():
     assert {a for row in wan_key_refusals() for a in row.axes} <= set(AXIS_NAMES)
 
 
+def test_the_ffn_down_fused_row_refuses_context_and_pipeline_parallelism():
+    """ffn_down_fused under pipeline parallelism: a stage walks only its slice of ``model.blocks``, so the key joins the
+    ``pp_size`` refusal; tensor parallelism is refused at build, on the DTensor weights. The ``pp_size`` case of
+    ``test_setup_refuses_the_key_with_the_axis`` below runs it through setup with ``pp_size: 2``."""
+    (row,) = [r for r in wan_key_refusals() if r.key.endswith("ffn_down_fused")]
+    assert row.axes == ("sp_size", "pp_size")
+
+
 @pytest.mark.parametrize("key, axis", CASES)
 def test_setup_refuses_the_key_with_the_axis(fresh_options, key, axis):
     _load(key)
@@ -98,6 +106,17 @@ def test_setup_refuses_the_key_with_lora(fresh_options, key):
         DiffusersTrainer._validate_run_options(_trainer_args())
     _load(key)  # without LoRA the setup check passes
     DiffusersTrainer._validate_run_options(_trainer_args())
+
+
+def test_setup_refuses_ffn_down_fused_with_two_pipeline_stages(fresh_options):
+    """A literal case that is not generated from the table: a row without ``pp_size`` (or without the key) fails it."""
+    _load("primus_diffusion_wan.ffn_down_fused")
+    with pytest.raises(
+        ValueError,
+        match=r"primus_diffusion_wan\.ffn_down_fused is not supported with pipeline parallelism "
+        r"\(parallelism\.pp_size > 1\) yet",
+    ):
+        DiffusersTrainer._validate_run_options(_trainer_args(pp_size=2))
 
 
 def test_the_trainer_uses_the_table(fresh_options, monkeypatch):
