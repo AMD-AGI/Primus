@@ -146,6 +146,18 @@ def test_a_missing_or_reshaped_pipelining_member_is_refused_by_name(monkeypatch)
     )  # the members that are as expected are not listed
 
 
+@pytest.mark.parametrize("member", ["_add_reduce_grad", "_add_unshard_reshard"])
+def test_the_action_list_helper_refuses_a_missing_member_by_name_on_any_torch(monkeypatch, member):
+    """``torch_lowered_actions`` reads torch's private ``_add_reduce_grad`` and ``_add_unshard_reshard``: a torch without one is refused
+    by name (``NotImplementedError``), not by a ``TypeError`` from calling ``None``. Not marked: it runs on every torch.
+    """
+    from torch.distributed.pipelining import schedules
+
+    monkeypatch.setattr(schedules, member, None, raising=False)
+    with pytest.raises(NotImplementedError, match=rf"schedules\.{member} is missing"):
+        sr.torch_lowered_actions("1f1b", 2, 1, 4, 0)
+
+
 def test_the_runner_and_the_recorder_check_torch_at_setup(monkeypatch):
     from torch.distributed.pipelining import PipelineStage
 
