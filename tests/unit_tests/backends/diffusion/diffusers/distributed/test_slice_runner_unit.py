@@ -84,6 +84,7 @@ def test_the_required_keys_are_named():
         sr.SliceConfig.from_mapping("synthetic")
 
 
+@requires_torch_pipelining
 def test_dp_replicas_is_a_validated_key_and_the_replicate_group_is_only_for_more_than_one():
     assert _cfg().dp_replicas == 1 and _cfg(dp_replicas=4).dp_replicas == 4
     with pytest.raises(ValueError, match="replicate_group= is for dp_replicas > 1"):
@@ -262,6 +263,7 @@ def test_cp_is_a_validated_key_with_default_one():
 # ------------------------------------------------------------------------------------------------ stubs that refuse
 
 
+@requires_torch_pipelining
 def test_neighbours_traffic_needs_the_pairs_group_and_only_traffic_takes_one():
     with pytest.raises(ValueError, match="needs traffic_group="):
         sr.SliceRunner(_cfg(neighbours="traffic"), torch.nn.Module())
