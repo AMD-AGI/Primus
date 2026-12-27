@@ -169,11 +169,14 @@ not run lengths: the run stops at the target loss `0.586`. The eval interval is 
 |---------|----------|----------|---------------|-----------|
 | MXFP6 activation × MXFP4 weight; delayed FP8 from the switch step | MXFP4 | FSDP2 (HSDP at 8 nodes), fp32 master weights, bf16 reduce | pre-quantized, copy-engine | `flash` (Primus-Turbo `flash_attn_func` on aiter FMHA v3) |
 
-Differences from the native submission: the attention kernel and, for speed only, the copy-engine gather and the Inductor
-options. The native submission ran its FlyDSL attention; this recipe runs the Primus-Turbo `flash_attn_func` kernel (aiter
-FMHA v3). Both are bf16, so the disclosed attention precision is the same. This recipe attaches the copy-engine gather to both
-block stacks, where native attaches `single_blocks` only, and sets its own Inductor options (native sets
-`TORCH_COMPILE_MODE=max-autotune-no-cudagraphs`).
+Differences from the native submission: the attention kernel, the dtype of the objective's tensors and, for speed only, the
+copy-engine gather and the Inductor options. The native submission ran its FlyDSL attention; this recipe runs the Primus-Turbo
+`flash_attn_func` kernel (aiter FMHA v3). Both are bf16, so the disclosed attention precision is the same. This recipe attaches
+the copy-engine gather to both block stacks, where native attaches `single_blocks` only, and sets its own Inductor options
+(native sets `TORCH_COMPILE_MODE=max-autotune-no-cudagraphs`). The native submission computes the posterior sample, the noise,
+`x_t` and the target in bf16, outside autocast. This recipe keeps fp32 master weights and runs the step under bf16 autocast,
+where `exp` runs in float32, so its objective computes those four tensors in float32 (the loss is float32 in both). The effect
+has not been measured.
 
 Data: the same `DATADIR` layout, `scripts/download_ref_data.sh` and `scripts/stage_dataset_local.sh` as above.
 
