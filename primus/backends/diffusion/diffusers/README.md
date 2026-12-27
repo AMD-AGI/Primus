@@ -1010,7 +1010,7 @@ setup when no `groups` entry runs `fp8` (the key would be ignored; with such a g
   multiplier `1 / scale_inv`. The two can differ by up to 2 ulp, so an FP8 activation code can differ from native's by one step where the value sits on a rounding tie, and the output by the
   resulting roundings. Inferred from the two formulas; this change does not compare them on a GPU.
 * Gradient accumulation above 1: all micro-batches of a step cast with the same scale and fold into one maximum; native keeps the maximum of its last call. The two agree at one micro-batch per step.
-* Evaluation: see "Evaluation" below (the MLPerf evaluation steps the recipe per batch as native's does; validation sampling casts with a frozen scale).
+* Evaluation: see "Evaluation" below (validation sampling casts with a frozen scale; the MLPerf evaluation's per-batch stepping of the recipe, as native's, is in the code but dormant at this change).
 * Activation checkpointing is refused with the switch (native does not checkpoint). The weight scale is delayed, as in native with its FP8 all-gather off.
 
 **Evaluation.** An evaluation pass after the switch runs the same FP8 forward on the scales of the last training step, and puts the recipe back when the pass ends: the
@@ -1018,8 +1018,10 @@ trainer wraps a whole evaluation pass, not one batch, in `TrainerLoop.eval_scope
 restores every scale, recorded maximum and ready flag, the step count and the refresh schedule in place, also when the pass raises. The first training step after a pass casts with
 the scale it would have used without the evaluation. Two passes differ in what happens inside:
 
-* The MLPerf evaluation (`primus_diffusion_mlperf.enable`) steps the recipe after each batch, as the native evaluation does (batch k casts with the maxima of batch k-1): the
-  evaluation loop calls the per-batch hook `on_eval_batch_end` of the step callbacks, and the schedule steps the recipe in it, inside the preserved pass only.
+* The MLPerf evaluation (`primus_diffusion_mlperf.enable`) would step the recipe after each batch, as the native evaluation does (batch k casts with the maxima of batch k-1): the
+  evaluation loop calls the per-batch hook `on_eval_batch_end` of the step callbacks, and the schedule steps the recipe in it, inside the preserved pass only. **Dormant at this
+  change:** the MLPerf mode still refuses the switch keys (see the table of refusals above), so this hook never runs with the switch until the MLPerf mode accepts the keys. It is
+  covered by CPU tests only and has not run on a GPU.
 * Validation sampling (`primus_diffusion_validation.every_n_steps > 0`) has no per-batch hook: all its samples cast with the scales of the last training step and their maxima
   are discarded with the pass (a frozen scale).
 
