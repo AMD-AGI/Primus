@@ -11,8 +11,13 @@ derive, the probs they gather, and the gradient of the raw logits through either
 import pytest
 import torch
 
+from primus.core.utils.gpu_arch import is_gfx1250
+
+# The kernels replay torch.topk's tie order as it runs on gfx1250 (the only arch the fused routing serves);
+# other archs order ties differently.
 needs_amd_gpu = pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.version.hip is None, reason="needs an AMD GPU"
+    not torch.cuda.is_available() or torch.version.hip is None or not is_gfx1250(),
+    reason="the fused routing serves gfx1250",
 )
 
 K = 8
