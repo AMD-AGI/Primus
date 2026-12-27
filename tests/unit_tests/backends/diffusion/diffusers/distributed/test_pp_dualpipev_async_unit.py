@@ -13,6 +13,7 @@ observable:
 * with the coordinator installed the dispatch and the combine, in the forward and in the backward, are issued with ``async_op=True`` and
   the thread waits for each one right after the **next** hook point, never before it and never later;
 * a tensor that is read before its wait is read as poison (the deferred completion of ``dpv_worker._DeferredWork``);
+* the worker's send-payload check (``dpv_worker._Instrument``) is skipped on a torch without ``_PendingSendTracker`` and fails, not skips, on a torch 2.15 or later that has lost it;
 * a step that ends with a collective in flight fails; a collective is waited for by the thread that issued it;
 * the count read waits for the count exchange alone (the order of the stream calls of the accelerator branch, with a stand-in module);
 * every overlapped collective is issued on a stream of its own that waits for the event recorded before the hook's barrier and for
@@ -566,3 +567,26 @@ def test_the_sync_free_expert_count_equals_bincount_and_does_not_call_it(monkeyp
     assert not calls, "bincount (a host read of the maximum) is not called under the coordinator"
     assert got.dtype == expected.dtype and torch.equal(got, expected) and torch.equal(also, expected)
     assert got.shape == (minlength,)
+
+
+@pytest.mark.parametrize(
+    "version, expect_failure",
+    [("2.14.1", False), ("2.15.0", True), ("2.15.0a0+rocm10.3.0rc0", True), ("2.16.0", True)],
+)
+def test_the_payload_check_is_skipped_on_a_torch_without_the_send_tracker_and_fails_on_one_that_has_it(
+    monkeypatch, version, expect_failure
+):
+    """torch 2.15 introduced ``_PendingSendTracker``: a worker that skipped its payload check there because it could not
+    find the tracker would pass for nothing."""
+    import torch.distributed.pipelining.schedules as sched
+
+    monkeypatch.delattr(sched, "_PendingSendTracker", raising=False)
+    monkeypatch.setattr(torch, "__version__", version)
+    if expect_failure:
+        profiler_name = sched._get_profiler_function_name
+        with pytest.raises(RuntimeError, match="_PendingSendTracker"):
+            dpv_worker._Instrument().__enter__()
+        assert sched._get_profiler_function_name is profiler_name  # nothing was patched before the refusal
+    else:
+        with dpv_worker._Instrument() as instrument:
+            assert instrument.payload_writes == []  # entered: the check is not part of this torch's run

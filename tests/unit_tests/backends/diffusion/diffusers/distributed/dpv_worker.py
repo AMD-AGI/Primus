@@ -19,7 +19,8 @@ line by line:
    expected stage and micro-batch; the two sub-actions of an ``OVERLAP_F_B`` as a set, they run on two threads in the threaded variant);
    and each stage's weight gradients land in micro-batch order (from the action list, so a torch change fails loudly); and no send's
    payload changes between the send and its wait (the transport may read it at any time in between; this check wraps torch's
-   ``_PendingSendTracker``, which torch 2.15 introduced, so on an older torch it does not run and the rest of the line still does);
+   ``_PendingSendTracker``, which torch 2.15 introduced, so on an older torch it does not run and the rest of the line still does; on torch 2.15
+   or later a missing tracker fails the run with the torch version, it never skips the check);
 2. every parameter of every chunk of every rank has a ``.grad`` after every step in every variant (``v1`` included; a missing one is a
    failure, not a difference of name sets) unless no forward of the plain model reaches it, and the non-empty gradient shards of step 0
    are non-zero; and against ``v1``: the loss of step 0, the micro-batch losses, every parameter-gradient shard of step 0, the token-choice loads, the
@@ -247,6 +248,13 @@ class _DeferredWork:
         return True
 
 
+def _tracker_expected() -> bool:
+    """Whether this torch has ``_PendingSendTracker`` (introduced by torch 2.15; the release tuple, so ``2.15.0a0`` counts)."""
+    from packaging.version import Version
+
+    return Version(torch.__version__).release >= (2, 15)
+
+
 class _Instrument:
     """Test-only instrumentation of one variant: the actions torch dispatches and the stage calls each makes (per rank, per step), the EP
     collectives with the thread that issued them, the coordinator's enable / overlap boundaries, and the autocast state of every
@@ -297,8 +305,14 @@ class _Instrument:
 
     def __enter__(self):
         sched, cls, po, coord = self.sched, self.stage_cls, self.po, self.coord
-        # torch 2.15 added the tracker; without it the payload check does not run
+        # torch 2.15 added the tracker; on an older torch the payload check does not run, from 2.15 on a missing tracker
+        # (renamed or moved) is a failure: a check that skips itself on the torch it is meant for would pass for nothing
         tracker = getattr(sched, "_PendingSendTracker", None)
+        if tracker is None and _tracker_expected():
+            raise RuntimeError(
+                f"torch {torch.__version__} has no torch.distributed.pipelining.schedules._PendingSendTracker, which torch 2.15 "
+                "introduced and the payload check of this worker wraps: update the worker to the tracker's new name or place"
+            )
         self._saved = dict(
             name=sched._get_profiler_function_name,
             fwd=cls.forward_one_chunk,
