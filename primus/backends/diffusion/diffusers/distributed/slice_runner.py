@@ -285,6 +285,8 @@ _STAGE_MEMBERS = {
 _SCHEDULE_MEMBERS = {
     "_add_reduce_grad": ("actions", "n_microbatches"),
     "_add_unshard_reshard": ("compute_actions", "max_active_stages", "unshard_lookahead"),
+    "_add_send_recv": ("compute_actions", "stage_to_rank", "num_stages"),
+    "_add_wait_send": ("comm_actions",),
 }
 _COMPUTATION_TYPES = (
     "FORWARD",
@@ -295,6 +297,12 @@ _COMPUTATION_TYPES = (
     "RESHARD",
     "REDUCE_GRAD",
     "WAIT_REDUCE_GRAD",
+    "SEND_F",
+    "RECV_F",
+    "SEND_B",
+    "RECV_B",
+    "WAIT_SEND_F",
+    "WAIT_SEND_B",
 )
 
 
@@ -596,15 +604,16 @@ def _comm_lists(schedule: str, pp: int, V: int, microbatches: int) -> Dict[int, 
     (``_add_send_recv``, ``_add_wait_send``): the compute actions of :func:`torch_pipeline_order` with ``SEND_F`` / ``SEND_B`` after
     the compute that makes them, ``RECV_F`` / ``RECV_B`` before the compute that needs them and ``WAIT_SEND_F`` / ``WAIT_SEND_B``.
     """
-    from torch.distributed.pipelining.schedules import (
-        _add_send_recv,
-        _add_wait_send,
-        _ComputationType,
-    )
-
+    require_torch_pipelining()  # a torch without the lowering passes is refused by name, not by an ImportError of torch
     rank_of = stage_ranks(pp, V, schedule)
     _bare_schedule(schedule, pp, V, microbatches)  # the refusals of the schedule (M against pp)
     try:
+        from torch.distributed.pipelining.schedules import (
+            _add_send_recv,
+            _add_wait_send,
+            _ComputationType,
+        )
+
         if schedule == "1f1b":
             keep = (_ComputationType.FORWARD, _ComputationType.FULL_BACKWARD)
             compute = {
@@ -650,8 +659,10 @@ def simulate_schedule(
     matching receive to have started; ``costs`` and ``p2p`` are not read. The start step of every action then equals the step torch's
     simulator puts it at (tested), which is what ties this engine to torch's.
 
-    Raises ``ValueError`` on a deadlock (an action whose input never comes).
+    Raises ``ValueError`` on a deadlock (an action whose input never comes), and the ``NotImplementedError`` of
+    :func:`require_torch_pipelining` on a torch that lacks the lowering this reads.
     """
+    require_torch_pipelining()  # reads the send and receive kinds first: refuse a torch without them by name
     from torch.distributed.pipelining.schedules import _ComputationType as CT
 
     if jitter < 0.0:
