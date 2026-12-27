@@ -229,8 +229,9 @@ def test_the_fake_ownership_log_has_the_functions_and_the_algorithm_of_the_turbo
     assert {"record_overwrite", "note_skipped", "validate_overwritten", "begin_step", "was_enabled"} <= names
     assert re.search(r"relevant = _skipped\.intersection\(slices\)", src)
     assert re.search(r"_raise_if_unwritten\(relevant - _written\)", src)
+    # the log's key is built inline or by a helper, depending on the Turbo tree
     assert re.search(
-        r"_written\.add\(\(main_grad\.data_ptr\(\), main_grad\.numel\(\), main_grad\.dtype\)\)", src
+        r"_written\.add\((key|\(main_grad\.data_ptr\(\), main_grad\.numel\(\), main_grad\.dtype\))\)", src
     )
 
 
