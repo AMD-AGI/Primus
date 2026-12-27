@@ -217,11 +217,11 @@ class MuseSparkTopKRouter(_FSDP2LayoutBase, _RouterBase):
         # global args are Megatron-only or unset (converter / parity harness / unit tests).
         # Decided once per router after the global args exist (cached on the instance);
         # while they are unset the answer is not cached.
-        use_primus = self.__dict__.get("_use_primus_routing")
+        use_primus = self.__dict__.get("_use_primus_routing_cached")
         if use_primus is None:
             use_primus = _primus_router_args_present()
             if use_primus is not None:
-                self.__dict__["_use_primus_routing"] = use_primus
+                self.__dict__["_use_primus_routing_cached"] = use_primus
         return use_primus
 
     def forward(self, input: torch.Tensor, padding_mask: Optional[torch.Tensor] = None):
