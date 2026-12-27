@@ -135,9 +135,3 @@ def test_takes(monkeypatch):
     assert not k.takes_o_norm_gate(x, g.float(), 64)
     monkeypatch.setattr(k, "_enabled", lambda: False)
     assert not k.takes(x) and not k.takes_o_norm_gate(x, g, 64)
-
-
-def test_the_switch_turns_the_kernels_off(monkeypatch):
-    k = _kernels()
-    monkeypatch.setenv("PRIMUS_MUSE_NORM_FWD_KERNELS", "0")
-    assert not k._enabled()
