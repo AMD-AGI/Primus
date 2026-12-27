@@ -41,10 +41,20 @@ for the norms).
 
 :class:`MuseSparkVisionColumnParallelLinear` / :class:`MuseSparkVisionRowParallelLinear` are
 Megatron's parallel linears with this GEMM where it applies: fp32 input and weight on a
-gfx1250 GPU with Primus-Turbo, an input large enough to gain (a few hundred patches or more),
-no tensor-parallel communication inside the GEMM. Anywhere else (a bf16 tower, another GPU,
-the CPU, a small image, TP > 1 with sequence parallelism) they are Megatron's linears
-unchanged.
+gfx1250 GPU with Primus-Turbo, no tensor-parallel communication inside the GEMM. Anywhere
+else (a bf16 tower, another GPU, the CPU, TP > 1 with sequence parallelism, a linear function
+that a patch replaced) they are Megatron's linears unchanged. An input too small to gain
+(below a few hundred patches) runs the fp32 GEMMs of Megatron's linear function
+(:class:`_Fp32Linear`).
+
+Which of the two GEMMs runs depends on the image; how the weight gradient reaches DDP must
+not. With a ``main_grad`` both add the gradient into it and give autograd an uninitialized
+one with ``grad_added_to_main_grad`` set, which DDP's hook drops unread. DDP clears that flag
+when it zeroes its buffers, once per optimizer step, so a gradient that a later micro-batch of
+the step (a smaller image) left to autograd would be dropped with it. A weight therefore has
+one way only (:func:`_own_main_grad` reads the weight, never the input), and any backward
+through these functions adds into ``main_grad`` (``torch.autograd.grad`` too), as Megatron's
+fused weight-gradient GEMMs do.
 """
 
 import logging
@@ -59,6 +69,7 @@ __all__ = [
     "MuseSparkVisionRowParallelLinear",
     "bf16x3_linear",
     "bf16x3_unavailable_reason",
+    "megatron_linear_replaced",
 ]
 
 logger = logging.getLogger(__name__)
@@ -82,8 +93,23 @@ _STEP_HOOK = []
 _VERIFY = os.environ.get("PRIMUS_MUSE_VISION_BF16X3_VERIFY", "0") == "1"
 
 
+def megatron_linear_replaced() -> Optional[str]:
+    """The class that stands in for Megatron's linear autograd function when a patch replaced
+    it (a pipeline schedule that splits the weight gradient off the backward does), else None.
+    The tower's linears then run that function, not GEMMs of their own."""
+    from megatron.core.tensor_parallel import layers
+
+    function = layers.LinearWithGradAccumulationAndAsyncCommunication
+    if function.__module__ == layers.__name__:
+        return None
+    return f"{function.__module__}.{function.__qualname__}"
+
+
 def _resolve_backend():
     try:
+        replaced = megatron_linear_replaced()
+        if replaced is not None:
+            return f"Megatron's linear function is replaced by {replaced}"
         if not torch.cuda.is_available():
             return "no GPU"
         from primus.core.utils.gpu_arch import is_gfx1250
@@ -175,6 +201,64 @@ def _gemm3(gemm, a, b, trans_a, trans_b, out=None):
     return out
 
 
+def _own_main_grad(weight):
+    """The fp32 ``main_grad`` of ``weight`` when the linear functions of this module add its
+    gradient into it themselves, else None (autograd carries the gradient to Megatron's hook, or
+    to whoever reads ``weight.grad``). It reads the weight alone: every function and every
+    input size gives the same answer for one weight (see the module docstring)."""
+    from primus.backends.megatron.core.transformer.muse_spark.norm_wgrad_accum import (
+        accum_target,
+    )
+
+    if hasattr(weight, "__fsdp_param__"):  # Megatron-FSDP hands out its gradient buffers itself
+        return None
+    main = accum_target(weight)
+    return main if main is not None and main.dtype == torch.float32 else None
+
+
+def _handed_over(weight):
+    """What autograd gets for a weight whose gradient this backward added into ``main_grad``."""
+    from primus.backends.megatron.core.transformer.muse_spark.norm_wgrad_accum import (
+        hand_over,
+    )
+
+    return hand_over(weight)
+
+
+class _Fp32Linear(torch.autograd.Function):
+    """``F.linear(x, weight, bias)`` as the fp32 GEMMs of Megatron's linear function at
+    tensor-parallel size 1 (``matmul(x, W.t())`` then the bias; ``g W``, ``g^T x`` and the column
+    sums of ``g``, each only when needed): the inputs :class:`_Bf16x3Linear` does not gain on.
+    The weight gradient reaches DDP as :class:`_Bf16x3Linear`'s does: with a ``main_grad``
+    (:func:`_own_main_grad`) it is added there, by the ``add_`` DDP's hook would run."""
+
+    @staticmethod
+    def forward(ctx, x, weight, bias):
+        ctx.save_for_backward(x, weight)
+        out = torch.matmul(x.reshape(-1, x.shape[-1]), weight.t())
+        if bias is not None:
+            out = out + bias
+        return out.view(*x.shape[:-1], out.shape[-1])
+
+    @staticmethod
+    def backward(ctx, grad):
+        x, weight = ctx.saved_tensors
+        need_x, need_w, need_b = ctx.needs_input_grad
+        g = grad.reshape(-1, grad.shape[-1])
+        dx = dw = db = None
+        if need_x:
+            dx = g.matmul(weight).view(x.shape)
+        if need_w:
+            dw = g.t().matmul(x.reshape(-1, x.shape[-1]))
+            main = _own_main_grad(weight)
+            if main is not None:
+                main.add_(dw)
+                dw = _handed_over(weight)
+        if need_b:
+            db = g.sum(dim=0)
+        return dx, dw, db
+
+
 class _Bf16x3Linear(torch.autograd.Function):
     """``F.linear(x, weight, bias)`` for fp32 operands on bf16 GEMMs (see the module docstring).
     ``w_hi`` / ``w_lo``: the weight's pieces; ``backend``: ``(gemm, split)``; ``leading``: the
@@ -200,11 +284,6 @@ class _Bf16x3Linear(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad):
-        from primus.backends.megatron.core.transformer.muse_spark.norm_wgrad_accum import (
-            accum_target,
-            hand_over,
-        )
-
         gemm, split = ctx.backend
         need_x, need_w, need_b = ctx.needs_input_grad[:3]
         g = _rows(grad if grad.dtype == torch.float32 else grad.float())
@@ -217,10 +296,10 @@ class _Bf16x3Linear(torch.autograd.Function):
             if need_x:
                 dx = gemm(g_hi, w_hi, f32, False, False, False, 0.0, None).view(ctx.shape)
             if need_w:
-                main = accum_target(weight)
-                if main is not None and main.dtype == torch.float32:
+                main = _own_main_grad(weight)
+                if main is not None:
                     gemm(g_hi, x_hi, f32, True, False, False, 1.0, main)
-                    dw = hand_over(weight)
+                    dw = _handed_over(weight)
                 else:
                     dw = gemm(g_hi, x_hi, f32, True, False, False, 0.0, None)
         else:
@@ -231,10 +310,10 @@ class _Bf16x3Linear(torch.autograd.Function):
             if need_x:
                 dx = _gemm3(gemm, g_pieces, w_pieces, False, False).view(ctx.shape)
             if need_w:
-                main = accum_target(weight)
-                if main is not None and main.dtype == torch.float32:
+                main = _own_main_grad(weight)
+                if main is not None:
                     _gemm3(gemm, g_pieces, x_pieces, True, False, out=main)
-                    dw = hand_over(weight)
+                    dw = _handed_over(weight)
                 else:
                     dw = _gemm3(gemm, g_pieces, x_pieces, True, False)
         if need_b:
@@ -243,13 +322,16 @@ class _Bf16x3Linear(torch.autograd.Function):
 
 
 def bf16x3_linear(holder, input, weight, bias=None, **kwargs):
-    """``F.linear(input, weight, bias)`` as :class:`_Bf16x3Linear`, or None where it does not
-    apply: operands that are not fp32 on a gfx1250 GPU, no Primus-Turbo, an FSDP2-sharded
-    weight, an input too small to gain (``_MIN_WORK``), a tensor too large for the split
-    kernel, or tensor-parallel work inside Megatron's linear (``kwargs``: the arguments
-    Megatron's parallel linears pass to their GEMM). ``holder``: the module that keeps the
-    weight's pieces; its ``config.vision_bf16x1_backward`` asks for the backward from the
-    leading pieces alone."""
+    """``F.linear(input, weight, bias)`` as :class:`_Bf16x3Linear`, or as :class:`_Fp32Linear`
+    for an input too small to gain (``_MIN_WORK``) or a tensor too large for the split kernel;
+    None where neither applies: operands that are not fp32 on a gfx1250 GPU, no Primus-Turbo,
+    an FSDP2-sharded weight, a linear function that a patch replaced, or tensor-parallel work
+    inside Megatron's linear (``kwargs``: the arguments Megatron's parallel linears pass to
+    their GEMM). None never follows from the input's size: the caller's own linear, which leaves
+    the weight gradient to autograd, must not take one micro-batch of a step while a function
+    of this module takes another (see the module docstring). ``holder``: the module that keeps
+    the weight's pieces; its ``config.vision_bf16x1_backward`` asks for the backward from the
+    leading pieces alone. ``bias`` gets its gradient whether or not the weight is frozen."""
     if (
         input.dtype != torch.float32
         or weight.dtype != torch.float32
@@ -261,20 +343,21 @@ def bf16x3_linear(holder, input, weight, bias=None, **kwargs):
         or not weight.is_contiguous()
         or hasattr(weight, "device_mesh")
         or input.shape[-1] != weight.shape[1]
-        or input.numel() == 0
         or kwargs.get("allreduce_dgrad")
         or kwargs.get("sequence_parallel")
         or kwargs.get("grad_output_buffer") is not None
         or (kwargs.get("gtp_remat_size") or 1) > 1
     ):
         return None
-    rows = input.numel() // weight.shape[1]
-    if rows * weight.numel() < _MIN_WORK:
-        return None
-    if max(input.numel(), weight.numel(), rows * weight.shape[0]) >= _MAX_NUMEL:
-        return None
     if bf16x3_unavailable_reason() is not None:
         return None
+    rows = input.numel() // weight.shape[1]
+    if (
+        rows == 0
+        or rows * weight.numel() < _MIN_WORK
+        or max(input.numel(), weight.numel(), rows * weight.shape[0]) >= _MAX_NUMEL
+    ):
+        return _Fp32Linear.apply(input, weight, bias)
     w_hi, w_lo = _weight_pieces(holder, weight, _BACKEND[1])
     leading = bool(getattr(getattr(holder, "config", None), "vision_bf16x1_backward", False))
     return _Bf16x3Linear.apply(input, weight, bias, w_hi, w_lo, _BACKEND, leading)
@@ -285,7 +368,13 @@ class _Bf16x3Mixin:
     the tensor-parallel copies, gathers and reductions around the GEMM are Megatron's."""
 
     def _forward_impl(self, input, weight, *args, **kwargs):
-        out = None if args else bf16x3_linear(self, input, weight, **kwargs)
+        out = None
+        if not args:
+            bias = kwargs.get("bias")
+            if bias is not None and bias.requires_grad and not weight.requires_grad:
+                # Megatron's linear of a frozen weight gives the bias it is handed no gradient
+                kwargs = {**kwargs, "bias": bias.detach()}
+            out = bf16x3_linear(self, input, weight, **kwargs)
         if out is None:
             return super()._forward_impl(input, weight, *args, **kwargs)
         return out
