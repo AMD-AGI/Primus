@@ -96,6 +96,8 @@ muse_spark_triton_softcap: false
 muse_spark_mega_moe: false
 # with it: the post-norm stage2 hides its communication in fused launches (false: one after another)
 muse_spark_mega_moe_post_norm_overlap: true
+# with it: at most this many micro-batches per merged expert wgrad (caps PRIMUS_TURBO_WGRAD_ACCUM_MERGE; null: no cap)
+muse_spark_mega_moe_wgrad_accum_merge: null
 
 mtp_num_layers: null
 expert_model_parallel_size: 1
