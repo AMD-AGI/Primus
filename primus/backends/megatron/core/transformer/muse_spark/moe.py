@@ -29,7 +29,6 @@ Megatron's ``MoELayer`` with ``moe_latent_size`` already has
   rows, so ``MuseSparkTransformerConfig`` requires ``expert_tensor_parallel_size == 1``.
 """
 
-import os
 from dataclasses import replace
 from typing import Optional
 
@@ -106,8 +105,6 @@ DISPATCH_TOPK_ATTR = "_primus_dispatch_topk"
 
 
 def _fused_topk_available() -> bool:
-    if os.environ.get("PRIMUS_MUSE_FUSED_ROUTER_TOPK", "1") == "0":
-        return False
     from primus.core.utils.gpu_arch import is_gfx1250
 
     return is_gfx1250()
