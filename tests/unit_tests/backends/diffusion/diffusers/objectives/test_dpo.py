@@ -132,7 +132,10 @@ def test_mask_restricts_the_error_and_runs_one_forward_each():
 def test_gradient_only_through_the_policy():
     sampler = TimestepSampler(scheme="uniform")
     x0, _, cond = tm.wan_batch()
-    batch = {"latents": x0, "rejected_latents": torch.randn_like(x0), "conditioning": cond}
+    # a seeded draw, not the global RNG: at beta 1000 some global-RNG states give a margin that saturates
+    # the sigmoid (loss 0, every gradient exactly 0)
+    rejected = torch.randn(x0.shape, generator=torch.Generator().manual_seed(1))
+    batch = {"latents": x0, "rejected_latents": rejected, "conditioning": cond}
     policy, ref = tm.tiny_wan(0), tm.tiny_wan(1).eval()
     ref.requires_grad_(False)
     obj = DPOObjective(beta=1000.0, sampler=sampler, reference_model=ref)
