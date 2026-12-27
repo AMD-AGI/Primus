@@ -74,6 +74,8 @@ class PrecisionStateProvider:
         state.setdefault("mxfp6_backend", precision.Precision.mxfp6_backend)
         # a checkpoint saved before mxfp6_fprop_weight existed (or by an A6W6 run) ran the MXFP6 forward weight
         state.setdefault("mxfp6_fprop_weight", precision.Precision.mxfp6_fprop_weight)
+        # the live model's weights were just replaced (a resume, a rollback): the delayed FP8 scales belong to the old ones
+        _schedule.reset_states()
         now = self.state_dict()
         now.setdefault("mxfp6_fprop_weight", precision.Precision.mxfp6_fprop_weight)
         now.pop("fprop_switched")
