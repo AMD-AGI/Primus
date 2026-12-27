@@ -542,7 +542,9 @@ jobs:
           MAXFAIL_ARGS=()
           [[ "${PRIMUS_CI_FULL:-0}" == "1" ]] || MAXFAIL_ARGS=(--maxfail=1)
           # Single-process test modules run one per GPU, then the multi-process ones (tests/unit_tests/conftest.py).
-          ARGS=("${MAXFAIL_ARGS[@]}" ./tests/unit_tests/ "${TIER_ARGS[@]}" --cov=primus --cov-branch
+          # The image carries the pins of primus/backends/diffusion/diffusers/requirements.txt (see the Dockerfile),
+          # so --require-diffusers makes a missing or unmet diffusers a collection error, not a skipped module.
+          ARGS=("${MAXFAIL_ARGS[@]}" ./tests/unit_tests/ "${TIER_ARGS[@]}" --require-diffusers --cov=primus --cov-branch
             --deselect=tests/unit_tests/megatron/cco/test_tp_overlap.py::TPOverlapTestCase::test_fp8_te_linear
             --deselect=tests/unit_tests/megatron/cco/test_tp_overlap.py::TPOverlapTestCase::test_te_linear
             --deselect=tests/unit_tests/megatron/transformer/moe/test_token_dispatcher.py::TestFlexDispatcher::test_forward_backward
@@ -869,7 +871,7 @@ jobs:
         run: |
           # Fail-safe: default to running all E2E (push/release/dispatch, or any
           # diff failure). On PRs, narrow to the suites the changed files affect.
-          M=1; T=1
+          M=1; T=1; D=1
           if [[ "${{ github.event_name }}" == "pull_request" ]]; then
             base="${{ github.event.pull_request.base.sha }}"
             git fetch --no-tags --depth=200 origin "${{ github.base_ref }}" 2>/dev/null || true
@@ -881,10 +883,18 @@ jobs:
                 echo "${e2e}" | grep -qw megatron   || M=0
                 echo "${e2e}" | grep -qw torchtitan || T=0
               fi
+              # The diffusers step runs when a changed file is in the diffusers path (backend, configs, examples, tests, parity
+              # tools), in the shared code it imports (primus/core, primus/__init__.py, primus/backends/backend_aliases.py), or is
+              # global to the repository.
+              if ! grep -qE '^(primus/(backends/diffusion|core|configs)/|primus/__init__\.py$|primus/backends/backend_aliases\.py$|examples/diffusion/|tests/(integration|unit)_tests/backends/diffusion/|tools/|runner/|\.github/|requirements[^/]*\.txt$|pyproject\.toml$|tests/(utils|conftest|unit_tests/conftest)\.py$)' <<< "${changed}"; then
+                D=0
+              fi
+              echo "Diffusers integration step: RUN_DIFFUSERS=${D}"
             fi
           fi
           echo "RUN_MEGATRON_E2E=${M}" >> "$GITHUB_ENV"
           echo "RUN_TORCHTITAN_E2E=${T}" >> "$GITHUB_ENV"
+          echo "RUN_DIFFUSERS=${D}" >> "$GITHUB_ENV"
       # The GPU steps run in order on one MI355X workload, submitted by the first of them.
       - name: Install Primus on an MI355X workload
         id: gpu
@@ -934,7 +944,9 @@ jobs:
           MAXFAIL_ARGS=()
           [[ "${PRIMUS_CI_FULL:-0}" == "1" ]] || MAXFAIL_ARGS=(--maxfail=1)
           # Single-process test modules run one per GPU, then the multi-process ones (tests/unit_tests/conftest.py).
-          ARGS=("${MAXFAIL_ARGS[@]}" ./tests/unit_tests/ "${TIER_ARGS[@]}" --cov=primus --cov-branch
+          # The image carries the pins of primus/backends/diffusion/diffusers/requirements.txt (see the Dockerfile),
+          # so --require-diffusers makes a missing or unmet diffusers a collection error, not a skipped module.
+          ARGS=("${MAXFAIL_ARGS[@]}" ./tests/unit_tests/ "${TIER_ARGS[@]}" --require-diffusers --cov=primus --cov-branch
             --deselect=tests/unit_tests/megatron/cco/test_tp_overlap.py::TPOverlapTestCase::test_fp8_te_linear
             --deselect=tests/unit_tests/megatron/cco/test_tp_overlap.py::TPOverlapTestCase::test_te_linear
             --deselect=tests/unit_tests/megatron/transformer/moe/test_token_dispatcher.py::TestFlexDispatcher::test_forward_backward
@@ -1018,6 +1030,36 @@ jobs:
             --deselect tests/trainer/test_torchtitan_trainer.py::TestTorchTitanTrainer::test_deepseek_v3_671b \
             --deselect tests/trainer/test_torchtitan_trainer.py::TestTorchTitanTrainer::test_deepseek_v3_16b_fp8 \
             --junitxml="${GITHUB_WORKSPACE}/test-reports/torchtitan-e2e.xml"
+      - name: Run Primus diffusers integration tests
+        if: env.RUN_DIFFUSERS == '1'
+        timeout-minutes: ${{ env.PRIMUS_CI_FULL == '1' && 95 || 50 }}
+        shell: bash .github/scripts/safe_job.sh {0}
+        env:
+          SAFE_API_KEY: ${{ secrets.SAFE_API_KEY }}
+        run: |
+          set -e
+          export HSA_NO_SCRATCH_RECLAIM=1 TORCH_DISABLE_NATIVE_JIT=1
+          # Keep the torchrun children out of the E2E coverage hook.
+          unset COVERAGE_PROCESS_START
+          # The golden-value cases and the other gpu tests of the diffusers path. --require-gpu: a gpu test that
+          # finds no GPU, gfx950 device, Primus-Turbo or diffusers fails instead of skipping.
+          TIER_ARGS=()
+          [[ "${PRIMUS_CI_FULL:-0}" == "1" ]] || TIER_ARGS=(-m "not weekly")
+          MAXFAIL_ARGS=()
+          [[ "${PRIMUS_CI_FULL:-0}" == "1" ]] || MAXFAIL_ARGS=(--maxfail=1)
+          # The CPU tests of the parity tools, in a session of their own: both conftests register --require-gpu, so one
+          # session cannot collect both directories. At most 5 minutes.
+          timeout --signal=INT --kill-after=60 5m \
+            pytest -s -rs ./tools/diffusion_parity/tests -m "not gpu" \
+            --junitxml="${GITHUB_WORKSPACE}/test-reports/diffusion-parity-tools.xml"
+          # timeout-minutes stops only the runner side of a step: the pytest on the workload would keep the GPUs and
+          # never write its junit. Stop pytest with SIGINT a few minutes before that limit instead (the limit minus the 5
+          # minutes above and 3 minutes of margin: 50 or 95).
+          LIMIT=87
+          [[ "${PRIMUS_CI_FULL:-0}" == "1" ]] || LIMIT=42
+          timeout --signal=INT --kill-after=120 "${LIMIT}m" \
+            pytest "${MAXFAIL_ARGS[@]}" -s -rs ./tests/integration_tests/backends/diffusion/diffusers "${TIER_ARGS[@]}" --require-gpu \
+            --junitxml="${GITHUB_WORKSPACE}/test-reports/diffusers-integration.xml"
       - name: Run Primus CLI tool smoke (benchmark / preflight, E2E coverage)
         if: ${{ !cancelled() && steps.gpu.outcome == 'success' }}
         continue-on-error: true

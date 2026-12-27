@@ -6,7 +6,8 @@ Megatron, TorchTitan and native diffusion backends use.
 
 ## Pins
 
-Source of truth: `primus/backends/diffusion/diffusers/requirements.txt`. Keep the table below in step with it.
+Source of truth: `primus/backends/diffusion/diffusers/requirements.txt`. The table is checked against it by
+`tests/unit_tests/backends/diffusion/diffusers/test_dependencies_doc.py`.
 
 | Package | Pin | Why |
 |---|---|---|
@@ -46,10 +47,16 @@ present) and its Turbo still lacks the `linear_nt` / gated-residual ops, as v26.
 * CI: the CI image carries the pins. `.github/workflows/docker/Dockerfile` installs diffusers, torchao and peft at the versions
   of `requirements.txt` on top of `BASE_IMAGE` (a temporary block, to be deleted once the base image ships them). So
   `tests/unit_tests/backends/diffusion/diffusers` is collected by the core unit steps like every other backend, with no
-  diffusers-specific step in `ci.yaml`, and runs in full. The unit conftest skips each module marked `# requires-diffusers`
-  when an installed package does not satisfy `requirements.txt`; that is what happens on an image without the pins, such as
-  the stock `rocm/primus:v26.8` image (the trainer, engine, loop, model, objective, sampler, export, MLPerf, most
-  resilience and sync-free tests are skipped there).
+  diffusers-specific unit step in `ci.yaml`, and runs in full. The gfx950 job also runs the integration directory in a step of
+  its own, which needs the pins (`--require-gpu`) and runs on a pull request only when the change touches the diffusers path or
+  code it shares (see `.github/workflows/ci.yaml`, `RUN_DIFFUSERS`); the same step runs the CPU tests of the parity tools
+  (`tools/diffusion_parity/tests -m "not gpu"`). The step passes `-rs`, so the CI log lists every skip. Skips that are not hardware skips stay skips under
+  `--require-gpu`: the tests that need a checkpoint or a dataset `ci.yaml` does not mount (the CLI test on the stock Wan
+  directory, `test_generate_cli_on_the_stock_wan_directory`, which needs the stock Wan2.1-T2V-1.3B-Diffusers checkpoint, and the
+  three `test_loader_against_a_target_step_time_on_the_real_dataset` cases, which need `/data/openvid_1m/...`). The unit conftest skips each
+  module marked `# requires-diffusers` when an installed package does not satisfy `requirements.txt`; that is what happens on an
+  image without the pins, such as the stock `rocm/primus:v26.8` image (the trainer, engine, loop, model, objective, sampler,
+  export, MLPerf, most resilience and sync-free tests are skipped there).
 * Locally: `pip install -r primus/backends/diffusion/diffusers/requirements.txt` into a scratch environment or
   `pip install --no-deps --target <dir>` with `PYTHONPATH=<dir> pytest ...`, to keep the image's torch and triton.
 
@@ -58,19 +65,21 @@ present) and its Turbo still lacks the `linear_nt` / gated-residual ops, as v26.
 * **Primus-Turbo**: needed for `primus_diffusion_attention.backend: flash` (the Flux and Wan 2.1 presets set it) and for
   the FP8 / MX linears. Setup fails, with a message, when it is requested and does not import; there is no silent fallback
   to SDPA. It is imported by two modules, `quantization/turbo.py` and `attention/diffusers_backend.py`; `distributed/selective_ac.py` refers to a Turbo op by name only. Kernels live in Primus-Turbo, never in Primus.
-* **GPU**: the recipes target MI355X (gfx950); the CI GPU runner is gfx942. The CPU unit suite needs no GPU.
+* **GPU**: the recipes target MI355X (gfx950); CI has a gfx942 job, which runs the unit suite, and a gfx950 job, which runs the unit suite and the integration step. The CPU unit suite needs no GPU.
 * **No environment variables** configure the backend: options come from the YAML sections.
 
 ## Changing a pin (checklist)
 
-1. Edit `requirements.txt` (and the table above).
+1. Edit `requirements.txt` (and the table above; the doc test fails otherwise).
 2. Run the CPU suite in the image with the new isolated install, and `test_import_compat.py` in particular.
 3. Try the new pin against diffusers `main` in a scratch environment for upstream changes that the next bump will meet
    (there is no nightly canary job).
 4. Record the reason for the pin in this table, not only in the commit message.
+5. Re-run the golden cases in the CI image with `--update-golden` and commit the JSON files with the pin bump: a torch, ROCm,
+   Primus-Turbo, diffusers or base-image change can move the exact values the gfx950 step compares.
 
 ## Ownership
 
 There is no CODEOWNERS line for `/primus/backends/diffusion/diffusers/`, so only the default `*` owners apply. No
-CODEOWNERS or `ci.yaml` change is part of this stack; lines for the paths it adds (the backend package, its tests, docs
-and example configs) are for the repository owners to propose.
+CODEOWNERS change is part of this stack; lines for the paths it adds (the backend package, its tests, docs and smoke
+configs) are for the repository owners to propose.
