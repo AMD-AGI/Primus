@@ -9,7 +9,8 @@
 The real ``primus_turbo`` cannot import without a GPU, so ``install_stand_in`` puts fake modules into ``sys.modules``: the
 ops the override imports (``flash_attn_func``, ``flash_attn_usp_func`` and the FP8 pair) and the usp helper module whose
 signature the capability check reads (``helper``: ``new`` has ``s_kv`` in the class and the factory, ``old`` in neither,
-``class_only`` in the class only, ``none`` has no helper module). The stand-in usp kernel is a plain autograd Function that saves
+``class_only`` in the class only, ``none`` has no helper module). It also makes the override take CPU tensors, which the device check of
+the shape guard would send to torch SDPA. The stand-in usp kernel is a plain autograd Function that saves
 its inputs, like Turbo's, and records what it really did (``Truth``), independently of any counter under test.
 """
 
@@ -70,6 +71,11 @@ class FakeUspFunction(torch.autograd.Function):
 def install_stand_in(monkeypatch, *, helper="new", usp=True):
     """Fake ``primus_turbo`` modules. ``helper``: ``new`` (``s_kv`` in the class and the factory), ``old`` (neither),
     ``class_only`` (the class has it, the factory does not), ``none`` (no helper module at all)."""
+    from primus.backends.diffusion.diffusers.attention import diffusers_backend as db
+
+    monkeypatch.setattr(
+        db, "_on_gpu", lambda t: True
+    )  # the stand-in serves the CPU tensors of a test as device tensors
     truth = Truth()
 
     def make(name, **attrs):
