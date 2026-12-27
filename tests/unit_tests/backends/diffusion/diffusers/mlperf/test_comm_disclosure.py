@@ -110,3 +110,10 @@ def test_a_bf16_reduce_dtype_with_a_replicated_sharding_is_refused(sharding):
     assert _comm_of(False, parallel={"sharding": sharding, "reduce_dtype": "float32"}) == "fp32"
     for fsdp_sharding in ("zero2", "zero3"):
         assert _comm_of(True, parallel={"sharding": fsdp_sharding, "reduce_dtype": "bfloat16"}) == "bfloat16"
+
+
+def test_the_fp8_forward_switch_leaves_the_disclosed_precisions_of_the_a6w4_gather_unchanged():
+    """After the switch the gather carries FP8 rows and the same MXFP4 gradient planes: the disclosure is the one without the keys."""
+    a6w4 = {"mxfp6_fprop_weight": "mxfp4", "mxfp6_backend": "default", "mxfp6_prequant_gather": True}
+    switch = {"fprop_switch_step": 100, "fprop_after_switch": "fp8", "fprop_switch_scaling": "delayed"}
+    assert _comm_of(True, {**a6w4, **switch}) == _comm_of(True, a6w4) == "mxfp4"

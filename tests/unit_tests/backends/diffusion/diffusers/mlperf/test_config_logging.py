@@ -215,6 +215,35 @@ def test_the_a6w4_prequantized_gather_puts_mxfp4_on_the_wire_by_itself():
     )
 
 
+def test_the_fp8_forward_switch_keys_are_accounted_for_and_change_no_disclosed_value():
+    """From ``fprop_switch_step`` the forward is the tensorwise FP8 one and the gather carries FP8 rows next to the same MXFP4 gradient
+    planes: the keys are ones the derivation accounts for, and the derivation has nothing to read from them (a higher forward
+    precision, an unchanged MXFP4 backward)."""
+    ml.check_understood(
+        {
+            "primus_diffusion_precision": {
+                "linear": "mxfp6",
+                "mxfp6_fprop_weight": "mxfp4",
+                "mxfp6_prequant_gather": True,
+                "fprop_switch_step": 100,
+                "fprop_after_switch": "fp8",
+                "fprop_switch_scaling": "delayed",
+            }
+        }
+    )
+    got = ml.derived_precisions(
+        "mxfp6",
+        "flash",
+        True,
+        "float32",
+        "mxfp4",
+        "mxfp4",
+        mxfp6_prequant_gather=True,
+        reduce_dtype="bfloat16",
+    )
+    assert got == {"linear": "mxfp4", "attn": "bfloat16", "comm": "mxfp4"}
+
+
 def test_each_mxfp4_option_alone_makes_mxfp4_the_lowest_linear_precision():
     """The forward weight format and the backward format each decide it: the disclosure does not lean on one option
     requiring the other."""

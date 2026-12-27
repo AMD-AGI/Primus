@@ -21,7 +21,11 @@ linears, the attention and the communication is **derived** from the run's optio
   default) and, with ``primus_diffusion_precision.mxfp6_prequant_gather``, the payload of the pre-quantized gather: the
   gathered weights are the MXFP6 forward packs and the MXFP4 gradient packs (the key needs ``mxfp6_backward: mxfp4``), or,
   with ``mxfp6_fprop_weight: mxfp4``, the MXFP4 forward packs and the MXFP4 gradient packs, so the lowest precision on the wire
-  is ``mxfp4`` either way. Options the derivation does not know are refused
+  is ``mxfp4`` either way. From ``fprop_switch_step`` the forward runs in ``fprop_after_switch`` (tensorwise FP8 for an A6W4
+  linear; for an MXFP4 linear its ``mxfp4_backward``, fp8 or bf16): a higher precision than before the switch. The A6W4 backward
+  stays MXFP4 and the pre-quantized gather carries FP8 rows of the weight next to the same MXFP4 gradient planes, so both
+  disclosed values, the lowest over the run, are those of the run before the switch. Options the derivation does not know are
+  refused
   (:func:`check_understood`).
 """
 
@@ -65,6 +69,11 @@ UNDERSTOOD_KEYS = {
         "mxfp6_prequant_gather",
         # the A6W4 gather's payload format (uint8 views or bf16 views of the same shard bits): no value is rounded differently
         "mxfp6_prequant_gather_one_pass_copy_out",
+        # from ``fprop_switch_step`` the forward runs in ``fprop_after_switch`` (tensorwise FP8 for an A6W4 linear, scaled as
+        # ``fprop_switch_scaling``; for an MXFP4 linear its ``mxfp4_backward``, fp8 or bf16), a higher precision than before it: the A6W4
+        # backward stays MXFP4 and the A6W4 gather keeps the MXFP4 gradient planes next to the FP8 rows, so the lowest ``linear`` and
+        # ``comm`` precisions over the run are those of the run before the switch
+        "fprop_switch_step", "fprop_after_switch", "fprop_switch_scaling",
     },
     "primus_diffusion_attention": {"backend", "deterministic"},
 }  # fmt: skip
