@@ -4,7 +4,8 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""Row-bounded MoE permute / unpermute for the sync-free DeepEP path (turbo_sync_free_moe_stage 2).
+"""Row-bounded MoE permute / unpermute for the sync-free DeepEP path (turbo_sync_free_moe_stage 2 with
+turbo_sync_free_moe_row_bounded).
 
 With DeepEP's worst-case allocation the dispatched buffer holds the received rows first and empty
 rows after them. Primus-Turbo's permute preprocessing counts the received rows on the device

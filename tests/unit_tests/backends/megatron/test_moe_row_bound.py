@@ -8,6 +8,8 @@
 ``moe_permute`` / ``moe_unpermute``: bit-identical on the received rows, forward and backward, FP8 cast or
 not, whatever the rows past them hold."""
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
@@ -18,6 +20,9 @@ skip_if_no_cuda()
 from primus_turbo.pytorch.core.backend import BackendType  # noqa: E402  isort:skip
 import primus_turbo.pytorch as turbo  # noqa: E402  isort:skip
 
+from primus.backends.megatron.core.extensions.primus_turbo import (  # noqa: E402  isort:skip
+    PrimusTurboDeepEPTokenDispatcher,
+)
 from primus.backends.megatron.core.extensions._triton.moe_row_bound import (  # noqa: E402  isort:skip
     permute_preprocess_ahead,
     row_bounded_permute,
@@ -250,3 +255,36 @@ def test_delayed_permute_cast_bitwise_at_current_scale(recv):
         _bits(gperm0), _bits(ref["gperm"])
     )
     assert torch.equal(amax, want) and torch.equal(amax0, want)
+
+
+@pytest.mark.parametrize(
+    ("worst_case", "backend", "probs_dtype", "missing"),
+    [
+        (False, BackendType.TURBO, torch.float32, ["DeepEP's worst-case allocation mode"]),
+        (True, None, torch.float32, ["Turbo's permute backend"]),
+        (True, BackendType.TURBO, torch.bfloat16, ["float32 routing probabilities"]),
+        (
+            False,
+            None,
+            torch.bfloat16,
+            [
+                "DeepEP's worst-case allocation mode",
+                "Turbo's permute backend",
+                "float32 routing probabilities",
+            ],
+        ),
+    ],
+)
+def test_row_bounded_names_its_missing_prerequisites(worst_case, backend, probs_dtype, missing):
+    # turbo_sync_free_moe_row_bounded fails with what is missing, before any work, not with an assert
+    dispatcher = SimpleNamespace(
+        deepep_dispatcher=SimpleNamespace(
+            tokens_per_expert=torch.empty(0 if worst_case else E_LOC, device="cuda"), permute_backend=backend
+        )
+    )
+    hidden = torch.zeros(8, H, dtype=torch.bfloat16, device="cuda")
+    probs = torch.zeros(8, TOPK, dtype=probs_dtype, device="cuda")
+    with pytest.raises(ValueError, match="turbo_sync_free_moe_row_bounded requires") as err:
+        PrimusTurboDeepEPTokenDispatcher._post_dispatch_row_bounded(dispatcher, hidden, probs, None)
+    assert [m for m in missing if m in str(err.value)] == missing
+    assert str(err.value).count(";") == len(missing) - 1

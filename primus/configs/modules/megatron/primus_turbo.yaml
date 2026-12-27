@@ -167,9 +167,10 @@ turbo_grouped_gemm_cache_quantized_weights: true
 # an integer in 1..16.
 turbo_fp8_delayed_scaling: false
 turbo_fp8_amax_history_len: 1
-# With turbo_fp8_permute at turbo_sync_free_moe_stage 2: cast to FP8 in the permute's load, forward and
-# combine-backward, instead of writing an FP8 copy of the received tokens that the permute reads back.
-# Bit-identical (same scale, same elementwise cast). Off keeps the cast-then-permute chain.
+# With turbo_fp8_permute and turbo_sync_free_moe_row_bounded at turbo_sync_free_moe_stage 2: cast to FP8
+# in the permute's load, forward and combine-backward, instead of writing an FP8 copy of the received
+# tokens that the permute reads back. Bit-identical (same scale, same elementwise cast). Off keeps the
+# cast-then-permute chain.
 turbo_fused_permute_cast: false
 # let Turbo grouped GEMMs consume non-aligned expert token counts directly,
 # without TE Fp8Padding/Fp8Unpadding
@@ -188,6 +189,12 @@ turbo_deepep_use_comm_stream: false
 
 # ===== Sync-Free MoE =====
 turbo_sync_free_moe_stage: 0
+# At stage 2, bound the FP8 cast of the dispatched tokens (and of the combine gradient) and the unpermute
+# to the received rows of DeepEP's worst-case buffer, and count the permuted rows without a host sync of
+# the compute stream (moe_row_bound.py). Values on the received rows are bit-identical to Turbo's path.
+# Needs DeepEP's worst-case mode, Turbo's permute backend and float32 routing probabilities. Off: Turbo's
+# own path, as at stage 3.
+turbo_sync_free_moe_row_bounded: false
 
 # ===== Mega MoE =====
 # fused MegaMoE layer replacement (EP-only/TP=1/bf16)

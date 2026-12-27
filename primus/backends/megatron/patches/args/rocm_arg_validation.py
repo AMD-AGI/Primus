@@ -207,6 +207,26 @@ def validate_turbo_fp8_permute(args) -> None:
         raise ValueError(f"{option}=True does not support recompute of moe_act.")
 
 
+def validate_turbo_sync_free_moe_row_bounded(args) -> None:
+    """``turbo_sync_free_moe_row_bounded`` applies at ``turbo_sync_free_moe_stage`` 2, in the Turbo DeepEP
+    dispatcher (DeepEP's worst-case allocation comes with stage 2; the float32 routing probabilities with
+    ``use_turbo_deepep``). Without it, ``turbo_fused_permute_cast`` (and the delayed-scale permute cast) has
+    nothing to fuse into: say so at startup rather than silently keeping Turbo's chain."""
+    stage = getattr(args, "turbo_sync_free_moe_stage", 0) or 0
+    if getattr(args, "turbo_sync_free_moe_row_bounded", False):
+        if stage != 2:
+            raise ValueError(
+                f"turbo_sync_free_moe_row_bounded=True applies only at turbo_sync_free_moe_stage 2, not {stage}."
+            )
+        if not getattr(args, "use_turbo_deepep", False):
+            raise ValueError("turbo_sync_free_moe_row_bounded=True requires use_turbo_deepep=True.")
+    elif getattr(args, "turbo_fused_permute_cast", False):
+        warning_rank_0(
+            "turbo_fused_permute_cast=True has no effect without turbo_sync_free_moe_row_bounded=True at "
+            "turbo_sync_free_moe_stage 2: the permute keeps Turbo's cast-then-permute chain."
+        )
+
+
 def validate_turbo_attention_backend(args) -> None:
     """``turbo_attention_backend: xattention`` is served by PrimusTurboAttention itself: without the Turbo
     attention the run would train with another attention and say nothing. It is one backend for the whole
@@ -490,6 +510,7 @@ def validate_args_on_rocm(args):
     validate_turbo_grouped_gemm_without_padding(args)
     validate_turbo_grouped_gemm_with_muon(args)
     validate_turbo_fp8_permute(args)
+    validate_turbo_sync_free_moe_row_bounded(args)
     validate_turbo_attention_backend(args)
     # After sync-free MoE, which may auto-enable use_turbo_grouped_gemm.
     warn_turbo_grouped_gemm_without_expandable_segments(args)
