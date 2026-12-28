@@ -565,7 +565,7 @@ def test_optimizer_zero_grad_forgets_the_deferred_scale(deferred_ddp):
     other.scale_gradients(0.25)
     ddp.scale_gradients(0.5)
     optimizer.zero_grad()
-    assert [kept[1] for kept in _DEFERRED_SCALE.values()] == [0.25]
+    assert [kept[0] for kept in _DEFERRED_SCALE.values()] == [0.25]
     assert ddp.scaled == [] and other.scaled == []
 
 
@@ -587,7 +587,7 @@ def test_an_optimizer_without_model_chunks_forgets_every_deferred_scale(deferred
         assert optimizer.zero_grad() == "zeroed"
         a.scale_gradients(0.5)
         b.scale_gradients(0.5)
-    assert sorted(kept[1] for kept in _DEFERRED_SCALE.values()) == [0.5, 0.5]
+    assert sorted(kept[0] for kept in _DEFERRED_SCALE.values()) == [0.5, 0.5]
     optimizer.zero_grad()
     assert not _DEFERRED_SCALE
     assert a.scaled == [] and b.scaled == []
@@ -659,7 +659,7 @@ def test_every_optimizer_class_settles_and_forgets_the_deferred_scale():
         assert a.scaled == [] and len(_DEFERRED_SCALE) == 2
         # the distributed optimizer's zero_grad forgets its chunks' factors only
         assert Distributed(a).zero_grad() == "distributed"
-        assert [kept[1] for kept in _DEFERRED_SCALE.values()] == [0.25]
+        assert [kept[0] for kept in _DEFERRED_SCALE.values()] == [0.25]
         # one that does not list its chunks forgets all of them
         a.scale_gradients(0.5)
         assert Inheriting().zero_grad() == "plain"

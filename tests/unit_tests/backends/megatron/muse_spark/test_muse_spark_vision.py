@@ -1657,13 +1657,6 @@ def test_the_bf16x3_weight_pieces_follow_the_weight(bf16x3, monkeypatch):
     w.data.mul_(1.5)  # unseen: no optimizer step, no version change, the same storage
     with pytest.raises(RuntimeError, match="stale"):
         vl.bf16x3_linear(holder, x, w)
-    # without torch's global optimizer hook the pieces are formed on every forward
-    monkeypatch.setattr(vl, "_VERIFY", False)
-    monkeypatch.setattr(vl, "_STEP_HOOK", [None])
-    splits.clear()
-    check()
-    check()
-    assert weight_splits() == 2
 
 
 def test_the_bf16x3_linear_declines_what_it_does_not_cover(bf16x3, monkeypatch):

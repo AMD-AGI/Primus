@@ -13,9 +13,8 @@
 - ``unpack_qkv_grad``: the kernels' dq / dk / dv back to the gradient of the QKV linear's output, with the
   transpose of the rotation.
 
-They replace about twenty elementwise / cat / copy launches per layer and direction with two, which matters
-because the tower's step is bound by the host's launch rate once its attention runs on the FlyDSL kernels.
-A program is one token; its loads and stores are masked to the heads and the head dim, and the tensors'
+They replace about twenty elementwise / cat / copy launches per layer and direction with two. A program is
+one token; its loads and stores are masked to the heads and the head dim, and the tensors'
 shapes are checked on the host before every launch.
 
 ``reference_*`` are the same operations in plain torch (any device): the specification the kernels are
@@ -95,6 +94,10 @@ def _block(n: int) -> int:
     return 1 << max(n - 1, 0).bit_length()
 
 
+def _constants(heads: int, head_dim: int) -> dict:
+    return dict(NH=heads, HD=head_dim, HB=_block(heads), DB=_block(head_dim), num_warps=_WARPS)
+
+
 def _check(cond: bool, what: str):
     if not cond:
         raise ValueError(f"vision_pack: {what}")
@@ -124,19 +127,7 @@ def pack_qkv(x, cos, sin, heads, head_dim):
     tokens = x.shape[0]
     qkv = torch.empty((3, tokens, heads, head_dim), dtype=torch.bfloat16, device=x.device)
     if tokens:
-        _pack_qkv_kernel[(tokens,)](
-            x,
-            cos,
-            sin,
-            qkv[0],
-            qkv[1],
-            qkv[2],
-            NH=heads,
-            HD=head_dim,
-            HB=_block(heads),
-            DB=_block(head_dim),
-            num_warps=_WARPS,
-        )
+        _pack_qkv_kernel[(tokens,)](x, cos, sin, qkv[0], qkv[1], qkv[2], **_constants(heads, head_dim))
     return qkv
 
 
@@ -151,19 +142,7 @@ def unpack_qkv_grad(dq, dk, dv, cos, sin, dx, heads, head_dim):
             f"{name} must be contiguous bf16 [{tokens}, {heads}, {head_dim}], got {t.dtype} {list(t.shape)}",
         )
     if tokens:
-        _unpack_qkv_grad_kernel[(tokens,)](
-            dq,
-            dk,
-            dv,
-            cos,
-            sin,
-            dx,
-            NH=heads,
-            HD=head_dim,
-            HB=_block(heads),
-            DB=_block(head_dim),
-            num_warps=_WARPS,
-        )
+        _unpack_qkv_grad_kernel[(tokens,)](dq, dk, dv, cos, sin, dx, **_constants(heads, head_dim))
     return dx
 
 

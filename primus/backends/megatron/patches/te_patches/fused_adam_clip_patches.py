@@ -122,9 +122,9 @@ def _token_grad_scale_enabled() -> bool:
     return os.environ.get("PRIMUS_FUSED_ADAM_TOKEN_GRAD_SCALE", "0") == "1"
 
 
-# id(model chunk) -> (weak reference to it, the factor its gradient buffers still owe, Megatron's
-# scale_gradients): the gradient scaling of the step in flight that Adam is to apply.
-_DEFERRED_SCALE: dict = {}
+# model chunk -> (the factor its gradient buffers still owe, Megatron's scale_gradients): the
+# gradient scaling of the step in flight that Adam is to apply.
+_DEFERRED_SCALE = weakref.WeakKeyDictionary()
 
 
 def _defer_scale_gradients(ddp, scaling_factor, original) -> None:
@@ -134,26 +134,25 @@ def _defer_scale_gradients(ddp, scaling_factor, original) -> None:
     # the Adam kernel takes the factor as a host scalar. Megatron passes 1 / clamp(num_tokens, 1)
     # as a device tensor: this read waits for the backward
     factor = float(scaling_factor)
-    kept = _DEFERRED_SCALE.get(id(ddp))
-    if kept is not None and kept[0]() is ddp:
-        factor *= kept[1]
-    _DEFERRED_SCALE[id(ddp)] = (weakref.ref(ddp), factor, original)
+    kept = _DEFERRED_SCALE.get(ddp)
+    if kept is not None:
+        factor *= kept[0]
+    _DEFERRED_SCALE[ddp] = (factor, original)
 
 
 def _drop_deferred_scale(ddp) -> None:
     """The gradients a deferred factor belonged to are being zeroed."""
 
-    _DEFERRED_SCALE.pop(id(ddp), None)
+    _DEFERRED_SCALE.pop(ddp, None)
 
 
 def _apply_deferred_scales() -> None:
     """Scale the gradient buffers by every factor still owed, the way Megatron does."""
 
-    owed = list(_DEFERRED_SCALE.values())
+    owed = list(_DEFERRED_SCALE.items())
     _DEFERRED_SCALE.clear()
-    for ref, factor, original in owed:
-        ddp = ref()
-        if ddp is not None and factor != 1.0:
+    for ddp, (factor, original) in owed:
+        if factor != 1.0:
             original(ddp, factor)
 
 
@@ -173,10 +172,9 @@ def _take_deferred_scale(optimizer) -> float:
         if model_chunks is None:
             known = False
             break
-        chunks.update(id(chunk) for chunk in model_chunks)
-    live = {key: kept[1] for key, kept in _DEFERRED_SCALE.items() if kept[0]() is not None}
-    factors = set(live.values())
-    if known and len(factors) == 1 and set(live) == chunks:
+        chunks.update(model_chunks)
+    factors = {factor for factor, _ in _DEFERRED_SCALE.values()}
+    if known and len(factors) == 1 and set(_DEFERRED_SCALE) == chunks:
         _DEFERRED_SCALE.clear()
         return factors.pop()
     _apply_deferred_scales()

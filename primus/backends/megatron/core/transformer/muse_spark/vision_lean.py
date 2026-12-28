@@ -417,18 +417,12 @@ def lean_stack(block, hidden, rotary_pos_emb, packed_seq_params) -> Optional[tor
     _, cos, sin = window if window is not None else frame
     sizes, scale = plan.sizes, plan.scale
     nh, hd = sizes
-    width, kernels = nh * 3 * hd, _va._FUSED
+    kernels = _va._FUSED
     attention = _va._FusedSegmentAttention.apply
     fp32 = hidden.dtype == torch.float32
     x = hidden
     for ln1, qkv, proj, ln2, fc1, fc2, is_window, x3 in plan.layers:
-        mixed = _linear(qkv, ln1(x), fp32 and x3[0], True)
-        if mixed.dim() != 2 or mixed.shape[1] != width:
-            raise ValueError(
-                f"vision attention: the QKV linear gave {tuple(mixed.shape)}, expected ({x.shape[0]}, {width})"
-            )
-        if not mixed.is_contiguous():
-            mixed = mixed.contiguous()
+        mixed = _linear(qkv, ln1(x), fp32 and x3[0], True).contiguous()  # the pack launch checks its shape
         seg = window[0] if is_window else frame[0]
         out = attention(mixed, cos, sin, seg, scale, sizes, kernels).view(-1, nh * hd)
         x = x + _linear(proj, out, fp32 and x3[1], False)

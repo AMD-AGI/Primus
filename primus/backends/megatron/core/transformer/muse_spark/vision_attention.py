@@ -291,8 +291,7 @@ class _FusedSegmentAttention(torch.autograd.Function):
     ``sin`` tables ``[tokens, head_dim]``, the rounding to bf16) and the varlen forward kernel,
     whose output is the result (a bf16 tower) or is cast to it (an fp32 tower). Backward: the
     varlen backward kernels and one launch that writes dq / dk / dv back through the transpose
-    of the rotation. It is what Megatron's split and RoPE and :func:`flydsl_attention` do in
-    about twenty launches per direction.
+    of the rotation.
 
     The rotation is fp32 math rounded to bf16 once, where Megatron's rounds the tables and each
     product to the tower's dtype: the same values for an fp32 tower, closer to the exact ones
@@ -307,15 +306,13 @@ class _FusedSegmentAttention(torch.autograd.Function):
         ctx.save_for_backward(cos, sin, qkv, o, lse)
         ctx.segments, ctx.scale, ctx.sizes = segments, scale, sizes
         ctx.kernels, ctx.dtype = kernels, mixed.dtype
-        return o if o.dtype == mixed.dtype else o.to(mixed.dtype)
+        return o.to(mixed.dtype)
 
     @staticmethod
     def backward(ctx, dout):
         cos, sin, qkv, o, lse = ctx.saved_tensors
         nh, hd = ctx.sizes
-        if dout.dtype != o.dtype:
-            dout = dout.to(o.dtype)
-        dq, dk, dv = ctx.kernels[1](dout, qkv[0], qkv[1], qkv[2], o, lse, ctx.segments, ctx.scale)
+        dq, dk, dv = ctx.kernels[1](dout.to(o.dtype), qkv[0], qkv[1], qkv[2], o, lse, ctx.segments, ctx.scale)
         dx = torch.empty((cos.shape[0], nh * 3 * hd), dtype=ctx.dtype, device=dq.device)
         ctx.kernels[3](dq, dk, dv, cos, sin, dx, nh, hd)
         return dx, None, None, None, None, None, None
@@ -510,13 +507,8 @@ class MuseSparkVisionSelfAttention(SelfAttention):
         nh, hd = self.num_attention_heads_per_partition, self.hidden_size_per_attention_head
         mixed, _ = self.linear_qkv(hidden_states)
         s = mixed.shape[0]
-        if mixed.dim() != 3 or mixed.shape[1] != 1 or mixed.shape[2] != nh * 3 * hd:
-            raise ValueError(
-                f"vision attention: the QKV linear gave {tuple(mixed.shape)}, expected ({s}, 1, {nh * 3 * hd})"
-            )
-        mixed = mixed.reshape(s, nh * 3 * hd)
         out = _FusedSegmentAttention.apply(
-            mixed if mixed.is_contiguous() else mixed.contiguous(),
+            mixed.reshape(s, -1).contiguous(),  # the pack launch checks its shape
             cos,
             sin,
             segments,

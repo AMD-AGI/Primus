@@ -65,6 +65,7 @@ from typing import Optional
 
 import torch
 from megatron.core.tensor_parallel.layers import ColumnParallelLinear, RowParallelLinear
+from torch.optim.optimizer import register_optimizer_step_post_hook
 
 __all__ = [
     "MuseSparkVisionColumnParallelLinear",
@@ -141,20 +142,14 @@ def bf16x3_unavailable_reason() -> Optional[str]:
     return _BACKEND if isinstance(_BACKEND, str) else None
 
 
-def _count_optimizer_steps() -> bool:
-    """Count every optimizer step of the process from now on; False when torch has no global
-    optimizer hook (the weight pieces are then formed on every forward)."""
+def _count_optimizer_steps() -> None:
+    """Count every optimizer step of the process from now on."""
     if not _STEP_HOOK:
-        try:
-            from torch.optim.optimizer import register_optimizer_step_post_hook
 
-            def _stepped(optimizer, args, kwargs):
-                _OPTIMIZER_STEPS[0] += 1
+        def _stepped(optimizer, args, kwargs):
+            _OPTIMIZER_STEPS[0] += 1
 
-            _STEP_HOOK.append(register_optimizer_step_post_hook(_stepped))
-        except ImportError:
-            _STEP_HOOK.append(None)
-    return _STEP_HOOK[0] is not None
+        _STEP_HOOK.append(register_optimizer_step_post_hook(_stepped))
 
 
 def _weight_pieces(holder, weight, split):
@@ -166,11 +161,10 @@ def _weight_pieces(holder, weight, split):
     version counter moved (an in-place update or ``load_state_dict``) or its storage did. A
     weight changed in none of these ways (written through ``.data`` outside an optimizer step)
     is not seen. The new pair is a new allocation: a backward still pending holds the old one."""
-    key = None
-    if _count_optimizer_steps():
-        key = (_OPTIMIZER_STEPS[0], weight._version, weight.data_ptr(), tuple(weight.shape))
+    _count_optimizer_steps()
+    key = (_OPTIMIZER_STEPS[0], weight._version, weight.data_ptr(), tuple(weight.shape))
     kept = holder.__dict__.get("_bf16x3_pieces")
-    if key is not None and kept is not None and kept[0] == key:
+    if kept is not None and kept[0] == key:
         if _VERIFY:
             fresh = split(weight.detach())
             if not (torch.equal(fresh[0], kept[1][0]) and torch.equal(fresh[1], kept[1][1])):
@@ -186,20 +180,20 @@ def _weight_pieces(holder, weight, split):
 
 def _rows(t):
     """``t`` as a contiguous ``[rows, features]`` matrix."""
-    t = t.reshape(-1, t.shape[-1])
-    return t if t.is_contiguous() else t.contiguous()
+    return t.reshape(-1, t.shape[-1]).contiguous()
 
 
-def _gemm3(gemm, a, b, trans_a, trans_b, out=None):
-    """``out`` (fp32; new when None, else accumulated into) ``+= a_hi b_hi + a_hi b_lo + a_lo b_hi``
-    for the piece pairs ``a`` and ``b`` under the given transposes."""
+def _gemm_pieces(gemm, a, b, trans_a, trans_b, out=None):
+    """``out`` (fp32; new when None, else accumulated into) ``+= a_hi b_hi``, plus
+    ``a_hi b_lo + a_lo b_hi`` when ``a`` and ``b`` are hi + lo pairs, under the given transposes."""
     f32 = torch.float32
     if out is None:
         out = gemm(a[0], b[0], f32, trans_a, trans_b, False, 0.0, None)
     else:
         gemm(a[0], b[0], f32, trans_a, trans_b, False, 1.0, out)
-    gemm(a[0], b[1], f32, trans_a, trans_b, False, 1.0, out)
-    gemm(a[1], b[0], f32, trans_a, trans_b, False, 1.0, out)
+    if len(a) == 2:
+        gemm(a[0], b[1], f32, trans_a, trans_b, False, 1.0, out)
+        gemm(a[1], b[0], f32, trans_a, trans_b, False, 1.0, out)
     return out
 
 
@@ -273,54 +267,35 @@ class _Bf16x3Linear(torch.autograd.Function):
     def forward(ctx, x, weight, bias, w_hi, w_lo, backend, leading):
         gemm, split = backend
         x_pieces = split(_rows(x))
-        out = _gemm3(gemm, x_pieces, (w_hi, w_lo), False, True)
+        out = _gemm_pieces(gemm, x_pieces, (w_hi, w_lo), False, True)
         if bias is not None:
             out += bias
         # the pieces go with the saved tensors: a backward without retain_graph releases them,
         # where attributes of ctx would live as long as the graph does
-        if leading:
-            ctx.save_for_backward(weight, x_pieces[0], w_hi)
-        else:
-            ctx.save_for_backward(weight, x_pieces[0], x_pieces[1], w_hi, w_lo)
+        n = 1 if leading else 2
+        ctx.save_for_backward(weight, *x_pieces[:n], *(w_hi, w_lo)[:n])
         ctx.backend = backend
         ctx.shape = x.shape
-        ctx.leading = leading
         return out.view(*x.shape[:-1], out.shape[-1])
 
     @staticmethod
     def backward(ctx, grad):
         gemm, split = ctx.backend
         need_x, need_w, need_b = ctx.needs_input_grad[:3]
-        g = _rows(grad if grad.dtype == torch.float32 else grad.float())
+        weight, *pieces = ctx.saved_tensors
+        n = len(pieces) // 2  # 1: the leading pieces alone, 2: the hi + lo pairs
+        x_pieces, w_pieces = pieces[:n], pieces[n:]
+        g = _rows(grad.float())
         dx = dw = db = None
-        if ctx.leading:
-            weight, x_hi, w_hi = ctx.saved_tensors
-            f32 = torch.float32
-            if need_x or need_w:
-                g_hi = g.to(torch.bfloat16)
-            if need_x:
-                dx = gemm(g_hi, w_hi, f32, False, False, False, 0.0, None).view(ctx.shape)
-            if need_w:
-                main = _own_main_grad(weight)
-                if main is not None:
-                    gemm(g_hi, x_hi, f32, True, False, False, 1.0, main)
-                    dw = _handed_over(weight)
-                else:
-                    dw = gemm(g_hi, x_hi, f32, True, False, False, 0.0, None)
-        else:
-            weight, x_hi, x_lo, w_hi, w_lo = ctx.saved_tensors
-            x_pieces, w_pieces = (x_hi, x_lo), (w_hi, w_lo)
-            if need_x or need_w:
-                g_pieces = split(g)
-            if need_x:
-                dx = _gemm3(gemm, g_pieces, w_pieces, False, False).view(ctx.shape)
-            if need_w:
-                main = _own_main_grad(weight)
-                if main is not None:
-                    _gemm3(gemm, g_pieces, x_pieces, True, False, out=main)
-                    dw = _handed_over(weight)
-                else:
-                    dw = _gemm3(gemm, g_pieces, x_pieces, True, False)
+        if need_x or need_w:
+            g_pieces = split(g) if n == 2 else (g.to(torch.bfloat16),)
+        if need_x:
+            dx = _gemm_pieces(gemm, g_pieces, w_pieces, False, False).view(ctx.shape)
+        if need_w:
+            main = _own_main_grad(weight)
+            dw = _gemm_pieces(gemm, g_pieces, x_pieces, True, False, out=main)
+            if main is not None:
+                dw = _handed_over(weight)
         if need_b:
             db = g.sum(0)
         return dx, dw, db, None, None, None, None
