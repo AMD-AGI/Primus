@@ -220,7 +220,8 @@ def test_a_torch_without_the_all_gather_records_builds_with_the_switch_and_gathe
     no_records, monkeypatch, caplog
 ):
     """The FP8 payloads are flat bf16 views there, which torch's own copy-out takes: no records and no one-pass copy-out are needed (the A6W4 payloads
-    are the bf16 ones, shards of 64 rows). The same weights are converted as with the records, and the log names the layout.
+    are bf16 ones: flat, shards of 32 rows, when Turbo's ``A6W4ShardPacker`` takes ``flat_payloads``, as the fake one does; else 2-D ones, shards of 64
+    rows). The same weights are converted as with the records, and the log names the layout.
     """
     assert shard_mod.fp8_gather_layout() == "rank_major"
     model = _build(monkeypatch, caplog)

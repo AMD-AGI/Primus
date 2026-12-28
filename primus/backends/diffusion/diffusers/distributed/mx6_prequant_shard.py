@@ -31,8 +31,9 @@ as ``AllGatherInput(dim=1)`` records, which FSDP2's copy-out concatenates along 
 A torch without the records gathers the slabs rank-major and Turbo's weight regroups them. Those weights pack on their own
 (no unit group: Turbo has no unit packer for them).
 
-The A6W4 payloads have two formats (Turbo's ``A6W4ShardPacker(..., one_pass_copy_out=)``): bf16 views of the bytes, which torch's default
-copy-out takes (shards of 64 rows), and uint8 payloads of shards of 32 rows, for a group whose all-gather output function is Turbo's
+The A6W4 payloads have three formats (Turbo's ``A6W4ShardPacker(..., one_pass_copy_out=, flat_payloads=)``): bf16 views of the bytes, which torch's default
+copy-out takes (shards of 64 rows), flat bf16 views for the rank-major gather of a torch without the records (shards of 32 rows, torch's default copy-out:
+:func:`a6w4_flat_payloads`), and uint8 payloads of shards of 32 rows, for a group whose all-gather output function is Turbo's
 one-pass ``A6W4CopyOut``, which ``distributed/mx6_prequant_gather.py`` installs after the FSDP wrapping. The format is a property of the weight's
 module (:func:`set_one_pass_copy_out`, set when the weight is converted and cleared by the install hook when a group cannot take the function),
 read when the weight's packer is built at its first all-gather: FSDP2 hands the hook the module that owns the parameter.
@@ -140,6 +141,18 @@ def turbo_dist():
 _ONE_PASS_MODULES: "weakref.WeakSet" = weakref.WeakSet()
 
 
+def a6w4_flat_payloads(ops) -> bool:
+    """Whether the A6W4 gather of this torch takes Turbo's flat bf16 payloads (``A6W4ShardPacker(..., flat_payloads=True)``): a torch without
+    ``AllGatherInput`` gathers the dgrad slabs rank-major, which flat payloads serve with shards of 32 rows, the one-pass copy-out's rule and no installed
+    function. ``ops``: Turbo's ``ops.mxfp6_prequant``; one that predates the keyword (read off its shard rule) keeps the 2-D bf16 payloads and 64 rows.
+    A Turbo without the A6W4 shard rule at all is not asked about it: it answers False here, and ``require_a6w4_ops`` names what it lacks.
+    """
+    if AllGatherInput is not None:
+        return False
+    rule = getattr(ops, "mxfp6_a6w4_shard_unsupported", None)
+    return rule is not None and "flat_payloads" in inspect.signature(rule).parameters
+
+
 def set_one_pass_copy_out(module, flag: bool) -> None:
     """Choose the payload format of ``module``'s A6W4 weight for the packers built from now on: uint8 for Turbo's one-pass copy-out, else bf16
     views."""
@@ -236,9 +249,13 @@ class _A6W4AllGatherPlan:
         world = mesh.size()
         self.mesh, self.mp_policy = mesh, mp_policy
         self.one_pass_copy_out = one_pass_copy_out_of(module)
-        # the keyword is passed only when it is on: a Turbo that predates it has the bf16 payloads only
+        ops = turbo_ops()
+        # the keywords are passed only when they are on: a Turbo that predates them has the 2-D bf16 payloads only. The uint8 payloads of the one-pass
+        # copy-out are for the dim-1 records; without the records the payloads are flat bf16 views (shards of 32 rows) when Turbo has them
         kwargs = {"one_pass_copy_out": True} if self.one_pass_copy_out else {}
-        self.packer = turbo_ops().A6W4ShardPacker(n, k, world, shard.dtype, shard.device, **kwargs)
+        if not kwargs and a6w4_flat_payloads(ops):
+            kwargs = {"flat_payloads": True}
+        self.packer = ops.A6W4ShardPacker(n, k, world, shard.dtype, shard.device, **kwargs)
         self.k_major = AllGatherInput is not None
         self.metadata = (n, k, world, "k_major" if self.k_major else "rank_major")
 

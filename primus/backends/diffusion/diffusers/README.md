@@ -1012,8 +1012,9 @@ copy-out below needs FSDP2's all-gather output function (`_default_all_gather_ou
 Both are in torch 2.16.0a0 (the ROCm 10.3 build the GPU evidence of this path was taken on) and neither is in a stock torch 2.11.0. On a torch
 without them the CPU tests of the K-major layout and of the one-pass copy-out skip (`pytest -rs` lists them), so only the rank-major fallback
 is covered there. The A6W4 weights pack one by one (no unit CUDA graph). A weight whose
-shard is not a multiple of 32 rows (whole MX blocks; 64 rows without the one-pass copy-out below: the bf16 payloads need an even number of scale-row
-bytes, which N = 3072 over 32 ranks does not give) or whose K is not a multiple of 1024 keeps the bf16 gather, and a Turbo without `A6W4ShardPacker` /
+shard is not a multiple of 32 rows (whole MX blocks; 64 rows with 2-D bf16 payloads, i.e. without the one-pass copy-out below on a torch that has the
+records: the 2-D bf16 payloads need an even number of scale-row bytes, which N = 3072 over 32 ranks does not give; a torch without the records gathers flat
+bf16 payloads, which take 32 rows, with a Turbo that has `A6W4ShardPacker(..., flat_payloads=True)`) or whose K is not a multiple of 1024 keeps the bf16 gather, and a Turbo without `A6W4ShardPacker` /
 `MXFP6A6W4PrequantizedWeight` / `mxfp6_a6w4_shard_unsupported` is refused at setup naming them; the backend needs no `flydsl_hybrid` (`default` or `flydsl`).
 `mxfp6_prequant_gather_one_pass_copy_out` (default true, A6W4 forward only: an explicit value without `mxfp6_prequant_gather: true` and
 `mxfp6_fprop_weight: mxfp4` is refused) hands FSDP2 uint8 payloads of those bytes, which Primus-Turbo's one-pass all-gather
@@ -1022,7 +1023,8 @@ ones), as native's A6W4 gather does. The `mxfp6_a6w4_copy_out` build hook (order
 `install_a6w4_copy_out` on the param groups that hold A6W4 weights, from the YAML and with no environment variable; the shard rule is then 32 rows of the shard
 group (the last mesh dimension under HSDP). A Primus-Turbo without the function, or a torch whose FSDP2 takes no all-gather output function
 (`a6w4_copy_out_route()` is `none`), keeps the bf16 payloads, the 64-row rule and torch's copy-out when the key is left at its default, and a warning says so (the
-same config takes 32-row shards where the function installs); so does a function that cannot be installed on every A6W4 group, when every weight also takes the bf16
+same config takes 32-row shards where the function installs; on a torch without `AllGatherInput` the flat payloads take 32-row shards as well and the message is not a
+warning); so does a function that cannot be installed on every A6W4 group, when every weight also takes the bf16
 payloads (else the build is refused, naming the key: set it false). A key set to `true` explicitly is refused in both cases instead of falling back. `false` keeps the bf16
 payloads everywhere. The bytes copied out are those of the bf16 payloads, so the numerics do not change; Turbo's function compares its bytes with torch's on the first
 gather of every layout and falls back, with a warning, on a mismatch.
@@ -1033,8 +1035,10 @@ scale in the gather metadata. The slabs are `AllGatherInput(dim=1)` records on a
 `mxfp6_prequant_gather_one_pass_copy_out: false` (at option validation, whatever the torch), a Turbo or torch with no route for the function and a group it cannot be installed on, with no fallback to the bf16
 payloads; refused at the model build, see the refusal table of the next section). On a torch without the records (2.14, 2.15) the FP8 gather is rank-major: the three payloads are flat bf16 views that torch's own copy-out takes (no one-pass copy-out, no
 64-row rule on the FP8 payloads), the weight keeps the stacked column slabs where FSDP2 put them and Turbo's `fp8_h16_col_regroup` builds the K-major planes the data gradient reads at its first use (the same
-bytes as the K-major gather; the extra cost is that regroup, which has not been measured in a training run). The layout follows the torch, with no key; the A6W4 payloads of such a torch are the bf16 ones with shards of 64 rows,
-so a weight is converted for the switch only when it is eligible for both (at 32 ranks on such a torch only the N = 12288 projections of Flux have shards of a multiple of 64 rows; the others keep the bf16 gather, as below). A weight is converted when it is
+bytes as the K-major gather; the extra cost is that regroup, which has not been measured in a training run). The layout follows the torch, with no key; the A6W4 payloads of such a torch are flat bf16 views with shards of 32 rows when Turbo's `A6W4ShardPacker` takes `flat_payloads`
+(a Turbo without it keeps the 2-D bf16 payloads and the 64-row rule),
+so a weight is converted for the switch only when it is eligible for both (with `flat_payloads` every Flux A6W4 weight is, at 8 and 32 ranks; with a Turbo that lacks it, at 32 ranks on such a torch only the N = 12288
+projections of Flux have shards of a multiple of 64 rows, and the others keep the bf16 gather, as below). A weight is converted when it is
 eligible for both formats, i.e. also N and K multiples of 256 (`fp8_h16_shard_unsupported`); one that is only A6W4-eligible is not converted and keeps the bf16 gather throughout, where
 the native recipe gathers A6W4 payloads for it before the switch and the bf16 weight after. This has no effect on the numerics, only on the communication volume before the switch: the A6W4 payloads
 are bit for bit the packs of the bf16 weight, so the GEMMs read the same bytes either way (the log line counts the weights that keep the bf16 gather and says why; by the dimensions of
