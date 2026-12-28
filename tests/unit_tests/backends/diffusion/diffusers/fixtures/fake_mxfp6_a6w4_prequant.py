@@ -22,6 +22,9 @@ install helper of Turbo's one-pass copy-out (``a6w4_copy_out_route``, ``install_
 groups of real FSDP2 modules counts its calls and writes the bytes torch's default function writes. ``fake_ops(route=...)`` is the route this
 torch has ("none": no way to install it).
 
+With ``flat_payloads=True`` (a rank-major gather) the packer returns the four payloads flat, as bf16 views, and a shard of 32 rows is enough;
+``fake_ops(flat=False)`` is a Turbo that predates the keyword (neither the rule nor the packer takes it).
+
 Whether the real bytes are the right packs is Turbo's own test (``test_mxfp6_a6w4_fsdp2_gather.py``).
 """
 
@@ -42,11 +45,18 @@ from tests.unit_tests.backends.diffusion.diffusers.fixtures import (
 SURFACE = ("A6W4ShardPacker", "MXFP6A6W4PrequantizedWeight", "mxfp6_a6w4_shard_unsupported")
 
 
-def mxfp6_a6w4_shard_unsupported(n: int, k: int, world: int, *, one_pass_copy_out: bool = False):
-    """Turbo's rule: shards of whole 32-row blocks with uint8 payloads, of 64 rows with the bf16 ones."""
-    if world < 1 or n % (world * (32 if one_pass_copy_out else 64)) or k % 2:
+def mxfp6_a6w4_shard_unsupported(
+    n: int, k: int, world: int, *, one_pass_copy_out: bool = False, flat_payloads: bool = False
+):
+    """Turbo's rule: shards of whole 32-row blocks with uint8 payloads or flat bf16 ones, of 64 rows with the 2-D bf16 ones."""
+    if world < 1 or n % (world * (32 if one_pass_copy_out or flat_payloads else 64)) or k % 2:
         return f"fake a6w4: {n} x {k} over {world} ranks"
     return None
+
+
+def _rule_without_flat(n: int, k: int, world: int, *, one_pass_copy_out: bool = False):
+    """The rule of a Turbo that predates ``flat_payloads``."""
+    return mxfp6_a6w4_shard_unsupported(n, k, world, one_pass_copy_out=one_pass_copy_out)
 
 
 class FakeA6W4ShardPacker:
@@ -54,11 +64,12 @@ class FakeA6W4ShardPacker:
 
     instances = []
 
-    def __init__(self, n, k, world, dtype, device, *, one_pass_copy_out=None):
+    def __init__(self, n, k, world, dtype, device, *, one_pass_copy_out=None, flat_payloads=None):
         # ``one_pass_copy_out=None``: not passed (a Turbo that predates the keyword; the bf16 payloads). The shard rule is not checked here: the
         # CPU workers shard 64-row weights over 2 ranks, and the rule is the eligibility function's
         self.n, self.k, self.world, self.dtype, self.device = n, k, world, dtype, torch.device(device)
         self.one_pass_copy_out, self.keyword_passed = bool(one_pass_copy_out), one_pass_copy_out is not None
+        self.flat_payloads = bool(flat_payloads)
         self.calls = 0
         FakeA6W4ShardPacker.instances.append(self)
 
@@ -83,6 +94,8 @@ class FakeA6W4ShardPacker:
             xt[:, half:].contiguous(),
         )
         # the same bytes as uint8 payloads: the dgrad slabs are [K, 2 * ns/2] bytes
+        if self.flat_payloads:
+            return tuple(t.reshape(-1) for t in payloads)
         return tuple(t.view(torch.uint8) for t in payloads) if self.one_pass_copy_out else payloads
 
 
@@ -257,10 +270,11 @@ def make_install(route: str, *, slots: bool = True):
     return install_a6w4_copy_out
 
 
-def fake_ops(*, without=(), route=ROUTE_SLOT, install=None):
+def fake_ops(*, without=(), route=ROUTE_SLOT, install=None, flat=True):
     """The fake Turbo ops: the A6W6 surface and the A6W4 one (``without``: names of the A6W4 surface to leave out, a Turbo that is too old),
     with the one-pass copy-out's ``a6w4_copy_out_route`` (the route this torch has: ``"none"`` or a name) and ``install_a6w4_copy_out``
-    (``install``, else :func:`make_install`)."""
+    (``install``, else :func:`make_install`). ``flat``: whether this Turbo has ``flat_payloads`` (a Turbo that predates it: ``flat=False``).
+    """
     ops = a6w6.fake_ops()
     a6w4 = dict(
         A6W4ShardPacker=FakeA6W4ShardPacker,
@@ -269,6 +283,8 @@ def fake_ops(*, without=(), route=ROUTE_SLOT, install=None):
         a6w4_copy_out_route=lambda: route,
         install_a6w4_copy_out=install if install is not None else make_install(route),
     )
+    if not flat:
+        a6w4["mxfp6_a6w4_shard_unsupported"] = _rule_without_flat
     for name in without:
         del a6w4[name]
     for name, value in a6w4.items():
