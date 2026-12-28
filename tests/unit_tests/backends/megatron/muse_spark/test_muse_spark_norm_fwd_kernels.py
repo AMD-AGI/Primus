@@ -120,6 +120,33 @@ def test_o_norm_gate_forward_and_backward(tokens, heads, head_dim):
 
 
 @needs_gpu
+@pytest.mark.parametrize("groups, per_group, head_dim", [(8, 8, 128), (4, 2, 64)])
+def test_o_norm_gate_reads_the_gate_slice_of_a_packed_qkv(groups, per_group, head_dim):
+    """The gate as the fused QKV split returns it (a [S, B, groups, per_group * head_dim] view of the packed QKV):
+    read in place, bitwise the results and gradients of a contiguous gate."""
+    k = _kernels()
+    gen = torch.Generator(device="cuda").manual_seed(4)
+    tokens, w = 96, per_group * head_dim
+    x = (torch.randn(tokens, 1, groups * w, device="cuda", generator=gen) * 2).bfloat16()
+    packed = (
+        torch.randn(tokens, 1, groups, 2 * w + 2 * head_dim, device="cuda", generator=gen) * 2
+    ).bfloat16()
+    go = torch.randn(tokens, 1, groups * w, device="cuda", generator=gen).bfloat16()
+
+    def run(view):
+        xx, pp = x.clone().requires_grad_(), packed.clone().requires_grad_()
+        gate = pp[..., w : 2 * w]
+        if not view:
+            gate = gate.reshape(tokens, 1, -1, head_dim)
+        out = k.o_norm_gate(xx, gate, head_dim, 1e-5)
+        out.backward(go)
+        return out.detach(), xx.grad, pp.grad
+
+    for a, b in zip(run(False), run(True)):
+        assert torch.equal(a, b)
+
+
+@needs_gpu
 def test_takes(monkeypatch):
     k = _kernels()
     monkeypatch.setattr(k, "_enabled", lambda: True)
