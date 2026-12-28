@@ -33,7 +33,11 @@ gradient buffer after the backward, a read-modify-write pass over all
 gradients; 19 ms of a Muse Spark SFT proxy step with 19.3e9 fp32 gradients on
 one MI455X). ``DistributedDataParallel.scale_gradients`` only remembers the
 factor; the chained optimizer step multiplies the global norm by it and Adam
-applies it together with the clip coefficient, in registers. The buffers hold
+applies it together with the clip coefficient, in registers. The Adam kernel
+takes the factor as a host scalar, so it is read from the device where Megatron
+passes it on as a tensor: the host waits for the backward there, once per step,
+before it launches the optimizer (not for a step captured in a CUDA graph). The
+buffers hold
 unscaled gradients until Adam, and the update differs from the scaled-buffer one
 by the rounding of one fp32 multiply instead of two. Zeroing the gradients at
 the start of a forward/backward pass (``zero_grad_buffer``, an optimizer's
@@ -127,7 +131,8 @@ def _defer_scale_gradients(ddp, scaling_factor, original) -> None:
     """``DistributedDataParallel.scale_gradients`` that leaves the buffers alone and remembers the
     factor. ``original``: Megatron's method, for a step that has to scale the buffers after all."""
 
-    # Megatron has just branched on the token count this factor comes from: no new device wait
+    # the Adam kernel takes the factor as a host scalar. Megatron passes 1 / clamp(num_tokens, 1)
+    # as a device tensor: this read waits for the backward
     factor = float(scaling_factor)
     kept = _DEFERRED_SCALE.get(id(ddp))
     if kept is not None and kept[0]() is ddp:

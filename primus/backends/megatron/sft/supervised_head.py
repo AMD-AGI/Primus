@@ -22,9 +22,12 @@ first row, whose loss is added with weight 0, so the head sees few distinct shap
 micro-batch without a supervised token still has a loss connected to the graph.
 """
 
+import functools
 from typing import Optional, Tuple
 
 import torch
+
+from primus.core.utils.module_utils import warning_rank_0
 
 ROW_MULTIPLE = 16
 
@@ -81,11 +84,32 @@ def supervised_rows_loss(
     return loss.index_add(0, positions, row_loss * weights.to(row_loss.dtype)).view(batch, seq)
 
 
-def supervised_rows_kwargs(args, loss_mask: torch.Tensor, to_device=lambda t: t) -> dict:
-    """The ``GPTModel.forward`` keywords that put the head on the supervised rows of the host
-    ``[b, s]`` loss mask; ``{}`` when ``sft_supervised_rows_head`` is off, or with MTP layers
-    (not validated with the hook)."""
+@functools.lru_cache(maxsize=None)
+def _runs_output_processor(model_type) -> bool:
+    """Whether a ``model_type`` training forward ends in ``GPTModel._postprocess`` with the
+    caller's ``output_processor``: Megatron's ``GPTModel`` (Muse Spark is one; DeepSeek-V4,
+    Kimi K3 and the other models with a forward of their own are not), unless Primus's chunked
+    linear + cross entropy (``enable_fused_linear_ce``) stands in for the postprocess. Asked
+    once per class; a no comes with a warning."""
+    from megatron.core.models.gpt.gpt_model import GPTModel
+
+    runs = issubclass(model_type, GPTModel) and not getattr(GPTModel._postprocess, "_fused_ce_hooked", False)
+    if not runs:
+        warning_rank_0(
+            f"sft_supervised_rows_head: {model_type.__name__} does not run GPTModel's output processor "
+            "(a model with its own forward, or enable_fused_linear_ce): the head runs on every position"
+        )
+    return runs
+
+
+def supervised_rows_kwargs(args, model, loss_mask: torch.Tensor, to_device=lambda t: t) -> dict:
+    """The ``GPTModel.forward`` keywords that put the head of ``model`` (unwrapped) on the
+    supervised rows of the host ``[b, s]`` loss mask; ``{}`` when ``sft_supervised_rows_head`` is
+    off, with MTP layers (not validated with the hook), or for a model that would not run the
+    hook (:func:`_runs_output_processor`)."""
     if not getattr(args, "sft_supervised_rows_head", False) or int(getattr(args, "mtp_num_layers", 0) or 0):
+        return {}
+    if not _runs_output_processor(type(model)):
         return {}
     index = supervised_row_index(loss_mask)
     return {

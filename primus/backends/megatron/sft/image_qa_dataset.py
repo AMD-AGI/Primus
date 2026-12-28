@@ -401,7 +401,9 @@ class ImageQASFTDataset(ImageQARows):
     def row_lengths(self):
         """Every row's token count, from the processor (each image is read once), kept in a file
         beside the packed-SFT caches (``PRIMUS_PACK_CACHE_DIR``) under a key of the file, the
-        processor and every setting that changes a prompt: the ranks of a run build it once."""
+        processor (its path and, for a directory, its ``*.json`` files' sizes and times) and every
+        setting that changes a prompt: the ranks of a run build it once. The images are not part
+        of the key: after replacing some under their old names, delete the index."""
         if self._lengths is None:
             self._lengths = _cached_row_lengths(self)
         return self._lengths
@@ -411,12 +413,19 @@ def _row_lengths_key(ds: ImageQASFTDataset) -> str:
     import hashlib
 
     st = os.stat(ds.dataset_name)
+    processor = str(ds.processor_path)
+    configs = (
+        sorted(e.path for e in os.scandir(processor) if e.name.endswith(".json"))
+        if os.path.isdir(processor)
+        else []
+    )
     parts = (
         os.path.abspath(ds.dataset_name),
         st.st_size,
         int(st.st_mtime),
         len(ds.rows),
         ds.processor_path,
+        [(os.path.basename(p), os.path.getsize(p), int(os.path.getmtime(p))) for p in configs],
         json.dumps(ds.template_kwargs, sort_keys=True, default=str),
         ds.max_image_tokens,
         ds.question_suffix,
@@ -493,7 +502,9 @@ class MockImageQADataset(ImageQARows):
     no files and no processor, for benchmarks and tests. Row ``r`` is a pure function of
     ``(seed, r)``: an image size drawn from ``sizes`` (:data:`MOCK_IMAGE_SIZES`), resized as a
     NaViT processor does (each side a multiple of ``patch_size x merge_size`` pixels, shrunk to
-    ``max_image_tokens``), a prompt of random text tokens around the image placeholders
+    ``max_image_tokens``: without it the largest size does not fit a usual ``seq_length``, which
+    is refused here, not at the first such row), a prompt of random text tokens around the image
+    placeholders
     (``image_token_id``, one per ``merge_size x merge_size`` patches), and a short answer ending
     with ``end_id``; ``pixel_values`` are standard normal. Text ids are drawn from
     ``[text_ids[0], text_ids[1])``, which must hold no placeholder id (the image one, and the
@@ -540,6 +551,12 @@ class MockImageQADataset(ImageQARows):
             max_seq_length, num_samples, max_image_patches, pad_token_id, shuffle_seed, pad_to_multiple
         )
         lengths = self.row_lengths()
+        if max(lengths) > self.max_seq_length:
+            raise ValueError(
+                f"mock image_qa: a row has {max(lengths)} tokens (with its image), more than seq_length "
+                f"{self.max_seq_length}: set sft_image_max_tokens (the mock images are resized to it "
+                "only) or raise seq_length"
+            )
         log_rank_0(
             f"[SFT image_qa] mock data: {self.rows_n} rows of {min(lengths)}-{max(lengths)} tokens "
             f"(mean {sum(lengths) / len(lengths):.0f}), {self.num_samples} samples"

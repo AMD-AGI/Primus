@@ -80,6 +80,12 @@ def test_a_batch_is_never_padded_above_seq_length():
     assert iqa.collate_image_qa([ds[i] for i in range(4)])["input_ids"].shape[1] == limit
     with pytest.raises(ValueError, match="pad_multiple"):
         iqa.MockImageQADataset(4, limit, IMAGE, 4, rows=4, pad_to_multiple=-1)
+    # rows that do not fit are refused when the dataset is built: here the cut, and the largest
+    # mock size without sft_image_max_tokens (it is the only resize of the mock images)
+    with pytest.raises(ValueError, match="sft_image_max_tokens"):
+        iqa.MockImageQADataset(4, longest - 1, IMAGE, 4, rows=4, max_image_tokens=1600)
+    with pytest.raises(ValueError, match="sft_image_max_tokens"):
+        iqa.MockImageQADataset(4, 2048, IMAGE, 4, rows=4, sizes=((1.0, 4000, 3000),))
 
 
 def test_the_data_loader_batches_variable_length_samples_in_its_workers():
@@ -202,3 +208,34 @@ def test_the_length_index_of_a_dataset_file_is_built_once(tmp_path, monkeypatch)
     # another prompt (the suffix): another index
     assert dataset(question_suffix="!!").row_lengths() == [n + 2 for n in lengths]
     assert len(list((tmp_path / "cache").glob("image_qa_lengths_*.json"))) == 2
+    # a processor directory: its config files are part of the key (max_pixels changes the lengths)
+    (tmp_path / "proc").mkdir()
+    (tmp_path / "proc" / "preprocessor_config.json").write_text('{"max_pixels": 1}')
+    local = iqa.ImageQASFTDataset(str(tmp_path / "d.jsonl"), str(tmp_path / "proc"), 64, 5, 10)
+    key = iqa._row_lengths_key(local)
+    (tmp_path / "proc" / "preprocessor_config.json").write_text('{"max_pixels": 1000}')
+    assert iqa._row_lengths_key(local) != key != iqa._row_lengths_key(ds)
+
+
+def test_the_posttrain_hook_skips_the_conversion_for_mock_image_qa_only(monkeypatch):
+    import importlib.util
+    from pathlib import Path
+
+    path = Path(__file__).resolve().parents[4] / "runner/helpers/hooks/train/posttrain/megatron"
+    spec = importlib.util.spec_from_file_location(
+        "convert_hook_mock_image_qa", path / "01_convert_checkpoints.py"
+    )
+    hook = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(hook)
+    monkeypatch.setattr(hook, "load_primus_config", lambda config, cli: object())
+
+    def hf_path(mock=None, form=None, **module):
+        params = {"tokenizer_model": "org/model", "mock_data": mock, "sft_conversation_format": form}
+        cfg = SimpleNamespace(params=SimpleNamespace(**params), **module)
+        monkeypatch.setattr(hook, "get_module_config", lambda c, name: cfg if name == "sft_trainer" else None)
+        return hook.get_checkpoint_config("x.yaml")[0]
+
+    assert hf_path(True, "image_qa") is None
+    assert hf_path(form="image_qa", mock_data="true") is None  # a key of the module itself
+    # a text SFT run never read mock_data: a stray key must not keep its checkpoint from being converted
+    assert hf_path(True, "alpaca") == hf_path(True) == hf_path(False, "image_qa") == "org/model"

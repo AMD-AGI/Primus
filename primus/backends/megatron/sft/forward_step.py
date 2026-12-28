@@ -566,9 +566,10 @@ def create_sft_forward_step() -> Callable:
         if cp_group is None:
             # sft_supervised_rows_head: the LM head and the loss on the supervised positions only;
             # the row index comes from the host copy of the mask (no device sync)
+            base = _unwrap_to_base(model)
             host_mask = batch["loss_mask"].reshape(batch_size, seq_len)
-            model_kwargs.update(supervised_rows_kwargs(args, host_mask, to_device))
-            if nonblocking and getattr(_unwrap_to_base(model), "takes_host_input_ids", False):
+            model_kwargs.update(supervised_rows_kwargs(args, base, host_mask, to_device))
+            if nonblocking and getattr(base, "takes_host_input_ids", False):
                 # a model that reads the token ids on the host (Muse Spark's image merge) gets
                 # the data loader's copy: nothing is read back from the device
                 model_kwargs["host_input_ids"] = batch["input_ids"].reshape(batch_size, seq_len)

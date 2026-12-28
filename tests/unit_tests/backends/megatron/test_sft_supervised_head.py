@@ -10,6 +10,7 @@ supervised positions give the losses and gradients of the head on every position
 import pytest
 import torch
 
+from primus.backends.megatron.sft import supervised_head
 from primus.backends.megatron.sft.forward_step import masked_loss
 from primus.backends.megatron.sft.supervised_head import (
     ROW_MULTIPLE,
@@ -114,20 +115,35 @@ def test_a_sequence_shard_takes_the_models_own_path():
     assert head.calls == [(SEQ // 2, BATCH, HIDDEN)] and out.shape == (BATCH, SEQ // 2)
 
 
-def test_the_head_hook_is_set_only_when_asked():
+def test_the_head_hook_is_set_only_when_asked_and_for_a_model_that_runs_it(monkeypatch):
     from types import SimpleNamespace
 
+    from megatron.core.models.gpt.gpt_model import GPTModel
+
+    gpt = object.__new__(GPTModel)  # only its class is read
     mask = torch.zeros(BATCH, SEQ)
     mask[0, 2] = 1.0
-    assert supervised_rows_kwargs(SimpleNamespace(), mask) == {}
+    on = SimpleNamespace(sft_supervised_rows_head=True, mtp_num_layers=None)
+    assert supervised_rows_kwargs(SimpleNamespace(), gpt, mask) == {}
     assert (
-        supervised_rows_kwargs(SimpleNamespace(sft_supervised_rows_head=True, mtp_num_layers=1), mask) == {}
+        supervised_rows_kwargs(SimpleNamespace(sft_supervised_rows_head=True, mtp_num_layers=1), gpt, mask)
+        == {}
     )
     moved = []
-    kw = supervised_rows_kwargs(
-        SimpleNamespace(sft_supervised_rows_head=True, mtp_num_layers=None),
-        mask,
-        lambda t: moved.append(t) or t,
-    )
+    kw = supervised_rows_kwargs(on, gpt, mask, lambda t: moved.append(t) or t)
     assert kw["output_processor"] is supervised_rows_loss and len(moved) == 3
     assert kw["output_processor_context"][0].tolist()[0] == 2 * BATCH  # row of (b 0, s 2) in [s, b]
+    # a model with a forward of its own (DeepSeek-V4, Kimi K3) would not run the hook: no keywords
+    assert supervised_rows_kwargs(on, torch.nn.Identity(), mask) == {}
+
+    # neither does GPTModel while the chunked linear + cross entropy stands in for its postprocess
+    def chunked(self, *args, **kwargs):
+        return None
+
+    chunked._fused_ce_hooked = True
+    monkeypatch.setattr(GPTModel, "_postprocess", chunked)
+    supervised_head._runs_output_processor.cache_clear()
+    try:
+        assert supervised_rows_kwargs(on, gpt, mask) == {}
+    finally:
+        supervised_head._runs_output_processor.cache_clear()

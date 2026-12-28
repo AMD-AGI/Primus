@@ -97,7 +97,8 @@ sft_image_qa_length_bucket: 0
 # The LM head and the cross entropy on the supervised positions only (sft/supervised_head.py): the
 # same loss values and, up to the rounding of the head's GEMMs, the same gradients, without the
 # vocabulary projection of the positions the loss mask drops. Not with sequence or context
-# parallelism or MTP (the head then runs on every position, as without the switch).
+# parallelism, MTP, enable_fused_linear_ce or a model whose forward is not Megatron's GPTModel's
+# (DeepSeek-V4, Kimi K3, ...): the head then runs on every position, as without the switch.
 sft_supervised_rows_head: false
 # The batch goes to the GPU with copies the host does not wait for (pinned memory, non_blocking), and
 # a model that reads the token ids on the host (Muse Spark: the image placeholders' checks and the
