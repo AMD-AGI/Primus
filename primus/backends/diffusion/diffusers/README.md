@@ -1271,7 +1271,7 @@ setup when no `groups` entry runs `fp8` (the key would be ignored; with such a g
   (checked value by value). The forward output is bit-equal to native's where no code and no activation `scale_inv` differs (5 records), and within 2.4e-5 relative L2 elsewhere; against a float64
   product the ratio of the two errors is between 0.99 and 1.01 (about 3.6e-2 to 3.7e-2 relative L2 for both). Run on CPU through real FSDP2 (gloo, 2 ranks and HSDP 2 x 2, both reshard modes; a resume at and after the
   switch step, a rollback, an evaluation pass) with a fake Primus-Turbo whose bytes check the layouts. Not run: more than one node (world 32 or 64), the real model size, HSDP at the real size,
-  `all_gather_backend: rccl_sdma` with the FP8 payloads (accepted, not run on a GPU), `torch.compile`, the MLPerf mode, gradient accumulation above 1, `reshard_after_forward: false`, a rollback or a resume on a GPU, a whole-model comparison against native (the unfused layout has more
+  `all_gather_backend: rccl_sdma` with the FP8 payloads on a torch with the `AllGatherInput` records (accepted; on a torch without them it ran in the 2-GPU smoke of the rank-major gather below), `torch.compile`, the MLPerf mode, gradient accumulation above 1, `reshard_after_forward: false`, a rollback or a resume on a GPU, a whole-model comparison against native (the unfused layout has more
   GEMM sites than native's fused one), any speed or convergence measurement. A weight that is
   only A6W4-eligible is not converted (bf16 gather throughout); native gathers its A6W4 payloads before the switch, which changes the communication volume before the switch and nothing in the numerics.
   The gather is eager: no gather CUDA graph and no compile with it.
@@ -1288,8 +1288,8 @@ setup when no `groups` entry runs `fp8` (the key would be ignored; with such a g
 * The rank-major FP8 gather (a torch without `AllGatherInput`), same reduced model, FSDP2 on 2 ranks and HSDP 2 x 2, both reshard modes, on CPU through real FSDP2 with a fake Primus-Turbo (the switch step, a resume at and
   after it, a rollback; the K-major cases of the same tests need a torch with the records and skip without it): the masters equal the single-process reference as with the K-major gather. The gathered rows, column planes
   and scale of every FP8 step were also compared against the K-major gather's and the full weight's packs, bit for bit, outside the test suite, with the CPU fixtures' stand-in packers (not Turbo's). Primus-Turbo's own GPU tests, with the real packers, compare the regrouped planes with the K-major
-  gather and with the packs of the full weight at 8 and 32 ranks, and run the FSDP2 and HSDP gathers with the real packers on 2 and 4 GPUs. Not run: the reduced Flux run on a GPU with the rank-major gather, the rank-major gather with `all_gather_backend: rccl_sdma`, more than one
-  node, any speed or convergence measurement.
+  gather and with the packs of the full weight at 8 and 32 ranks, and run the FSDP2 and HSDP gathers with the real packers on 2 and 4 GPUs. A short 2-GPU smoke on torch 2.15 ran the reduced Flux with the rank-major gather, also with `all_gather_backend: rccl_sdma` and across the A6W4 to FP8 switch: 24 steps with finite loss and
+  gradient norm. It did not compare the run with the K-major gather or check any value. Not run: that comparison, more than one node, any speed or convergence measurement; the rank-major path is not measured in a training run.
 * The in-tree Flux has separate q/k/v and fc1 projections where the native one fuses them, so each tensorwise weight scale is per projection: a whole-model comparison against
   native is not expected to match, even with a perfect port.
 * FSDP2 and HSDP only (`zero3`, `zero2`); no tensor, pipeline or expert parallelism on this path. Context parallelism (`parallelism.sp_size > 1`) is refused with the
