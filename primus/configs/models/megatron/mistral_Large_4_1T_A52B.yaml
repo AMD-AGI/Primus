@@ -6,9 +6,11 @@
 # tower, projector and DSpark draft head are not built.
 #
 # MLA without Q-LoRA (64 nope + 64 rope qk, 128 v, latent 512), YaRN + LeRoPE rope (alpha
-# learned in the release's pretraining, a frozen buffer here) applied interleaved, SSMax query
-# scaling, DSA lightning indexer (top-2048) with index sharing, cross-layer latent KV sharing,
-# softmax top-k MoE with a shared expert, untied head with a tanh logit softcap. Model code: primus/backends/megatron/core/models/mistral_large4/.
+# learned in the release's pretraining, a frozen buffer here; the model code applies it to
+# interleaved pairs, no rotary_interleaved key), SSMax query scaling, DSA lightning indexer
+# (top-2048) with index sharing, cross-layer latent KV sharing, softmax top-k MoE with a shared
+# expert, untied head with a tanh logit softcap.
+# Model code: primus/backends/megatron/core/models/mistral_large4/.
 ###############################################################################
 
 extends:

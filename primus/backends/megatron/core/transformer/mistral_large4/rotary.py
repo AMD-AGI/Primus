@@ -35,9 +35,10 @@ __all__ = ["MistralLarge4RotaryEmbedding", "apply_ssmax", "positions_for"]
 def yarn_inv_freq(
     dim: int, base: float, factor: float, original_max: int, beta_fast: float, beta_slow: float
 ):
-    """YaRN inverse frequencies (fp32, CPU), as ``YarnRotaryEmbedding.get_emb`` computes them."""
-    if dim == 0:
-        return torch.zeros(0, dtype=torch.float32)
+    """YaRN inverse frequencies (fp32, CPU), as ``YarnRotaryEmbedding.get_emb`` computes them.
+    ``dim`` must be even and > 0 (the rotary embedding checks it; checked here too)."""
+    if dim <= 0 or dim % 2:
+        raise ValueError(f"yarn_inv_freq: dim {dim!r} must be even and > 0")
     exps = torch.arange(0, dim, 2, dtype=torch.float32) / dim
     pos_freqs = base**exps
     extra = 1.0 / pos_freqs
@@ -55,8 +56,10 @@ class MistralLarge4RotaryEmbedding(nn.Module):
     def __init__(self, config) -> None:
         super().__init__()
         self.dim = int(config.qk_pos_emb_head_dim)
-        if self.dim % 2:
-            raise ValueError(f"Mistral Large 4: qk_pos_emb_head_dim {self.dim} must be even (rotary pairs)")
+        if self.dim <= 0 or self.dim % 2:
+            raise ValueError(
+                f"Mistral Large 4: qk_pos_emb_head_dim {self.dim} must be even and > 0 (rotary pairs)"
+            )
         inv = yarn_inv_freq(
             self.dim,
             float(config.rotary_base),

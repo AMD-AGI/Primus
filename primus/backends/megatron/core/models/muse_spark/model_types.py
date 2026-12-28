@@ -5,8 +5,8 @@
 ###############################################################################
 
 """Helpers shared by the Muse Spark patches: the model-type condition, flag parsing
-(``bool_flag`` / ``config_flag``, re-exported from ``primus.core.utils.flag_utils`` for
-existing importers), merged-args access (``backend_args_of``, ``merged_args_of``), the
+(``bool_flag`` / ``config_flag``, ``TRUE_TEXT`` / ``FALSE_TEXT``: a backward-compatible re-export of
+``primus.core.utils.flag_utils``, where new code imports them from), merged-args access (``backend_args_of``, ``merged_args_of``), the
 ``fail_fast`` patch decorator and the Muse Spark parameter mark (``mark_muse_spark_param`` /
 ``has_muse_spark_param``, ``MUSE_SPARK_PARAM_ATTR``)."""
 
@@ -14,18 +14,14 @@ import functools
 
 from primus.backends.megatron.core.models.muse_spark.layer_patterns import MODEL_TYPE
 from primus.core.patches import get_args
-
-# Backward-compatible aliases of primus.core.utils.flag_utils (bool_flag / config_flag in __all__,
-# TRUE_TEXT / FALSE_TEXT module attributes, not in __all__); new code imports from flag_utils
-from primus.core.utils.flag_utils import (  # noqa: F401
-    FALSE_TEXT,
-    TRUE_TEXT,
-    bool_flag,
-    config_flag,
-)
+from primus.core.utils.flag_utils import FALSE_TEXT, TRUE_TEXT, bool_flag, config_flag
 from primus.core.utils.module_utils import error_rank_0
 
+# Backward-compatible re-exports (bool_flag, config_flag, TRUE_TEXT, FALSE_TEXT): they were defined
+# here before; their home is now primus.core.utils.flag_utils, which new code imports them from
 __all__ = [
+    "FALSE_TEXT",
+    "TRUE_TEXT",
     "MODEL_TYPE",
     "MergedArgs",
     "backend_args_of",

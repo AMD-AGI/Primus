@@ -140,6 +140,7 @@ def test_experts_only_puts_only_the_routed_experts_in_the_context(monkeypatch):
         layer.mlp = SimpleNamespace(experts=Experts())
     blk.layers[0].mlp = SimpleNamespace()
     blk._experts_in_fp8_context()
+    blk._experts_in_fp8_context()  # idempotent: a second call nests no second context
     blk.forward(torch.zeros(3, 1, 2), None)
     assert ENTERED == [] and ran == [(i, []) for i in range(4)]  # attention, norms, router: no FP8
     for layer in blk.layers[1:]:
@@ -188,14 +189,6 @@ def test_checkpoint_uses_te_under_fp8(monkeypatch):
     assert calls == [("te", "tp-group"), ("tp", None)]
 
 
-def test_config_parses_fp8_experts_only():
-    from primus.backends.megatron.core.models.mistral_large4.mistral_large4_transformer_config import (
-        MistralLarge4TransformerConfig,
-    )
-
-    assert MistralLarge4TransformerConfig.__dataclass_fields__["fp8_experts_only"].default is False
-
-
 def test_scoped_context_restores_the_fp8_state(monkeypatch):
     """_Scoped restores the global FP8 state (TE's autocast state and Primus-Turbo's flags) on exit,
     also when the context's own exit leaves it on (Primus's FP8 context on TE 2.15+), and on an
@@ -231,6 +224,54 @@ def test_scoped_context_restores_the_fp8_state(monkeypatch):
     blkmod._fp8_state.cache_clear()
     try:
         _check_scoped_restores(State, Turbo)
+    finally:
+        blkmod._fp8_state.cache_clear()
+
+
+def test_fp8_state_retries_a_failed_turbo_import(monkeypatch):
+    """An installed Primus-Turbo whose state manager fails to import once is not given up for the
+    process: the next _fp8_state call imports it again and then tracks its flags."""
+    import importlib.util
+    import sys
+    import types
+
+    class TE:
+        get_autocast_state = staticmethod(lambda: None)
+        set_autocast_state = staticmethod(lambda s: None)
+
+    class Turbo:
+        PRIMUS_TURBO_FP8_ENABLED = True
+        PRIMUS_TURBO_FP4_ENABLED = False
+        PRIMUS_TURBO_QUANT_CONFIG = None
+
+    fp8_mod = types.ModuleType("transformer_engine.pytorch.fp8")
+    fp8_mod.FP8GlobalStateManager = TE
+    monkeypatch.setitem(sys.modules, "transformer_engine.pytorch.fp8", fp8_mod)
+    name = "primus.backends.megatron.core.extensions.primus_turbo"
+    monkeypatch.setitem(sys.modules, name, None)  # the import fails
+    real_find_spec = importlib.util.find_spec
+    monkeypatch.setattr(
+        blkmod.importlib.util,
+        "find_spec",
+        lambda n, *a: object() if n == "primus_turbo" else real_find_spec(n, *a),
+    )
+    blkmod._fp8_state.cache_clear()
+    try:
+        save, _ = blkmod._fp8_state()
+        assert save()[1] is None  # Turbo's flags not tracked by this result
+        turbo_mod = types.ModuleType(name)
+        turbo_mod.PrimusTurboLowPrecisionGlobalStateManager = Turbo
+        monkeypatch.setitem(sys.modules, name, turbo_mod)
+        save, _ = blkmod._fp8_state()
+        assert save()[1]["PRIMUS_TURBO_FP8_ENABLED"] is True
+        assert blkmod._fp8_state()[0] is save  # kept once resolved
+        # a lasting failure: tried _FP8_STATE_RETRIES times, then the TE-only result is kept (no
+        # failing import per _Scoped on the hot path)
+        blkmod._fp8_state.cache_clear()
+        monkeypatch.setitem(sys.modules, name, None)
+        for _ in range(blkmod._FP8_STATE_RETRIES):
+            save, _ = blkmod._fp8_state()
+        assert save()[1] is None and blkmod._fp8_state()[0] is save
     finally:
         blkmod._fp8_state.cache_clear()
 

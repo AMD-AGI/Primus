@@ -2576,6 +2576,9 @@ def test_model_types_re_exports_the_flag_utils_names():
         assert name in model_types.__all__
     for name in ("bool_flag", "config_flag", "TRUE_TEXT", "FALSE_TEXT"):
         assert getattr(model_types, name) is getattr(flag_utils, name)
+    # defined in the core util (not imported into it from a model package)
+    for fn in (model_types.bool_flag, model_types.config_flag):
+        assert fn.__module__ == "primus.core.utils.flag_utils"
 
 
 @pytest.mark.parametrize("value", [None, "", "   "])

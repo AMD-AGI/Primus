@@ -35,6 +35,13 @@ def _inputs(s, b, h, dim, dtype, device, seed=0):
     return x, pos.to(device), alpha
 
 
+def _weights(shape, device, seed=11):
+    """A fixed random weight for the loss (y * w).sum(): a rotation keeps each pair's norm, so a
+    loss like y.square().sum() does not depend on alpha (its true gradient is 0)."""
+    g = torch.Generator(device="cpu").manual_seed(seed)
+    return torch.randn(shape, generator=g, dtype=torch.float64).to(device)
+
+
 def _inv(alpha):
     return yarn_inv_freq(alpha.numel() * 2, 10000.0, 2048.0, 512, 32.0, 1.0).to(alpha.device) * alpha.exp()
 
@@ -52,18 +59,27 @@ def test_reference_is_the_interleaved_rotation():
 
 
 def test_cpu_falls_back_to_the_reference_and_alpha_gets_a_gradient():
-    x, pos, alpha = _inputs(6, 1, 2, 8, torch.float32, "cpu")
+    x, _, alpha = _inputs(6, 1, 2, 8, torch.float32, "cpu")
+    pos = torch.arange(6)  # small positions: the fp32 angles resolve the finite-difference step below
     alpha.requires_grad_(True)
     assert not fused_lerope_available(x)
+    w = _weights(x.shape, "cpu")
     y = lerope_rotary(x, pos, _inv(alpha))
-    y.square().sum().backward()
-    assert alpha.grad is not None and torch.isfinite(alpha.grad).all() and alpha.grad.abs().sum() > 0
-    # the values and the gradient are the reference's
-    ref_alpha = alpha.detach().clone().requires_grad_(True)
-    y_ref = lerope_rotary_reference(x, pos, _inv(ref_alpha))
-    y_ref.square().sum().backward()
-    torch.testing.assert_close(y, y_ref)
-    torch.testing.assert_close(alpha.grad, ref_alpha.grad)
+    (y * w.float()).sum().backward()
+    assert alpha.grad is not None and torch.isfinite(alpha.grad).all()
+    # the weighted loss depends on alpha: its gradient is far from rounding noise
+    assert alpha.grad.abs().max() > 1e-2
+    # the gradient against a central finite difference of the same loss (fp64)
+    xd, posd, a0 = x.double(), pos, alpha.detach().double()
+    loss = lambda a: (lerope_rotary_reference(xd, posd, _inv(a)) * w).sum()  # noqa: E731
+    eps, fd = 1e-3, torch.zeros_like(a0)
+    for i in range(a0.numel()):
+        d = torch.zeros_like(a0)
+        d[i] = eps
+        fd[i] = (loss(a0 + d) - loss(a0 - d)) / (2 * eps)
+    torch.testing.assert_close(alpha.grad.double(), fd, rtol=1e-3, atol=1e-3)
+    # a sign-flipped or zero gradient fails
+    assert torch.sign(alpha.grad.double()[fd.abs() > 1e-3]).eq(torch.sign(fd[fd.abs() > 1e-3])).all()
 
 
 @pytest.mark.parametrize("device", ["cpu"] + (["cuda"] if GPU else []))
@@ -88,6 +104,9 @@ def test_positions_must_match_the_rows():
     x, pos, alpha = _inputs(4, 1, 1, 8, torch.float32, "cpu")
     with pytest.raises(ValueError, match="positions"):
         lerope_rotary(x, pos[:3], _inv(alpha))
+    # the right count but not 1-D ([s, 1]): refused too, not passed to the kernel
+    with pytest.raises(ValueError, match="positions"):
+        lerope_rotary(x, pos[:, None], _inv(alpha))
 
 
 @pytest.mark.skipif(not GPU, reason="the fused kernel runs on a GPU")
@@ -141,11 +160,13 @@ def test_kernel_matches_reference_forward_and_backward(shape, dtype, tol, alpha_
 def test_kernel_backward_is_deterministic():
     x, pos, alpha = _inputs(128, 2, 16, 64, torch.bfloat16, "cuda")
     assert fused_lerope_available(x), "Triton is missing: lerope_rotary would run the eager path"
+    w = _weights(x.shape, "cuda").float()
     grads = []
     for _ in range(3):
         aa = alpha.clone().requires_grad_(True)
-        lerope_rotary(x, pos, _inv(aa)).float().square().sum().backward()
+        (lerope_rotary(x, pos, _inv(aa)).float() * w).sum().backward()
         grads.append(aa.grad.clone())
+    assert grads[0].abs().max() > 0  # a loss that depends on alpha: a real gradient
     assert all(torch.equal(grads[0], g) for g in grads[1:])
 
 
@@ -165,12 +186,13 @@ def test_kernel_on_mla_strided_inputs_at_nonzero_positions(layout):
     assert not x.is_contiguous()
     pos = torch.tensor([3, 100, 511, 4095, 70000], device="cuda")
     alpha = (torch.randn(rope // 2, generator=g) * 0.3).to("cuda")
+    w = _weights((s, b, h, rope), "cuda").float()
     grads, ys, dxs = [], [], []
     for fn in (lerope_rotary, lerope_rotary_reference):
         aa = alpha.clone().requires_grad_(True)
         if layout == "slice":
             # a fresh leaf of the full head width each time; the kernel gets its strided slice
-            # (pub-96a566701e: a clone would be contiguous and hide a row-stride bug)
+            # (a clone would be contiguous and hide a row-stride bug)
             leaf = full.detach().clone().requires_grad_(True)
             xx = leaf[..., nope:]
             assert not xx.is_contiguous()
@@ -178,12 +200,13 @@ def test_kernel_on_mla_strided_inputs_at_nonzero_positions(layout):
             leaf = None
             xx = x
         y = fn(xx, pos, _inv(aa))
-        y.square().sum().backward()
+        (y * w).sum().backward()
         ys.append(y)
         grads.append(aa.grad)
         dxs.append(None if leaf is None else leaf.grad)
     torch.testing.assert_close(ys[0], ys[1], rtol=1e-5, atol=1e-5)
-    assert grads[1].abs().sum() > 0
+    # the weighted loss depends on alpha: the reference gradient is well above rounding noise
+    assert grads[1].abs().max() > 1e-2
     torch.testing.assert_close(grads[0], grads[1], rtol=1e-4, atol=1e-4)
     if layout == "slice":
         # dx of the strided slice equals the reference's; the nope columns get no gradient

@@ -383,7 +383,7 @@ class MistralLarge4Attention(MLASelfAttention):
         if self.recompute_up_proj and self.training:
             # selective recompute of the up-projections (recompute_modules: mla_up_proj), as MLA does
             self.qkv_up_checkpoint = tensor_parallel.CheckpointWithoutOutput(
-                fp8=bool(self.config.fp8 or self.config.fp4)
+                fp8=bool(getattr(self.config, "fp8", None) or getattr(self.config, "fp4", None))
             )
             return self.qkv_up_checkpoint.checkpoint(up_proj_and_rope, *args)
         return up_proj_and_rope(*args)
@@ -491,11 +491,14 @@ class MistralLarge4Attention(MLASelfAttention):
             raise NotImplementedError("Mistral Large 4 sparse attention with packed sequences")
         query, key, value = self._qkv(hidden_states, ctx)
         if ctx["sparse"]:
-            # top-k sparse attention (the indexer binds only past index_topk keys)
+            # top-k sparse attention (the indexer binds only past index_topk keys). attention_mask is
+            # not passed: the keep mask is causal by construction, and the decoder block
+            # (MistralLarge4TransformerBlock._check_sparse_mask) refuses any attention_mask on the
+            # sparse path that is not plain causal (e.g. reset_attention_mask / EOD resets)
             keep = self._keep(hidden_states, ctx)
             if self.checkpoint_core_attention and self.training:
-                # selective recompute of core attention (recompute_modules core_attn), as the dense path
-                # softmax_scale is bound, not passed: Megatron's CheckpointFunction saves its
+                # selective recompute of core attention (recompute_modules core_attn), as on the dense
+                # path. softmax_scale is bound, not passed: Megatron's CheckpointFunction saves its
                 # positional args with save_for_backward, which takes tensors only
                 core = tensor_parallel.checkpoint(
                     functools.partial(self._sparse_core, softmax_scale=self.softmax_scale),
@@ -507,26 +510,34 @@ class MistralLarge4Attention(MLASelfAttention):
                 )
             else:
                 core = self._sparse_core(query, key, value, keep, softmax_scale=self.softmax_scale)
-        elif self.checkpoint_core_attention and self.training:
-            core = self._checkpointed_attention_forward(
-                query, key, value, attention_mask, packed_seq_params=packed_seq_params
-            )
         else:
-            core = self.core_attention(
-                query,
-                key,
-                value,
-                attention_mask,
-                attn_mask_type=self.attn_mask_type,
-                attention_bias=None,
-                packed_seq_params=packed_seq_params,
-            )
+            if packed_seq_params is not None and packed_seq_params.qkv_format == "thd":
+                # packed THD: [t, 1, n, d] -> [t, n, d], the 3-D layout TE's core attention takes for
+                # thd (as Megatron's Attention and MLA squeeze dim 1 before core attention)
+                query, key, value = query.squeeze(1), key.squeeze(1), value.squeeze(1)
+            core = self._dense_core(query, key, value, attention_mask, packed_seq_params)
         if packed_seq_params is not None and packed_seq_params.qkv_format == "thd":
             core = core.reshape(core.size(0), 1, -1)
         if self.recompute_up_proj and self.training:
             self.qkv_up_checkpoint.discard_output_and_register_recompute(core)
             self.qkv_up_checkpoint = None
         return self.linear_proj(core)
+
+    def _dense_core(self, query, key, value, attention_mask, packed_seq_params):
+        """Megatron's core attention (checkpointed under selective core_attn recompute)."""
+        if self.checkpoint_core_attention and self.training:
+            return self._checkpointed_attention_forward(
+                query, key, value, attention_mask, packed_seq_params=packed_seq_params
+            )
+        return self.core_attention(
+            query,
+            key,
+            value,
+            attention_mask,
+            attn_mask_type=self.attn_mask_type,
+            attention_bias=None,
+            packed_seq_params=packed_seq_params,
+        )
 
     def _sparse_core(self, query, key, value, keep, softmax_scale):
         """``sparse_topk_attention`` with the attention dropout of the dense path
@@ -625,7 +636,11 @@ class EagerCoreAttention(MegatronModule):
         # not masked in this model, as in the reference), applied here as the causal mask itself
         sq, sk = query.size(0), key.size(0)
         scores = torch.einsum("sbnd,tbnd->bnst", query.float(), key.float()) * self.softmax_scale
-        scores = scores + _causal_mask(sq, sk, query.device)
+        # the causal mask depends only on (sq, sk, device): built once and reused across calls
+        key_ = (sq, sk, query.device)
+        if getattr(self, "_mask_key", None) != key_:
+            self._mask_key, self._mask = key_, _causal_mask(sq, sk, query.device)
+        scores = scores + self._mask
         probs = scores.softmax(-1)
         out = torch.einsum("bnst,tbnd->sbnd", probs, value.float()).to(value.dtype)
         return out.reshape(sq, out.size(1), -1)

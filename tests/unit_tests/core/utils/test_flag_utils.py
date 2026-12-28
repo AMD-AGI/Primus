@@ -55,7 +55,7 @@ def test_a_bad_default_is_reported_as_the_callers_bug_when_unset(default):
     about the default, not the config value; a set value is returned without reading it."""
     for value in (None, ""):
         with pytest.raises(
-            ValueError, match=r"^bool_flag: k=<unset>; the calling code's default .* for it is not a boolean"
+            ValueError, match=r"^k=.* is not a boolean: it is the calling code's default for an unset k"
         ):
             bool_flag(value, "k", default)
     assert bool_flag(True, "k", default) is True
@@ -79,12 +79,14 @@ def test_config_flag_reads_the_attribute():
         assert config_flag(SimpleNamespace(), "k", default) is default
     with pytest.raises(ValueError, match="^k="):
         config_flag(SimpleNamespace(k="ture"), "k", False)
+    # a falsy set value is a value, not "unset": it wins over a True default
+    for falsy in (False, 0, "0", "false", "off"):
+        assert config_flag(SimpleNamespace(k=falsy), "k", True) is False
 
 
 def test_config_flag_reads_attributes_only():
-    """getattr, as before the move: a Mapping's keys are not attributes (use bool_flag with .get)."""
+    """As on main: a config is read with getattr (a dict has no attribute ``k``: the default)."""
     assert config_flag({"k": False}, "k", True) is True
-    assert bool_flag({"k": False}.get("k"), "k", True) is False
 
 
 @pytest.mark.parametrize(

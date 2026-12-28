@@ -89,6 +89,12 @@ def _backend(config):
             off.update({k: False for k in TURBO_MODULE_SWITCHES})
             provider.cfg = SimpleNamespace(**off)
         return provider
+    if config.transformer_impl != "local":
+        # no silent fallback to the eager local path for a typo or another impl
+        raise ValueError(
+            f"Mistral Large 4: transformer_impl {config.transformer_impl!r} is not supported; use "
+            "'transformer_engine' (training) or 'local' (the eager CPU reference)"
+        )
     return LocalSpecProvider()
 
 
@@ -103,8 +109,12 @@ def get_mistral_large4_layer_spec(config, is_moe: bool, backend=None) -> ModuleS
         mlp = get_mlp_module_spec_for_backend(
             backend=backend, num_experts=config.num_moe_experts, moe_grouped_gemm=config.moe_grouped_gemm
         )
-        # the experts selected as the reference selects them (router.py)
-        submodules = mlp.keywords["submodules"]
+        # the experts selected as the reference selects them (router.py). The pinned Megatron returns
+        # a functools.partial (submodules in its keywords); other versions return a ModuleSpec
+        if isinstance(getattr(mlp, "keywords", None), dict):
+            submodules = mlp.keywords.get("submodules")
+        else:
+            submodules = getattr(mlp, "submodules", None)
         if not hasattr(submodules, "router"):
             # MoESubmodules without a router slot: MoELayer would build Megatron's stock router
             raise RuntimeError(

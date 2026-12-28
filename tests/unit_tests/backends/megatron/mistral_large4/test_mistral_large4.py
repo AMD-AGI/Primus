@@ -377,6 +377,8 @@ def test_config_per_layer_helpers():
     nope = cfg.layer_config(3)
     assert nope.qk_pos_emb_head_dim == 0 and nope.qk_head_dim == NOPE + ROPE
     assert cfg.layer_config(0) is cfg
+    # asked on the NoPE copy, a rope layer gets the model config (not the copy's 0 rope dims)
+    assert nope.layer_config(0) is cfg and nope.layer_config(5) is nope
     # every NoPE layer gets the same NoPE config object, re-synced with the model config: an
     # attribute set later on the model config reaches it; the model config keeps its own split
     assert cfg.layer_config(5) is nope  # layer 5 is NoPE too
@@ -398,6 +400,8 @@ def test_config_per_layer_helpers():
         d = dataclasses.asdict(c)
         assert "_nope_config" not in d and "_nope_owner" not in d
         dataclasses.astuple(c)
+    # asdict round-trips (the derived shared-KV layer is no init=False field)
+    assert type(cfg)(**dataclasses.asdict(cfg)).kv_source_layer(5) == 3
     # 0-based indices only: a negative index (an off-by-one from 1-based layer_number) is refused
     for bad in (-1, NL):
         with pytest.raises(IndexError, match="outside"):
@@ -554,6 +558,29 @@ def test_backward_kv_proj_on_consumer_layer():
     owner = SimpleNamespace(consumes_kv=False, linear_kv_up_proj=up, linear_kv_down_proj=down)
     MistralLarge4Attention._backward_kv_proj(owner)
     assert calls == ["up", "down"]
+
+
+def test_set_for_recompute_input_layernorm_on_consumer_and_owner(monkeypatch):
+    """FP8 / FP4 input-layernorm recompute marking: a KV-consumer layer (no linear_kv_down_proj)
+    marks nothing; an owner layer calls Megatron's MLA version."""
+    from megatron.core.transformer.multi_latent_attention import MLASelfAttention
+
+    from primus.backends.megatron.core.transformer.mistral_large4.attention import (
+        MistralLarge4Attention,
+    )
+
+    called = []
+    monkeypatch.setattr(
+        MLASelfAttention, "set_for_recompute_input_layernorm", lambda self: called.append(self)
+    )
+    consumer = MistralLarge4Attention.__new__(MistralLarge4Attention)
+    consumer.__dict__["consumes_kv"] = True
+    consumer.set_for_recompute_input_layernorm()
+    assert called == []
+    owner = MistralLarge4Attention.__new__(MistralLarge4Attention)
+    owner.__dict__["consumes_kv"] = False
+    owner.set_for_recompute_input_layernorm()
+    assert called == [owner]
 
 
 @requires_gpu
@@ -814,8 +841,11 @@ def test_fp32_tensors_stay_fp32_through_a_bf16_cast():
     rotary = MistralLarge4RotaryEmbedding(cfg)
     alpha = torch.randn_like(rotary.alpha) * 1e-3 + 0.1234567  # not representable in bf16
     rotary.alpha.copy_(alpha)
+    inv = rotary._inv_freq.clone()
     rotary.bfloat16()
     assert rotary.alpha.dtype == torch.float32 and torch.equal(rotary.alpha, alpha)
+    # the YaRN inverse frequencies too (a non-persistent buffer): fp32 and unrounded
+    assert rotary._inv_freq.dtype == torch.float32 and torch.equal(rotary._inv_freq, inv)
 
     indexer = MistralLarge4Indexer(cfg)
     kept = {}
@@ -947,6 +977,12 @@ def test_router_one_expert_group_keeps_the_reference_selection():
         {"moe_router_topk_scaling_factor": 0.0},  # zeroes every weight: not read as 1
         {"moe_router_force_load_balancing": True},
         {"moe_router_force_biased": 0.5},
+        {"moe_expert_capacity_factor": 1.0},
+        {"moe_pad_expert_input_to_capacity": True},
+        {"moe_input_jitter_eps": 0.01},
+        {"moe_router_load_balancing_type": "sinkhorn"},
+        {"moe_router_load_balancing_type": ["sinkhorn"]},  # Megatron also takes a list
+        {"moe_router_load_balancing_type": ["aux_loss", "quantile_balancing"]},
     ],
 )
 def test_router_refuses_expert_groups_and_other_scoring(monkeypatch, overrides):
@@ -977,8 +1013,10 @@ def test_router_refuses_expert_groups_and_other_scoring(monkeypatch, overrides):
     torch.nn.Module.__init__(obj2)
     obj2.router_replay = None
     base_inits.clear()
-    with pytest.raises(ValueError, match="expert groups"):
+    with pytest.raises(ValueError, match="expert groups") as err:
         r.MistralLarge4TopKRouter.__init__(obj2, SimpleNamespace(**{**base, **overrides}))
+    # the message names the refused setting
+    assert next(iter(overrides)) in str(err.value)
     # refused before Megatron's TopKRouter builds anything (weight, global RouterReplay)
     assert not base_inits
 
@@ -1011,7 +1049,7 @@ def test_routing_replay_records_the_reference_selection():
         replay.set_router_replay_action(RouterReplayAction.RECORD)
         got = replay.get_replay_topk(scores, 2, None, None, default_compute_topk=_not_called)
         assert torch.equal(got[1], want[1]) and torch.equal(replay.recorded_topk_idx, want[1])
-        # pub-c6047a5c7f: idempotent, and a copy keeps the override with its own state
+        # idempotent, and a copy keeps the override with its own state
         import copy
 
         cls = type(replay)
@@ -1021,6 +1059,13 @@ def test_routing_replay_records_the_reference_selection():
         assert type(twin) is cls
         twin.get_replay_topk(scores, 2, None, None, default_compute_topk=_not_called)
         assert torch.equal(twin.recorded_topk_idx, want[1])
+        # a pickle round trip keeps the override and the state
+        import pickle
+
+        back = pickle.loads(pickle.dumps(replay))
+        assert type(back) is cls and torch.equal(back.recorded_topk_idx, want[1])
+        assert back not in RouterReplay.global_router_replay_instances
+        back.get_replay_topk(scores, 2, None, None, default_compute_topk=_not_called)
     finally:
         if replay in RouterReplay.global_router_replay_instances:
             RouterReplay.global_router_replay_instances.remove(replay)
@@ -1041,6 +1086,40 @@ def test_moe_layer_spec_uses_the_mistral_router():
     cfg = SimpleNamespace(num_moe_experts=8, moe_grouped_gemm=False)
     spec = get_mistral_large4_layer_spec(cfg, is_moe=True, backend=LocalSpecProvider())
     assert spec.submodules.mlp.keywords["submodules"].router is MistralLarge4TopKRouter
+
+
+def test_moe_layer_spec_router_slot_in_a_module_spec_or_a_partial(monkeypatch):
+    """get_mlp_module_spec_for_backend returns a functools.partial at the pinned Megatron and a
+    ModuleSpec in other versions: the router is installed in either; a spec without a router slot
+    gets the model's RuntimeError, not an AttributeError."""
+    from types import SimpleNamespace
+
+    from megatron.core.models.backends import LocalSpecProvider
+    from megatron.core.transformer.moe.moe_layer import MoELayer, MoESubmodules
+    from megatron.core.transformer.spec_utils import ModuleSpec
+
+    from primus.backends.megatron.core.models.mistral_large4 import (
+        mistral_large4_layer_specs as specs,
+    )
+    from primus.backends.megatron.core.transformer.mistral_large4.router import (
+        MistralLarge4TopKRouter,
+    )
+
+    cfg = SimpleNamespace(num_moe_experts=8, moe_grouped_gemm=False)
+    monkeypatch.setattr(
+        specs,
+        "get_mlp_module_spec_for_backend",
+        lambda **kw: ModuleSpec(module=MoELayer, submodules=MoESubmodules(experts=None)),
+    )
+    spec = specs.get_mistral_large4_layer_spec(cfg, is_moe=True, backend=LocalSpecProvider())
+    assert spec.submodules.mlp.submodules.router is MistralLarge4TopKRouter
+    monkeypatch.setattr(
+        specs,
+        "get_mlp_module_spec_for_backend",
+        lambda **kw: ModuleSpec(module=MoELayer, submodules=object()),
+    )
+    with pytest.raises(RuntimeError, match="no router slot"):
+        specs.get_mistral_large4_layer_spec(cfg, is_moe=True, backend=LocalSpecProvider())
 
 
 def test_mistral_router_base_is_megatrons_topk_router():
@@ -1140,6 +1219,65 @@ def test_router_replay_hook_signatures_are_checked(monkeypatch):
             r._check_replay_hook()
     finally:
         r._check_replay_hook.cache_clear()
+
+
+def test_router_binding_is_checked_at_every_build(monkeypatch):
+    """The routing-function binding check is not cached: a rebinding after a first check is caught."""
+    from primus.backends.megatron.core.transformer.mistral_large4 import router as r
+
+    r._check_routing_binding()
+    r._check_routing_binding()
+    monkeypatch.setattr(r._megatron_router, "topk_routing_with_score_function", lambda *a, **k: None)
+    with pytest.raises(RuntimeError, match="rebound by another patch"):
+        r._check_routing_binding()
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "moe_router_pre_softmax",
+        "moe_router_fusion",
+        "moe_router_enable_expert_bias",
+        "moe_router_force_load_balancing",
+        "moe_pad_expert_input_to_capacity",
+    ],
+)
+def test_router_reads_boolean_keys_strictly(key, monkeypatch):
+    """A false-like string (env-substituted) is not refused by truthiness and the router builds;
+    'true' is refused; a typo raises the strict parser's error."""
+    from types import SimpleNamespace
+
+    from primus.backends.megatron.core.transformer.mistral_large4 import router as r
+    from primus.backends.megatron.core.transformer.mistral_large4.router import (
+        MistralLarge4TopKRouter,
+    )
+
+    # Megatron's TopKRouter needs a full config and process groups: replaced, as in
+    # test_router_refuses_expert_groups_and_other_scoring, so the refusal checks are what runs
+    monkeypatch.setattr(r.TopKRouter, "__init__", lambda self, config, *a, **k: None)
+
+    def cfg(value):
+        base = dict(
+            moe_router_score_function="softmax",
+            moe_router_pre_softmax=False,
+            moe_router_num_groups=None,
+            moe_router_group_topk=None,
+            moe_router_dtype="fp32",
+        )
+        base[key] = value
+        return SimpleNamespace(**base)
+
+    # a false-like string passes the refusal checks and the router is built with the reference
+    # selection installed
+    obj = MistralLarge4TopKRouter.__new__(MistralLarge4TopKRouter)
+    torch.nn.Module.__init__(obj)
+    obj.router_replay = None
+    MistralLarge4TopKRouter.__init__(obj, cfg("false"))
+    assert isinstance(obj.router_replay, r._ReferenceSelection)
+    with pytest.raises(ValueError, match="refused setting"):
+        MistralLarge4TopKRouter(cfg("true"))
+    with pytest.raises(ValueError, match="is not a boolean"):
+        MistralLarge4TopKRouter(cfg("ture"))
 
 
 def test_reference_topk_needs_2d_logits():

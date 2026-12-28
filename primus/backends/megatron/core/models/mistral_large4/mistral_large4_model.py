@@ -13,6 +13,8 @@ and the final logit softcap ``cap * tanh(logits / cap)`` applied (with autograd)
 loss. The vision tower, projector and DSpark MTP head of the release are not built.
 """
 
+import math
+import numbers
 from typing import Optional
 
 import torch
@@ -37,9 +39,13 @@ def softcap(logits: Tensor, cap: Optional[float]) -> Tensor:
     fp32 (bf16 resolution near the cap is ~0.125) and returned in fp32 for the cross-entropy, which
     upcasts the logits to fp32 anyway. Autograd keeps the fp32 tanh output for the backward (one
     fp32 [s, b, V/tp] tensor). ``MistralLarge4Model.forward`` casts the result back to the logits'
-    dtype when it returns logits instead of a loss."""
+    dtype when it returns logits instead of a loss. A cap that is not a finite real number > 0
+    (also a bool or a string) raises ValueError."""
     if cap is None:
         return logits
+    if isinstance(cap, bool) or not isinstance(cap, numbers.Real) or not (math.isfinite(cap) and cap > 0):
+        # cap 0 would zero the logits, a negative cap would not bound them: refused here too
+        raise ValueError(f"softcap: cap must be a finite number > 0 or None, not {cap!r}")
     return torch.tanh(logits.float() / cap) * cap
 
 
@@ -158,6 +164,8 @@ class MistralLarge4Model(LanguageModule):
         *,
         decoder_input: Optional[Tensor] = None,
         labels: Optional[Tensor] = None,
+        # passed by pretrain_gpt / the SFT forward step; as in GPTModel, the loss mask is applied by
+        # the caller's loss function, not here
         loss_mask: Optional[Tensor] = None,
         runtime_gather_output: Optional[bool] = None,
         packed_seq_params=None,

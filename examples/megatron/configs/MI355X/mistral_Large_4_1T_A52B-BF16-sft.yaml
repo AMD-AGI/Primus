@@ -20,7 +20,8 @@ workspace: ${PRIMUS_WORKSPACE:./output}
 #   Layout: TP8, PP3, EP32 (sequence parallel on, CP1) on 96 GPUs (12 nodes; EP spans the TP x DP ranks), token dispatch
 #   by Megatron's alltoall (use_turbo_deepep false). Stages start at layers 0, 24, 48.
 #   Default global batch 64 (16 micro-batches of 1 per pipeline at data parallel 4).
-#   EP32 with alltoall is the default: it fits at PP3.
+#   EP32 with alltoall is the default; its fit at PP3 is a memory estimate, not yet measured at
+#   full scale (expert data parallel is 1, so the experts' optimizer state is not sharded).
 #   EP8 with Primus-Turbo DeepEP inside a node (exercised only on a reduced-layer model, not
 #   validated at scale; the memory estimate asks for PP6):
 #   PRIMUS_EP=8 PRIMUS_TURBO_DEEPEP=true PRIMUS_PP=6 PRIMUS_GBS=96 PRIMUS_TURBO_DEEPEP_NUM_CU=64 on 24 nodes.
@@ -30,6 +31,10 @@ workspace: ${PRIMUS_WORKSPACE:./output}
 #   layers, PRIMUS_PP 1, 2, 3, 6, 9 or 18 (PP 4, 8, 12, 24, 36, 72 are refused); the PP must also
 #   divide the GPU count / (TP x CP) and fit memory; EP must divide the 128 experts, and EP x ETP
 #   must divide TP x CP x DP.
+#   At this file's defaults (12 nodes, TP8, EP32, CP1, GBS 64) only PP3 passes these checks:
+#   PP1 gives DP 12 (64 is not a multiple), PP2 and PP6 give TP x DP 48 and 16 (not multiples of
+#   EP32), and PP9 / PP18 do not divide the 12 TP groups. Another PP needs another EP, node count
+#   or GBS (e.g. the EP8 DeepEP line above).
 #   MoE with TP > 1 needs sequence_parallel: keep PRIMUS_SP true whenever PRIMUS_TP > 1.
 #   One-node reduced recipe (a 16-of-72-layer cut on 8 GPUs, routed experts frozen): its own file,
 #   mistral_Large_4_1T_A52B-BF16-sft-reduced.yaml beside this one (the full model does not fit one node).
@@ -103,6 +108,11 @@ modules:
       # not read ("missing") are allowed, so a converted checkpoint deeper than the model loads
       dist_ckpt_strictness: raise_unexpected
       auto_detect_ckpt_format: true
+      # each checkpoint shard is read once per data-parallel group and broadcast to the ranks that
+      # need it (Megatron's FullyParallelLoadStrategyWrapper). Without it every data-parallel replica
+      # reads its own copy of the shards it holds from shared storage, which can exceed the
+      # first-iteration watchdog at full scale
+      ckpt_fully_parallel_load: true
 
       bf16: true
 

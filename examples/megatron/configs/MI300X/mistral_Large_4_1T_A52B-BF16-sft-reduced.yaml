@@ -3,6 +3,8 @@ user_name: ${PRIMUS_USER:root}
 exp_name: ${PRIMUS_EXP_NAME:mistral_Large_4_1T_A52B-sft-reduced}
 workspace: ${PRIMUS_WORKSPACE:./output}
 
+# NOT VALIDATED on MI300X: this recipe has not run on MI300X (only the MI355X reduced SFT cut and the
+#   4-layer trainer test ran). Check the memory before a long run.
 # Mistral Large 4 1T-A52B (text decoder) SFT on MI300X, from the released checkpoint, depth-reduced (16 layers).
 #   model: primus/configs/models/megatron/mistral_Large_4_1T_A52B.yaml
 #   Download the release first (the preset sets no hf_path), e.g.
@@ -19,6 +21,8 @@ workspace: ${PRIMUS_WORKSPACE:./output}
 #   the first 16 of the release's 72 layers on one 8-GPU node. The final norm and head then train on layer-16 states, so the loss is
 #   the cut's, not the released model's (the run logs a warning). The released model as-is is
 #   mistral_Large_4_1T_A52B-BF16-sft.yaml beside this file (multi-node layout).
+#   Differs from the MI355X recipe in one setting: use_turbo_gemm defaults to false here (true on
+#   MI355X, for its blockwise-FP8 runs; PRIMUS_TURBO_GEMM switches it).
 #   Layout: TP1 PP1 EP8, routed experts frozen (freeze_routed_experts: ~97% of the parameters;
 #   router, shared expert, attention, norms, embedding and head train). The hook converts the
 #   whole checkpoint; Megatron's torch_dist load reads the first num_layers layers. Per GPU at 16
@@ -76,6 +80,9 @@ modules:
       overlap_grad_reduce: true
       overlap_param_gather: true
       gradient_accumulation_fusion: false
+      # PRIMUS_FREEZE_ROUTED_EXPERTS=false trains the 27B routed parameters per GPU too (expert data
+      # parallel is 1 at EP8 on one node): their fp32 gradients and Adam state (~16 bytes per
+      # parameter, ~430 GB per GPU) do not fit one node; it needs more nodes or fewer layers
       freeze_routed_experts: ${PRIMUS_FREEZE_ROUTED_EXPERTS:true}
 
       # data
@@ -98,6 +105,11 @@ modules:
       # not read ("missing") are allowed: PRIMUS_NUM_LAYERS may cut the depth below the converted one
       dist_ckpt_strictness: raise_unexpected
       auto_detect_ckpt_format: true
+      # each checkpoint shard is read once per data-parallel group and broadcast to the ranks that
+      # need it (Megatron's FullyParallelLoadStrategyWrapper). Without it every data-parallel replica
+      # reads its own copy of the shards it holds from shared storage, which can exceed the
+      # first-iteration watchdog at full scale
+      ckpt_fully_parallel_load: true
 
       bf16: true
 
@@ -110,10 +122,11 @@ modules:
       # experiments use Primus-Turbo attention at CP1.
       use_turbo_attention: false
       use_turbo_grouped_gemm: true
-      # dense linears on Primus-Turbo's GEMM (TP 1 here): for an FP8 run (fp8 e4m3, fp8_recipe
-      # blockwise) this is the GEMM that has a blockwise kernel on gfx950; Transformer Engine's
-      # does not. PRIMUS_TURBO_GEMM=false keeps the dense linears on Transformer Engine
-      use_turbo_gemm: ${PRIMUS_TURBO_GEMM:true}
+      # dense linears on Transformer Engine by default on this SKU (gfx942): neither GEMM path was
+      # measured for this model here. The MI355X recipe puts them on Primus-Turbo's GEMM, which an
+      # FP8 run (fp8_recipe blockwise) needs there (TE has no blockwise kernel on gfx950);
+      # PRIMUS_TURBO_GEMM=true opts in on this SKU
+      use_turbo_gemm: ${PRIMUS_TURBO_GEMM:false}
       use_turbo_rms_norm: true
       # fused cross-entropy over the 204,800-entry vocabulary (as in the pretrain configs)
       cross_entropy_loss_fusion: true
@@ -122,7 +135,7 @@ modules:
       # yet; PRIMUS_TURBO_DEEPEP=true opts in (EP8 inside one node)
       use_turbo_deepep: ${PRIMUS_TURBO_DEEPEP:false}
       # one node (EP8, intra-node DeepEP): 64 CUs for dispatch / combine, the value most other
-      # MI300X / MI325X MoE examples use (not tuned for this model; the same value on MI355X)
+      # MI300X / MI325X MoE examples use (not tuned for this model)
       turbo_deepep_num_cu: ${PRIMUS_TURBO_DEEPEP_NUM_CU:64}
       # not set: use_turbo_fused_act_with_probs (needs a Primus-Turbo whose swiglu_with_probs
       # accepts clamp_limit, which PrimusGroupedMLP passes) and moe_use_fused_router_with_aux_score (the

@@ -7,7 +7,8 @@
 """Strict yes/no parsing of config values (a YAML value from an environment substitution other
 than true/false stays a string, which plain truthiness would read as True).
 
-Shared by all models."""
+A model-neutral helper; today used by the Muse Spark and Mistral Large 4 code (Muse Spark's
+``model_types`` re-exports it for its earlier importers)."""
 
 import numbers
 
@@ -18,7 +19,9 @@ FALSE_TEXT = ("0", "false", "no", "off")
 
 
 def is_unset(value) -> bool:
-    """None or a blank string (an unset env-substituted value): the one "unset" rule."""
+    """None or a blank string (an unset env-substituted value). This is the rule of
+    :func:`bool_flag`; a caller with other value kinds (e.g. a format name) may add its own
+    spellings on top."""
     return value is None or (isinstance(value, str) and not value.strip())
 
 
@@ -53,17 +56,18 @@ def bool_flag(value, key, default=False) -> bool:
     Anything else (e.g. a typo such as ``"ture"``, ``"none"``, ``2``, ``1.0``) raises ValueError
     naming ``key``: a typo must not silently turn a feature on or off.
 
-    ``default`` is parsed only when the value is unset (a set value is parsed and returned without
-    looking at the default). A bad default is a
-    bug in the calling code: when it is read, its ValueError says so instead of blaming the
-    config value of ``key``."""
+    ``default`` is parsed only when the value is unset (a set value is parsed and returned
+    without looking at the default). A bad default is a bug in the calling code: when it
+    is read, it raises ValueError (``key=<default> is not a boolean``) saying that the calling
+    code's default is at fault; every caller in Primus passes a bool. A None or blank default is
+    False (the callers' "off unless set")."""
     if is_unset(value):
         if is_unset(default):
             return False
         parsed = _parse(default)
         if parsed is None:
             raise ValueError(
-                f"bool_flag: {key}=<unset>; the calling code's default {default!r} for it is not a boolean "
+                f"{key}={default!r} is not a boolean: it is the calling code's default for an unset {key} "
                 "(a bug in the calling code, not in the config)"
             )
         return parsed
@@ -76,9 +80,13 @@ def bool_flag(value, key, default=False) -> bool:
 
 
 def config_flag(config, key, default) -> bool:
-    """The boolean ``key`` of a config or args namespace, read with ``getattr``, parsed with :func:`bool_flag`:
-    ``default`` when it has no such attribute or it is unset (e.g. YAML ``~`` or an unset env
-    value), so a default-on feature is not turned off by an empty value; ``"false"`` / ``"0"``
-    are False and a typo raises ValueError. For a dict or other Mapping use
-    ``bool_flag(mapping.get(key), key, default)``: ``getattr`` does not look into it."""
+    """The boolean ``key`` of a config or args namespace (read with ``getattr``), parsed with
+    :func:`bool_flag`: ``default`` when it has no such attribute or it is unset (e.g. YAML ``~``
+    or an unset env value), so a default-on feature is not turned off by an empty value;
+    ``"false"`` / ``"0"`` are False and a typo raises ValueError.
+
+    Limits: the key is read as an attribute, so a ``dict`` / Mapping
+    config is not looked into (its keys are not attributes: the default is returned), and a
+    misspelled ``key`` in the calling code also gives the default. Pass an args / config
+    namespace, or read a mapping with ``bool_flag(mapping.get(key), key, default)``."""
     return bool_flag(getattr(config, key, None), key, default)

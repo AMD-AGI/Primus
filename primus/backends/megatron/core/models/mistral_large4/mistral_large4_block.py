@@ -26,6 +26,7 @@ stage's specs, ``vp_stage`` aware) with the state Mistral Large 4 shares across 
 from __future__ import annotations
 
 import functools
+import importlib.util
 import logging
 from contextlib import nullcontext
 
@@ -41,6 +42,7 @@ from megatron.core.utils import (
 )
 
 from primus.backends.megatron.core.models.mistral_large4.mistral_large4_layout import (
+    INDEXER_SHARED,
     kv_carrier_rows,
 )
 from primus.backends.megatron.core.models.mistral_large4.mistral_large4_transformer_config import (
@@ -54,7 +56,8 @@ from primus.backends.megatron.core.transformer.mistral_large4.rotary import (
     positions_for,
 )
 
-try:  # Megatron's precision-aware activation checkpoint (FP8 / FP4 under TE), as its recompute uses
+try:  # TE's precision-aware activation checkpoint (FP8 / FP4), which Megatron's recompute uses, so
+    # recomputed chunks keep the FP8 state
     from megatron.core.extensions.transformer_engine import te_checkpoint
 except ImportError:  # no Transformer Engine: FP8 cannot be on either
     te_checkpoint = None
@@ -87,25 +90,53 @@ def check_precision(config) -> None:
         )
 
 
-@functools.lru_cache(maxsize=None)
+# _fp8_state's resolved (save, restore), kept once Primus-Turbo's state manager resolved (or
+# Primus-Turbo is not installed); a failed import of an installed Primus-Turbo is not kept
+_FP8_STATE = {}
+# the failed imports of an installed Primus-Turbo's state manager after which _fp8_state keeps its
+# TE-only result
+_FP8_STATE_RETRIES = 3
+# the Primus-Turbo import failures _fp8_state has logged in this process
+_FP8_STATE_WARNED = set()
+
+
 def _fp8_state():
     """``(save, restore)`` of the global FP8 state (Transformer Engine's autocast state and
-    Primus-Turbo's FP8 / FP4 flags), or ``(None, None)`` without Transformer Engine. Resolved once
-    per process (it depends only on the installed packages): ``_Scoped`` is built per layer per
-    micro-batch."""
+    Primus-Turbo's FP8 / FP4 flags), or ``(None, None)`` without Transformer Engine. Kept once
+    resolved (it depends only on the installed packages): ``_Scoped`` is built per layer per
+    micro-batch. When Primus-Turbo is installed but its state manager fails to import (e.g. a
+    transient error, or before a GPU is visible), the result is not kept for the first
+    ``_FP8_STATE_RETRIES - 1`` failures: a later call tries again, so one failure does not
+    disable tracking of Turbo's flags for the whole process, and a lasting failure is not retried
+    on the hot path."""
+    if "value" in _FP8_STATE:
+        return _FP8_STATE["value"]
     try:
         from transformer_engine.pytorch.fp8 import FP8GlobalStateManager as te_state
     except ImportError:
-        return None, None
+        _FP8_STATE["value"] = (None, None)
+        return _FP8_STATE["value"]
     get = getattr(te_state, "get_autocast_state", None) or getattr(te_state, "get_fp8_autocast_state", None)
     put = getattr(te_state, "set_autocast_state", None) or getattr(te_state, "set_fp8_autocast_state", None)
+    keep = True
     try:
         from primus.backends.megatron.core.extensions.primus_turbo import (
             PrimusTurboLowPrecisionGlobalStateManager as turbo,
         )
     except Exception as exc:  # noqa: BLE001 - Primus-Turbo absent or unusable here (its import needs a GPU)
-        # only TE's state is saved and restored; the reason is logged once (the result is cached)
-        logger.debug("[Mistral-Large-4] Primus-Turbo FP8 state not tracked: %s: %s", type(exc).__name__, exc)
+        # only TE's state is saved and restored by this result. Installed Primus-Turbo: a warning
+        # (once per reason) and the result is not kept, so the import is tried again
+        installed = importlib.util.find_spec("primus_turbo") is not None
+        # an installed Primus-Turbo: tried again on the next calls (a transient failure, e.g. before
+        # a GPU is visible), at most _FP8_STATE_RETRIES times; then this result is kept, so the
+        # per-layer, per-micro-batch _Scoped construction does not repeat a failing import
+        _FP8_STATE["failures"] = _FP8_STATE.get("failures", 0) + 1
+        keep = not installed or _FP8_STATE["failures"] >= _FP8_STATE_RETRIES
+        reason = f"{type(exc).__name__}: {exc}"
+        if reason not in _FP8_STATE_WARNED:
+            _FP8_STATE_WARNED.add(reason)
+            log = logger.warning if installed else logger.debug
+            log("[Mistral-Large-4] Primus-Turbo FP8 state not tracked: %s", reason)
         turbo = None
     names = ("PRIMUS_TURBO_FP8_ENABLED", "PRIMUS_TURBO_FP4_ENABLED", "PRIMUS_TURBO_QUANT_CONFIG")
 
@@ -122,7 +153,14 @@ def _fp8_state():
         for n, v in (flags or {}).items():
             setattr(turbo, n, v)
 
+    if keep:
+        _FP8_STATE["value"] = (save, restore)
     return save, restore
+
+
+# clears the kept result and the failure count (tests, and a caller that changed the packages);
+# named as functools.lru_cache's method, which the callers and tests use
+_fp8_state.cache_clear = _FP8_STATE.clear
 
 
 class _Scoped:
@@ -143,7 +181,13 @@ class _Scoped:
     def __enter__(self):
         if self.save is not None:
             self.state = self.save()
-        return self.context.__enter__()
+        try:
+            return self.context.__enter__()
+        except BaseException:
+            # __exit__ does not run when __enter__ raises: restore the saved state here
+            if self.restore is not None:
+                self.restore(self.state)
+            raise
 
     def __exit__(self, *exc):
         try:
@@ -154,9 +198,9 @@ class _Scoped:
 
 
 def _forward_in_context(forward, context, *args, **kwargs):
-    """``forward(*args, **kwargs)`` inside ``context()`` (fp8_experts_only: the routed experts),
-    the FP8 state restored after it (``_Scoped``)."""
-    with _Scoped(context()):
+    """``forward(*args, **kwargs)`` inside ``context()`` (fp8_experts_only: the routed experts);
+    ``context`` is ``_layer_fp8_context``, whose ``_Scoped`` restores the FP8 state after it."""
+    with context():
         return forward(*args, **kwargs)
 
 
@@ -179,6 +223,28 @@ def check_recompute(config) -> None:
         )
 
 
+def check_unsupported_features(config) -> None:
+    """Refuse, at build time, Megatron features this block's layer loop does not support: EP A2A
+    overlap (the forward step then calls ``build_schedule_plan``, which this model has not), CUDA
+    graphs and fine-grained activation offloading (their layer calls bypass the block's per-layer
+    forward context: rope tables, the shared top-k, the shared KV latent)."""
+    refused = []
+    if getattr(config, "overlap_moe_expert_parallel_comm", False) is True:
+        refused.append("overlap_moe_expert_parallel_comm")
+    impl = getattr(config, "cuda_graph_impl", "none")
+    if isinstance(impl, str) and impl != "none":
+        refused.append(f"cuda_graph_impl {impl!r}")
+    if getattr(config, "enable_cuda_graph", False) is True:
+        refused.append("enable_cuda_graph")
+    if getattr(config, "fine_grained_activation_offloading", False) is True:
+        refused.append("fine_grained_activation_offloading")
+    if refused:
+        raise NotImplementedError(
+            f"Mistral Large 4: {', '.join(refused)} not supported (the decoder block runs its own layer loop "
+            "with a per-forward context that these features bypass); turn them off"
+        )
+
+
 class MistralLarge4TransformerBlock(TransformerBlock):
     """Decoder block of Mistral Large 4 (see the module docstring)."""
 
@@ -195,6 +261,7 @@ class MistralLarge4TransformerBlock(TransformerBlock):
         check_precision(config)
         if config.cpu_offloading:
             raise NotImplementedError("Mistral Large 4: CPU activation offloading is not supported")
+        check_unsupported_features(config)
         check_recompute(config)
         super().__init__(
             config,
@@ -223,7 +290,7 @@ class MistralLarge4TransformerBlock(TransformerBlock):
         self._set_source_position()
         self._check_latent_reachable()
         first = self.layer_indices[0] if self.layer_indices else None
-        self._stage_starts_on_shared = first is not None and config.indexer_types[first] == "shared"
+        self._stage_starts_on_shared = first is not None and config.indexer_types[first] == INDEXER_SHARED
         if getattr(config, "fp8_experts_only", False):
             self._experts_in_fp8_context()
 
@@ -252,10 +319,12 @@ class MistralLarge4TransformerBlock(TransformerBlock):
         recompute of the layer enters it again."""
         for layer in self.layers:
             experts = getattr(getattr(layer, "mlp", None), "experts", None)
-            if experts is None:
+            if experts is None or getattr(experts, "_primus_mistral_large4_fp8_scoped", False):
+                # none, or already wrapped (a second call must not nest two FP8 contexts)
                 continue
             context = functools.partial(self._layer_fp8_context, layer.layer_number)
             experts.forward = functools.partial(_forward_in_context, experts.forward, context)
+            experts._primus_mistral_large4_fp8_scoped = True
 
     def _checkpoint(self, run, *args):
         """Megatron's activation checkpoint of one recompute chunk: TE's under FP8 (it restores the
@@ -493,11 +562,13 @@ class MistralLarge4TransformerBlock(TransformerBlock):
             inv_freq = self.rotary.scaled_inv_freq()
             if not (cfg.fused_lerope and fused_lerope_available(hidden_states)):
                 freqs = self.rotary.freqs(pos, inv_freq)
-        total = full * cp_size
-        if packed_seq_params is not None and getattr(packed_seq_params, "max_seqlen_q", None):
-            # THD: each document attends only to itself, so the longest document decides
-            total = int(packed_seq_params.max_seqlen_q)
-        sparse = total > int(cfg.index_topk)
+        # THD: each document attends only to itself, so the longest document decides. Megatron's
+        # PackedSeqParams carries it as a host int; a device tensor would cost one sync here
+        max_seqlen_q = getattr(packed_seq_params, "max_seqlen_q", None)
+        max_seqlen = int(max_seqlen_q) if max_seqlen_q is not None else 0
+        if max_seqlen <= 0:
+            max_seqlen = full * cp_size
+        sparse = max_seqlen > int(cfg.index_topk)
         if sparse:
             if cp_size > 1:
                 raise NotImplementedError(
@@ -518,7 +589,7 @@ class MistralLarge4TransformerBlock(TransformerBlock):
                 log_single_rank(
                     logger,
                     logging.INFO,
-                    f"[Mistral-Large-4] DSA sparse attention: sequence {total} > index_topk {cfg.index_topk}",
+                    f"[Mistral-Large-4] DSA sparse attention: sequence {max_seqlen} > index_topk {cfg.index_topk}",
                 )
         # log(pos + 1) in fp32 once per forward: every layer's and indexer's SSMax reads it
         log_pos = (pos.float() + 1.0).log()

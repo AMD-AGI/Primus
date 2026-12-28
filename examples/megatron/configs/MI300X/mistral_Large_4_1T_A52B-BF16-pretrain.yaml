@@ -3,7 +3,17 @@ user_name: ${PRIMUS_USER:root}
 exp_name: ${PRIMUS_EXP_NAME:mistral_Large_4_1T_A52B-pretrain}
 workspace: ${PRIMUS_WORKSPACE:./output}
 
+# NOT VALIDATED on MI300X: this recipe has not run on MI300X (only the MI355X reduced SFT cut and the
+#   4-layer trainer test ran). Check the memory before a long run.
 # Mistral Large 4 1T-A52B (text decoder) BF16 pretraining on MI300X.
+#   A short benchmark / code-path recipe (50 iterations, lr 1e-5 decaying to 0, mock or your data),
+#   not a recipe that reproduces the release: from scratch, LeRoPE alpha stays 0 and the frozen DSA
+#   indexer is random, so sequences > index_topk (2048) are refused without a checkpoint.
+#   PRIMUS_LR / PRIMUS_MIN_LR / PRIMUS_LR_WARMUP_ITERS set the schedule.
+#   Checkpoints: ckpt_format torch_dist (as the SFT recipes), which Megatron reshards on load to
+#   another TP / PP / EP. A resume or a hand-off to the SFT recipes also needs the same attention
+#   backend: set use_turbo_attention: false (the SFT recipes' value) before saving if the next run
+#   uses CP > 1, deterministic mode or the SFT recipes (see the comment at ckpt_format).
 #   model: primus/configs/models/megatron/mistral_Large_4_1T_A52B.yaml
 #   Defaults are the full-scale layout.
 #   Layout: TP8, PP6, EP32 (sequence parallel on, CP1) on 192 GPUs (24 nodes; EP spans the TP x DP ranks), token dispatch
@@ -23,6 +33,9 @@ workspace: ${PRIMUS_WORKSPACE:./output}
 #   layers, PRIMUS_PP 1, 2, 3, 6, 9 or 18 (PP 4, 8, 12, 24, 36, 72 are refused); the PP must also
 #   divide the GPU count / (TP x CP) and fit memory; EP must divide the 128 experts, and EP x ETP
 #   must divide TP x CP x DP.
+#   At this file's defaults (24 nodes, TP8, EP32, CP1, GBS 96): PP9 and PP18 do not divide the 24
+#   TP groups; PP1, PP2, PP3 and PP6 pass the divisibility checks, but by the memory estimate
+#   only PP6 and PP3 are expected to fit (PP1 / PP2 hold too many layers per GPU). Another PP needs another node count, EP or GBS.
 #   MoE with TP > 1 needs sequence_parallel: keep PRIMUS_SP true whenever PRIMUS_TP > 1.
 #   Depth-reduced runs on one node override the layout (see tests/trainer/test_megatron_trainer.py).
 
@@ -51,10 +64,13 @@ modules:
       # kernel (Primus-Turbo's here; TE's when CP > 1), exact. Longer sequences (> index_topk) run the eager (unfused) DSA path and
       # need a trained indexer: they start from a checkpoint (load / pretrained_checkpoint), else
       # the build refuses them (allow_untrained_indexer is for code-path tests only).
+      # LeRoPE alpha is a frozen buffer: without a loaded checkpoint it stays 0 (plain YaRN
+      # frequencies) for the whole run, so a model pretrained from scratch here is not the release's
+      # rope; load the release (or a checkpoint of it) to keep its learned alpha.
       seq_length: ${PRIMUS_SEQ_LENGTH:2048}
-      lr: 1.0e-5
-      min_lr: 0.0
-      lr_warmup_iters: 2
+      lr: ${PRIMUS_LR:1.0e-5}
+      min_lr: ${PRIMUS_MIN_LR:0.0}
+      lr_warmup_iters: ${PRIMUS_LR_WARMUP_ITERS:2}
       lr_decay_iters: null
       lr_decay_style: cosine
       weight_decay: 0.1
@@ -90,7 +106,13 @@ modules:
       save: null
       save_interval: 20000
       disable_last_saving: true
-      ckpt_format: torch
+      # torch_dist (nothing is saved by default: save null): resharded on load to another
+      # TP / PP / EP, the format of the SFT recipes. The attention backend must still match
+      # (use_turbo_attention: its core_attention._extra_state differs from TE's; with CP > 1 or
+      # deterministic mode the model switches Turbo attention off): for a checkpoint the next run
+      # loads with TE attention (CP > 1, deterministic mode, the SFT recipes), set
+      # use_turbo_attention: false before saving
+      ckpt_format: torch_dist
       eval_iters: 0
 
       # Primus-Turbo: grouped GEMM experts; DeepEP dispatch only with PRIMUS_TURBO_DEEPEP=true

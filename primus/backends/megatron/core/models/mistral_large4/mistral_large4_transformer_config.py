@@ -26,16 +26,19 @@ Per-layer lists longer than ``num_layers`` are cut to their prefix, so a depth-r
 from __future__ import annotations
 
 import copy
+import logging
 import math
-import numbers
 import warnings
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import List, Optional, Union
 
 from megatron.core.transformer.transformer_config import MLATransformerConfig
+from megatron.core.utils import log_single_rank
 
 from primus.backends.megatron.core.models.mistral_large4.mistral_large4_layout import (
     DEFAULT_FIRST_K_DENSE_REPLACE,
+    INDEXER_FULL,
+    INDEXER_SHARED,
     check_kv_sources,
     check_layer_list,
     first_k_dense_count,
@@ -43,8 +46,11 @@ from primus.backends.megatron.core.models.mistral_large4.mistral_large4_layout i
     kv_sharing_active,
     moe_layer_freq_list,
     normalize_layer_list,
+    whole_number,
 )
 from primus.core.utils.flag_utils import bool_flag, is_unset
+
+logger = logging.getLogger(__name__)
 
 __all__ = [
     "MistralLarge4TransformerConfig",
@@ -102,9 +108,9 @@ class MistralLarge4TransformerConfig(MLATransformerConfig):
     pp_carrier_seq_length: Optional[int] = None
 
     # the one layer whose latent other layers reuse (KV sharing), or None: derived from
-    # kv_source_layers in __post_init__ (a field, so asdict includes it; dataclasses.replace does
-    # not copy an init=False field, but the new instance's __post_init__ derives it again)
-    _shared_kv_layer: Optional[int] = field(default=None, init=False)
+    # kv_source_layers in __post_init__. A plain class attribute (no annotation), not a dataclass
+    # field: Config(**asdict(cfg)) round-trips, and every new instance derives it again
+    _shared_kv_layer = None
     # The NoPE layers' config (layer_config) is cached in the plain instance attributes
     # _nope_config (on the owner) and _nope_owner (on the NoPE copy). They are not dataclass
     # fields: the two point at each other, and dataclasses.asdict / astuple (which Megatron calls
@@ -118,7 +124,15 @@ class MistralLarge4TransformerConfig(MLATransformerConfig):
         # kv_b, KV-sharing consumers without kv_a, shared-indexer layers without an indexer, dense
         # layer 0), so they cannot be stacked along a layer axis
         # (Megatron's default is False, so an explicit False cannot be told from the default: the
-        # value is fixed for this model)
+        # value is fixed for this model, and the change is logged so a resume of a stacked-layout
+        # checkpoint that fails on missing keys points here)
+        if not self.hetereogenous_dist_checkpoint:
+            log_single_rank(
+                logger,
+                logging.INFO,
+                "Mistral Large 4: hetereogenous_dist_checkpoint set to True (per-layer torch_dist keys: "
+                "the layers differ in shape); a stacked-layout checkpoint of this model does not load",
+            )
         self.hetereogenous_dist_checkpoint = True
         # a string from an env-substituted override ('no', 'off', '0') is read strictly, not by
         # truthiness: the frozen-indexer check (MistralLarge4Attention) reads this bool
@@ -128,24 +142,40 @@ class MistralLarge4TransformerConfig(MLATransformerConfig):
         # the same for the rope kernel switch (attention._rope and the block read it as a bool)
         self.fused_lerope = bool_flag(self.fused_lerope, "fused_lerope", False)
         self.fp8_experts_only = bool_flag(self.fp8_experts_only, "fp8_experts_only", False)
-        # read as int(index_topk) by the block, the attention and the builders' checks: a clear
-        # config error here instead of a TypeError there (None / blank / "x" / 2.5 / bool refused)
-        topk = self.index_topk
-        if isinstance(topk, str) and topk.strip().lstrip("-").isdigit():
-            topk = int(topk)
-        if isinstance(topk, bool) or not isinstance(topk, numbers.Integral) or topk <= 0:
+        # the indexer's sizes, read as ints by the block, the attention and the builders' checks: a
+        # clear config error here instead of a TypeError there (None / blank / "x" / 2.5 / bool
+        # refused). The layout helpers' whole-number rule (whole_number, as for num_layers and
+        # first_k_dense_replace): an env-substituted "2048" is 2048
+        for name in ("index_topk", "index_n_heads", "index_head_dim"):
+            raw = getattr(self, name)
+            value = None if is_unset(raw) else whole_number(raw)
+            if value is None or value <= 0:
+                raise ValueError(f"Mistral Large 4: {name} must be a whole number > 0, not {raw!r}")
+            setattr(self, name, value)
+        # the indexer LayerNorms' epsilon: a finite number > 0, stored as a float
+        raw = self.index_norm_eps
+        try:
+            eps = None if is_unset(raw) or isinstance(raw, bool) else float(raw)
+        except (TypeError, ValueError):
+            eps = None
+        if eps is None or not (math.isfinite(eps) and eps > 0):
+            raise ValueError(f"Mistral Large 4: index_norm_eps must be a finite number > 0, not {raw!r}")
+        self.index_norm_eps = eps
+        # the layout helpers' whole-number rule (an env-substituted "4" is 4; 4.7 is refused), written
+        # back so Megatron and later readers see an int
+        n = whole_number(self.num_layers)
+        if n is None or n <= 0:
             raise ValueError(
-                f"Mistral Large 4: index_topk must be a whole number > 0, not {self.index_topk!r}"
+                f"Mistral Large 4: num_layers must be a whole number > 0, not {self.num_layers!r}"
             )
-        self.index_topk = int(topk)
-        n = int(self.num_layers)
+        self.num_layers = n
         # the one parsing rule of the layout helpers (None / blank: the release's 1; integral only)
         k = first_k_dense_count(self.first_k_dense_replace)
         if not 0 <= k <= n:
             raise ValueError(f"Mistral Large 4: first_k_dense_replace {k} must be in [0, num_layers={n}]")
         self.first_k_dense_replace = k
         self.no_rope_layers = normalize_layer_list(self.no_rope_layers, n, "no_rope_layers", int, 1)
-        self.indexer_types = normalize_layer_list(self.indexer_types, n, "indexer_types", str, "full")
+        self.indexer_types = normalize_layer_list(self.indexer_types, n, "indexer_types", str, INDEXER_FULL)
         self.kv_source_layers = normalize_layer_list(
             self.kv_source_layers, n, "kv_source_layers", int, lambda i: i
         )
@@ -162,8 +192,8 @@ class MistralLarge4TransformerConfig(MLATransformerConfig):
                 "the decoder block carries the latent of one source layer"
             )
         cap = self.final_logit_softcapping
-        if isinstance(cap, str) and not cap.strip():
-            cap = None  # an unset env-substituted value
+        if is_unset(cap) or (isinstance(cap, str) and cap.strip().lower() in ("none", "null", "~")):
+            cap = None  # an unset env-substituted value, or a YAML null spelling (as the layout lists)
         if cap is None:
             # the release caps at 30 (its preset and the converter set it): a config without it trains
             # uncapped logits, a deliberate experiment, so a warning and not an error. Inside the
@@ -214,6 +244,17 @@ class MistralLarge4TransformerConfig(MLATransformerConfig):
                 "Mistral Large 4 applies its own YaRN + LeRoPE rope (interleaved, per-layer NoPE): "
                 "apply_rope_fusion must be false (the preset sets it)"
             )
+        if self.rope_type is None:
+            # the builder calls core_transformer_config_from_args with rope_type None (Megatron
+            # accepts YaRN only with its own MLA class); MLATransformerConfig.__post_init__ then sees
+            # this model's rope type, not None
+            self.rope_type = "yarn"
+        elif self.rope_type != "yarn":
+            # another rope type would make MLATransformerConfig build another rope / softmax-scale
+            # branch than the YaRN + LeRoPE table the model applies
+            raise ValueError(
+                f"Mistral Large 4 uses YaRN + LeRoPE rope: rope_type must be 'yarn' (or unset), not {self.rope_type!r}"
+            )
         super().__post_init__()
 
     # ---- per-layer helpers (0-based layer index) ----------------------------
@@ -233,7 +274,7 @@ class MistralLarge4TransformerConfig(MLATransformerConfig):
     def index_source_layer(self, layer_idx: int) -> int:
         """The full layer whose top-k a layer uses (itself for a full layer)."""
         i = self._check_layer_idx(layer_idx)
-        while self.indexer_types[i] == "shared":
+        while self.indexer_types[i] == INDEXER_SHARED:
             i -= 1
         return i
 
@@ -255,7 +296,11 @@ class MistralLarge4TransformerConfig(MLATransformerConfig):
         """This config with the MLA head split of layer ``layer_idx`` (NoPE: all dims content).
         Rope layers get this config itself; every NoPE layer gets one shared NoPE copy (the NoPE
         layers share one config object as the rope layers do), re-synced with this config on each
-        call."""
+        call. Called on that NoPE copy, the lookup goes through the config that built it, so a rope
+        layer gets the model config, not the copy's zero rope dims."""
+        owner = self.__dict__.get("_nope_owner")
+        if owner is not None and owner is not self:
+            return owner.layer_config(layer_idx)
         if self.uses_rope(layer_idx) or not self.qk_pos_emb_head_dim:
             return self
         # a copy of this config (copy.copy shares the cached object) builds its own: the cache

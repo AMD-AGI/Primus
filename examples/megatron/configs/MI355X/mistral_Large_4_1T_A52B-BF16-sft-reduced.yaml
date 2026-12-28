@@ -76,6 +76,9 @@ modules:
       overlap_grad_reduce: true
       overlap_param_gather: true
       gradient_accumulation_fusion: false
+      # PRIMUS_FREEZE_ROUTED_EXPERTS=false trains the 27B routed parameters per GPU too (expert data
+      # parallel is 1 at EP8 on one node): their fp32 gradients and Adam state (~16 bytes per
+      # parameter, ~430 GB per GPU) do not fit one node; it needs more nodes or fewer layers
       freeze_routed_experts: ${PRIMUS_FREEZE_ROUTED_EXPERTS:true}
 
       # data
@@ -98,6 +101,11 @@ modules:
       # not read ("missing") are allowed: PRIMUS_NUM_LAYERS may cut the depth below the converted one
       dist_ckpt_strictness: raise_unexpected
       auto_detect_ckpt_format: true
+      # each checkpoint shard is read once per data-parallel group and broadcast to the ranks that
+      # need it (Megatron's FullyParallelLoadStrategyWrapper). Without it every data-parallel replica
+      # reads its own copy of the shards it holds from shared storage, which can exceed the
+      # first-iteration watchdog at full scale
+      ckpt_fully_parallel_load: true
 
       bf16: true
 

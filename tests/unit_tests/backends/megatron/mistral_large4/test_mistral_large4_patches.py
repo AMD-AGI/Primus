@@ -9,6 +9,7 @@ the posttrain hook's family resolution and the model-provider registration."""
 
 import importlib.util
 import json
+import os
 import re
 from pathlib import Path
 from types import SimpleNamespace
@@ -23,6 +24,7 @@ pytest.importorskip("megatron.core")
 
 from primus.backends.megatron.core.models.mistral_large4.mistral_large4_layout import (
     RUN_MARK,
+    is_mistral_large4_run,
     kv_carrier_needed,
     kv_sharing_active,
     moe_layer_freq_list,
@@ -32,6 +34,7 @@ from primus.backends.megatron.patches import (
     mistral_large4_pp_shape_patches,
 )
 from primus.core.patches.context import PatchContext
+from primus.core.utils.flag_utils import config_flag
 
 RELEASE_KV = [*range(39), 35, 40, 41, 42, 35] + [x for i in range(44, 72, 4) for x in (i, i + 1, i + 2, 35)]
 REPO = Path(__file__).resolve().parents[5]
@@ -59,6 +62,19 @@ def _pp_carrier_run(monkeypatch):
     return holder
 
 
+@pytest.fixture(autouse=True)
+def _fresh_run_layout(monkeypatch):
+    """Each test starts with no recorded layout, and a layout one test records (the layer-lists
+    patch writes the module-level ``_RUN_LAYOUT``) is dropped after it, not seen by later tests."""
+    monkeypatch.setattr(
+        mistral_large4_args_patches, "_RUN_LAYOUT", {"cfg_file": None, "num_layers": None, "cfg": None}
+    )
+    monkeypatch.setattr(mistral_large4_args_patches, "_SAVE_RUN", {"params": None})
+    # the ROCm-only workspace patch's condition reads torch.version.hip; tests run as on ROCm (a
+    # test of the CUDA case replaces it)
+    monkeypatch.setattr(mistral_large4_args_patches, "_on_rocm", lambda: True)
+
+
 def _ctx(phase, backend_args=None, params=None):
     return PatchContext(
         backend="megatron",
@@ -73,7 +89,7 @@ def _ctx(phase, backend_args=None, params=None):
     [
         (1, 4, 8, [0, 1, 1, 1]),
         (0, 3, 8, [1, 1, 1]),
-        (6, 4, 8, [0, 0, 0, 0]),
+        (4, 4, 8, [0, 0, 0, 0]),
         (None, 3, 8, [0, 1, 1]),
         (1, 3, 0, [0, 0, 0]),
         (1, 3, None, [0, 0, 0]),
@@ -87,7 +103,10 @@ def test_moe_layer_freq_list(k, n, experts, want):
 
 
 def test_moe_layer_freq_list_num_experts_and_all_dense():
-    assert moe_layer_freq_list(100, 4, 8) == [0, 0, 0, 0]  # the patch warns about this case
+    assert moe_layer_freq_list(4, 4, 8) == [0, 0, 0, 0]  # the patch warns about this case
+    with pytest.raises(ValueError, match="first_k_dense_replace 100 > num_layers 4"):
+        moe_layer_freq_list(100, 4, 8)  # a mistyped depth: refused, not a dense model
+    assert moe_layer_freq_list(100, 4, None) == [0, 0, 0, 0]  # no experts: dense anyway
     assert moe_layer_freq_list(1, 4, " ") == [0, 0, 0, 0]  # blank: unset, as everywhere here
     # num_experts is parsed as first_k_dense_replace is: an env-substituted "8" is taken
     assert moe_layer_freq_list("2", 4, "8") == [0, 0, 1, 1]
@@ -108,6 +127,11 @@ def test_moe_layer_freq_list_num_experts_and_all_dense():
     for bad in (-1, "x"):
         with pytest.raises(ValueError, match="num_layers"):
             kv_sharing_active(None, bad)
+    # the lists are checked whatever the PP size and whether or not KV is shared
+    with pytest.raises(ValueError, match="num_layers"):
+        kv_carrier_needed([0, 5], "x", 1)
+    with pytest.raises(ValueError, match="no_rope_layers"):
+        kv_sharing_active(None, 2, [7, 7])
     # kv_carrier_needed parses the pipeline size the same way
     assert kv_carrier_needed([0, 1, 2, 1], 4, "2.0") is True
     assert kv_carrier_needed([0, 1, 2, 1], 4, None) is False  # unset: PP 1
@@ -277,7 +301,7 @@ def test_kv_sharing_helpers():
     [
         (4, 1, None, [0, 1, 1, 1]),
         (8, None, 1, [0] + [1] * 7),
-        (3, 5, None, [0, 0, 0]),
+        (3, 3, None, [0, 0, 0]),
         (2, None, None, [0, 1]),
     ],
 )
@@ -371,6 +395,8 @@ _REFUSES = [
     ("garbage", NOT_EXPR),
     ("__import__('os')", NOT_EXPR),
     ("[1]*'4'", NOT_EXPR),
+    ("1 0", NOT_EXPR),  # a missing separator, not the number 10
+    ("[0, 1 1, 1]", NOT_EXPR),
     (2, NOT_SUPPORTED),
     ("2", NOT_SUPPORTED),
     ([False, True, True, True], NOT_01),
@@ -421,8 +447,12 @@ def test_moe_layer_freq_patch_other_models():
         (1, None, 1, False, False),
     ],
 )
-def test_deepep_single_rank(tp, etp, ep, deepep, hit):
+def test_deepep_single_rank(tp, etp, ep, deepep, hit, monkeypatch):
+    monkeypatch.setattr(
+        mistral_large4_args_patches, "turbo_enabled", lambda a: config_flag(a, "enable_primus_turbo", False)
+    )
     params = SimpleNamespace(
+        enable_primus_turbo=True,
         model_type="mistral_large4",
         tensor_model_parallel_size=tp,
         expert_tensor_parallel_size=etp,
@@ -436,6 +466,10 @@ def test_deepep_single_rank(tp, etp, ep, deepep, hit):
     params.model_type = "deepseek_v3"  # the same layout on another model: never selected
     assert not mistral_large4_args_patches._deepep_unusable(ctx)
     params.model_type = "mistral_large4"
+    # Primus-Turbo off (master switch): Megatron's own DeepEP is not touched
+    params.enable_primus_turbo = False
+    assert not mistral_large4_args_patches._deepep_unusable(ctx)
+    params.enable_primus_turbo = True
     if hit:
         mistral_large4_args_patches.patch_mistral_large4_deepep_single_rank(ctx)
         assert params.use_turbo_deepep is False and params.moe_token_dispatcher_type == "alltoall"
@@ -463,6 +497,8 @@ def test_deepep_single_rank(tp, etp, ep, deepep, hit):
         ({"ckpt_format": "torch_dist", "pretrained_checkpoint": "/nonexistent"}, False),
         ({"ckpt_format": "torch_dist", "save": "/ckpt", "use_distributed_optimizer": True}, False),
         ({"ckpt_format": "torch", "save": "/ckpt"}, False),
+        ({"ckpt_format": " Torch ", "save": "/ckpt"}, False),  # env-substituted spelling
+        ({"ckpt_format": "", "save": "/ckpt"}, True),  # blank: unset, Megatron's default torch_dist
         ({"ckpt_format": None, "save": "/ckpt"}, True),  # unset: Megatron's default torch_dist
         ({"ckpt_format": "torch_dist"}, False),  # nothing saved or loaded: Turbo grouped GEMM kept
         ({"use_megatron_fsdp": True, "use_turbo_grouped_gemm": False}, False),
@@ -475,6 +511,26 @@ def test_deepep_single_rank(tp, etp, ep, deepep, hit):
             False,
         ),
         ({"enable_primus_turbo": False, "use_megatron_fsdp": True}, False),
+        # moe_grouped_gemm off: the grouped linear is never built, nothing to fall back from
+        ({"use_megatron_fsdp": True, "moe_grouped_gemm": False}, False),
+        # a save directory that is never written (no periodic save, final save disabled)
+        (
+            {"ckpt_format": "torch_dist", "save": "/ckpt", "save_interval": 0, "disable_last_saving": True},
+            False,
+        ),
+        (
+            {"ckpt_format": "torch_dist", "save": "/ckpt", "save_interval": 100, "disable_last_saving": True},
+            True,
+        ),
+        (
+            {
+                "ckpt_format": "torch_dist",
+                "save": "/ckpt",
+                "save_interval": None,
+                "disable_last_saving": False,
+            },
+            True,
+        ),
     ],
 )
 def test_turbo_grouped_gemm_fallback(overrides, hit, monkeypatch, tmp_path):
@@ -761,7 +817,7 @@ def test_pp_wire_foreign_wrapper_over_ours_is_refused(mark):
 
 
 def test_pp_wire_without_global_args_decides_from_the_model_config(_pp_carrier_run):
-    """pub-f2fcdaa519: without global args the wrappers do not assume this model. The config the
+    """Without global args the wrappers do not assume this model. The config the
     schedule passes decides: a Mistral Large 4 config with KV sharing over PP 2 gets the rows; any
     other config, or none, gets Megatron's own shapes."""
     from primus.backends.megatron.core.models.mistral_large4.mistral_large4_transformer_config import (
@@ -786,6 +842,14 @@ def test_pp_wire_without_global_args_decides_from_the_model_config(_pp_carrier_r
     assert m._current_run_needs_carrier(None) is False
     shapes = m.make_get_tensor_shapes(lambda *a, **k: [(8, 1, 8)], 4)
     assert shapes(config=None) == [(8, 1, 8)]
+    # the rank comes from the same config as the decision, not the install-time
+    # fallback (4): ceil(8 * 8 / 8) = 8 rows for kv_lora_rank 8
+    ml4.pipeline_model_parallel_size = 2
+    ml4.kv_lora_rank = 8
+    assert shapes(config=ml4) == [(8 + 8, 1, 8)]
+    # a positional call without a carrier run (no global args, no keyword config): Megatron's call,
+    # unchanged (another model or PP 1 is never stopped by this wrapper)
+    assert shapes(ml4) == [(8, 1, 8)]
 
 
 def test_pp_wire_passes_through_for_a_later_run_without_carrier(_pp_carrier_run):
@@ -833,8 +897,25 @@ def test_pp_wire_passes_through_for_a_later_run_without_carrier(_pp_carrier_run)
         model_type=object(), pipeline_model_parallel_size=2, kv_lora_rank=8, **mark, **lists
     )
     assert shapes() == [(16, 1, 8)]
+    # keyword-only, as Megatron's: in a run that carries the latent, a positional call is refused
+    with pytest.raises(TypeError, match="keyword arguments only"):
+        shapes(None)
     schedule(seq_length=8, pg_collection=SimpleNamespace(cp=_Size(1), tp=_Size(1)))
     assert seen["seq_length"] == 16
+    # no model config: the run's global args size the carrier (sequence parallelism and the hidden
+    # size), over the installing run's values (SP off, h 8). SP with TP 2: s = 8 // 2 = 4 local rows,
+    # h 16: ceil(4 * 8 / 16) = 2 carrier rows, so (4 + 2) * 2 = 12
+    _pp_carrier_run["args"] = SimpleNamespace(
+        model_type=object(),
+        pipeline_model_parallel_size=2,
+        kv_lora_rank=8,
+        sequence_parallel=True,
+        hidden_size=16,
+        **mark,
+        **lists,
+    )
+    schedule(seq_length=8, pg_collection=SimpleNamespace(cp=_Size(1), tp=_Size(2)))
+    assert seen["seq_length"] == 12
 
 
 def test_pp_wire_global_args_lookup(monkeypatch):
@@ -938,6 +1019,34 @@ def test_final_logit_softcapping_validated():
     for bad in (0, 0.0, -1.0):
         with pytest.raises(ValueError, match="must be a finite number > 0"):
             _cfg(final_logit_softcapping=bad)
+    for null in ("none", " Null ", "~"):  # YAML null spellings from an env substitution: unset
+        with pytest.warns(UserWarning, match="not softcapped"):
+            assert _cfg(final_logit_softcapping=null).final_logit_softcapping is None
+
+
+def test_rope_type_must_be_yarn():
+    """Unset is this model's YaRN; another rope type (or a typo) is refused, not built."""
+    assert _cfg(rope_type=None).rope_type == "yarn"
+    assert _cfg(rope_type="yarn").rope_type == "yarn"
+    for bad in ("rope", "mrope", "yran"):
+        with pytest.raises(ValueError, match="rope_type must be 'yarn'"):
+            _cfg(rope_type=bad)
+
+
+def test_indexer_sizes_and_eps_are_parsed():
+    """index_topk / index_n_heads / index_head_dim follow the whole-number rule (an env-substituted
+    "32" is 32), index_norm_eps is a finite float > 0; anything else is refused naming the key."""
+    cfg = _cfg(index_topk="64", index_n_heads="4", index_head_dim=8.0, index_norm_eps="1e-6")
+    assert (cfg.index_topk, cfg.index_n_heads, cfg.index_head_dim) == (64, 4, 8)
+    assert all(type(v) is int for v in (cfg.index_topk, cfg.index_n_heads, cfg.index_head_dim))
+    assert cfg.index_norm_eps == 1e-6 and type(cfg.index_norm_eps) is float
+    for name in ("index_topk", "index_n_heads", "index_head_dim"):
+        for bad in (None, "", "x", 2.5, True, 0, -1):
+            with pytest.raises(ValueError, match=f"{name} must be a whole number > 0"):
+                _cfg(**{name: bad})
+    for bad in (None, "", "x", True, 0, -1e-6, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="index_norm_eps must be a finite number > 0"):
+            _cfg(index_norm_eps=bad)
 
 
 def test_q_lora_rank_defaults_to_none():
@@ -990,6 +1099,13 @@ def test_kv_source_validation(srcs, rope, exc, match):
 def test_fused_lerope_read_strictly(value, expected):
     """An env-substituted 'off' / 'no' / '0' turns the fused LeRoPE kernel off (not truthy)."""
     assert _cfg(fused_lerope=value).fused_lerope is expected
+
+
+@pytest.mark.parametrize("value,expected", [("no", False), ("false", False), ("on", True), (True, True)])
+def test_fp8_experts_only_read_strictly(value, expected):
+    """The built config reads fp8_experts_only strictly (an env-substituted
+    'false' is False, not truthy); the dataclass default alone is checked in test_mistral_large4_fp8."""
+    assert _cfg(fp8_experts_only=value).fp8_experts_only is expected
 
 
 def test_fused_lerope_refuses_other_values():
@@ -1236,6 +1352,57 @@ def test_freeze_routed_experts():
     assert all(p.requires_grad for n, p in model.named_parameters() if ".router." in n)
 
 
+def test_freeze_without_matching_experts_on_a_moe_stage_raises(monkeypatch):
+    """freeze_routed_experts on a stage that builds MoE layers but has no '.mlp.experts.' parameter
+    (a renamed expert module): refused, instead of training every expert silently."""
+    import sys
+    import types
+
+    from primus.backends.megatron.core.models.mistral_large4 import (
+        mistral_large4_builders as b,
+    )
+
+    training = types.ModuleType("megatron.training")
+    training.print_rank_0 = lambda *a, **k: None
+    monkeypatch.setitem(sys.modules, "megatron.training", training)
+    model = torch.nn.Module()
+    model.decoder = torch.nn.Module()
+    model.decoder.layers = torch.nn.ModuleList([torch.nn.Linear(2, 2)])  # no .mlp.experts.
+    cfg = b.MistralLarge4TransformerConfig.__new__(b.MistralLarge4TransformerConfig)
+    cfg.no_rope_layers, cfg.indexer_types, cfg.kv_source_layers = [1], ["full"], [0]
+    monkeypatch.setattr(b, "build_mistral_large4_model", lambda config, **k: model)
+    monkeypatch.setattr(b, "check_indexer_source", lambda args, config, sparse=None: None)
+    args = SimpleNamespace(
+        padded_vocab_size=8,
+        max_position_embeddings=8,
+        untie_embeddings_and_output_weights=True,
+        spec=None,
+        seq_length=8,
+        freeze_routed_experts=True,
+        use_distributed_optimizer=True,
+    )
+    monkeypatch.setattr(b, "_stage_has_routed_experts", lambda config, vp_stage: True)
+    with pytest.raises(RuntimeError, match="no parameter named"):
+        b.mistral_large4_builder(args, True, True, config=cfg)
+    # a stage without MoE layers (e.g. only the dense layer 0) has nothing to freeze
+    monkeypatch.setattr(b, "_stage_has_routed_experts", lambda config, vp_stage: False)
+    assert b.mistral_large4_builder(args, True, True, config=cfg) is model
+
+
+def test_stage_has_routed_experts_follows_moe_layer_freq(monkeypatch):
+    from primus.backends.megatron.core.models.mistral_large4 import (
+        mistral_large4_builders as b,
+    )
+
+    cfg = SimpleNamespace(num_moe_experts=8, moe_layer_freq=[0, 1, 1, 1])
+    monkeypatch.setattr(b, "get_num_layers_to_build", lambda config, vp_stage=None: 1)
+    monkeypatch.setattr(b, "get_transformer_layer_offset", lambda config, vp_stage=None: 0)
+    assert not b._stage_has_routed_experts(cfg, None)  # only dense layer 0
+    monkeypatch.setattr(b, "get_transformer_layer_offset", lambda config, vp_stage=None: 2)
+    assert b._stage_has_routed_experts(cfg, None)
+    assert not b._stage_has_routed_experts(SimpleNamespace(num_moe_experts=None), None)
+
+
 def _tiny_moe_model():
     model = torch.nn.Module()
     model.decoder = torch.nn.Module()
@@ -1270,7 +1437,7 @@ def test_builder_applies_freeze_and_expert_marks(monkeypatch, freeze, frozen, di
     cfg = b.MistralLarge4TransformerConfig.__new__(b.MistralLarge4TransformerConfig)
     cfg.no_rope_layers, cfg.indexer_types, cfg.kv_source_layers = [1], ["full"], [0]
     monkeypatch.setattr(b, "build_mistral_large4_model", lambda config, **k: model)
-    monkeypatch.setattr(b, "check_indexer_source", lambda args, config: None)
+    monkeypatch.setattr(b, "check_indexer_source", lambda args, config, sparse=None: None)
     args = SimpleNamespace(
         padded_vocab_size=8,
         max_position_embeddings=8,
@@ -1527,6 +1694,49 @@ def test_converter_first_k_dense_replace(value, want):
     assert f["moe_layer_freq"] == want
 
 
+def test_expert_reads_stop_at_the_first_failure():
+    """A failing expert read cancels the queued ones and is raised (no read of every expert first)."""
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from primus.backends.megatron.checkpoint import (
+        native_loader_mistral_large4_text as conv,
+    )
+
+    ran, gate = [], threading.Event()
+
+    def read(e):
+        if e == 0:
+            raise OSError("bad shard")
+        gate.wait(0.2)
+        ran.append(e)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        with pytest.raises(OSError, match="bad shard"):
+            conv._run_all_or_cancel(pool, read, range(64))
+        gate.set()
+    assert len(ran) < 64  # the queued reads were cancelled
+    ok = []
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        conv._run_all_or_cancel(pool, ok.append, range(8))
+    assert sorted(ok) == list(range(8))
+
+
+def test_converter_kv_channels_is_the_rope_slice():
+    """kv_channels is config.json's head_dim, the rope slice: a missing head_dim takes
+    qk_rope_head_dim explicitly; a head_dim of another size is refused."""
+    from primus.backends.megatron.checkpoint import (
+        native_loader_mistral_large4_text as conv,
+    )
+
+    assert conv.derive_megatron_fields(_release_text_config())["kv_channels"] == 8
+    cfg = _release_text_config()
+    del cfg["text_config"]["head_dim"]
+    assert conv.derive_megatron_fields(cfg)["kv_channels"] == 8
+    with pytest.raises(ValueError, match="head_dim 16 differs from qk_rope_head_dim 8"):
+        conv.derive_megatron_fields(_release_text_config(head_dim=16))
+
+
 def test_converter_accepts_sharded_layouts_for_torch_dist():
     """torch_dist is written unsharded and resharded by Megatron at load (AMD-AGI/Primus#1400): a
     TP 4 / EP 2 (or PP 3) fine-tune is converted; only legacy torch needs TP = PP = EP = 1."""
@@ -1753,8 +1963,19 @@ def test_check_indexer_source_refuses_random_sparse_selection(tmp_path):
 
     cfg = SimpleNamespace(index_topk=2048)
     b.check_indexer_source(SimpleNamespace(seq_length=2048), cfg)
+    # an unset index_topk gets the model's error, not a bare TypeError
+    for bad in (None, "2048", 0, True):
+        with pytest.raises(ValueError, match="index_topk must be a whole number"):
+            b.check_indexer_source(SimpleNamespace(seq_length=4096), SimpleNamespace(index_topk=bad))
     with pytest.raises(ValueError, match="frozen indexer"):
         b.check_indexer_source(SimpleNamespace(seq_length=4096, load=None), cfg)
+    # an unknown seq_length is refused, not read as the dense path
+    for bad in (None, "", 0, "x"):
+        with pytest.raises(ValueError, match="seq_length must be a whole number > 0"):
+            b.check_indexer_source(SimpleNamespace(seq_length=bad), cfg)
+        with pytest.raises(ValueError, match="seq_length must be a whole number > 0"):
+            b.check_stage_starts(SimpleNamespace(seq_length=bad), cfg)
+    b.check_indexer_source(SimpleNamespace(seq_length="2048"), cfg)  # env-substituted: parsed
     ckpt = tmp_path / "ckpt"
     ckpt.mkdir()
     # a load / pretrained_checkpoint that holds no checkpoint (no tracker file: the load == save
@@ -1969,9 +2190,11 @@ def test_check_stage_starts_runs_before_the_build(monkeypatch):
         monkeypatch.setattr(b, name, lambda *a, **k: None)
     calls = []
 
-    def refuse(args, cfg):
+    def refuse(args, cfg, sparse=None):
         calls.append("check")
         raise ValueError("bad split")
+
+    monkeypatch.setattr(b, "_runs_sparse", lambda args, cfg: True)
 
     monkeypatch.setattr(b, "check_stage_starts", refuse)
     monkeypatch.setattr(b, "build_mistral_large4_model", lambda *a, **k: calls.append("build"))
@@ -2064,12 +2287,13 @@ def test_layer_lists_from_checkpoint(tmp_path, monkeypatch):
     mistral_large4_args_patches.patch_mistral_large4_layer_lists_from_checkpoint(ctx)
     assert args.kv_source_layers == [0, 1, 2, 2] and params.kv_source_layers == [0, 1, 2, 2]
     assert args.indexer_types == ["full", "full", "shared", "full"] and args.first_k_dense_replace == 1
-    args.num_layers = 2  # the checkpoint's first 2 layers: lists taken, cut to 2 by the config
+    args.num_layers = 2  # the checkpoint's first 2 layers: lists taken, cut to the run's 2 layers
     args.kv_source_layers = args.indexer_types = args.no_rope_layers = None
     params.first_k_dense_replace = args.first_k_dense_replace = None
     mistral_large4_args_patches.patch_mistral_large4_layer_lists_from_checkpoint(ctx)
-    assert args.kv_source_layers == [0, 1, 2, 2] and args.no_rope_layers == [1, 1, 0, 0]
-    assert args.indexer_types == ["full", "full", "shared", "full"] and args.first_k_dense_replace == 1
+    assert args.kv_source_layers == [0, 1] and args.no_rope_layers == [1, 1]
+    assert params.kv_source_layers == [0, 1] and params.no_rope_layers == [1, 1]
+    assert args.indexer_types == ["full", "full"] and args.first_k_dense_replace == 1
     assert params.first_k_dense_replace == 1
     args.num_layers = 6
     with pytest.raises(ValueError):  # the checkpoint has 4 layers
@@ -2104,6 +2328,662 @@ def test_layer_lists_from_checkpoint(tmp_path, monkeypatch):
         (tmp_path / "config.json").write_text(json.dumps(cut))
         with pytest.raises(ValueError, match=match):
             mistral_large4_args_patches.patch_mistral_large4_layer_lists_from_checkpoint(ctx)
+
+
+def test_layer_lists_from_the_converted_checkpoint_without_hf_path(tmp_path, monkeypatch):
+    """A fine-tune from an already converted checkpoint (no hf_path) takes the per-layer layout
+    from the config.json copy the converter writes beside it, not the preset's release lists; a
+    checkpoint without that copy keeps the warning."""
+    from primus.backends.megatron.checkpoint.native_loader_mistral_large4_text import (
+        write_checkpoint_config,
+    )
+    from primus.core.patches.patch_registry import PatchRegistry
+
+    P = mistral_large4_args_patches
+    monkeypatch.setattr(P, "_preset_values", lambda params: None)
+    snap, ckpt = tmp_path / "snap", tmp_path / "ckpt"
+    snap.mkdir(), ckpt.mkdir()
+    cut = {
+        "text_config": {
+            "num_hidden_layers": 4,
+            "no_rope_layers": [1, 1, 1, 0],
+            "indexer_types": ["full", "full", "shared", "full"],
+            "kv_source_layers": [0, 1, 2, 3],
+            "first_k_dense_replace": 1,
+        }
+    }
+    (snap / "config.json").write_text(json.dumps(cut))
+    (ckpt / "latest_checkpointed_iteration.txt").write_text("release")
+    lists = PatchRegistry.get("megatron.mistral_large4.layer_lists_from_checkpoint")
+    warn = PatchRegistry.get("megatron.mistral_large4.warn_preset_layer_lists")
+    args = SimpleNamespace(num_layers=4)
+    params = SimpleNamespace(model_type="mistral_large4", stage="sft", pretrained_checkpoint=str(ckpt))
+    ctx = _ctx("build_args", args, params)
+    # no copy yet: the preset's lists, with the warning
+    assert not lists.condition(ctx) and warn.condition(ctx)
+    write_checkpoint_config(str(snap), str(ckpt))
+    assert lists.condition(ctx) and not warn.condition(ctx)
+    P.patch_mistral_large4_layer_lists_from_checkpoint(ctx)
+    assert args.no_rope_layers == [1, 1, 1, 0] and args.indexer_types == ["full", "full", "shared", "full"]
+
+
+def test_the_loaded_checkpoint_config_wins_over_hf_path(tmp_path, monkeypatch):
+    """A fine-tune that loads a converted depth-cut checkpoint while hf_path names the full release
+    (e.g. for the tokenizer) takes the per-layer layout of the loaded checkpoint (its converter copy),
+    not the release's; load wins over pretrained_checkpoint; hf_path is the fallback."""
+    from primus.backends.megatron.checkpoint.native_loader_mistral_large4_text import (
+        write_checkpoint_config,
+    )
+
+    P = mistral_large4_args_patches
+    monkeypatch.setattr(P, "_preset_values", lambda params: None)
+    full, cut_snap, cut_ckpt, resume = (tmp_path / n for n in ("full", "cut", "cut_ckpt", "resume"))
+    for d in (full, cut_snap, cut_ckpt, resume):
+        d.mkdir()
+    release = {
+        "text_config": {
+            "num_hidden_layers": 4,
+            "no_rope_layers": [1, 1, 1, 1],
+            "indexer_types": ["full"] * 4,
+            "kv_source_layers": [0, 1, 2, 3],
+            "first_k_dense_replace": 1,
+        }
+    }
+    cut = {
+        "text_config": {
+            "num_hidden_layers": 4,
+            "no_rope_layers": [1, 1, 1, 0],
+            "indexer_types": ["full", "full", "shared", "full"],
+            "kv_source_layers": [0, 1, 2, 3],
+            "first_k_dense_replace": 1,
+        }
+    }
+    (full / "config.json").write_text(json.dumps(release))
+    (cut_snap / "config.json").write_text(json.dumps(cut))
+    (cut_ckpt / "latest_checkpointed_iteration.txt").write_text("release")
+    write_checkpoint_config(str(cut_snap), str(cut_ckpt))
+    params = SimpleNamespace(
+        model_type="mistral_large4", stage="sft", hf_path=str(full), pretrained_checkpoint=str(cut_ckpt)
+    )
+    ctx = _ctx("build_args", SimpleNamespace(num_layers=4), params)
+    assert P._layout_config_file(ctx) == str(cut_ckpt / "mistral_large4_config.json")
+    P.patch_mistral_large4_layer_lists_from_checkpoint(ctx)
+    assert ctx.extra["backend_args"].no_rope_layers == [1, 1, 1, 0]
+    # load (resume) holds a checkpoint with its own copy: it wins over pretrained_checkpoint
+    (resume / "latest_checkpointed_iteration.txt").write_text("10")
+    write_checkpoint_config(str(full), str(resume))
+    params.load = str(resume)
+    assert P._layout_config_file(ctx) == str(resume / "mistral_large4_config.json")
+    # a load without a checkpoint (first run of load == save) falls through to pretrained_checkpoint
+    params.load = str(tmp_path / "empty")
+    assert P._layout_config_file(ctx) == str(cut_ckpt / "mistral_large4_config.json")
+    # no copy beside any loaded checkpoint: the local hf_path's config.json
+    params.pretrained_checkpoint = None
+    assert P._layout_config_file(ctx) == str(full / "config.json")
+
+
+def test_load_without_copy_never_reads_pretrained_checkpoints_copy(tmp_path, monkeypatch):
+    """Megatron resumes from ``load`` first: when ``load`` holds a checkpoint without the layout copy,
+    the copy beside ``pretrained_checkpoint`` (a checkpoint not loaded) is never read in its place,
+    and both helpers name ``load``. The resume scenario of a fine-tune (save = load) works: the
+    first run's save writes the layout copy (cut to its depth) beside its save, the resumed run
+    reads it."""
+    from primus.backends.megatron.checkpoint.native_loader_mistral_large4_text import (
+        write_checkpoint_config,
+    )
+
+    P = mistral_large4_args_patches
+    monkeypatch.setattr(P, "_preset_values", lambda params: None)
+    monkeypatch.setattr(P, "_RUN_LAYOUT", {"cfg_file": None, "num_layers": None})
+    snap, conv, save = (tmp_path / n for n in ("snap", "conv", "save"))
+    for d in (snap, conv):
+        d.mkdir()
+    cut = {
+        "text_config": {
+            "num_hidden_layers": 4,
+            "no_rope_layers": [1, 1, 1, 0],
+            "indexer_types": ["full", "full", "shared", "full"],
+            "kv_source_layers": [0, 1, 2, 3],
+            "first_k_dense_replace": 1,
+        }
+    }
+    (snap / "config.json").write_text(json.dumps(cut))
+    (conv / "latest_checkpointed_iteration.txt").write_text("release")
+    write_checkpoint_config(str(snap), str(conv))
+    params = SimpleNamespace(
+        model_type="mistral_large4",
+        stage="sft",
+        hf_path="org/hub-id",
+        pretrained_checkpoint=str(conv),
+        load=str(save),
+        save=str(save),
+    )
+    # first run: save/ holds no checkpoint yet, the converted checkpoint is loaded
+    ctx = _ctx("build_args", SimpleNamespace(num_layers=2), params)
+    assert P._layout_config_file(ctx) == str(conv / "mistral_large4_config.json")
+    P.patch_mistral_large4_layer_lists_from_checkpoint(ctx)
+    assert not (save / "mistral_large4_config.json").exists()  # nothing at argument time
+    # the run saved a checkpoint; the save-time hook writes the copy, cut to 2 layers
+    save.mkdir()
+    (save / "latest_checkpointed_iteration.txt").write_text("10")
+    monkeypatch.setattr(P, "log_rank_0", lambda *a, **k: None)
+    P._write_layout_beside_save(str(save))
+    assert (
+        json.loads((save / "mistral_large4_config.json").read_text())["text_config"]["num_hidden_layers"] == 2
+    )
+    ctx = _ctx("build_args", SimpleNamespace(num_layers=2), params)
+    assert P._layout_config_file(ctx) == str(save / "mistral_large4_config.json")
+    assert P._loaded_checkpoint_without_copy(ctx) is None
+    P.patch_mistral_large4_layer_lists_from_checkpoint(ctx)
+    assert ctx.extra["backend_args"].no_rope_layers[:2] == [1, 1]
+    # a save without the copy (written by an older run): pretrained_checkpoint's copy is not used
+    (save / "mistral_large4_config.json").unlink()
+    params = SimpleNamespace(
+        model_type="mistral_large4",
+        stage="sft",
+        hf_path="org/hub-id",
+        pretrained_checkpoint=str(conv),
+        load=str(save),
+    )
+    ctx = _ctx("build_args", SimpleNamespace(num_layers=4), params)
+    assert P._loaded_checkpoint_without_copy(ctx) == str(save)
+    assert P._layout_config_file(ctx) is None  # hf_path is a Hub id: nothing local to read
+    # with a local hf_path, it is read only as the fallback, and only at equal depth
+    params.hf_path = str(snap)
+    assert P._layout_config_file(ctx) == str(snap / "config.json")
+    P.patch_mistral_large4_layer_lists_from_checkpoint(ctx)
+    with pytest.raises(ValueError, match="has no mistral_large4_config.json"):
+        P.patch_mistral_large4_layer_lists_from_checkpoint(
+            _ctx("build_args", SimpleNamespace(num_layers=2), params)
+        )
+
+
+def test_layout_copy_is_written_at_save_time_cut_to_the_trained_depth(tmp_path, monkeypatch):
+    """The layout copy beside ``save`` is written only after a checkpoint is saved there (never at
+    argument time, never by a refused run), cut to the run's num_layers, replacing a stale copy with a
+    warning, and keeping an identical one."""
+    P = mistral_large4_args_patches
+    monkeypatch.setattr(P, "_preset_values", lambda params: None)
+    monkeypatch.setattr(P, "_RUN_LAYOUT", {"cfg_file": None, "num_layers": None})
+    snap, save = tmp_path / "snap", tmp_path / "save"
+    snap.mkdir()
+    release = {
+        "text_config": {
+            "num_hidden_layers": 8,
+            "no_rope_layers": [1, 1, 1, 0] * 2,
+            "indexer_types": ["full"] * 8,
+            "kv_source_layers": list(range(8)),
+            "first_k_dense_replace": 1,
+        }
+    }
+    (snap / "config.json").write_text(json.dumps(release))
+    params = SimpleNamespace(model_type="mistral_large4", stage="sft", hf_path=str(snap), save=str(save))
+    # a refused run (user override that disagrees) records nothing and writes nothing
+    args = SimpleNamespace(num_layers=4, no_rope_layers="[1, 1, 1, 1]")
+    with pytest.raises(ValueError, match="disagrees with the checkpoint"):
+        P.patch_mistral_large4_layer_lists_from_checkpoint(_ctx("build_args", args, params))
+    assert P._RUN_LAYOUT["cfg_file"] is None and not save.exists()
+    # an accepted depth-reduced run: nothing written at argument time
+    args = SimpleNamespace(num_layers=4)
+    P.patch_mistral_large4_layer_lists_from_checkpoint(_ctx("build_args", args, params))
+    assert P._RUN_LAYOUT["cfg_file"] == str(snap / "config.json") and P._RUN_LAYOUT["num_layers"] == 4
+    assert P._RUN_LAYOUT["cfg"]["text_config"]["num_hidden_layers"] == 4 and not save.exists()
+
+    # the save-time wrapper around Megatron's save_checkpoint (the real module, its function faked)
+    training = pytest.importorskip("megatron.training.training")
+
+    def fake_save(*a, **k):
+        save.mkdir(exist_ok=True)
+        (save / "latest_checkpointed_iteration.txt").write_text("10")
+
+    monkeypatch.setattr(training, "save_checkpoint", fake_save)
+    warned = []
+    monkeypatch.setattr(P, "warning_rank_0", lambda m, *a, **k: warned.append(m))
+    monkeypatch.setattr(P, "log_rank_0", lambda *a, **k: None)
+    ctx = _ctx("before_train", params=SimpleNamespace(model_type="mistral_large4", save=str(save)))
+    patch = mistral_large4_args_patches.patch_mistral_large4_save_layout_config
+    patch(ctx)
+    patch(ctx)  # idempotent: wrapped once
+    dst = save / "mistral_large4_config.json"
+    training.save_checkpoint(1)
+    written = json.loads(dst.read_text())["text_config"]
+    assert written["num_hidden_layers"] == 4
+    assert written["no_rope_layers"] == [1, 1, 1, 0] and len(written["indexer_types"]) == 4
+    assert warned == []
+    assert {p.name for p in save.iterdir()} == {
+        "latest_checkpointed_iteration.txt",
+        "mistral_large4_config.json",
+    }
+    mtime = dst.stat().st_mtime_ns
+    training.save_checkpoint(2)  # identical: kept
+    assert dst.stat().st_mtime_ns == mtime and warned == []
+    dst.write_text('{"old": 1}')  # a stale copy (reused save dir): replaced with a warning
+    training.save_checkpoint(3)
+    assert json.loads(dst.read_text())["text_config"]["num_hidden_layers"] == 4
+    assert len(warned) == 1 and "another layout" in warned[0]
+    # a resumed run from that save reads the cut copy: a deeper num_layers is refused at argument time
+    params2 = SimpleNamespace(model_type="mistral_large4", stage="sft", hf_path="org/hub", load=str(save))
+    with pytest.raises(ValueError, match="exceeds the checkpoint's num_hidden_layers 4"):
+        P.patch_mistral_large4_layer_lists_from_checkpoint(
+            _ctx("build_args", SimpleNamespace(num_layers=8), params2)
+        )
+
+
+def test_layout_copy_is_not_written_beside_an_untracked_save(tmp_path, monkeypatch):
+    """A save that wrote no tracker (skipped, or async not yet finalized): nothing written."""
+    P = mistral_large4_args_patches
+    src = tmp_path / "c.json"
+    src.write_text(json.dumps({"num_hidden_layers": 2, "no_rope_layers": [1, 0]}))
+    monkeypatch.setattr(P, "_RUN_LAYOUT", {"cfg_file": str(src), "num_layers": 2})
+    save = tmp_path / "save"
+    save.mkdir()
+    P._write_layout_beside_save(str(save))
+    assert not (save / "mistral_large4_config.json").exists()
+    (save / "latest_checkpointed_iteration.txt").write_text("release")
+    P._write_layout_beside_save(str(save))
+    assert json.loads((save / "mistral_large4_config.json").read_text())["num_hidden_layers"] == 2
+
+
+def test_second_run_in_a_process_does_not_reuse_the_first_runs_layout(tmp_path, monkeypatch):
+    """Two Mistral Large 4 runs in one process, through the build_args patches in priority order:
+    the first takes its layout from a checkpoint config (recorded for its saves); the second has
+    no checkpoint config, so it records nothing and writes no copy beside its save."""
+    from primus.core.patches.patch_runner import run_patches
+
+    P = mistral_large4_args_patches
+    monkeypatch.setattr(P, "_RUN_LAYOUT", {"cfg_file": None, "num_layers": None})
+    monkeypatch.setattr(P, "_preset_values", lambda params: None)
+    monkeypatch.setattr(P, "log_rank_0", lambda *a, **k: None)
+    snap = tmp_path / "snap"
+    snap.mkdir()
+    (snap / "config.json").write_text(
+        json.dumps(
+            {
+                "text_config": {
+                    "num_hidden_layers": 4,
+                    "no_rope_layers": [1, 1, 1, 0],
+                    "indexer_types": ["full"] * 4,
+                    "kv_source_layers": [0, 1, 2, 3],
+                    "first_k_dense_replace": 1,
+                }
+            }
+        )
+    )
+    ids = [P._RESET_RUN_LAYOUT_PATCH_ID, P._LAYER_LISTS_PATCH_ID]
+
+    def build_args(params):
+        extra = {
+            "backend_args": SimpleNamespace(num_layers=4),
+            "module_config": SimpleNamespace(params=params),
+        }
+        run_patches(backend="megatron", phase="build_args", extra=extra, enabled_ids=ids)
+
+    build_args(SimpleNamespace(model_type="mistral_large4", stage="sft", hf_path=str(snap), save="/x"))
+    assert P._RUN_LAYOUT["cfg_file"] == str(snap / "config.json") and P._RUN_LAYOUT["num_layers"] == 4
+    save = tmp_path / "save2"
+    params2 = SimpleNamespace(model_type="mistral_large4", stage="pretrain", save=str(save))
+    build_args(params2)
+    assert P._RUN_LAYOUT == {"cfg_file": None, "num_layers": None, "cfg": None}
+    assert not P._wants_save_layout_config(_ctx("before_train", params=params2))
+    save.mkdir()
+    (save / "latest_checkpointed_iteration.txt").write_text("10")
+    P._write_layout_beside_save(str(save))
+    assert not (save / "mistral_large4_config.json").exists()
+
+
+def test_layout_copy_follows_an_async_save_finalize(tmp_path, monkeypatch):
+    """With async_save the tracker is written in a finalize function of the save's request: the copy
+    is added as the request's last finalize function, so it is written after that save's tracker
+    (also for the last, or only, async save), not one save behind; a sync save is unchanged."""
+    P = mistral_large4_args_patches
+    training = pytest.importorskip("megatron.training.training")
+    checkpointing = pytest.importorskip("megatron.training.checkpointing")
+    src = tmp_path / "c.json"
+    src.write_text(json.dumps({"num_hidden_layers": 2, "no_rope_layers": [1, 0]}))
+    monkeypatch.setattr(P, "_RUN_LAYOUT", {"cfg_file": str(src), "num_layers": 2})
+    monkeypatch.setattr(P, "log_rank_0", lambda *a, **k: None)
+    save = tmp_path / "save"
+    dst = save / "mistral_large4_config.json"
+    scheduled = []
+
+    class Request:
+        def __init__(self):
+            self.finalize_fns = []
+
+        def add_finalize_fn(self, fn):
+            self.finalize_fns.append(fn)
+
+    def fake_schedule(request):
+        scheduled.append(request)
+
+    def fake_save(*a, **k):
+        # Megatron's async save: the tracker is written by a finalize function, run later
+        save.mkdir(exist_ok=True)
+        req = Request()
+        req.add_finalize_fn(lambda: (save / "latest_checkpointed_iteration.txt").write_text("10"))
+        checkpointing.schedule_async_save(req)
+
+    monkeypatch.setattr(training, "save_checkpoint", fake_save)
+    monkeypatch.setattr(checkpointing, "schedule_async_save", fake_schedule)
+    params = SimpleNamespace(model_type="mistral_large4", save=str(save), async_save=True)
+    async_on = [True]
+    monkeypatch.setattr(P, "_async_save_on", lambda p: async_on[0])
+    P.patch_mistral_large4_save_layout_config(_ctx("before_train", params=params))
+    training.save_checkpoint(1)
+    assert checkpointing.schedule_async_save is fake_schedule  # restored after the save
+    assert len(scheduled) == 1 and len(scheduled[0].finalize_fns) == 2
+    assert not dst.exists()  # the save is not finalized yet
+    for fn in scheduled[0].finalize_fns:  # maybe_finalize_async_save runs them in order
+        fn()
+    assert json.loads(dst.read_text())["num_hidden_layers"] == 2
+    # a sync save of the same run (async_save off) writes the copy right after the save
+    dst.unlink()
+    async_on[0] = False
+    training.save_checkpoint(2)
+    # the copy is written by the wrapper itself (the fake save still schedules a request, whose
+    # finalize functions were not given the copy's writer)
+    assert dst.is_file() and len(scheduled) == 2 and len(scheduled[1].finalize_fns) == 1
+
+
+def test_save_wrapper_follows_the_current_runs_save_dir(tmp_path, monkeypatch):
+    """The save wrapper is installed once per process; a second run that applies the patch again
+    gets its copy beside its own save directory, not the first run's."""
+    P = mistral_large4_args_patches
+    training = pytest.importorskip("megatron.training.training")
+    src = tmp_path / "c.json"
+    src.write_text(json.dumps({"num_hidden_layers": 2, "no_rope_layers": [1, 0]}))
+    monkeypatch.setattr(P, "_RUN_LAYOUT", {"cfg_file": str(src), "num_layers": 2})
+    monkeypatch.setattr(P, "_SAVE_RUN", {"params": None})
+    monkeypatch.setattr(P, "_async_save_on", lambda p: False)
+    monkeypatch.setattr(P, "log_rank_0", lambda *a, **k: None)
+    target = {}
+
+    def fake_save(*a, **k):
+        d = target["dir"]
+        d.mkdir(exist_ok=True)
+        (d / "latest_checkpointed_iteration.txt").write_text("1")
+
+    monkeypatch.setattr(training, "save_checkpoint", fake_save)
+    for name in ("first", "second"):
+        d = tmp_path / name
+        target["dir"] = d
+        P.patch_mistral_large4_save_layout_config(
+            _ctx("before_train", params=SimpleNamespace(model_type="mistral_large4", save=str(d)))
+        )
+        training.save_checkpoint(1)
+        assert (d / "mistral_large4_config.json").is_file()
+    assert {p.name for p in (tmp_path / "first").iterdir()} == {
+        "latest_checkpointed_iteration.txt",
+        "mistral_large4_config.json",
+    }
+
+
+def test_a_later_run_of_another_model_writes_no_layout_copy(tmp_path, monkeypatch):
+    """The save wrapper stays installed in the process: a later run of another model (whose
+    build_args runs no Mistral patch, so the recorded state is left) saves through the wrapper
+    untouched: no copy beside either save directory, and the old config file is not read."""
+    P = mistral_large4_args_patches
+    training = pytest.importorskip("megatron.training.training")
+    src = tmp_path / "c.json"
+    src.write_text(json.dumps({"num_hidden_layers": 2, "no_rope_layers": [1, 0]}))
+    monkeypatch.setattr(P, "_RUN_LAYOUT", {"cfg_file": str(src), "num_layers": 2})
+    monkeypatch.setattr(P, "_SAVE_RUN", {"params": None})
+    monkeypatch.setattr(P, "_async_save_on", lambda p: False)
+    monkeypatch.setattr(P, "log_rank_0", lambda *a, **k: None)
+    first, other = tmp_path / "first", tmp_path / "other"
+    target = {"dir": first}
+
+    def fake_save(*a, **k):
+        target["dir"].mkdir(exist_ok=True)
+        (target["dir"] / "latest_checkpointed_iteration.txt").write_text("1")
+
+    monkeypatch.setattr(training, "save_checkpoint", fake_save)
+    P.patch_mistral_large4_save_layout_config(
+        _ctx("before_train", params=SimpleNamespace(model_type="mistral_large4", save=str(first)))
+    )
+    training.save_checkpoint(1)
+    assert (first / "mistral_large4_config.json").is_file()
+    (first / "mistral_large4_config.json").unlink()
+    # a GPT run in the same process: no Mistral patch runs at its build_args, so the recorded state
+    # is left; the wrapper reads the saving run's model_type (Megatron's live args) and passes through
+    gv = pytest.importorskip("megatron.training.global_vars")
+    monkeypatch.setattr(gv, "get_args", lambda: SimpleNamespace(model_type="gpt", save=str(other)))
+    target["dir"] = other
+    training.save_checkpoint(2)
+    assert not (other / "mistral_large4_config.json").exists()
+    assert not (first / "mistral_large4_config.json").exists()
+    # a cfg_file removed since is not read for the other model's save either
+    src.unlink()
+    training.save_checkpoint(3)
+    assert not (other / "mistral_large4_config.json").exists()
+
+
+def test_layout_copy_is_written_when_megatron_args_hold_the_model_type_enum(tmp_path, monkeypatch):
+    """In a real run Megatron's get_model has replaced args.model_type with its ModelType enum before
+    any save: the builder's RUN_MARK on the live args identifies this model, so the copy is written;
+    live args with the enum and no mark (another model's run) pass through."""
+    P = mistral_large4_args_patches
+    training = pytest.importorskip("megatron.training.training")
+    gv = pytest.importorskip("megatron.training.global_vars")
+    from megatron.core.enums import ModelType
+
+    from primus.backends.megatron.core.models.mistral_large4.mistral_large4_layout import (
+        RUN_MARK,
+    )
+
+    src = tmp_path / "c.json"
+    src.write_text(json.dumps({"num_hidden_layers": 2, "no_rope_layers": [1, 0]}))
+    monkeypatch.setattr(P, "_RUN_LAYOUT", {"cfg_file": str(src), "num_layers": 2})
+    monkeypatch.setattr(P, "_SAVE_RUN", {"params": None})
+    monkeypatch.setattr(P, "_async_save_on", lambda p: False)
+    monkeypatch.setattr(P, "log_rank_0", lambda *a, **k: None)
+    save = tmp_path / "save"
+
+    def fake_save(*a, **k):
+        save.mkdir(exist_ok=True)
+        (save / "latest_checkpointed_iteration.txt").write_text("1")
+
+    monkeypatch.setattr(training, "save_checkpoint", fake_save)
+    live = SimpleNamespace(model_type=ModelType.encoder_or_decoder, save=str(save))
+    monkeypatch.setattr(gv, "get_args", lambda: live)
+    P.patch_mistral_large4_save_layout_config(
+        _ctx("before_train", params=SimpleNamespace(model_type="mistral_large4", save=str(save)))
+    )
+    # no mark: the enum alone does not name this model
+    training.save_checkpoint(1)
+    assert not (save / "mistral_large4_config.json").exists()
+    # the builder's mark: this model's run, the copy is written
+    setattr(live, RUN_MARK, True)
+    training.save_checkpoint(2)
+    assert (save / "mistral_large4_config.json").is_file()
+
+
+def test_layout_copy_uses_the_build_time_snapshot_and_never_fails_a_save(tmp_path, monkeypatch):
+    """The layout is read and cut at build_args; a save hours later does not re-read the file. A
+    failure to write the copy after a successful save is a warning, not an exception."""
+    P = mistral_large4_args_patches
+    warned = []
+    monkeypatch.setattr(P, "warning_rank_0", lambda m, *a, **k: warned.append(m))
+    monkeypatch.setattr(P, "log_rank_0", lambda *a, **k: None)
+    snapshot = {"num_hidden_layers": 2, "no_rope_layers": [1, 0]}
+    monkeypatch.setattr(
+        P, "_RUN_LAYOUT", {"cfg_file": str(tmp_path / "gone.json"), "num_layers": 2, "cfg": snapshot}
+    )
+    save = tmp_path / "save"
+    save.mkdir()
+    (save / "latest_checkpointed_iteration.txt").write_text("1")
+    P._write_layout_after_save(str(save))  # the source file is gone: the snapshot is written
+    assert json.loads((save / "mistral_large4_config.json").read_text()) == snapshot and warned == []
+
+    def broken(*a, **k):
+        raise OSError(30, "Read-only file system")
+
+    monkeypatch.setattr(P, "write_layout_config", broken)
+    (save / "mistral_large4_config.json").unlink()
+    P._write_layout_after_save(str(save))  # warned, not raised
+    assert len(warned) == 1 and "was not written" in warned[0]
+
+
+def test_async_save_on_reads_megatron_args_then_params(monkeypatch):
+    """Megatron's live args decide (its check may turn async_save off); without them, the params."""
+    P = mistral_large4_args_patches
+    gv = pytest.importorskip("megatron.training.global_vars")
+    monkeypatch.setattr(gv, "get_args", lambda: SimpleNamespace(async_save=False))
+    assert P._async_save_on(SimpleNamespace(async_save=True)) is False
+
+    def unset():
+        raise AssertionError("args is not initialized.")
+
+    monkeypatch.setattr(gv, "get_args", unset)
+    assert P._async_save_on(SimpleNamespace(async_save=True)) is True
+    assert P._async_save_on(SimpleNamespace()) is False
+    # env-substituted text is parsed, not taken by truthiness
+    assert P._async_save_on(SimpleNamespace(async_save="false")) is False
+    assert P._async_save_on(SimpleNamespace(async_save="0")) is False
+    assert P._async_save_on(SimpleNamespace(async_save="true")) is True
+
+
+def test_layout_copy_is_readable_by_others_and_fsynced(tmp_path, monkeypatch):
+    """write_layout_config gives the copy the mode a plain open would (0o666 minus the umask), not
+    mkstemp's 0o600, and fsyncs it before the rename; no temporary file is left."""
+    from primus.backends.megatron.core.models.mistral_large4 import (
+        mistral_large4_layout as L,
+    )
+
+    synced = []
+    real_fsync = os.fsync
+    monkeypatch.setattr(L.os, "fsync", lambda fd: (synced.append(fd), real_fsync(fd)))
+    old = os.umask(0o022)
+    try:
+        dst = L.write_layout_config({"a": 1}, str(tmp_path / "d"))
+    finally:
+        os.umask(old)
+    assert (os.stat(dst).st_mode & 0o777) == 0o644
+    assert json.loads(open(dst).read()) == {"a": 1}
+    assert synced  # the file (and, where allowed, its directory) was fsynced
+    assert os.listdir(tmp_path / "d") == ["mistral_large4_config.json"]
+    old = os.umask(0o027)
+    try:
+        dst = L.write_layout_config({"a": 2}, str(tmp_path / "d"))
+    finally:
+        os.umask(old)
+    assert (os.stat(dst).st_mode & 0o777) == 0o640
+
+
+def test_a_loaded_checkpoint_without_its_copy_does_not_take_a_deeper_layout(tmp_path, monkeypatch):
+    """A loaded converted checkpoint without the converter's layout copy (an older conversion): the
+    hf_path config.json is used only when its depth equals num_layers; a deeper hf_path (the full
+    release beside a depth cut) is refused, as are the preset's lists for a run shallower than the
+    preset; with nothing loaded, a deeper hf_path is still cut to num_layers (the hook converts it)."""
+    P = mistral_large4_args_patches
+    monkeypatch.setattr(P, "_preset_values", lambda params: None)
+    full, ckpt = tmp_path / "full", tmp_path / "ckpt"
+    full.mkdir(), ckpt.mkdir()
+    release = {
+        "text_config": {
+            "num_hidden_layers": 8,
+            "no_rope_layers": [1, 1, 1, 0] * 2,
+            "indexer_types": ["full"] * 8,
+            "kv_source_layers": list(range(8)),
+            "first_k_dense_replace": 1,
+        }
+    }
+    (full / "config.json").write_text(json.dumps(release))
+    (ckpt / "latest_checkpointed_iteration.txt").write_text("release")
+    params = SimpleNamespace(
+        model_type="mistral_large4", stage="sft", hf_path=str(full), pretrained_checkpoint=str(ckpt)
+    )
+    ctx = _ctx("build_args", SimpleNamespace(num_layers=4), params)
+    with pytest.raises(ValueError, match="has no mistral_large4_config.json"):
+        P.patch_mistral_large4_layer_lists_from_checkpoint(ctx)
+    # same depth: hf_path's lists are the checkpoint's own
+    ctx = _ctx("build_args", SimpleNamespace(num_layers=8), params)
+    P.patch_mistral_large4_layer_lists_from_checkpoint(ctx)
+    assert ctx.extra["backend_args"].no_rope_layers == [1, 1, 1, 0] * 2
+    # nothing loaded: the hook converts hf_path itself, a depth-reduced run is allowed
+    params.pretrained_checkpoint = None
+    ctx = _ctx("build_args", SimpleNamespace(num_layers=4), params)
+    P.patch_mistral_large4_layer_lists_from_checkpoint(ctx)  # does not raise (the model config cuts to 4)
+    assert ctx.extra["backend_args"].no_rope_layers[:4] == [1, 1, 1, 0]
+    # no hf_path config either: the preset's lists are refused for a shallower run, warned otherwise
+    params.hf_path, params.pretrained_checkpoint = "org/hub-id", str(ckpt)
+    monkeypatch.setattr(P, "_preset_num_layers", lambda params: 72)
+    warned = []
+    monkeypatch.setattr(P, "warning_rank_0", lambda m, *a, **k: warned.append(m))
+    with pytest.raises(ValueError, match="fewer than the preset's 72 layers"):
+        P.patch_mistral_large4_warn_preset_layer_lists(
+            _ctx("build_args", SimpleNamespace(num_layers=16), params)
+        )
+    P.patch_mistral_large4_warn_preset_layer_lists(_ctx("build_args", SimpleNamespace(num_layers=72), params))
+    assert len(warned) == 1
+
+
+def test_converter_writes_the_layout_config_before_the_checkpoint(tmp_path, monkeypatch):
+    """The layout config is in place before the tracker file is written; a failed copy stops before
+    any weight is written; a failed save removes the config; an earlier conversion is refused
+    without touching its config."""
+    from primus.backends.megatron.checkpoint import (
+        native_loader_mistral_large4_text as conv,
+    )
+
+    snap, out = tmp_path / "snap", tmp_path / "out"
+    snap.mkdir()
+    (snap / "config.json").write_text("{}")
+    cfg = out / "mistral_large4_config.json"
+    order = []
+
+    def save(model, sd, consumed, store, margs, save_dir, log):
+        order.append(cfg.exists())
+        (out / "latest_checkpointed_iteration.txt").write_text("release")
+
+    monkeypatch.setattr(conv, "_save_with_retry", save)
+    conv._save_with_layout_config(None, {}, set(), None, None, str(snap), str(out), lambda *a: None)
+    assert order == [True] and cfg.exists()
+    # an earlier conversion is refused, its config kept
+    with pytest.raises(RuntimeError, match="refusing to overwrite"):
+        conv._save_with_layout_config(None, {}, set(), None, None, str(snap), str(out), lambda *a: None)
+    assert cfg.exists()
+
+    # a failed save leaves no config without a checkpoint
+    out2 = tmp_path / "out2"
+
+    def fails(*a, **k):
+        raise RuntimeError("disk full")
+
+    monkeypatch.setattr(conv, "_save_with_retry", fails)
+    with pytest.raises(RuntimeError, match="disk full"):
+        conv._save_with_layout_config(None, {}, set(), None, None, str(snap), str(out2), lambda *a: None)
+    assert not (out2 / "mistral_large4_config.json").exists()
+
+    # a release without config.json: refused before any write
+    called = []
+    monkeypatch.setattr(conv, "_save_with_retry", lambda *a, **k: called.append(1))
+    (snap / "config.json").unlink()
+    with pytest.raises(FileNotFoundError):
+        conv._save_with_layout_config(
+            None, {}, set(), None, None, str(snap), str(tmp_path / "out3"), lambda *a: None
+        )
+    assert called == [] and not (tmp_path / "out3" / "mistral_large4_config.json").exists()
+
+
+def test_setup_rewrites_run_first():
+    """the setup-phase arg rewrites have an explicit priority that runs them before
+    every other setup patch of this backend (the Turbo patches that read the flags run later, at
+    before_train)."""
+    from primus.core.patches.patch_registry import PatchRegistry
+
+    P = mistral_large4_args_patches
+    ids = (
+        P._DEEPEP_PATCH_ID,
+        P._TURBO_ATTENTION_CP_PATCH_ID,
+        P._TURBO_DETERMINISTIC_PATCH_ID,
+        P._TURBO_FALLBACK_PATCH_ID,
+        P._FP8_BLOCKWISE_TE_CHECK_PATCH_ID,
+    )
+    rewrites = [PatchRegistry.get(i) for i in ids]
+    assert all(p.phase == "setup" and p.priority == P.PRIORITY_SETUP_ARG_REWRITES for p in rewrites)
+    others = [p for p in PatchRegistry.iter_patches("megatron", "setup") if p.id not in ids]
+    assert all(p.priority > P.PRIORITY_SETUP_ARG_REWRITES for p in others)
 
 
 def test_layer_lists_order_and_hf_defaults(tmp_path, monkeypatch):
@@ -2233,8 +3113,6 @@ def test_preset_values_cases(case, monkeypatch):
     if case == "missing":
         assert P._preset_values(SimpleNamespace(model="no_such_model_preset.yaml")) is None
         assert P._preset_values(SimpleNamespace(model="dir/")) is None
-        # an existing file of another config category (through "..") is not a Megatron model preset
-        assert P._preset_values(SimpleNamespace(model="../../modules/megatron/trainer_base.yaml")) is None
     elif case == "no_model":
         assert P._preset_values(SimpleNamespace(model=None)) is None
     elif case == "path_traversal":
@@ -2269,6 +3147,25 @@ def test_preset_values_reads_the_real_preset():
     assert int(values["first_k_dense_replace"]) == 1
     # the name without its suffix resolves to the same file
     assert P._preset_values(SimpleNamespace(model="mistral_Large_4_1T_A52B")) == values
+
+
+def test_preset_values_reads_what_the_launcher_reads(monkeypatch):
+    """The patch resolves ``model`` with the launcher's own call
+    (PresetLoader.load(model, "megatron")), so a name the launcher loads is the same preset here."""
+    from primus.backends.megatron.patches import mistral_large4_args_patches as P
+    from primus.core.config.preset_loader import PresetLoader
+
+    calls = []
+    real = PresetLoader.load
+
+    def spy(*a, **k):
+        calls.append((a, k))
+        return real(*a, **k)
+
+    monkeypatch.setattr(PresetLoader, "load", staticmethod(spy))
+    name = "../megatron/mistral_Large_4_1T_A52B.yaml"
+    assert P._preset_values(SimpleNamespace(model=name)) is not None
+    assert calls == [((name,), {"framework": "megatron"})]
 
 
 def test_block_context_shares_keep_with_moved_layer_copies():
@@ -2329,7 +3226,7 @@ def test_block_context_creates_keep(monkeypatch):
 
 
 def test_block_context_refuses_sparse_with_cp_or_a_shared_stage_start(monkeypatch):
-    """pub-41c97eb8f6: the first sparse micro-batch (sequence > index_topk) refuses context
+    """The first sparse micro-batch (sequence > index_topk) refuses context
     parallelism and a stage that starts on a 'shared' indexer layer (the build-time checks
     check_sparse_context_parallel / check_stage_starts are the first line; these are the guards)."""
     from primus.backends.megatron.core.models.mistral_large4 import (
@@ -2553,6 +3450,10 @@ def test_converter_save_retries_only_write_failures(tmp_path, monkeypatch):
         (OSError(28, "No space left on device"), False),
         (OSError(122, "Disk quota exceeded"), False),
         (CheckpointException("write", {0: (OSError(28, "No space left on device"), None)}), False),
+        # transient network-filesystem errors are retried
+        (OSError(5, "Input/output error"), True),
+        (OSError(116, "Stale file handle"), True),
+        (CheckpointException("write", {0: (OSError(110, "Connection timed out"), None)}), True),
     )
     for inner, retry in cases:
         assert conv._retryable_write_failure(wrapped(inner)) is retry, inner
@@ -2852,6 +3753,43 @@ def test_state_dict_mapping_errors_fail_fast(case):
     assert reads == ["tok_embeddings.weight"]
 
 
+def test_finalize_config_refuses_a_carrier_length_other_than_seq_length():
+    """The P2P buffers are sized from args.seq_length: a config that already carries another
+    pp_carrier_seq_length is refused; the same length, or an unset one, is kept / filled."""
+    from primus.backends.megatron.core.models.mistral_large4 import (
+        mistral_large4_builders as builders,
+    )
+
+    with pytest.raises(ValueError, match="pp_carrier_seq_length 4096 differs from seq_length 8192"):
+        builders._finalize_config(
+            SimpleNamespace(pp_carrier_seq_length=4096), SimpleNamespace(seq_length=8192)
+        )
+    cfg = SimpleNamespace(pp_carrier_seq_length=4096)
+    builders._finalize_config(cfg, SimpleNamespace(seq_length=4096))
+    assert cfg.pp_carrier_seq_length == 4096
+    cfg = SimpleNamespace(pp_carrier_seq_length=None)
+    builders._finalize_config(cfg, SimpleNamespace(seq_length=8192))
+    assert cfg.pp_carrier_seq_length == 8192
+    # an env-substituted length is stored as an int; a blank one is unknown; a non-whole one refused
+    cfg = SimpleNamespace(pp_carrier_seq_length=None)
+    builders._finalize_config(cfg, SimpleNamespace(seq_length="2048"))
+    assert cfg.pp_carrier_seq_length == 2048 and isinstance(cfg.pp_carrier_seq_length, int)
+    cfg = SimpleNamespace(pp_carrier_seq_length=None)
+    builders._finalize_config(cfg, SimpleNamespace(seq_length=" "))
+    assert cfg.pp_carrier_seq_length is None
+    with pytest.raises(ValueError, match="seq_length must be a whole number > 0"):
+        builders._finalize_config(
+            SimpleNamespace(pp_carrier_seq_length=None), SimpleNamespace(seq_length="2k")
+        )
+
+
+@pytest.mark.parametrize("value", [None, "", "   "])
+def test_an_unset_moe_layer_freq_is_not_a_user_list(value):
+    """None or blank text (an env-substituted value left empty) is unset, as everywhere in this
+    model: the layout then comes from first_k_dense_replace."""
+    assert mistral_large4_args_patches._as_freq_list(value) is None
+
+
 def test_config_from_args_keeps_args_and_sets_yarn_and_carrier(monkeypatch):
     """mistral_large4_config_from_args: Megatron gets a copy of args with MLA off and no rope_type
     (the caller's args unchanged); the result has rope_type yarn and pp_carrier_seq_length from
@@ -2908,10 +3846,18 @@ def test_config_from_args_keeps_args_and_sets_yarn_and_carrier(monkeypatch):
         ("deepseek_v3", 2, True, False),
     ],
 )
-def test_turbo_attention_off_with_cp(model, cp, turbo, hit):
-    params = SimpleNamespace(model_type=model, context_parallel_size=cp, use_turbo_attention=turbo)
+def test_turbo_attention_off_with_cp(model, cp, turbo, hit, monkeypatch):
+    monkeypatch.setattr(
+        mistral_large4_args_patches, "turbo_enabled", lambda a: config_flag(a, "enable_primus_turbo", False)
+    )
+    params = SimpleNamespace(
+        model_type=model, context_parallel_size=cp, use_turbo_attention=turbo, enable_primus_turbo=True
+    )
     ctx = _ctx("setup", params=params)
     assert mistral_large4_args_patches._turbo_attention_with_cp(ctx) is hit
+    params.enable_primus_turbo = False  # Primus-Turbo off: nothing to switch
+    assert not mistral_large4_args_patches._turbo_attention_with_cp(ctx)
+    params.enable_primus_turbo = True
     if hit:
         mistral_large4_args_patches.patch_mistral_large4_turbo_attention_cp(ctx)
         assert params.use_turbo_attention is False
@@ -2933,6 +3879,7 @@ def test_turbo_attention_off_with_cp(model, cp, turbo, hit):
         ),  # Turbo off: TE whatever use_turbo_gemm
         ("mistral_large4", "e4m3", "blockwise", False, True, False, 2, True),  # TP 2: TE
         ("mistral_large4", "e4m3", "blockwise", False, True, True, 1, False),  # on Turbo's GEMM
+        ("mistral_large4", "e4m3", "blockwise", False, True, True, 2, True),  # TP 2: Turbo GEMM needs TP 1
         ("mistral_large4", "hybrid", "tensorwise", False, True, False, 1, False),  # TE runs tensorwise
         ("mistral_large4", None, "blockwise", False, True, False, 1, False),  # BF16
         ("mistral_large4", "false", "blockwise", False, True, False, 1, False),  # env-substituted 'false'
@@ -2943,7 +3890,7 @@ def test_turbo_attention_off_with_cp(model, cp, turbo, hit):
 def test_blockwise_fp8_on_te_warns_and_keeps_use_turbo_gemm(
     monkeypatch, model, fp8, recipe, experts_only, turbo, gemm, tp, hit
 ):
-    """pub-96638469b3: use_turbo_gemm is the user's switch and is never changed. A blockwise FP8 run
+    """use_turbo_gemm is the user's switch and is never changed. A blockwise FP8 run
     whose dense linears run on TE (no blockwise kernel on gfx950) gets one warning naming the fix."""
     monkeypatch.setattr(mistral_large4_args_patches, "turbo_enabled", lambda args: turbo)
     warned = []
@@ -2964,18 +3911,20 @@ def test_blockwise_fp8_on_te_warns_and_keeps_use_turbo_gemm(
     if hit:
         mistral_large4_args_patches.patch_mistral_large4_fp8_blockwise_te_check(ctx)
         assert len(warned) == 1 and "blockwise" in warned[0]
-        assert ("use_turbo_gemm: true" in warned[0]) is (tp == 1)
+        assert ("set use_turbo_gemm: true" in warned[0]) is (tp == 1 and turbo)
+        assert ("enable Primus-Turbo" in warned[0]) is (tp == 1 and not turbo)
     assert params.use_turbo_gemm is gemm  # never overwritten
 
 
 def test_reduced_sft_examples_put_the_dense_linears_on_turbo_gemm():
-    """The one-node examples (TP 1) set use_turbo_gemm themselves (the blockwise FP8 path on gfx950)."""
-    for sku in ("MI300X", "MI325X", "MI355X"):
+    """The one-node examples (TP 1) set use_turbo_gemm themselves: on by default on MI355X (the
+    blockwise FP8 path on gfx950), opt-in on gfx942 (MI300X / MI325X), where it was not measured."""
+    for sku, default in (("MI300X", "false"), ("MI325X", "false"), ("MI355X", "true")):
         text = (
             REPO / f"examples/megatron/configs/{sku}/mistral_Large_4_1T_A52B-BF16-sft-reduced.yaml"
         ).read_text()
         assert (
-            "use_turbo_gemm: ${PRIMUS_TURBO_GEMM:true}" in text
+            f"use_turbo_gemm: ${{PRIMUS_TURBO_GEMM:{default}}}" in text
             and "tensor_model_parallel_size: ${PRIMUS_TP:1}" in text
         )
 
@@ -2991,8 +3940,12 @@ def test_reduced_sft_examples_put_the_dense_linears_on_turbo_gemm():
         ("deepseek_v3", True, True, True, False),  # this model only
     ],
 )
-def test_turbo_kernels_off_in_deterministic_mode(model, det, attn, rms, hit):
+def test_turbo_kernels_off_in_deterministic_mode(model, det, attn, rms, hit, monkeypatch):
+    monkeypatch.setattr(
+        mistral_large4_args_patches, "turbo_enabled", lambda a: config_flag(a, "enable_primus_turbo", False)
+    )
     params = SimpleNamespace(
+        enable_primus_turbo=True,
         model_type=model,
         deterministic_mode=det,
         use_turbo_attention=attn,
@@ -3002,6 +3955,9 @@ def test_turbo_kernels_off_in_deterministic_mode(model, det, attn, rms, hit):
     )
     ctx = _ctx("setup", params=params)
     assert mistral_large4_args_patches._turbo_kernels_in_deterministic_mode(ctx) is hit
+    params.enable_primus_turbo = False  # Primus-Turbo off: nothing to switch
+    assert not mistral_large4_args_patches._turbo_kernels_in_deterministic_mode(ctx)
+    params.enable_primus_turbo = True
     if hit:
         mistral_large4_args_patches.patch_mistral_large4_turbo_deterministic(ctx)
         assert params.use_turbo_attention is False and params.use_turbo_rms_norm is False
@@ -3131,7 +4087,7 @@ def _sparse_att_stub(monkeypatch, attention_dropout, calls=None):
 
 
 def test_sparse_core_attention_dropout_runs_in_the_rng_fork(monkeypatch):
-    """pub-70d5b5bc89: with attention_dropout > 0 in training, the sparse core runs its dropout
+    """With attention_dropout > 0 in training, the sparse core runs its dropout
     inside the tensor-parallel RNG tracker's fork with dropout_p passed; a replay with the same
     seed (as a recompute from the tracker's saved state) gives the same output; p = 0 or eval do
     not fork."""
@@ -3172,8 +4128,28 @@ def test_sparse_core_attention_dropout_runs_in_the_rng_fork(monkeypatch):
     torch.testing.assert_close(out3, no_drop)
 
 
+def test_dense_thd_passes_3d_qkv_to_core_attention(monkeypatch):
+    """Dense path with packed THD sequences: q / k / v reach core attention as [t, n, d] (TE's
+    thd layout), and the output comes back as [t, 1, n * d]."""
+    _, att, (q, k, v, _) = _sparse_att_stub(monkeypatch, 0.0)
+    att._ctx = {"sparse": False}
+    seen = []
+
+    def core(query, key, value, mask, attn_mask_type=None, attention_bias=None, packed_seq_params=None):
+        seen.append((query.shape, key.shape, value.shape))
+        return query.reshape(query.size(0), -1)  # TE's thd output: [t, n * d]
+
+    att.core_attention = core
+    att.attn_mask_type = None
+    thd = SimpleNamespace(qkv_format="thd")
+    out, _ = att.forward(torch.zeros(6, 1, 8), None, packed_seq_params=thd)
+    t, _, n, d = q.shape
+    assert seen == [((t, n, d),) * 3]
+    assert out.shape == (t, 1, n * d)
+
+
 def test_sparse_attention_refuses_packed_sequences(monkeypatch):
-    """pub-a3ccd4fec9: sparse attention with packed sequences (THD) is refused before the
+    """Sparse attention with packed sequences (THD) is refused before the
     projections run (else documents would attend across their boundaries)."""
     calls = []
     _, att, _ = _sparse_att_stub(monkeypatch, 0.0, calls)
@@ -3295,7 +4271,7 @@ def test_vocab_divisor_takes_the_training_tp(tp, want, monkeypatch):
 
 
 def test_converter_refuses_yarn_scaling_the_model_does_not_apply():
-    """transformers' YaRN scales cos / sin by attention_factor, which it derives when the config
+    """Transformers' YaRN scales cos / sin by attention_factor, which it derives when the config
     omits it (0.1 ln(factor) + 1, ~1.76 for 2048) or from mscale / mscale_all_dim. The model applies
     none, so only configs whose scale resolves to 1.0 (the release: attention_factor 1.0) convert."""
     import math
@@ -3636,7 +4612,7 @@ def test_turbo_modules_follow_enable_primus_turbo(monkeypatch):
     assert p.cfg is primus_args["cfg"] and p.cfg.use_turbo_attention and p.cfg.use_turbo_grouped_gemm
 
 
-# ---- TE GEMM workspace: main's PRIMUS_TE_GEMM_WORKSPACE_MIB, defaulted by this model's patch ----
+# ---- TE GEMM workspace: PRIMUS_TE_GEMM_WORKSPACE_MIB, defaulted by this model's patch ----
 def _ws_params(**kw):
     base = dict(
         model_type="mistral_large4",
@@ -3724,6 +4700,10 @@ def test_te_gemm_workspace_enlarges_without_the_environment(monkeypatch):
     assert env is base.ENV_VAR
     patch = PatchRegistry.get("megatron.mistral_large4.te_gemm_workspace")
     assert patch.phase == "before_train"
+    # not on ROCm (a CUDA build): the hipBLASLt floor is not applied
+    monkeypatch.setattr(m, "_on_rocm", lambda: False)
+    assert patch.condition(_ctx("before_train", params=_ws_params(moe_grouped_gemm=False))) is False
+    monkeypatch.setattr(m, "_on_rocm", lambda: True)
     monkeypatch.setattr(layout.importlib.util, "find_spec", lambda name: object())
     monkeypatch.setattr(base, "log_rank_0", lambda *a, **k: None)
 
@@ -3734,7 +4714,7 @@ def test_te_gemm_workspace_enlarges_without_the_environment(monkeypatch):
     for params in (_ws_params(moe_grouped_gemm=False), _ws_params(use_megatron_fsdp=True)):
         assert patch.condition(_ctx("before_train", params=params)) is True
     # no routed experts (a dense-only cut): no expert GEMMs, nothing to enlarge
-    for n in (None, 0):
+    for n in (None, 0, "0", "", " 0 "):
         params = _ws_params(moe_grouped_gemm=False, num_experts=n)
         assert patch.condition(_ctx("before_train", params=params)) is False
     # a dense-only depth cut: experts set but moe_layer_freq builds no MoE layer
@@ -3753,7 +4733,7 @@ def test_te_gemm_workspace_enlarges_without_the_environment(monkeypatch):
 @pytest.mark.parametrize(
     "value,applied,valid",
     [
-        ("128", 128, True),
+        ("128", 512, True),  # below the model's floor: the floor is kept
         ("1024", 1024, True),
         ("512", 512, True),
         ("512MiB", 512, False),  # not a whole number: this model's 512 MiB default
@@ -3762,44 +4742,39 @@ def test_te_gemm_workspace_enlarges_without_the_environment(monkeypatch):
     ],
 )
 def test_te_gemm_workspace_user_value(value, applied, valid, monkeypatch):
-    """Owner decision dec-cd39d9f0: 512 MiB when the variable is unset or invalid; an explicit
-    valid value is honoured, a smaller one included, with a warning. With a valid value the resize
-    is the base patch's (it asks for that value); this model's patch does not resize a second
-    time. The environment is left as the user set it."""
+    """This model's patch applies max(PRIMUS_TE_GEMM_WORKSPACE_MIB, 512) itself, so it does not
+    depend on the base patch (which can be disabled) and a smaller value cannot lower the floor.
+    The base patch, when it runs after it, changes nothing more (resizes only grow). The
+    environment is left as the user set it."""
     import os
 
     from primus.backends.megatron.patches.te_patches import (
         hipblaslt_workspace_patches as base,
     )
-    from primus.core.patches.patch_registry import PatchRegistry
 
     m = mistral_large4_args_patches
     env = m.ENV_VAR
-    warned, base_logged = [], []
-    monkeypatch.setattr(m, "warning_rank_0", lambda msg, *a, **k: warned.append(msg))
+    logged, base_logged = [], []
+    monkeypatch.setattr(m, "warning_rank_0", lambda *a, **k: None)
+    monkeypatch.setattr(m, "log_rank_0", lambda msg, *a, **k: logged.append(msg))
     monkeypatch.setattr(base, "warning_rank_0", lambda *a, **k: None)
     monkeypatch.setattr(base, "log_rank_0", lambda msg, *a, **k: base_logged.append(msg))
     monkeypatch.setenv(env, value)
     gemm = _stub_te_gemm(monkeypatch)
-    # the expected validity is the test's own, not the production parser's
     assert (base.requested_workspace_mib(warn=False) is not None) is valid
     m.patch_mistral_large4_te_gemm_workspace(_ctx("before_train", params=_ws_params(moe_grouped_gemm=False)))
-    if valid:  # left to the base patch: nothing resized yet
-        assert gemm.get_cublas_workspace_size_bytes() == 64 * 1024 * 1024
-        assert not base_logged
-    base_patch = PatchRegistry.get(base.BASE_PATCH_ID)
-    assert base_patch.condition(None) is valid
-    if valid:
-        base.patch_te_gemm_workspace_size(None)
+    # applied by this model's patch alone (the base patch disabled or not yet run)
     assert gemm.get_cublas_workspace_size_bytes() == applied * 1024 * 1024
+    assert base_logged and base_logged[-1].startswith("[Patch:megatron.mistral_large4.te_gemm_workspace]")
+    assert any("below the 512 MiB" in x for x in logged) is (value == "128")
+    if valid:  # the base patch afterwards: grow-only, nothing more for a value <= applied
+        base.patch_te_gemm_workspace_size(None)
+        assert gemm.get_cublas_workspace_size_bytes() == applied * 1024 * 1024
     assert os.environ[env] == value
-    assert any("below the 512 MiB" in x for x in warned) is (value == "128")
-    tag = base.BASE_PATCH_ID if valid else "megatron.mistral_large4.te_gemm_workspace"
-    assert base_logged and base_logged[-1].startswith(f"[Patch:{tag}]")
 
 
 def test_te_gemm_workspace_te_without_workspace_cache_warns(monkeypatch):
-    """Owner decision dec-b81a06eb: a TE with the size getter but no get_cublas_workspace warns
+    """A TE with the size getter but no get_cublas_workspace warns
     and skips (no exception) in this model's patch."""
     from primus.backends.megatron.patches.te_patches import (
         hipblaslt_workspace_patches as base,
@@ -3837,8 +4812,8 @@ def test_te_gemm_workspace_without_te_warns(monkeypatch):
 
 
 def test_te_gemm_workspace_without_te_and_a_set_value_warns_once(monkeypatch):
-    """Variable set and no TE: only the base patch's condition reports it; this model's patch
-    leaves the resize to the base patch and adds no second 'no TE' warning."""
+    """Variable set and no TE: the base patch's condition reports it once, and this model's patch
+    (which applies its own size, independent of the base patch) reports its own request once."""
     from primus.backends.megatron.patches.te_patches import (
         hipblaslt_workspace_patches as base,
     )
@@ -3854,9 +4829,11 @@ def test_te_gemm_workspace_without_te_and_a_set_value_warns_once(monkeypatch):
         raise ModuleNotFoundError("No module named 'transformer_engine'", name="transformer_engine")
 
     monkeypatch.setattr(base, "_import_module", no_te)
+    monkeypatch.setattr(base, "_LOGGED_FAILURES", set())  # each warning is printed once per process
     assert PatchRegistry.get(base.BASE_PATCH_ID).condition(None) is False
     m.patch_mistral_large4_te_gemm_workspace(_ctx("before_train", params=_ws_params(moe_grouped_gemm=False)))
-    assert len(warned) == 1
+    assert len(warned) == 2
+    assert base.ENV_VAR in warned[0] and "megatron.mistral_large4.te_gemm_workspace" in warned[1]
 
 
 @pytest.mark.parametrize("cp,seq,raises", [(1, 4096, False), (2, 2048, False), (2, 4096, True)])
@@ -3939,6 +4916,10 @@ def test_parallel_torch_dist_writes_sets_thread_count_and_restores():
     with conv.parallel_torch_dist_writes():
         assert checkpointing.TorchDistSaveShardedStrategy().thread_count == conv.SAVE_WRITER_THREADS
         assert checkpointing.TorchDistSaveShardedStrategy(thread_count=2).thread_count == 2
+        # Megatron's later `save_strategy.thread_count = 1` (sync save) does not lower the count
+        strategy = checkpointing.TorchDistSaveShardedStrategy()
+        strategy.thread_count = 1
+        assert strategy.thread_count == conv.SAVE_WRITER_THREADS
     assert checkpointing.TorchDistSaveShardedStrategy is original
     with pytest.raises(RuntimeError, match="save failed"):
         with conv.parallel_torch_dist_writes(3):
@@ -3946,7 +4927,7 @@ def test_parallel_torch_dist_writes_sets_thread_count_and_restores():
     assert checkpointing.TorchDistSaveShardedStrategy is original
 
 
-def test_normalize_layer_list_warns_when_it_cuts(caplog):
+def test_normalize_layer_list_warns_when_it_cuts(caplog, monkeypatch):
     """A per-layer list longer than num_layers is cut (a depth-reduced run) with one warning per
     list, length and depth in a process; a list of the right length is silent."""
     import logging
@@ -3956,7 +4937,7 @@ def test_normalize_layer_list_warns_when_it_cuts(caplog):
     )
 
     normalize_layer_list = layout.normalize_layer_list
-    layout._CUT_WARNED.discard(("x_cut", 5, 4))
+    monkeypatch.setattr(layout, "_CUT_WARNED", set())
     with caplog.at_level(logging.WARNING):
         assert normalize_layer_list([1, 0, 1, 0, 1], 4, "x_cut") == [1, 0, 1, 0]
     assert any("x_cut has 5 entries" in r.getMessage() and "last 1" in r.getMessage() for r in caplog.records)
@@ -4070,7 +5051,7 @@ def test_converter_layer_of_and_yarn_truncate():
 
 
 def test_save_retry_stops_on_unexpected_pos_with_a_full_disk(tmp_path, monkeypatch):
-    """torch reports a disk that filled during the write only as "unexpected pos": with the
+    """Torch reports a disk that filled during the write only as "unexpected pos": with the
     partial write removed, a volume without room for another full checkpoint (plus margin) stops
     the retries at once, naming the full disk; with room the write is retried."""
     import shutil
@@ -4111,3 +5092,442 @@ def test_save_retry_stops_on_unexpected_pos_with_a_full_disk(tmp_path, monkeypat
         save()
     assert len(calls) == conv.SAVE_ATTEMPTS
     shutil.rmtree(release, ignore_errors=True)
+
+
+@pytest.mark.parametrize("value", [True, 1, 2.0, "np_int", [1], {"a": 1}, "true", "1", " Yes ", "on"])
+def test_precision_format_set_refuses_a_bool_or_number(value):
+    """``fp8: true`` (or a number, or env-substituted true-like text) names no format: refused instead
+    of switching to FP8 by truthiness; False / 0 are unset."""
+    import numpy as np
+
+    from primus.backends.megatron.core.models.mistral_large4.mistral_large4_layout import (
+        precision_format_set,
+    )
+
+    if value == "np_int":
+        value = np.int64(1)
+    with pytest.raises(ValueError, match="names no precision format"):
+        precision_format_set(value)
+    assert precision_format_set(np.float32(0.0)) is False
+    # a numpy bool is read as a bool (as bool_flag reads it): False is unset, True names no format
+    assert precision_format_set(np.False_, "fp8") is False
+    with pytest.raises(ValueError, match="names no precision format"):
+        precision_format_set(np.True_, "fp8")
+    assert precision_format_set(False) is False and precision_format_set(0) is False
+    assert precision_format_set("e4m3") is True and precision_format_set("false") is False
+    assert precision_format_set(" Hybrid ") is True and precision_format_set("null") is False
+
+
+@pytest.mark.parametrize("text", ["false", "none", "null", " Off ", "0", ""])
+def test_precision_format_patch_sets_unset_like_text_to_none(text, monkeypatch):
+    """Text the model's patches read as not set becomes None in the Megatron args and the params,
+    so Megatron's ``if args.fp8:`` reads the run as BF16 too."""
+    P = mistral_large4_args_patches
+    monkeypatch.setattr(P, "log_rank_0", lambda *a, **k: None)
+    args = SimpleNamespace(fp8=text, fp4=None)
+    params = SimpleNamespace(model_type="mistral_large4", fp8=text, fp4="false")
+    P.patch_mistral_large4_precision_format(_ctx("build_args", args, params))
+    assert args.fp8 is None and params.fp8 is None and params.fp4 is None and args.fp4 is None
+
+
+@pytest.mark.parametrize("value", ["e4m3x", "fp8", "true", "yes"])
+def test_precision_format_patch_refuses_an_unknown_format(value):
+    """A misspelled format name or true-like text is refused at build_args, before Megatron reads it."""
+    P = mistral_large4_args_patches
+    args = SimpleNamespace(fp8=value, fp4=None)
+    with pytest.raises(ValueError, match="precision format"):
+        P.patch_mistral_large4_precision_format(
+            _ctx("build_args", args, SimpleNamespace(model_type="mistral_large4"))
+        )
+
+
+@pytest.mark.parametrize(
+    "key,value",
+    [
+        ("fp8", "nvfp4"),
+        ("fp8", "e2m1"),
+        ("fp8", "mxfp4"),
+        ("fp4", "e4m3"),
+        ("fp4", "hybrid"),
+        ("fp4", "nvfp4"),  # a recipe name (fp4_recipe), not an fp4 format
+        ("fp4", "mxfp4"),
+    ],
+)
+def test_precision_format_patch_refuses_another_precisions_format(key, value):
+    """Each precision arg takes only its own format names: fp8: nvfp4 or fp4: e4m3 is refused."""
+    P = mistral_large4_args_patches
+    args = SimpleNamespace(fp8=None, fp4=None)
+    setattr(args, key, value)
+    with pytest.raises(ValueError, match=f"not a known {key} precision format"):
+        P.patch_mistral_large4_precision_format(
+            _ctx("build_args", args, SimpleNamespace(model_type="mistral_large4"))
+        )
+
+
+def test_precision_format_patch_keeps_a_format(monkeypatch):
+    P = mistral_large4_args_patches
+    monkeypatch.setattr(P, "log_rank_0", lambda *a, **k: None)
+    # a known name in other case or with spaces is written back as Megatron compares it
+    args = SimpleNamespace(fp8=" E4M3 ", fp4=None)
+    params = SimpleNamespace(model_type="mistral_large4", fp8=" E4M3 ")
+    P.patch_mistral_large4_precision_format(_ctx("build_args", args, params))
+    assert args.fp8 == "e4m3" and params.fp8 == "e4m3"
+    args = SimpleNamespace(fp8="hybrid", fp4=None)
+    P.patch_mistral_large4_precision_format(
+        _ctx("build_args", args, SimpleNamespace(model_type="mistral_large4"))
+    )
+    assert args.fp8 == "hybrid"
+
+
+@pytest.mark.parametrize(
+    "arg,param,want", [("  ", None, None), ("", "e4m3", "e4m3"), (None, " E4M3", "e4m3")]
+)
+def test_precision_format_patch_normalizes_each_holder(arg, param, want, monkeypatch):
+    """Each holder's own value is normalized: a blank arg beside an unset param becomes None (not a
+    garbage truthy format for Megatron), a blank arg beside a set param takes the param's format, so
+    the Megatron args and the module params agree."""
+    P = mistral_large4_args_patches
+    monkeypatch.setattr(P, "log_rank_0", lambda *a, **k: None)
+    args = SimpleNamespace(fp8=arg, fp4=None)
+    params = SimpleNamespace(model_type="mistral_large4", fp8=param)
+    P.patch_mistral_large4_precision_format(_ctx("build_args", args, params))
+    assert args.fp8 == want and params.fp8 == want
+
+
+def test_moe_layer_freq_warns_when_num_experts_is_unset(monkeypatch):
+    """An unset num_experts builds every layer dense: one warning, not a silent dense model."""
+    P = mistral_large4_args_patches
+    warned = []
+    monkeypatch.setattr(P, "warning_rank_0", lambda m, *a, **k: warned.append(m))
+    args = SimpleNamespace(num_layers=4, num_experts=None, moe_layer_freq=None)
+    params = SimpleNamespace(model_type="mistral_large4", first_k_dense_replace=1, moe_layer_freq=None)
+    P.patch_mistral_large4_moe_layer_freq(_ctx("build_args", args, params))
+    assert args.moe_layer_freq == [0, 0, 0, 0]
+    assert len(warned) == 1 and "num_experts is unset" in warned[0]
+    warned.clear()
+    args = SimpleNamespace(num_layers=4, num_experts=8, moe_layer_freq=None)
+    params = SimpleNamespace(model_type="mistral_large4", first_k_dense_replace=1, moe_layer_freq=None)
+    P.patch_mistral_large4_moe_layer_freq(_ctx("build_args", args, params))
+    assert args.moe_layer_freq == [0, 1, 1, 1] and warned == []
+    # 0 and an env-substituted "0" are no experts: the same warning, not the dense-prefix one
+    for zero in (0, "0"):
+        warned.clear()
+        args = SimpleNamespace(num_layers=4, num_experts=zero, moe_layer_freq=None)
+        params = SimpleNamespace(model_type="mistral_large4", first_k_dense_replace=1, moe_layer_freq=None)
+        P.patch_mistral_large4_moe_layer_freq(_ctx("build_args", args, params))
+        assert args.moe_layer_freq == [0, 0, 0, 0]
+        assert len(warned) == 1 and "num_experts is 0" in warned[0], warned
+
+
+def test_save_layout_patch_condition(monkeypatch):
+    """Selected only for this model, with a recorded layout and a save directory."""
+    P = mistral_large4_args_patches
+    from primus.core.patches.patch_registry import PatchRegistry
+
+    patch = PatchRegistry.get("megatron.mistral_large4.save_layout_config")
+    assert patch.phase == "before_train"
+    monkeypatch.setattr(P, "_RUN_LAYOUT", {"cfg_file": "/x/config.json", "num_layers": 4})
+    ctx = lambda **kw: _ctx("before_train", params=SimpleNamespace(**kw))  # noqa: E731
+    assert patch.condition(ctx(model_type="mistral_large4", save="/s"))
+    assert not patch.condition(ctx(model_type="mistral_large4", save=None))
+    assert not patch.condition(ctx(model_type="deepseek_v3", save="/s"))
+    monkeypatch.setattr(P, "_RUN_LAYOUT", {"cfg_file": None, "num_layers": None})
+    assert not patch.condition(ctx(model_type="mistral_large4", save="/s"))
+
+
+def test_cut_layout_config_refuses_zero_and_cuts_literals_and_top_level_depth():
+    """A cut to 0 layers is refused (no reader accepts it); a list literal string is cut like a
+    list; a top-level num_hidden_layers beside text_config follows the cut."""
+    from primus.backends.megatron.core.models.mistral_large4.mistral_large4_layout import (
+        cut_layout_config,
+        num_hidden_layers,
+    )
+
+    cfg = {"num_hidden_layers": 4, "no_rope_layers": "[1,0,1,0]", "indexer_types": ["full"] * 4}
+    for bad in (0, -1, "x", 2.5):
+        # one message, which never suggests 0 is accepted
+        with pytest.raises(ValueError, match="must be a whole number > 0"):
+            cut_layout_config(cfg, bad)
+    with pytest.raises(ValueError, match="^no_rope_layers: expected a per-layer list"):
+        cut_layout_config(dict(cfg, no_rope_layers="5"), 2)
+    for key, bad in (("kv_source_layers", "[0,1,1,"), ("layer_types", "abc")):
+        # a malformed or non-literal string: a ValueError naming the key, as normalize_layer_list's
+        with pytest.raises(ValueError, match=f"^{key}: .* is not a list literal"):
+            cut_layout_config(dict(cfg, **{key: bad}), 2)
+    out = cut_layout_config(cfg, 2)
+    assert out["no_rope_layers"] == [1, 0] and out["indexer_types"] == ["full", "full"]
+    assert num_hidden_layers(out) == 2
+    nested = {"num_hidden_layers": 4, "text_config": {"num_hidden_layers": 4, "no_rope_layers": [1, 1, 1, 0]}}
+    out = cut_layout_config(nested, 3)
+    assert out["num_hidden_layers"] == 3 and out["text_config"]["num_hidden_layers"] == 3
+    assert out["text_config"]["no_rope_layers"] == [1, 1, 1]
+    assert nested["text_config"]["num_hidden_layers"] == 4  # a copy
+    # a cut below the dense prefix with routed experts: refused (no reader takes that copy)
+    moe = {"num_hidden_layers": 4, "first_k_dense_replace": 3, "n_routed_experts": 8}
+    with pytest.raises(ValueError, match="first_k_dense_replace 3 > num_layers 2"):
+        cut_layout_config(moe, 2)
+    assert num_hidden_layers(cut_layout_config(moe, 3)) == 3
+
+
+def test_fp4_refusal_hint_does_not_suggest_the_refused_value():
+    from primus.backends.megatron.core.models.mistral_large4.mistral_large4_layout import (
+        precision_format_set,
+    )
+
+    with pytest.raises(ValueError) as e:
+        precision_format_set("e4m3", "fp4")
+    assert "leave fp4 unset" in str(e.value) and "such as 'e4m3'" not in str(e.value)
+    with pytest.raises(ValueError, match="such as 'e4m3'"):
+        precision_format_set("e4m3x", "fp8")
+
+
+def test_whole_number_takes_ascii_digits_only():
+    from primus.backends.megatron.core.models.mistral_large4.mistral_large4_layout import (
+        whole_number,
+    )
+
+    assert whole_number("3") == 3 and whole_number(" 3.0 ") == 3
+    assert whole_number("\u0663") is None  # ARABIC-INDIC DIGIT THREE
+
+
+def test_whole_number_takes_numpy_floats_of_any_width():
+    import numpy as np
+
+    from primus.backends.megatron.core.models.mistral_large4.mistral_large4_layout import (
+        whole_number,
+    )
+
+    for t in (np.float16, np.float32, np.float64):
+        assert whole_number(t(3.0)) == 3 and whole_number(t(2.5)) is None
+    assert whole_number(np.int64(3)) == 3 and whole_number(np.True_) is None
+
+
+def test_moe_layer_freq_list_warns_when_every_layer_is_dense(caplog):
+    import logging
+
+    from primus.backends.megatron.core.models.mistral_large4 import (
+        mistral_large4_layout as layout,
+    )
+
+    layout._ALL_DENSE_WARNED.discard((3, 3))
+    with caplog.at_level(logging.WARNING, logger=layout.__name__):
+        assert layout.moe_layer_freq_list(3, 3, 8) == [0, 0, 0]
+        assert layout.moe_layer_freq_list(3, 3, 8) == [0, 0, 0]
+    assert sum("every layer is dense" in r.getMessage() for r in caplog.records) == 1
+
+
+def test_is_mistral_large4_run_is_the_one_predicate_of_both_patches():
+    """The model_type string or the builder's RUN_MARK (model_type is an enum after get_model);
+    the save-layout and the PP wire-shape patches use this one predicate."""
+    assert is_mistral_large4_run(SimpleNamespace(model_type="mistral_large4"))
+    assert is_mistral_large4_run(SimpleNamespace(model_type=object(), **{RUN_MARK: True}))
+    assert not is_mistral_large4_run(SimpleNamespace(model_type="gpt"))
+    assert not is_mistral_large4_run(SimpleNamespace())
+    assert mistral_large4_args_patches.is_mistral_large4_run is is_mistral_large4_run
+    assert mistral_large4_pp_shape_patches.is_mistral_large4_run is is_mistral_large4_run
+
+
+def test_saves_checkpoint_never_raises_in_a_condition(monkeypatch):
+    """_saves_checkpoint is read in patch conditions: a malformed save_interval counts as saving
+    (with a warning), it does not raise."""
+    m = mistral_large4_args_patches
+    warned = []
+    monkeypatch.setattr(m, "warning_rank_0", warned.append)
+    monkeypatch.setattr(m, "_SAVE_INTERVAL_WARNED", set())
+    args = SimpleNamespace(save="/ckpt", save_interval="x", disable_last_saving=True)
+    assert m._saves_checkpoint(args) is True
+    assert m._saves_checkpoint(args) is True  # read again by another condition: no second warning
+    assert len(warned) == 1 and "save_interval" in warned[0]
+    for unhashable in ([1], {"a": 1}):  # a YAML list / mapping: a warning, never a TypeError
+        assert m._saves_checkpoint(SimpleNamespace(save="/ckpt", save_interval=unhashable)) is True
+    assert len(warned) == 3
+    assert (
+        m._saves_checkpoint(SimpleNamespace(save="/ckpt", save_interval="0", disable_last_saving=True))
+        is False
+    )
+
+
+def test_builder_names_passed_config_fields_it_does_not_keep():
+    """A passed generic config whose fields differ from the args-built config: the differing
+    fields (apart from the ones this model sets itself) are named, not dropped silently."""
+    import dataclasses as dc
+
+    from primus.backends.megatron.core.models.mistral_large4 import (
+        mistral_large4_builders as b,
+    )
+
+    @dc.dataclass
+    class Generic:
+        hidden_size: int = 64
+        rope_type: str = "rope"
+        multi_latent_attention: bool = False
+        seq_length: int = 8
+
+    rebuilt = SimpleNamespace(hidden_size=64, rope_type="yarn", multi_latent_attention=True, seq_length=8)
+    assert b._config_field_differences(Generic(), rebuilt) == []
+    assert b._config_field_differences(Generic(hidden_size=32), rebuilt) == ["hidden_size"]
+    assert b._config_field_differences(object(), rebuilt) == []
+
+
+def test_softcap_refuses_a_cap_that_is_not_positive():
+    """softcap bounds the logits by |cap|: 0, a negative cap, inf and nan are refused."""
+    from primus.backends.megatron.core.models.mistral_large4.mistral_large4_model import (
+        softcap,
+    )
+
+    x = torch.tensor([1.0, 100.0])
+    assert torch.allclose(softcap(x, 30.0), 30.0 * torch.tanh(x / 30.0))
+    assert softcap(x, None) is x
+    for bad in (0.0, -30.0, float("inf"), float("nan")):
+        with pytest.raises(ValueError, match="finite number > 0"):
+            softcap(x, bad)
+
+
+def test_builder_refuses_meta_device_init(monkeypatch):
+    """init_model_with_meta_device would leave the non-persistent YaRN table uninitialised after
+    to_empty(): refused before anything is built."""
+    import sys
+    import types
+
+    from primus.backends.megatron.core.models.mistral_large4 import (
+        mistral_large4_builders as b,
+    )
+
+    training = types.ModuleType("megatron.training")
+    training.print_rank_0 = lambda *a, **k: None
+    monkeypatch.setitem(sys.modules, "megatron.training", training)
+    monkeypatch.setattr(b, "check_position_layout", lambda args: None)
+    args = SimpleNamespace(spec=None, init_model_with_meta_device=True)
+    with pytest.raises(NotImplementedError, match="init_model_with_meta_device"):
+        b.mistral_large4_builder(args, True, True)
+
+
+@pytest.mark.parametrize("passed", ["none", "generic"])
+def test_builder_rebuilds_the_config_from_args_and_names_dropped_fields(monkeypatch, passed):
+    """The rebuild branch: without a config (the training loop's path) or with a generic one, the
+    builder builds this model's config from args. A passed generic config's differing fields are
+    named in one warning; fresh init-method callables are not a difference."""
+    import dataclasses as dc
+    import sys
+    import types
+
+    from primus.backends.megatron.core.models.mistral_large4 import (
+        mistral_large4_builders as b,
+    )
+
+    printed = []
+    training = types.ModuleType("megatron.training")
+    training.print_rank_0 = lambda m, *a, **k: printed.append(m)
+    monkeypatch.setitem(sys.modules, "megatron.training", training)
+    built = b.MistralLarge4TransformerConfig.__new__(b.MistralLarge4TransformerConfig)
+    built.no_rope_layers, built.indexer_types, built.kv_source_layers = [1], ["full"], [0]
+    built.hidden_size, built.init_method = 64, (lambda w: None)
+    from_args = []
+    monkeypatch.setattr(b, "mistral_large4_config_from_args", lambda args: from_args.append(args) or built)
+    seen = []
+    model = torch.nn.Module()
+    monkeypatch.setattr(b, "build_mistral_large4_model", lambda config, **k: seen.append(config) or model)
+    for name in ("check_sparse_context_parallel", "check_indexer_source", "check_stage_starts"):
+        monkeypatch.setattr(b, name, lambda args, config, sparse=None: None)
+    args = SimpleNamespace(
+        padded_vocab_size=8,
+        max_position_embeddings=8,
+        untie_embeddings_and_output_weights=True,
+        spec=None,
+        seq_length=8,
+    )
+
+    @dc.dataclass
+    class Generic:
+        hidden_size: int = 32  # differs: named
+        init_method: object = dc.field(default_factory=lambda: (lambda w: None))  # a fresh callable
+
+    config = None if passed == "none" else Generic()
+    assert b.mistral_large4_builder(args, True, True, config=config) is model
+    assert from_args == [args] and seen == [built]
+    warnings_ = [m for m in printed if "WARNING" in m]
+    if passed == "none":
+        assert warnings_ == [] and not any("rebuilding" in m for m in printed)
+    else:
+        assert any("rebuilding Generic as MistralLarge4TransformerConfig" in m for m in printed)
+        assert len(warnings_) == 1 and "hidden_size" in warnings_[0] and "init_method" not in warnings_[0]
+
+
+# ---- publish-stage review fixes ---------------------------------------------------------------
+
+
+def test_moe_layer_freq_list_refuses_dense_prefix_over_zero_layers():
+    """pub-bd6e468f7d: num_layers 0 with first_k_dense_replace 1 and experts is refused, as for any
+    first_k > num_layers; first_k 0 with no layers builds nothing."""
+    with pytest.raises(ValueError, match="first_k_dense_replace 1 > num_layers 0"):
+        moe_layer_freq_list(1, 0, 128)
+    assert moe_layer_freq_list(0, 0, 128) == []
+
+
+def test_precision_format_set_defaults_to_fp8_formats():
+    """pub-f640123eb9: without kind, an FP4 name is not an fp8 format."""
+    from primus.backends.megatron.core.models.mistral_large4.mistral_large4_layout import (
+        precision_format_set,
+    )
+
+    with pytest.raises(ValueError):
+        precision_format_set("e2m1")
+    assert precision_format_set("e2m1", "fp4") is True
+    assert precision_format_set("e2m1", None) is True
+
+
+def test_cut_layout_config_checks_the_lists_it_writes():
+    """pub-abf8ef9938: a list shorter than num_layers is refused by the readers' check."""
+    from primus.backends.megatron.core.models.mistral_large4.mistral_large4_layout import (
+        cut_layout_config,
+    )
+
+    with pytest.raises(ValueError):
+        cut_layout_config({"num_hidden_layers": 4, "no_rope_layers": [1, 0], "n_routed_experts": 8}, 4)
+
+
+@pytest.mark.parametrize("cap", [True, "30", float("nan"), 0, -1.0])
+def test_softcap_refuses_a_cap_that_is_not_a_positive_real(cap):
+    """pub-4a4c1d4a3e / pub-8a6c82a14c: a bool or a string cap raises ValueError too."""
+    from primus.backends.megatron.core.models.mistral_large4.mistral_large4_model import (
+        softcap,
+    )
+
+    with pytest.raises(ValueError, match="cap must be"):
+        softcap(torch.ones(2), cap)
+    assert torch.allclose(softcap(torch.ones(2), 30), 30 * torch.tanh(torch.ones(2) / 30))
+
+
+@pytest.mark.parametrize(
+    "key,value",
+    [
+        ("overlap_moe_expert_parallel_comm", True),
+        ("cuda_graph_impl", "local"),
+        ("fine_grained_activation_offloading", True),
+    ],
+)
+def test_block_refuses_features_its_layer_loop_bypasses(key, value):
+    """pub-fd4d563b81: EP A2A overlap, CUDA graphs and fine-grained offloading are refused at build."""
+    from primus.backends.megatron.core.models.mistral_large4.mistral_large4_block import (
+        check_unsupported_features,
+    )
+
+    check_unsupported_features(SimpleNamespace(cuda_graph_impl="none"))  # defaults: accepted
+    with pytest.raises(NotImplementedError, match=key):
+        check_unsupported_features(SimpleNamespace(**{key: value}))
+
+
+def test_converter_reads_hf_booleans_strictly():
+    """pub-01b3d3952f: the converter parses config.json booleans with bool_flag, so the text
+    'false' means false for every key, and a typo is refused."""
+    from primus.backends.megatron.checkpoint import (
+        native_loader_mistral_large4_text as loader,
+    )
+
+    loader._check_routing({"norm_topk_prob": "true", "use_expert_bias": "false"})
+    with pytest.raises(ValueError, match="norm_topk_prob"):
+        loader._check_routing({"norm_topk_prob": "false"})
+    with pytest.raises(ValueError, match="use_expert_bias"):
+        loader._check_routing({"use_expert_bias": "true"})
+    with pytest.raises(ValueError, match="not a boolean"):
+        loader._check_routing({"norm_topk_prob": "ture"})
