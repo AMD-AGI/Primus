@@ -329,6 +329,7 @@ class FusedSigmoidTopK(torch.autograd.Function):
         ctx.save_for_backward(z, top, ordv)
         ctx.mult, ctx.scale = float(mult), float(scale)
         ctx.mark_non_differentiable(rmap, asc, ordv)
+        ctx.set_materialize_grads(False)
         return probs, rmap, asc, ordv, w
 
     @staticmethod
