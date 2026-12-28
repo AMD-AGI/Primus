@@ -345,7 +345,8 @@ weights, both directions), `init.py` (TorchTitan init, bit-exact with the native
   recipe YAML (an example config that sets `primus_diffusion_mlperf`) is still missing.**
 * **Init** (`init: torchtitan`) uses `model.config.seed`, which defaults to `training.seed` when unset (Flux only; skipped with `load_from_pretrained_path`; without either seed it is an error, and a missing `training.seed` is not defaulted to 0 here although the trainer itself uses 0) and
   is drawn on `init_device` (default: the run's device, the CPU in a gloo run, else the current CUDA device) with that device's generator, as native does; the CUDA and CPU
-  streams differ. A full-size model is 48 GB in fp32 on that device. `init_device: cpu` keeps the GPU free but costs 48 GB of
+  streams differ. `init: default` (the stock diffusers init) draws from the global generators, which the trainer seeds with `training.seed` (0 when unset) before the
+  build: the same weights on every rank and in every process. A full-size model is 48 GB in fp32 on that device. `init_device: cpu` keeps the GPU free but costs 48 GB of
   host memory **per process** (8 ranks: 384 GB), so use it only for a single process.
 * **QK-norm epsilon**: `qk_norm_eps: null` is the native `nn.RMSNorm(eps=None)` (aten uses its fp32 compute eps 1.19e-7, also
   for bf16); absent keeps the stock diffusers 1e-6. It is not part of the diffusers config: `save_pretrained` writes it to
