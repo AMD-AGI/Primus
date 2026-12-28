@@ -33,8 +33,8 @@ A weight is eligible when it is the trainable weight of a ``Float6Linear`` in a 
 MXFP4 backward and the FLYDSL_HYBRID backend (the two packs the gathered weight carries), and its shape splits over the shard
 group (``mxfp6_prequant_unsupported``). The A6W4 forward (``mxfp6_fprop_weight: mxfp4``) runs its own FlyDSL kernels whatever the
 backend: its linear is eligible with the MXFP4 backward, takes the A6W4 packs (the MXFP4 forward planes and the MXFP4 dgrad
-slabs, ``MXFP6A6W4ShardWeight``) and splits when its shard is a multiple of 32 rows with the one-pass copy-out (below), 64 without
-(``mxfp6_a6w4_shard_unsupported``: whole MX blocks, and Turbo's K rule). The others keep the bf16 gather; the summary line names how many and why. A weight
+slabs, ``MXFP6A6W4ShardWeight``) and splits when its shard is a multiple of 32 rows with the one-pass copy-out (below) or on a torch without ``AllGatherInput`` (flat bf16 payloads,
+``mx6_prequant_shard.a6w4_flat_payloads``), 64 otherwise (``mxfp6_a6w4_shard_unsupported``: whole MX blocks, and Turbo's K rule). The others keep the bf16 gather; the summary line names how many and why. A weight
 whose GEMM then plans another layout (e.g. the MXFP4 dgrad GEMM would tile the shape other than 256 x 256) raises in
 ``gemm_fp6`` naming the pack, there being no bf16 weight to pack from.
 
@@ -46,7 +46,9 @@ Native's A6W4 gather always copies out this way. A Primus-Turbo without the func
 every A6W4 group (when every weight also takes bf16 payloads, else the build is refused). A key set to true explicitly is refused in both cases, naming the
 key: only the default falls back. uint8 payloads copy out slower than bf16 ones on torch's own copy-out, so the two are never mixed up: the payload format
 follows the install, per weight (``mx6_prequant_shard.set_one_pass_copy_out`` marks the module of each A6W4 weight that is converted; the hook at 450
-installs for the marked ones and clears the mark when it falls back).
+installs for the marked ones and clears the mark when it falls back). On a torch without ``AllGatherInput`` (2.14, 2.15) the one-pass copy-out is not
+needed: the dgrad slabs are gathered rank-major, and Turbo's flat bf16 payloads (``A6W4ShardPacker(..., flat_payloads=True)``) take shards of 32 rows on torch's own
+copy-out, so every Flux weight splits over 32 ranks there too; a Turbo that predates the keyword keeps the 64-row bf16 payloads.
 
 Import-light: no torch at module level (``options.declare`` of the quantization section runs when the package is imported).
 """
@@ -176,15 +178,26 @@ def resolve_one_pass_copy_out(ops: Any) -> bool:
         if missing
         else "this torch's FSDP2 takes no all-gather output function"
     )
+    from primus.backends.diffusion.diffusers.distributed.mx6_prequant_shard import (
+        a6w4_flat_payloads,
+    )
+
+    flat = a6w4_flat_payloads(
+        ops
+    )  # a torch without the records: flat bf16 payloads, shards of 32 rows, torch's copy-out
     if options.explicit(ONE_PASS_KEY):
         raise ValueError(
             f"{ONE_PASS_KEY}: true cannot be honoured: {why}, so there is no one-pass copy-out for the A6W4 gather's uint8 payloads. Remove the "
-            "key (the gather then keeps the bf16 payloads and torch's copy-out, with shards of 64 rows) or set it false"
+            f"key (the gather then keeps the bf16 payloads and torch's copy-out, with shards of {32 if flat else 64} rows) or set it false"
         )
     log(
-        f"{ONE_PASS_KEY} is on by default, but {why}, so the A6W4 gather keeps the bf16 payloads and torch's copy-out (weights need shards of "
-        "64 rows; with the function the same config takes shards of 32)",
-        warning=True,
+        f"{ONE_PASS_KEY} is on by default, but {why}, so the A6W4 gather keeps the bf16 payloads and torch's copy-out "
+        + (
+            "(flat payloads of a rank-major gather: shards of 32 rows, as with the function)"
+            if flat
+            else "(weights need shards of 64 rows; with the function the same config takes shards of 32)"
+        ),
+        warning=not flat,
     )
     return False
 
@@ -211,6 +224,7 @@ def convert_weights(model: Any, world: int, one_pass_copy_out: bool = False) -> 
     from primus.backends.diffusion.diffusers.distributed.mx6_prequant_shard import (
         MXFP6A6W4ShardWeight,
         MXFP6ShardWeight,
+        a6w4_flat_payloads,
         register_unit,
         set_one_pass_copy_out,
         turbo_ops,
@@ -229,7 +243,11 @@ def convert_weights(model: Any, world: int, one_pass_copy_out: bool = False) -> 
                 unsupported = ops.mxfp6_prequant_unsupported
             elif one_pass_copy_out:
                 unsupported = functools.partial(ops.mxfp6_a6w4_shard_unsupported, one_pass_copy_out=True)
-            else:  # a Turbo that predates the keyword has this rule only
+            elif a6w4_flat_payloads(
+                ops
+            ):  # a torch without the records: flat bf16 payloads, shards of 32 rows
+                unsupported = functools.partial(ops.mxfp6_a6w4_shard_unsupported, flat_payloads=True)
+            else:  # a Turbo that predates the keywords has this rule only
                 unsupported = ops.mxfp6_a6w4_shard_unsupported
             reason = ineligible(module, world, unsupported)
             if reason is not None:
@@ -252,7 +270,7 @@ def convert_weights(model: Any, world: int, one_pass_copy_out: bool = False) -> 
             f"{KEY} is on but no linear takes it ({dict(skipped) or 'the model has no Float6Linear in its FSDP wrap units'}): "
             "it needs primus_diffusion_precision linear: mxfp6 with mxfp6_backward: mxfp4 and mxfp6_backend: "
             "flydsl_hybrid (or mxfp6_fprop_weight: mxfp4) on trainable linears whose weights split into whole 32-row groups "
-            "(64-row shards for the A6W4 forward, 32 with the one-pass copy-out) over the FSDP group"
+            "(64-row shards for the A6W4 forward, 32 with the one-pass copy-out or the flat payloads of a torch without AllGatherInput) over the FSDP group"
         )
     return converted, skipped
 
@@ -328,6 +346,7 @@ class MXFP6A6W4CopyOutBuildHook:
 
     def apply(self, model: Any, config: Any) -> Any:
         from primus.backends.diffusion.diffusers.distributed.mx6_prequant_shard import (
+            a6w4_flat_payloads,
             is_a6w4_shard,
             set_one_pass_copy_out,
             turbo_ops,
@@ -344,10 +363,17 @@ class MXFP6A6W4CopyOutBuildHook:
         # a group that cannot take the function would copy uint8 payloads out slowly: go back to the bf16 payloads when every weight
         # takes them (they are built at the first all-gather, after this), else the 32-row shards cannot be served
         world = shard_group_size(get_parallel_mesh().fsdp_mesh)
+        flat = (
+            {"flat_payloads": True} if a6w4_flat_payloads(ops) else {}
+        )  # shards of 32 rows without the records
         stuck = {
             name: reason
             for name, module in marked
-            if (reason := ops.mxfp6_a6w4_shard_unsupported(module.out_features, module.in_features, world))
+            if (
+                reason := ops.mxfp6_a6w4_shard_unsupported(
+                    module.out_features, module.in_features, world, **flat
+                )
+            )
             is not None
         }
         if stuck:
@@ -359,7 +385,7 @@ class MXFP6A6W4CopyOutBuildHook:
         if options.explicit(ONE_PASS_KEY):
             raise ValueError(
                 f"{ONE_PASS_KEY}: true cannot be honoured: {report.summary()}, so Turbo's one-pass copy-out is not on every A6W4 group. Remove "
-                "the key (the gather then keeps the bf16 payloads and torch's copy-out, with shards of 64 rows) or set it false"
+                f"the key (the gather then keeps the bf16 payloads and torch's copy-out, with shards of {32 if flat else 64} rows) or set it false"
             )
         for _, module in marked:
             set_one_pass_copy_out(module, False)
