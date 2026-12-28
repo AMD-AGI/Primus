@@ -113,9 +113,8 @@ muse_spark_vision: false
 muse_spark_vision_num_layers: null       # a depth cut of the tower (its first layers); null: all
 muse_spark_vision_trainable: false      # train the tower and projector (SFT image_qa); false: frozen
 muse_spark_vision_fp32: false        # keep the tower fp32 in a bf16 model (its bf16 gradients are noise)
-muse_spark_vision_batch_segments: true   # equal-size attention windows / frames run as one call
-muse_spark_vision_turbo_attention: false # the attention on Primus-Turbo's gfx1250 flash-attention kernels (bf16 operands)
-muse_spark_vision_fused_attention: false # with turbo_attention: QKV split + RoPE + packing as one launch around the flash kernels
+muse_spark_vision_flydsl_attention: false # the attention on Primus-Turbo's gfx1250 FlyDSL varlen kernels (bf16 operands; one call per layer)
+muse_spark_vision_fused_attention: false # with flydsl_attention: QKV split + RoPE as one launch around the FlyDSL kernels
 muse_spark_vision_bf16x3_gemm: false     # an fp32 tower's linear GEMMs as three bf16 GEMMs with fp32 accumulation (gfx1250)
 muse_spark_vision_bf16x1_backward: false # with bf16x3_gemm: the backward GEMMs from the leading bf16 pieces alone (1 GEMM instead of 3; gradients at bf16-operand precision)
 muse_spark_vision_lean_layers: false     # with fused_attention: the layers' operations as one loop (same bits, no module calls between them)

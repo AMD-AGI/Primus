@@ -120,7 +120,7 @@ def get_muse_spark_vision_layer_spec(config: MuseSparkVisionTransformerConfig) -
     The ``local`` backend uses Megatron's ``WrappedTorchNorm`` (torch LayerNorm, any device),
     not the provider's choice (apex ``FusedLayerNorm`` when apex is installed: CUDA only), and
     with ``vision_bf16x3_gemm`` the linears of ``vision_linear`` (Megatron's, with an fp32
-    GEMM on bf16 matrix cores where that applies). With ``vision_turbo_attention`` and
+    GEMM on bf16 matrix cores where that applies). With ``vision_flydsl_attention`` and
     ``vision_fused_attention`` the attention module is :class:`MuseSparkVisionSelfAttention`
     (Megatron's, with the part between its linears as one operation where that applies)."""
     provider = _spec_provider(config.vision_linear_backend)
@@ -129,7 +129,7 @@ def get_muse_spark_vision_layer_spec(config: MuseSparkVisionTransformerConfig) -
     column, row = provider.column_parallel_linear(), provider.row_parallel_linear()
     if local and config.vision_bf16x3_gemm:
         column, row = MuseSparkVisionColumnParallelLinear, MuseSparkVisionRowParallelLinear
-    fused = config.vision_turbo_attention and config.vision_fused_attention
+    fused = config.vision_flydsl_attention and config.vision_fused_attention
     return ModuleSpec(
         module=MuseSparkVisionTransformerLayer,
         submodules=TransformerLayerSubmodules(

@@ -6,7 +6,7 @@
 
 """The vision tower's layers as one loop (``muse_spark_vision_lean_layers``).
 
-With its attention on the flash kernels the tower is bound by the host: a layer is about a dozen
+With its attention on the FlyDSL kernels the tower is bound by the host: a layer is about a dozen
 kernel launches, and between them Megatron's ``TransformerBlock`` / ``TransformerLayer`` /
 ``SelfAttention`` / ``MLP`` / parallel linears run about a millisecond of Python per layer
 (module calls with their forward pre-hooks, context managers, keyword plumbing, the
@@ -31,7 +31,7 @@ activations are ``[tokens, hidden]`` where Megatron's are ``[tokens, 1, hidden]`
 It takes the stack only as the tower builds and calls it: plain vision layers (torch LayerNorm,
 the fused attention, biased Megatron linears at tensor-parallel size 1, an exact-GELU MLP, no
 dropout, recompute, offloading, CUDA graphs or fp32 residual) under autograd, on the device of
-the flash kernels. The structure is checked when the stack first runs and again whenever one of
+the FlyDSL kernels. The structure is checked when the stack first runs and again whenever one of
 its modules is replaced; the hooks are checked on every call. Hooks are kept as follows: the
 norms are called as modules; the forward pre-hooks of the four linears run before their weights
 are read (Megatron DDP's ``overlap_param_gather`` waits there for the weights' all-gather); the
@@ -414,10 +414,10 @@ def lean_stack(block, hidden, rotary_pos_emb, packed_seq_params) -> Optional[tor
         frame = plan.frame._fused_plan(states, rotary_pos_emb, packed_seq_params)
         if frame is None:
             return None
-    _, cos, sin, kernel_dim = window if window is not None else frame
-    nh, hd = plan.sizes
-    sizes, scale, width = (nh, hd, kernel_dim), plan.scale, nh * 3 * hd
-    backend, kernels = _va._FLASH_BACKEND, _va._FUSED_KERNELS
+    _, cos, sin = window if window is not None else frame
+    sizes, scale = plan.sizes, plan.scale
+    nh, hd = sizes
+    width, kernels = nh * 3 * hd, _va._FUSED
     attention = _va._FusedSegmentAttention.apply
     fp32 = hidden.dtype == torch.float32
     x = hidden
@@ -430,7 +430,7 @@ def lean_stack(block, hidden, rotary_pos_emb, packed_seq_params) -> Optional[tor
         if not mixed.is_contiguous():
             mixed = mixed.contiguous()
         seg = window[0] if is_window else frame[0]
-        out = attention(mixed, cos, sin, seg, scale, sizes, backend, kernels)
+        out = attention(mixed, cos, sin, seg, scale, sizes, kernels).view(-1, nh * hd)
         x = x + _linear(proj, out, fp32 and x3[1], False)
         mid = F.gelu(_linear(fc1, ln2(x), fp32 and x3[2], False))
         x = x + _linear(fc2, mid, fp32 and x3[3], False)

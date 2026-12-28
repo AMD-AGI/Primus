@@ -71,12 +71,11 @@ modules:
       muse_spark_vision_trainable: true
       # the recipe's fp32 tower; false: a bf16 tower (about half the tower's time on gfx1250)
       muse_spark_vision_fp32: ${PRIMUS_VISION_FP32:true}
-      muse_spark_vision_batch_segments: ${PRIMUS_VISION_BATCH_SEGMENTS:true}
-      # the tower's attention on Primus-Turbo's FlyDSL flash-attention kernels (bf16 operands,
-      # fp32 accumulation; head dim 96 padded to 128, windows / frames padded to 64 rows)
-      muse_spark_vision_turbo_attention: ${PRIMUS_VISION_TURBO_ATTENTION:true}
-      # with it: the QKV split, the RoPE and the packing for those kernels as one Triton launch
-      # (the tower's step is bound by the host's launch rate once its attention is fast)
+      # the tower's attention on Primus-Turbo's gfx1250 FlyDSL varlen kernels (bf16 operands,
+      # fp32 accumulation; one call per layer)
+      muse_spark_vision_flydsl_attention: ${PRIMUS_VISION_FLYDSL_ATTENTION:true}
+      # with it: the QKV split and the RoPE around those kernels as one Triton launch (the
+      # tower's step is bound by the host's launch rate once its attention is fast)
       muse_spark_vision_fused_attention: ${PRIMUS_VISION_FUSED_ATTENTION:true}
       # the fp32 tower's linear GEMMs as three bf16 GEMMs with fp32 accumulation (16 significant
       # bits of both operands; no effect on a bf16 tower)
