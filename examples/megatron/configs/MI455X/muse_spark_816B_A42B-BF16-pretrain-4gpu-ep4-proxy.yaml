@@ -25,8 +25,13 @@ workspace: ${PRIMUS_WORKSPACE:./output}
 #     drained the GPU queue before every forward dispatch). Bit-identical, -1% step time; with
 #     Primus-Turbo's thread-parallel notify_dispatch (AMD-AGI/Primus-Turbo#897), -2.3% together.
 #   - deferred_cross_entropy and ddp_num_buckets 24.
-#     overlap_moe_expert_parallel_comm stays off: measured at two micro-batches per GPU (GBS 8),
-#     where only the middle phase overlaps, it was no faster at MBS 1 and slower at MBS 2.
+#   - overlap_moe_expert_parallel_comm (DeepEP path): Megatron's a2a overlap schedule pairs each
+#     micro-batch's forward with the previous one's backward, so the backward's work hides the forward's
+#     host waits and the DeepEP all-to-alls. With it, Primus launches the backward's post-process after
+#     the forward's first dispatch, and Primus-Turbo's DeepEP moves the rows with host-issued batched
+#     copy-engine copies (v2 host copy) instead of the dispatch / combine kernels; together -2.8% step
+#     time, bit-identical. muse_spark_mega_moe turns the overlap off (its schedule bypasses the Mega MoE).
+#     delay_wgrad_compute stays off (slower here).
 #   - muse_spark_compile_norms needs the compiled regions to accept a changing shape: under EP
 #     the expert SwiGLU sees a different row count every step.
 #   - env PRIMUS_TURBO_MEGA_DISPATCH_TDM / PRIMUS_TURBO_MEGA_COMBINE_TDM (muse_spark_mega_moe only):
@@ -229,6 +234,8 @@ modules:
       turbo_deepep_num_cu: 64
       # DeepEP receive buffers sized for the worst case: no host sync per dispatch (see the header)
       turbo_deepep_worst_case_recv: true
+      # a2a overlap schedule (see the header; off with muse_spark_mega_moe)
+      overlap_moe_expert_parallel_comm: true
       moe_token_dispatcher_type: alltoall
       moe_permute_fusion: true
 
