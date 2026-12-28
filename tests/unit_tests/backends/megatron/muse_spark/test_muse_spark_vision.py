@@ -1827,11 +1827,19 @@ def test_the_lean_layers_are_megatrons_layers_bit_for_bit(_one_rank, lean):
     plan = vn._PLANS[loop.decoder]
     assert all(m is not loop.decoder for m in plan.containers)  # the plan must not keep its weak key alive
     assert len(plan.layers) == len(loop.decoder.layers) and plan.window is not None and plan.frame is not None
+    # a softmax scale set after the plan was made reaches the loop as it reaches the block
+    for tower in (block, loop):
+        for layer in tower.decoder.layers:
+            layer.self_attention.core_attention.scale *= 4
+    sharp = _tower_step(block, pixels, _LEAN_GRID, probe)
+    assert not torch.equal(sharp[0], want[0])
+    _same_bits(sharp, _tower_step(loop, pixels, _LEAN_GRID, probe))
+    assert vn._PLANS[loop.decoder] is plan
     # a bf16 tower
     block.bfloat16(), loop.bfloat16()
     want = _tower_step(block, pixels.bfloat16(), _LEAN_GRID, probe)
     got = _tower_step(loop, pixels.bfloat16(), _LEAN_GRID, probe)
-    assert took == [True] * 3 and got[0].dtype == torch.bfloat16
+    assert took == [True] * 4 and got[0].dtype == torch.bfloat16
     _same_bits(want, got)
     # the tower in eval mode under autograd
     block.float().eval(), loop.float().eval()

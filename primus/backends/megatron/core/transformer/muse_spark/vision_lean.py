@@ -121,14 +121,15 @@ class _Linear(torch.autograd.Function):
 
 class _Plan:
     """What the loop reads of one block. ``layers``: per layer ``(input_layernorm, linear_qkv,
-    linear_proj, pre_mlp_layernorm, linear_fc1, linear_fc2, window layer?, bf16x3 linears?)``, or
-    None when the stack is not one the loop runs. ``links``: ``(parent._modules, name, module)`` of
-    every module read, to see a replaced one. ``containers`` / ``linears``: the modules the loop
-    does not call (the block itself is not among them: it is the plan's weak key). ``sizes``:
-    ``(heads, head_dim)``; ``scale``: the attention's softmax scale. ``told``: the hook that last
-    kept the loop off (logged once per reason)."""
+    linear_proj, pre_mlp_layernorm, linear_fc1, linear_fc2, window layer?, bf16x3 linears?,
+    core_attention)``, or None when the stack is not one the loop runs. ``links``:
+    ``(parent._modules, name, module)`` of every module read, to see a replaced one.
+    ``containers`` / ``linears``: the modules the loop does not call (the block itself is not
+    among them: it is the plan's weak key). ``sizes``: ``(heads, head_dim)``; the softmax scale
+    is read from the layer's core attention at each call, as the attention's own forward reads
+    it. ``told``: the hook that last kept the loop off (logged once per reason)."""
 
-    __slots__ = ("layers", "links", "containers", "linears", "sizes", "scale", "window", "frame", "told")
+    __slots__ = ("layers", "links", "containers", "linears", "sizes", "window", "frame", "told")
 
 
 def _megatrons(cls, name: str, path: str) -> bool:
@@ -270,7 +271,8 @@ def _layer_parts(layer, links: list):
         if reason is not None:
             return f"{name} {reason}"
     x3 = tuple(isinstance(lin, _Bf16x3Mixin) for lin in (qkv, proj, fc1, fc2))
-    return (norms[0], qkv, proj, norms[1], fc1, fc2, bool(attn.core_attention.window), x3)
+    core = attn.core_attention
+    return (norms[0], qkv, proj, norms[1], fc1, fc2, bool(core.window), x3, core)
 
 
 def _fill(plan: _Plan, block) -> Optional[str]:
@@ -300,24 +302,17 @@ def _fill(plan: _Plan, block) -> Optional[str]:
         parts.append(found)
         plan.containers += [layer, attn, attn.core_attention, layer.mlp]
         plan.linears += [attn.linear_qkv, attn.linear_proj, layer.mlp.linear_fc1, layer.mlp.linear_fc2]
-        sizes.add(
-            (
-                attn.num_attention_heads_per_partition,
-                attn.hidden_size_per_attention_head,
-                float(attn.core_attention.scale),
-            )
-        )
+        sizes.add((attn.num_attention_heads_per_partition, attn.hidden_size_per_attention_head))
         if plan.window is None and found[6]:
             plan.window = attn
         if plan.frame is None and not found[6]:
             plan.frame = attn
     if len(sizes) != 1:
-        return "the layers' attentions differ in heads, head width or scale"
+        return "the layers' attentions differ in heads or head width"
     # a module the loop skips must own no parameter: DDP's pre-hook on it then covers nothing
     if any(p is not None for m in (block, *plan.containers) for p in m._parameters.values()):
         return "a block, layer, attention or MLP module owns a parameter"
-    nh, hd, plan.scale = sizes.pop()
-    plan.sizes = (nh, hd)
+    plan.sizes = sizes.pop()
     plan.layers = parts
     return None
 
@@ -332,7 +327,7 @@ def _not_used(reason: str) -> None:
 def _plan(block) -> _Plan:
     plan = _Plan()
     plan.layers, plan.containers, plan.linears = None, [], []
-    plan.window = plan.frame = plan.sizes = plan.scale = plan.told = None
+    plan.window = plan.frame = plan.sizes = plan.told = None
     plan.links = [(block._modules, "layers", block._modules.get("layers"))]
     try:
         plan.links += [(block.layers._modules, name, layer) for name, layer in block.layers._modules.items()]
@@ -416,16 +411,16 @@ def lean_stack(block, hidden, rotary_pos_emb, packed_seq_params) -> Optional[tor
         if frame is None:
             return None
     _, cos, sin = window if window is not None else frame
-    sizes, scale = plan.sizes, plan.scale
+    sizes = plan.sizes
     nh, hd = sizes
     kernels = _va._FUSED
     attention = _va._FusedSegmentAttention.apply
     fp32 = hidden.dtype == torch.float32
     x = hidden
-    for ln1, qkv, proj, ln2, fc1, fc2, is_window, x3 in plan.layers:
+    for ln1, qkv, proj, ln2, fc1, fc2, is_window, x3, core in plan.layers:
         mixed = _linear(qkv, ln1(x), fp32 and x3[0], True).contiguous()  # the pack launch checks its shape
         seg = window[0] if is_window else frame[0]
-        out = attention(mixed, cos, sin, seg, scale, sizes, kernels).view(-1, nh * hd)
+        out = attention(mixed, cos, sin, seg, float(core.scale), sizes, kernels).view(-1, nh * hd)
         x = x + _linear(proj, out, fp32 and x3[1], False)
         mid = F.gelu(_linear(fc1, ln2(x), fp32 and x3[2], False))
         x = x + _linear(fc2, mid, fp32 and x3[3], False)
