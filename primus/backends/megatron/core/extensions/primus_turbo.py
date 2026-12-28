@@ -3147,7 +3147,21 @@ class PrimusTurboDeepEPTokenDispatcher(MoETokenDispatcher):
         precomputed = getattr(routing_map, "_primus_dispatch_topk", None)
         if precomputed is not None and self.deepep_dispatcher.tp_size == 1:
             token_indices = precomputed[0]
-        if self.moe_router_force_load_balancing and self.moe_router_force_load_balancing_type == "even":
+        force_even = (
+            self.moe_router_force_load_balancing and self.moe_router_force_load_balancing_type == "even"
+        )
+        if (
+            token_indices is not None
+            and not force_even
+            and len(precomputed) > 4
+            and precomputed[4] is probs
+            and self.deepep_dispatcher.capacity_factor is None
+        ):
+            # their probs from the routing kernel too: no gather from the dense probs (and no scatter back)
+            self.deepep_dispatcher.hidden_shape = hidden_states.shape
+            self.deepep_dispatcher.token_indices = token_indices
+            return hidden_states, precomputed[3]
+        if force_even:
             token_indices = (
                 torch.arange(num_tokens * self.config.moe_router_topk, device=hidden_states.device).view(
                     num_tokens, self.config.moe_router_topk

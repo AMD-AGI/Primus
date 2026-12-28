@@ -45,6 +45,7 @@ def _route_fwd_kernel(
     RMAP,
     TOP,
     ASC,
+    ASCW,
     ORD,
     W,
     TPE,
@@ -110,6 +111,7 @@ def _route_fwd_kernel(
     asc = tl.sum(tl.where(rank[:, :, None] == kk[None, None, :], top3, 0), axis=1)  # asc[:, r]
     pr = tl.sum(tl.where(rank[:, :, None] == kk[None, None, :], p[:, :, None], 0.0), axis=1)  # probs of asc
     tl.store(ASC + offk, asc.to(tl.int64), mask=m2)
+    tl.store(ASCW + offk, pr, mask=m2)
     # the order torch.topk gives the ones of the map: ORD[:, j] = asc[:, PERM[j]]
     perm = tl.load(PERM + kk)
     sel3 = perm[None, :, None] == kk[None, None, :]  # [1, j, r]
@@ -128,6 +130,8 @@ def _route_bwd_kernel(
     GP,
     ORD,
     GW,
+    ASC,
+    GA,
     DZ,
     n_tokens,
     mult,
@@ -137,6 +141,7 @@ def _route_bwd_kernel(
     BLOCK_T: tl.constexpr,
     HAS_GP: tl.constexpr,
     HAS_GW: tl.constexpr,
+    HAS_GA: tl.constexpr,
 ):
     rows = tl.program_id(0) * BLOCK_T + tl.arange(0, BLOCK_T)
     rmask = rows < n_tokens
@@ -160,6 +165,13 @@ def _route_bwd_kernel(
         for j in tl.static_range(K):
             sc = tl.where(cols[None, :] == _pick(ordv, kk, j)[:, None], _pick(gw, kk, j)[:, None], sc)
         gp = gp + sc
+    if HAS_GA:
+        ascv = tl.load(ASC + offk, mask=m2, other=0).to(tl.int32)
+        ga = tl.load(GA + offk, mask=m2, other=0.0)
+        sa = tl.zeros([BLOCK_T, E], dtype=tl.float32)
+        for j in tl.static_range(K):
+            sa = tl.where(cols[None, :] == _pick(ascv, kk, j)[:, None], _pick(ga, kk, j)[:, None], sa)
+        gp = gp + sa
     sk = tl.zeros([BLOCK_T, K], dtype=tl.float32)
     dq = tl.zeros([BLOCK_T, K], dtype=tl.float32)
     for k in tl.static_range(K):
@@ -282,7 +294,8 @@ def supported(z: torch.Tensor, topk: int) -> bool:
 
 class FusedSigmoidTopK(torch.autograd.Function):
     """(probs [T, E], routing_map [T, E] bool, experts ascending [T, K], experts in the map-topk order [T, K],
-    their probs [T, K]) from the raw router logits ``z`` [T, E] (fp32, before ``mult``)."""
+    their probs [T, K], the probs of the ascending experts [T, K]) from the raw router logits ``z`` [T, E] (fp32,
+    before ``mult``)."""
 
     @staticmethod
     def forward(ctx, z, bias, mult, scale, topk, tokens_per_expert):
@@ -294,6 +307,7 @@ class FusedSigmoidTopK(torch.autograd.Function):
         asc = torch.empty_like(top)
         ordv = torch.empty_like(top)
         w = torch.empty(n, topk, dtype=torch.float32, device=dev)
+        aw = torch.empty_like(w)
         count = tokens_per_expert is not None
         # The counts go straight into an fp32 buffer (exact integers). Megatron's compiled _apply_expert_bias
         # adds the micro-batch's counts into the buffer rounding once to its dtype (a bf16 buffer under
@@ -310,6 +324,7 @@ class FusedSigmoidTopK(torch.autograd.Function):
             rmap,
             top,
             asc,
+            aw,
             ordv,
             w,
             target,
@@ -326,18 +341,19 @@ class FusedSigmoidTopK(torch.autograd.Function):
         )
         if count and not direct:
             _count_finish_kernel[(1,)](target, tokens_per_expert, E=e, num_warps=4)
-        ctx.save_for_backward(z, top, ordv)
+        ctx.save_for_backward(z, top, ordv, asc)
         ctx.mult, ctx.scale = float(mult), float(scale)
         ctx.mark_non_differentiable(rmap, asc, ordv)
         ctx.set_materialize_grads(False)
-        return probs, rmap, asc, ordv, w
+        return probs, rmap, asc, ordv, w, aw
 
     @staticmethod
-    def backward(ctx, gp, _gmap, _gasc, _gord, gw):
-        z, top, ordv = ctx.saved_tensors
+    def backward(ctx, gp, _gmap, _gasc, _gord, gw, ga):
+        z, top, ordv, asc = ctx.saved_tensors
         n, e = z.shape
         gp = None if gp is None else gp.contiguous()
         gw = None if gw is None else gw.contiguous()
+        ga = None if ga is None else ga.contiguous()
         dz = torch.empty_like(z)
         _route_bwd_kernel[(triton.cdiv(n, _BLOCK_T),)](
             z,
@@ -345,6 +361,8 @@ class FusedSigmoidTopK(torch.autograd.Function):
             gp if gp is not None else z,
             ordv,
             gw if gw is not None else z,
+            asc,
+            ga if ga is not None else z,
             dz,
             n,
             ctx.mult,
@@ -354,6 +372,7 @@ class FusedSigmoidTopK(torch.autograd.Function):
             BLOCK_T=_BLOCK_T,
             HAS_GP=gp is not None,
             HAS_GW=gw is not None,
+            HAS_GA=ga is not None,
             num_warps=4,
             # no FMA contraction: every product rounds on its own, as in the eager ops
             enable_fp_fusion=False,

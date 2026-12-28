@@ -68,12 +68,13 @@ def _step(r, x, gseed):
     probs, rmap = r(x)
     fused = getattr(rmap, DISPATCH_TOPK_ATTR, None)
     if fused is not None:
-        deepep_idx, mega_idx, mega_w = fused
+        deepep_idx, mega_idx, mega_w, deepep_p, dense = fused
+        assert dense is probs
     else:
         mega_idx = rmap.to(probs.dtype).topk(K, dim=-1).indices
         mega_w = probs.gather(1, mega_idx).float()
         deepep_idx = rmap.to(torch.int8).sort(dim=-1, descending=True, stable=True)[1][:, :K]
-    deepep_p = probs.gather(1, deepep_idx)
+        deepep_p = probs.gather(1, deepep_idx)
     g = torch.Generator(device="cuda").manual_seed(gseed)
     (mega_w * torch.randn(mega_w.shape, device="cuda", generator=g)).sum().backward(retain_graph=True)
     (deepep_p * torch.randn(deepep_p.shape, device="cuda", generator=g)).sum().backward()

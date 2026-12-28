@@ -100,7 +100,8 @@ def _primus_router_args_present():
 
 # The expert indices / probs the dispatchers take, attached to the routing map by the fused top-k routing
 # (``extensions/_triton/router_topk.py``): (ascending experts [T, k] — DeepEP's ``token_indices``; the experts in
-# the order ``topk`` of the map gives them [T, k] — Mega MoE's ``topk_idx``; their probs [T, k]).
+# the order ``topk`` of the map gives them [T, k] — Mega MoE's ``topk_idx``; their probs [T, k]; the probs of the
+# ascending experts [T, k] — DeepEP's token probs; the dense probs [T, E] they were taken from).
 DISPATCH_TOPK_ATTR = "_primus_dispatch_topk"
 
 
@@ -297,10 +298,10 @@ class MuseSparkTopKRouter(_FSDP2LayoutBase, _RouterBase):
             if bias is None or bias.device != z.device:
                 bias = self.__dict__["_zero_expert_bias"] = torch.zeros(z.shape[1], device=z.device)
         count = self.local_tokens_per_expert if self.enable_expert_bias and torch.is_grad_enabled() else None
-        probs, routing_map, asc, order, weights = router_topk.fused_sigmoid_topk(
+        probs, routing_map, asc, order, weights, asc_weights = router_topk.fused_sigmoid_topk(
             z, bias.float(), mult, c.moe_router_topk_scaling_factor or 1.0, self.topk, count
         )
-        setattr(routing_map, DISPATCH_TOPK_ATTR, (asc, order, weights))
+        setattr(routing_map, DISPATCH_TOPK_ATTR, (asc, order, weights, asc_weights, probs))
         return probs, routing_map
 
     def _router_dtype(self):
@@ -789,7 +790,7 @@ class MuseSparkMoELayer(MoELayer):
         # derived from the routing map
         fused = getattr(routing_map, DISPATCH_TOPK_ATTR, None)
         if fused is not None:
-            _, topk_idx, topk_weights = fused
+            topk_idx, topk_weights = fused[1], fused[2]
         else:
             topk_idx = (
                 routing_map.reshape(probs.shape)
