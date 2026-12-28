@@ -66,6 +66,13 @@ def _log_backend():
     print(f"[varlen-gpu] Primus-Turbo varlen backend: {turbo_varlen_backend()}")
 
 
+@pytest.fixture(autouse=True)
+def _options_cleared_after_each_test(fresh_options):
+    """``model_grads`` loads ``primus_diffusion_varlen.enable`` into the process-wide options: clear the loaded values
+    after each test, so a later test in the same worker does not see the varlen option."""
+    yield
+
+
 # ------------------------------------------------------------------ kernel vs masked SDPA, forward and backward
 @pytest.mark.parametrize("deterministic", [False, True])
 @pytest.mark.parametrize("extra", [0, 64])
