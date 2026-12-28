@@ -16,8 +16,9 @@ WHY THIS TEST EXISTS:
   block with both reuses off unless every kept op is declared safe (``reuse_safe_ops``). The GPU tests check the
   gradients for an in-place case, a buffer-reuse case and a consumed scale output, each with a canary that
   compiles the same block without the fix and must get different gradients (so the test cannot pass vacuously on
-  an Inductor that stops reusing). Each declaration is checked here on real Wan
-  blocks, narrow and at a Wan model's width, with Inductor's reuse on: gradients bit-identical, the kept ops and
+  an Inductor that stops reusing). Each declaration (the BF16 and FP8 kept linears, the fused FFN
+  down-projection) is checked here on real Wan blocks, narrow and at a Wan model's width, with Inductor's reuse
+  on: gradients bit-identical, the kept ops and
   the self-attention forward run once (so the attention-only case does not pass on gradients alone), and every
   output of a declared kept op leaves the compiled forward (what makes it safe at any shape).
   An undeclared kept op on a Wan block shows both checks biting: its output stays inside the compiled forward, and
@@ -29,7 +30,7 @@ WHY THIS TEST EXISTS:
 
 Needs torch. AutoModel only for the tests of its own paths (its per-layer compile, plain full and selective AC); the
 others use a stand-in for the two AutoModel hooks the keep policy calls, so they also run in an image without it.
-The gradient tests need a GPU, the Wan block test diffusers too, and its fused FFN-down case Primus-Turbo.
+The gradient tests need a GPU, the Wan block tests diffusers too, and the fused FFN-down and FP8 cases Primus-Turbo.
 """
 
 import copy
@@ -786,21 +787,29 @@ def test_a_wan_block_with_reuse_on_hands_back_the_kept_outputs(monkeypatch, kept
         ), f"a declared-safe kept op's output stays inside the compiled forward: {kept_calls}"
 
 
+FP8_CASES = [(delayed, shape) for shape in (NARROW, WIDE) for delayed in (False, True)]
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
-@pytest.mark.parametrize("delayed", [False, True], ids=["dynamic", "delayed"])
-def test_a_wan_block_with_reuse_on_hands_back_the_kept_fp8_outputs(monkeypatch, delayed):
+@pytest.mark.parametrize(
+    "delayed,shape", FP8_CASES, ids=[f"{'delayed' if d else 'dynamic'}-{s[0]}x{s[2]}" for d, s in FP8_CASES]
+)
+def test_a_wan_block_with_reuse_on_hands_back_the_kept_fp8_outputs(monkeypatch, delayed, shape):
     """Backs the FP8 ops' ``REUSE_SAFE_OPS`` declarations: Wan blocks whose FFN up-projection and fused QKV are
     traceable FP8 linears routed to the kept FP8 ops, inner-compiled under the keep policy with Inductor's in-place
     and buffer reuse on, compile with Inductor's settings and give gradients, and with delayed scaling stored scales,
     bit-identical to the same routed blocks compiled without checkpointing, over refresh and scaled steps, in as
-    many graphs, with each kept op run once per step (a refresh forward of a delayed linear runs the unrouted
-    linear, which is not kept). A kept output or a stored scale that Inductor overwrote would show in the
-    gradients or in the scales the next steps cast with."""
+    many graphs, with each kept op and the self-attention forward run once per step (a refresh forward of a
+    delayed linear runs the unrouted linear, which is not kept). A kept output or a stored scale that Inductor
+    overwrote would show in the gradients or in the scales the next steps cast with. As for the BF16 kept linear,
+    narrow and at a Wan model's width, and every output of a kept FP8 op leaves the compiled forward, which is what
+    the declarations claim and holds at any shape."""
     pytest.importorskip("diffusers")
     try:
         from primus_turbo.pytorch.core.low_precision import Format
     except Exception as exc:  # noqa: BLE001
         pytest.skip(f"Primus-Turbo does not import here: {exc}")
+    import torch._functorch.config as functorch_config
     from diffusers.models.transformers.transformer_wan import WanTransformerBlock
     from torch._dynamo.utils import counters
 
@@ -824,9 +833,19 @@ def test_a_wan_block_with_reuse_on_hands_back_the_kept_fp8_outputs(monkeypatch, 
         return stock_gemm(*args)
 
     monkeypatch.setattr(kept_linear, "_fp8_gemm", counted_gemm)
+    # every compiled graph goes through the check of the kept outputs; no cached graph skips it
+    names, seen = {ac._op_name(op) for op in kept_linear.KEPT_LINEAR_OPS}, []
+    monkeypatch.setattr(inductor_config, "fx_graph_cache", False)
+    monkeypatch.setattr(functorch_config, "enable_autograd_cache", False, raising=False)
+    monkeypatch.setattr(
+        inductor_config,
+        "post_grad_custom_post_pass",
+        lambda graph: seen.extend(_kept_outputs_leaving(graph, names)),
+    )
+    attention = _record_attention_decisions(monkeypatch)
 
     def fp8(linear):
-        """The production FP8 linear (F2g with delayed scaling) with ``linear``'s weights."""
+        """The production FP8 linear, traceable with delayed scaling, with ``linear``'s weights."""
         out = TraceableFloat8Linear(
             linear.in_features,
             linear.out_features,
@@ -842,49 +861,54 @@ def test_a_wan_block_with_reuse_on_hands_back_the_kept_fp8_outputs(monkeypatch, 
             out.bias.copy_(linear.bias)
         return out
 
+    dim, _, heads, count = shape
     torch.manual_seed(0)
-    reference = _WanBlocks().to("cuda", torch.bfloat16)
-    B, S, T, D = 2, 256, 32, 128
+    reference = _WanBlocks(*shape).to("cuda", torch.bfloat16)
+    B, S, T = 2, 256, 32
     gen = torch.Generator(device="cuda").manual_seed(1)
     hidden, enc, temb = (
-        torch.randn(shape, generator=gen, device="cuda").to(torch.bfloat16)
-        for shape in ((B, S, D), (B, T, D), (B, 6, D))
+        torch.randn(size, generator=gen, device="cuda").to(torch.bfloat16)
+        for size in ((B, S, dim), (B, T, dim), (B, 6, dim))
     )
-    rot = tuple(torch.randn((1, S, 1, D // 2), generator=gen, device="cuda") for _ in range(2))
+    rot = tuple(torch.randn((1, S, 1, dim // heads), generator=gen, device="cuda") for _ in range(2))
     steps = (True, False, False, True) if delayed else (True,)
 
     def run(checkpointed):
         torch._dynamo.reset()
         counters.clear()
-        model = _WanBlocks().to("cuda", torch.bfloat16)
+        seen.clear()
+        attention.clear()
+        model = _WanBlocks(*shape).to("cuda", torch.bfloat16)
         model.load_state_dict(reference.state_dict())
         for block in model.blocks:
             block.ffn.net[0].proj = fp8(block.ffn.net[0].proj)
             block.attn1.to_qkv = fp8(block.attn1.to_qkv)
-        assert kept_linear.install(model, ffn_up=True, qkv=True, log_prefix="[test]") == 4
+        assert kept_linear.install(model, ffn_up=True, qkv=True, log_prefix="[test]") == 2 * count
         if checkpointed:
             ac.apply_keeping_self_attention(
-                helpers,
+                KEEP_HELPERS,
                 model,
                 ("blocks",),
                 log_prefix="[test]",
                 extra_ops=kept_linear.routed_ops(model),
                 reuse_safe_ops=kept_linear.REUSE_SAFE_OPS,
             )
-        assert _keep_safe(model) == [
-            False,
-            False,
-        ], "declared-safe keeps must compile with Inductor's settings"
+        assert (
+            _keep_safe(model) == [False] * count
+        ), "declared-safe keeps must compile with Inductor's settings"
         for block in model.blocks:
             getattr(block, "_checkpoint_wrapped_module", block).compile()
-        per_step = []
+        per_step, recomputed = [], 0
         for step, refresh in enumerate(steps):
             state["refresh"] = refresh
             gemms["n"] = 0
             scale = 1.0 + 0.25 * step  # moves the amaxes, so a stale or wrong stored scale changes the casts
             h, e, t = (v.clone().mul_(scale).requires_grad_(True) for v in (hidden, enc, temb))
             model.zero_grad(set_to_none=True)
-            model(h, e, t, rot).float().square().sum().backward()
+            loss = model(h, e, t, rot).float().square().sum()
+            with _attention_runs_mode() as runs:
+                loss.backward()
+            recomputed += runs.self_attention
             grads = [h.grad, e.grad, t.grad] + [p.grad for p in model.parameters()]
             scales = [
                 getattr(m, n).item()
@@ -894,12 +918,12 @@ def test_a_wan_block_with_reuse_on_hands_back_the_kept_fp8_outputs(monkeypatch, 
             ]
             per_step.append((grads, scales, gemms["n"]))
         stats = (counters["stats"]["unique_graphs"], sum(counters["graph_break"].values()))
-        return per_step, stats
+        return per_step, stats, list(seen), (list(attention), recomputed)
 
     try:
-        want, want_stats = run(False)
-        again, _ = run(False)
-        got, got_stats = run(True)
+        want, want_stats, _, _ = run(False)
+        again = run(False)[0]
+        got, got_stats, kept_calls, attention_calls = run(True)
     finally:
         torch._dynamo.reset()
     for step, ((g, s, n), (a, _, _), (w, ws, wn)) in enumerate(zip(got, again, want)):
@@ -910,9 +934,21 @@ def test_a_wan_block_with_reuse_on_hands_back_the_kept_fp8_outputs(monkeypatch, 
         assert s == ws, f"step {step}: stored scales differ"
         # Each routed linear's kept op runs once; a delayed linear's refresh forward runs the unrouted linear.
         assert (
-            n == wn == (0 if delayed and steps[step] else 4)
+            n == wn == (0 if delayed and steps[step] else 2 * count)
         ), f"step {step}: kept FP8 GEMMs {n} (reference {wn})"
     assert got_stats == want_stats, "(graphs, graph breaks) differ from no checkpointing"
+    decisions, recomputed = attention_calls
+    assert (
+        sum(1 for is_self, _ in decisions if is_self) == len(steps) * count
+    ), f"expected one self-attention forward per block per step in the forward; the policy saw {decisions}"
+    assert recomputed == 0, (
+        f"the self-attention forward ran {recomputed} more times in the recompute, so the keep policy does not keep "
+        f"it (its decisions in the forward: {decisions})"
+    )
+    assert kept_calls, "no kept FP8 op in the compiled graphs, so the check of their outputs saw nothing"
+    assert all(
+        all(leaving) for _, leaving in kept_calls
+    ), f"a kept FP8 op's output stays inside the compiled forward: {kept_calls}"
 
 
 @pytest.mark.parametrize("form", ["::", "."])
