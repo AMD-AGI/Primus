@@ -460,49 +460,22 @@ class MuseSparkVisionSelfAttention(SelfAttention):
         cos, sin = packed_seq_params.rope_tables(rotary_pos_emb)
         return bounds, cos, sin
 
-    def forward(
-        self,
-        hidden_states,
-        attention_mask,
-        key_value_states=None,
-        inference_context=None,
-        rotary_pos_emb=None,
-        rotary_pos_cos=None,
-        rotary_pos_sin=None,
-        rotary_pos_cos_sin=None,
-        attention_bias=None,
-        packed_seq_params=None,
-        sequence_len_offset=None,
-        *,
-        inference_params=None,
-    ):
+    # the arguments of Megatron's forward that a fused call may carry: the two it reads, and the
+    # offset of an inference cache that training never has
+    _FUSED_KEYWORDS = frozenset(("rotary_pos_emb", "packed_seq_params", "sequence_len_offset"))
+
+    def forward(self, hidden_states, attention_mask, *args, **kwargs):
         fused = None
         if (
             self._fused
-            and key_value_states is None
-            and inference_context is None
-            and inference_params is None
-            and rotary_pos_cos is None
-            and rotary_pos_sin is None
-            and rotary_pos_cos_sin is None
-            and attention_bias is None
+            and not args
+            and all(v is None or k in self._FUSED_KEYWORDS for k, v in kwargs.items())
         ):
-            fused = self._fused_plan(hidden_states, rotary_pos_emb, packed_seq_params)
-        if fused is None:
-            return super().forward(
-                hidden_states,
-                attention_mask,
-                key_value_states=key_value_states,
-                inference_context=inference_context,
-                rotary_pos_emb=rotary_pos_emb,
-                rotary_pos_cos=rotary_pos_cos,
-                rotary_pos_sin=rotary_pos_sin,
-                rotary_pos_cos_sin=rotary_pos_cos_sin,
-                attention_bias=attention_bias,
-                packed_seq_params=packed_seq_params,
-                sequence_len_offset=sequence_len_offset,
-                inference_params=inference_params,
+            fused = self._fused_plan(
+                hidden_states, kwargs.get("rotary_pos_emb"), kwargs.get("packed_seq_params")
             )
+        if fused is None:
+            return super().forward(hidden_states, attention_mask, *args, **kwargs)
         segments, cos, sin = fused
         nh, hd = self.num_attention_heads_per_partition, self.hidden_size_per_attention_head
         mixed, _ = self.linear_qkv(hidden_states)
