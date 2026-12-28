@@ -46,8 +46,10 @@ def test_the_a6w4_node_configs_are_found():
     assert {NODE_CONFIG.search(p.name).group(1) for p in CONFIGS} == {"1", "4", "8"}
 
 
-@pytest.mark.parametrize("script", CONFIGS, ids=lambda p: p.stem)
-def test_setup_accepts_every_node_config_of_the_a6w4_recipe(script, monkeypatch, tmp_path, fresh_options):
+def _load_recipe(script, monkeypatch, tmp_path):
+    """Source the node config as a launch does, resolve the recipe YAML with its exports and build the trainer's arguments:
+    ``(env, world, args)``; the ``primus_diffusion_*`` sections are loaded into ``options`` once the argument builder has run.
+    """
     nodes, gpus, local_batch = NODE_CONFIG.search(script.name).groups()
     env = _exports(script)
     assert env["NNODES"] == nodes and env["GPUS_PER_NODE"] == gpus and env["LOCAL_BATCH_SIZE"] == local_batch
@@ -56,15 +58,7 @@ def test_setup_accepts_every_node_config_of_the_a6w4_recipe(script, monkeypatch,
     for key, value in {**env, "WORLD_SIZE": str(world), "RANK": "1"}.items():  # rank 1: no log output
         monkeypatch.setenv(key, value)
 
-    from primus.backends.diffusion.diffusers import components, models, options
-    from primus.backends.diffusion.diffusers.args import (
-        DiffusersArgBuilder,
-        validate_public_keys,
-    )
-    from primus.backends.diffusion.diffusers.mlperf import logging as mllog
-    from primus.backends.diffusion.diffusers.protocols import extension_points
-    from primus.backends.diffusion.diffusers.quantization.precision import Precision
-    from primus.backends.diffusion.diffusers.trainer import trainer as trainer_mod
+    from primus.backends.diffusion.diffusers.args import DiffusersArgBuilder
     from primus.core.config.primus_config import get_module_config, load_primus_config
     from primus.core.utils.yaml_utils import nested_namespace_to_dict
 
@@ -77,6 +71,19 @@ def test_setup_accepts_every_node_config_of_the_a6w4_recipe(script, monkeypatch,
     builder.update(nested_namespace_to_dict(module.params))
     args = builder.finalize()
     assert args.model["impl"] == "diffusers" and args.stage == "pretrain"
+    return env, world, args
+
+
+@pytest.mark.parametrize("script", CONFIGS, ids=lambda p: p.stem)
+def test_setup_accepts_every_node_config_of_the_a6w4_recipe(script, monkeypatch, tmp_path, fresh_options):
+    env, world, args = _load_recipe(script, monkeypatch, tmp_path)
+
+    from primus.backends.diffusion.diffusers import components, models, options
+    from primus.backends.diffusion.diffusers.args import validate_public_keys
+    from primus.backends.diffusion.diffusers.mlperf import logging as mllog
+    from primus.backends.diffusion.diffusers.protocols import extension_points
+    from primus.backends.diffusion.diffusers.quantization.precision import Precision
+    from primus.backends.diffusion.diffusers.trainer import trainer as trainer_mod
 
     models.load_all()
     components.load_all()
@@ -122,3 +129,47 @@ def test_setup_accepts_every_node_config_of_the_a6w4_recipe(script, monkeypatch,
     assert options.get("primus_diffusion_parallel.all_gather_backend") == "rccl_sdma"
     assert precision.fprop_switch_step == int(env.get("FLUX_FPROP_SWITCH_STEP") or 0)
     assert precision.a6w4_fp8_switch is (precision.fprop_switch_step > 0)
+
+
+@pytest.mark.parametrize("script", CONFIGS, ids=lambda p: p.stem)
+def test_the_recipe_leaves_the_one_pass_key_at_its_default_and_its_gather_builds_with_or_without_the_records(
+    script, monkeypatch, tmp_path, fresh_options
+):
+    """The recipe does not set ``mxfp6_prequant_gather_one_pass_copy_out``: an explicit ``true`` is refused on a torch that cannot install the one-pass
+    copy-out (2.15), so the default is what lets the recipe build there. Without the ``AllGatherInput`` records and without a route the gather falls back
+    to flat bf16 payloads (no refusal); with the records and a route it takes the one-pass copy-out. The fake Turbo and both torch states stand in for
+    the two images, so the test says the same on any torch."""
+    _load_recipe(script, monkeypatch, tmp_path)
+
+    from primus.backends.diffusion.diffusers import components, models, options
+    from primus.backends.diffusion.diffusers.distributed import (
+        mx6_prequant_gather as gather,
+    )
+    from primus.backends.diffusion.diffusers.distributed import (
+        mx6_prequant_shard as shard,
+    )
+    from primus.backends.diffusion.diffusers.quantization.precision import Precision
+    from tests.unit_tests.backends.diffusion.diffusers.fixtures import (
+        fake_mxfp6_a6w4_prequant as fake4,
+    )
+
+    models.load_all()
+    components.load_all()
+    assert Precision.from_options().mxfp6_prequant_gather_one_pass_copy_out is True
+    assert gather.one_pass_from_options() is True
+    assert not options.explicit(gather.ONE_PASS_KEY)  # left at the default: only a set key can be refused
+
+    monkeypatch.setattr(
+        shard, "AllGatherInput", None
+    )  # a torch 2.14 / 2.15: no records, no route for the function
+    no_route = fake4.fake_ops(route="none")
+    assert gather.resolve_one_pass_copy_out(no_route) is False  # falls back, does not raise
+    assert (
+        shard.a6w4_flat_payloads(no_route) is True
+    )  # flat bf16 payloads, shards of 32 rows, torch's own copy-out
+
+    monkeypatch.setattr(
+        shard, "AllGatherInput", type("Record", (), {})
+    )  # a torch 2.16: the records, and a route
+    assert gather.resolve_one_pass_copy_out(fake4.fake_ops()) is True
+    assert shard.a6w4_flat_payloads(fake4.fake_ops()) is False

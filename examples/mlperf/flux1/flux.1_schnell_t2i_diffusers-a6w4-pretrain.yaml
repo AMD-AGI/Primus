@@ -107,7 +107,8 @@ modules:
         mxfp6_backend: default
         mxfp6_fprop_weight: mxfp4  # A6W4 forward
         mxfp6_prequant_gather: true  # A6W4 row packs and MXFP4 column packs gathered pre-quantized
-        mxfp6_prequant_gather_one_pass_copy_out: true
+        # mxfp6_prequant_gather_one_pass_copy_out stays at its default (on): Turbo's one-pass copy-out where torch has FSDP2's
+        # AllGatherInput records (2.16), flat bf16 payloads with torch's own copy-out where it has not (2.15); the build log says which
         # The FP8 forward switch step (0 = off, as on 1 node). The scaling stays at its default, `delayed`: setting
         # fprop_switch_scaling with a switch step of 0 is refused, so it is not written here.
         fprop_switch_step: ${FLUX_FPROP_SWITCH_STEP:0}
