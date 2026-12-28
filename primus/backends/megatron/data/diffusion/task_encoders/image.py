@@ -13,6 +13,7 @@ Position IDs are generated in the model code, not here.
 """
 
 import io
+import json
 import logging
 from dataclasses import dataclass
 from pathlib import Path
@@ -76,23 +77,22 @@ class DiffusionSample(Sample):
 def _sidecar_timestep(sample: dict) -> Optional[torch.Tensor]:
     """The ``timestep`` of a sample's JSON sidecar as an int64 scalar, or None without the field.
 
-    Both cookers read it here. The only accepted value is an integer that is not a bool: a null,
-    a string, a float, a list or an object raises ``FatalSampleError`` naming the sample. Energon's
+    Both cookers read it here. The only accepted value is an integer in [0, 7] that is not a bool:
+    a null, a string, a float, a list, an object or an out-of-range integer raises
+    ``FatalSampleError`` naming the sample. Energon's
     error handler logs any other exception raised while cooking, skips the sample and reads on
     (see ``_collate_timesteps``), so ``torch.tensor(value)`` failing on such a value would drop the
     sample from an evaluation without a trace beyond a traceback on stdout.
     """
     if "json" not in sample:
         return None
-    import json as json_mod
-
     raw = sample["json"]
     if isinstance(raw, dict):
         decoded = raw
     elif isinstance(raw, bytes):
-        decoded = json_mod.loads(raw.decode("utf-8"))
+        decoded = json.loads(raw.decode("utf-8"))
     else:
-        decoded = json_mod.loads(raw)
+        decoded = json.loads(raw)
     if "timestep" not in decoded:
         return None
     value = decoded["timestep"]
@@ -100,6 +100,11 @@ def _sidecar_timestep(sample: dict) -> Optional[torch.Tensor]:
         raise FatalSampleError(
             f"'timestep' must be one integer per sample (not null, a bool, a float, a string, a list or "
             f"an object); sample {sample.get('__key__')!r} carries {value!r} ({type(value).__name__})."
+        )
+    if not 0 <= int(value) < NUM_VALIDATION_TIMESTEPS:
+        raise FatalSampleError(
+            f"'timestep' must be in [0, {NUM_VALIDATION_TIMESTEPS - 1}]; "
+            f"sample {sample.get('__key__')!r} carries {int(value)}."
         )
     return torch.tensor(int(value))
 
@@ -130,7 +135,8 @@ def _collate_timesteps(samples) -> Optional[torch.Tensor]:
             f"{len(missing)} of {len(samples)} samples lack a 'timestep' field: "
             f"{missing[:8]}{' ...' if len(missing) > 8 else ''}. The batch mixes "
             f"samples from shards ingested with and without the timestep column; "
-            f"re-ingest the validation split so every sidecar carries it."
+            f"re-ingest the validation split into a fresh directory (ingest skips shards "
+            f"that already exist) so every sidecar carries it."
         )
 
     # Per sample, before stacking: torch.stack promotes a mix of dtypes, which would hide a bool

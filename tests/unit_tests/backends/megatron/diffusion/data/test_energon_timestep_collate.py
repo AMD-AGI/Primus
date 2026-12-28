@@ -17,6 +17,9 @@ bad sample) to raise instead of returning another batch.
 
 import io
 import json
+import os
+import subprocess
+import sys
 import tarfile
 from types import SimpleNamespace
 
@@ -32,6 +35,20 @@ MICRO_BATCH = 4
 _ABSENT = object()  # a sidecar without the field, as a shard ingested before the column was carried
 
 GOOD_FIRST_BATCH = [0, 4, 0, 4]
+
+# Run in a fresh interpreter (see ``_write_split``): argv is the dataset root, then the shard paths.
+_PREPARE_INDEX = """\
+import sys
+
+from megatron.energon import BaseWebdatasetFactory
+
+BaseWebdatasetFactory.prepare_dataset(
+    parent_path=sys.argv[1],
+    paths=sys.argv[2:],
+    split_parts_patterns=[("val", "val/.*\\\\.tar")],
+    workers=1,
+)
+"""
 
 
 def _npy(shape, fill):
@@ -66,12 +83,18 @@ def _write_split(root, timesteps):
             if timestep is not _ABSENT:
                 sidecar["timestep"] = timestep
             add(f"{key}.json", json.dumps(sidecar).encode())
-    energon.BaseWebdatasetFactory.prepare_dataset(
-        parent_path=str(root),
-        paths=["val/shard_000000.tar"],
-        split_parts_patterns=[("val", "val/.*\\.tar")],
-        workers=1,
+    # In a fresh interpreter: prepare_dataset forks a worker even with workers=1 and waits for it
+    # without a timeout, and forking the pytest process after earlier tests started threads can
+    # deadlock that worker. The child resolves the packages this session does.
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join(path for path in sys.path if path)}
+    result = subprocess.run(
+        [sys.executable, "-c", _PREPARE_INDEX, str(root), "val/shard_000000.tar"],
+        capture_output=True,
+        text=True,
+        timeout=300,
+        env=env,
     )
+    assert result.returncode == 0, f"Energon index build failed:\n{result.stdout}\n{result.stderr}"
     (root / ".nv-meta" / "dataset.yaml").write_text(
         "__module__: megatron.energon\n"
         "__class__: CrudeWebdataset\n"
@@ -133,7 +156,8 @@ def test_a_well_formed_split_reads_both_microbatches_in_order(validation_loader)
         pytest.param([1, 5, 2.5, 6], "one integer per sample.*k6", id="float"),
         pytest.param([1, 5, 2, True], "one integer per sample.*k7", id="bool"),
         pytest.param([1, 5, [2, 3], 6], "one integer per sample.*k6", id="not-a-scalar"),
-        # these three cannot even be turned into a tensor, so they fail in the cooker, not in collate
+        # all but `absent` are refused in the cooker (the sidecar helper); collate's own checks are
+        # covered directly in test_task_encoders.py
         pytest.param([1, 5, None, 6], "one integer per sample.*'k6' carries None", id="null"),
         pytest.param([1, "5", 2, 6], "one integer per sample.*'k5' carries '5'", id="string"),
         pytest.param([1, 5, 2, {"t": 7}], "one integer per sample.*'k7' carries", id="object"),

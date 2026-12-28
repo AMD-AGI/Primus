@@ -81,10 +81,11 @@ _warned_uncovered_equidistant = False
 
 
 def _warn_if_equidistant_undercovers(batch_size: int) -> None:
-    """Flag equidistant injection that cannot reach all eight timesteps.
+    """Flag equidistant injection that does not cover the eight timesteps equally.
 
-    ``arange(batch_size) % 8`` covers every timestep only when the width is a
-    multiple of 8; at width 2 it evaluates t=0 and t=1/8 alone. This is a
+    ``arange(batch_size) % 8`` covers the eight timesteps equally often only when
+    the width is a multiple of 8: at width 2 it evaluates t=0 and t=1/8 alone, and
+    at width 12 it evaluates the first four twice as often as the rest. This is a
     warning rather than an assertion because the shipped flux_535m recipes run
     validation at micro_batch_size 2 against the mock dataset, where the
     timestep is supplied per sample and this branch is never reached.
@@ -93,15 +94,19 @@ def _warn_if_equidistant_undercovers(batch_size: int) -> None:
     if batch_size % NUM_VALIDATION_TIMESTEPS == 0 or _warned_uncovered_equidistant:
         return
     _warned_uncovered_equidistant = True
+    if batch_size < NUM_VALIDATION_TIMESTEPS:
+        coverage = f"only timesteps 0..{batch_size - 1} and never sees the rest"
+    else:
+        coverage = "every timestep, but the first few more often than the rest"
     logger.warning(
         "eval_timestep_source='equidistant' with validation batch width %d, which is "
-        "not a multiple of %d: this evaluates only timesteps 0..%d and never sees the "
-        "rest, so val_loss is not comparable to the MLPerf reference. Raise the "
-        "validation micro_batch_size to a multiple of %d, or use a dataset carrying "
-        "per-sample timesteps with eval_timestep_source='dataset'.",
+        "not a multiple of %d: this evaluates %s, so val_loss is not comparable to "
+        "the MLPerf reference. Raise the validation micro_batch_size to a multiple of "
+        "%d, or use a dataset carrying per-sample timesteps with "
+        "eval_timestep_source='dataset'.",
         batch_size,
         NUM_VALIDATION_TIMESTEPS,
-        min(batch_size, NUM_VALIDATION_TIMESTEPS) - 1,
+        coverage,
         NUM_VALIDATION_TIMESTEPS,
     )
 
@@ -131,7 +136,8 @@ def resolve_validation_timesteps(batch, eval_timestep_source, batch_size, device
             "'timestep' field. The MLCommons val Arrow files provide a per-sample "
             "int32 'timestep' column; shards ingested before that column was carried "
             "through have sidecars of {'key': ...} only, so every eval against them "
-            "silently used injected timesteps instead. Re-ingest the val split, or "
+            "silently used injected timesteps instead. Re-ingest the val split into a "
+            "fresh directory (ingest skips shards that already exist), or "
             "set eval_timestep_source='equidistant' to inject t = index % 8 (which "
             "does not reproduce the dataset's image-to-timestep pairing)."
         )
