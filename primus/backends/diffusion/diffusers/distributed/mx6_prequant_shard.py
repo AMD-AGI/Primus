@@ -31,8 +31,9 @@ as ``AllGatherInput(dim=1)`` records, which FSDP2's copy-out concatenates along 
 A torch without the records gathers the slabs rank-major and Turbo's weight regroups them. Those weights pack on their own
 (no unit group: Turbo has no unit packer for them).
 
-The A6W4 payloads have two formats (Turbo's ``A6W4ShardPacker(..., one_pass_copy_out=)``): bf16 views of the bytes, which torch's default
-copy-out takes (shards of 64 rows), and uint8 payloads of shards of 32 rows, for a group whose all-gather output function is Turbo's
+The A6W4 payloads have three formats (Turbo's ``A6W4ShardPacker(..., one_pass_copy_out=, flat_payloads=)``): bf16 views of the bytes, which torch's default
+copy-out takes (shards of 64 rows), flat bf16 views for the rank-major gather of a torch without the records (shards of 32 rows, torch's default copy-out:
+:func:`a6w4_flat_payloads`), and uint8 payloads of shards of 32 rows, for a group whose all-gather output function is Turbo's
 one-pass ``A6W4CopyOut``, which ``distributed/mx6_prequant_gather.py`` installs after the FSDP wrapping. The format is a property of the weight's
 module (:func:`set_one_pass_copy_out`, set when the weight is converted and cleared by the install hook when a group cannot take the function),
 read when the weight's packer is built at its first all-gather: FSDP2 hands the hook the module that owns the parameter.
@@ -44,6 +45,11 @@ the vector ``fp8_weight_amax`` computes once per optimizer step) and from then o
 weight's ``scale_inv``, and ``fsdp_post_all_gather`` builds ``FP8H16PrequantizedWeight``; clearing it returns to the four A6W4 payloads. FSDP2
 sizes a parameter's all-gather outputs on its first gather, so a change of format is followed by Turbo's ``reset_fsdp2_gather_layout``
 (``mx6_prequant_switch.py`` does both). No parameter or ``_local_tensor`` is swapped: the shard is the same wrapper in both formats.
+
+The FP8 payloads have two layouts, chosen by the torch (:class:`_FP8AllGatherPlan`), with the same bytes in the weight the GEMMs read: with
+``AllGatherInput`` the column slabs are dim-1 records (K-major: uint8 payloads, Turbo's one-pass copy-out); without it the three payloads are flat bf16
+views, which FSDP2's default copy-out takes, the weight keeps the stacked slabs where FSDP2 put them and Turbo regroups them where the data gradient
+reads them (rank-major, ``FP8H16ShardPacker(..., col_layout="rank_major")``). The layout travels in the gather metadata; no key selects it.
 
 The module imports torch, so it is imported only when the key is on (``mx6_prequant_gather.py``).
 """
@@ -59,10 +65,18 @@ from torch.utils import _pytree as pytree
 
 _LOG = logging.getLogger(__name__)
 
-try:  # a torch whose FSDP2 gathers a payload along another dim than 0 (the K-major dgrad slabs of the A6W4 gather)
+# a torch whose FSDP2 gathers a payload along another dim than 0 has the K-major dgrad slabs of the A6W4 and FP8 gathers; without it
+# the slabs are gathered rank-major (flat payloads) and Turbo's weight regroups them
+try:
     from torch.distributed.fsdp.experimental import AllGatherInput
-except ImportError:  # the slabs are then gathered rank-major and Turbo's weight regroups them
+except ImportError:
     AllGatherInput = None
+
+
+def fp8_gather_layout() -> str:
+    """How the FP8 gather carries the MXFP4 column slabs: ``k_major`` (dim-1 records) on a torch with ``AllGatherInput``, else ``rank_major``."""
+    return "k_major" if AllGatherInput is not None else "rank_major"
+
 
 #: the ops that keep the wrapper: FSDP2 builds the sharded parameter and its flat storage from the full one with them, and the
 #: optimizer's state tensors and a checkpoint's shard views are made with them
@@ -125,6 +139,18 @@ def turbo_dist():
 #: module-level registry, like ``_UNIT_GROUPS``: FSDP2 makes new shard wrappers of the parameter (an attribute of one would be lost) and hands the
 #: pre-all-gather hook the module that owns the parameter. Two models in one process choose their payload formats on their own.
 _ONE_PASS_MODULES: "weakref.WeakSet" = weakref.WeakSet()
+
+
+def a6w4_flat_payloads(ops) -> bool:
+    """Whether the A6W4 gather of this torch takes Turbo's flat bf16 payloads (``A6W4ShardPacker(..., flat_payloads=True)``): a torch without
+    ``AllGatherInput`` gathers the dgrad slabs rank-major, which flat payloads serve with shards of 32 rows, the one-pass copy-out's rule and no installed
+    function. ``ops``: Turbo's ``ops.mxfp6_prequant``; one that predates the keyword (read off its shard rule) keeps the 2-D bf16 payloads and 64 rows.
+    A Turbo without the A6W4 shard rule at all is not asked about it: it answers False here, and ``require_a6w4_ops`` names what it lacks.
+    """
+    if AllGatherInput is not None:
+        return False
+    rule = getattr(ops, "mxfp6_a6w4_shard_unsupported", None)
+    return rule is not None and "flat_payloads" in inspect.signature(rule).parameters
 
 
 def set_one_pass_copy_out(module, flag: bool) -> None:
@@ -223,31 +249,34 @@ class _A6W4AllGatherPlan:
         world = mesh.size()
         self.mesh, self.mp_policy = mesh, mp_policy
         self.one_pass_copy_out = one_pass_copy_out_of(module)
-        # the keyword is passed only when it is on: a Turbo that predates it has the bf16 payloads only
+        ops = turbo_ops()
+        # the keywords are passed only when they are on: a Turbo that predates them has the 2-D bf16 payloads only. The uint8 payloads of the one-pass
+        # copy-out are for the dim-1 records; without the records the payloads are flat bf16 views (shards of 32 rows) when Turbo has them
         kwargs = {"one_pass_copy_out": True} if self.one_pass_copy_out else {}
-        self.packer = turbo_ops().A6W4ShardPacker(n, k, world, shard.dtype, shard.device, **kwargs)
+        if not kwargs and a6w4_flat_payloads(ops):
+            kwargs = {"flat_payloads": True}
+        self.packer = ops.A6W4ShardPacker(n, k, world, shard.dtype, shard.device, **kwargs)
         self.k_major = AllGatherInput is not None
         self.metadata = (n, k, world, "k_major" if self.k_major else "rank_major")
 
 
 class _FP8AllGatherPlan:
-    """The FP8 counterpart of :class:`_A6W4AllGatherPlan`: Turbo's shard packer for the FP8 rows and the dim-1 column payloads, and the gather
-    metadata. It needs FSDP2's ``AllGatherInput`` records and the uint8 payloads of the one-pass copy-out: there is no rank-major FP8 layout.
+    """The FP8 counterpart of :class:`_A6W4AllGatherPlan`: Turbo's shard packer for the FP8 rows and the column payloads, and the gather metadata.
+    ``layout`` is ``k_major`` with FSDP2's ``AllGatherInput`` records (the column slabs are dim-1 records, uint8, copied out by Turbo's one-pass
+    function) and ``rank_major`` without them (flat bf16 payloads, torch's own copy-out; Turbo regroups the stacked slabs).
     """
 
-    __slots__ = ("mesh", "mp_policy", "packer", "n", "k", "world")
+    __slots__ = ("mesh", "mp_policy", "packer", "n", "k", "world", "layout")
 
     def __init__(self, shard: torch.Tensor, mesh, outer_size, mp_policy):
         _check_param_dtype(shard, mp_policy)
-        if AllGatherInput is None:
-            raise RuntimeError(
-                "the FP8 gather of the A6W4 -> FP8 switch needs a torch whose FSDP2 gathers a payload along dim 1 (AllGatherInput): the "
-                "FP8 weight has no rank-major layout"
-            )
         n, k = outer_size
         world = mesh.size()
         self.mesh, self.mp_policy = mesh, mp_policy
-        self.packer = turbo_fp8_ops().FP8H16ShardPacker(n, k, world, shard.dtype, shard.device)
+        self.layout = fp8_gather_layout()
+        # the keyword is passed only for rank-major: a Turbo that predates it has the K-major packer only (the build hook says so)
+        kwargs = {"col_layout": "rank_major"} if self.layout == "rank_major" else {}
+        self.packer = turbo_fp8_ops().FP8H16ShardPacker(n, k, world, shard.dtype, shard.device, **kwargs)
         self.n, self.k, self.world = n, k, world
 
 
@@ -462,24 +491,30 @@ class MXFP6A6W4ShardWeight(MXFP6ShardWeight):
 
     def _pre_all_gather_fp8(self, amax, mesh, outer_size, mp_policy):
         """The payloads of the FP8 gather: the shard's E4M3 rows (flat), its MXFP4 H16 column slabs as dim-1 records (the K-major planes the
-        backward reads, once concatenated), and the step's ``scale_inv`` in the metadata (the same on every rank: it is not gathered).
+        backward reads, once concatenated) or, on a torch without the records, flat bf16 payloads that Turbo's weight regroups, and the step's
+        ``scale_inv`` in the metadata (the same on every rank: it is not gathered). Only a rank-major gather names its layout in the metadata.
         """
         plan = self._fp8_plan
         if plan is None or plan.mesh is not mesh or plan.mp_policy is not mp_policy:
             plan = self._fp8_plan = _FP8AllGatherPlan(self._tensor, mesh, outer_size, mp_policy)
         fp8, col_q, col_s, scale_inv = plan.packer(self._tensor, amax)
+        if plan.layout == "rank_major":
+            return [fp8, col_q, col_s], (FP8_METADATA, plan.n, plan.k, plan.world, scale_inv, plan.layout)
         payloads = [fp8, AllGatherInput(col_q, dim=1), AllGatherInput(col_s, dim=1)]
         return payloads, (FP8_METADATA, plan.n, plan.k, plan.world, scale_inv)
 
     def fsdp_post_all_gather(self, all_gather_outputs, metadata, param_dtype, *, out=None):
         if metadata[0] == FP8_METADATA:
-            _, n, k, world, scale_inv = metadata
+            _, n, k, world, scale_inv, *layout = metadata
             if out is not None:
-                # FSDP2 re-allocated the gathered buffers, and this step's scale is a new value: the planes are re-filled in place, the scale is not
+                # FSDP2 re-allocated the gathered buffers, and this step's scale is a new value: the planes (or the stacked slabs a rank-major
+                # weight regroups where it reads them) are re-filled in place, the scale is not
                 out.refill(scale_inv)
                 return None
+            # a K-major gather is what Turbo's weight reads by default
+            kwargs = {"col_layout": layout[0]} if layout else {}
             weight = turbo_fp8_ops().FP8H16PrequantizedWeight.gather(
-                *all_gather_outputs, scale_inv, n, k, world, param_dtype
+                *all_gather_outputs, scale_inv, n, k, world, param_dtype, **kwargs
             )
             return weight, tuple(weight.owned_buffers)
         if out is not None:
