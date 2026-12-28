@@ -484,6 +484,10 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
         device = self.device_type  # chosen with the mesh in setup()
         if device == "cuda":
             device = f"cuda:{torch.cuda.current_device()}"
+        # ``load`` may draw the random init from the global generators. A process starts with generators seeded at random,
+        # per process and per rank: seed first, with the same seed on every rank, so the init is the same on every rank and
+        # in every process
+        torch.manual_seed(int(training.get("seed", 0)))
         model = self.registration.primus_cls.load(
             args.model["config"], torch_dtype=torch.float32
         )  # fp32 masters

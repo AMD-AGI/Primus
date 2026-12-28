@@ -149,6 +149,37 @@ def test_missing_stage_fails_at_init(tmp_path, fresh_options, tiny_source):
         t.init()
 
 
+def test_the_model_build_draws_from_generators_seeded_with_training_seed(
+    tmp_path, fresh_options, tiny_source, monkeypatch
+):
+    """``load`` of a model whose init draws from the global generators must see them seeded with ``training.seed``: a
+    fresh process starts with random generators (per process, and per rank), so a run twice, or one rank against
+    another, would otherwise build different weights from one config."""
+    draws = []
+    real_load = PrimusWan22A14BTransformer.load.__func__
+
+    def load(cls, config, torch_dtype=None):
+        draws.append(torch.rand(4))  # the first draw of an init from the global generator
+        return real_load(cls, config, torch_dtype=torch_dtype)
+
+    monkeypatch.setattr(PrimusWan22A14BTransformer, "load", classmethod(load))
+    args = _args(
+        tmp_path,
+        HIGH_NOISE,
+        training={"steps": 1, "output_dir": str(tmp_path / "out"), "save_steps": 0, "seed": 7},
+    )
+    for start in (111, 222):  # two processes: the generators start somewhere else each time
+        torch.manual_seed(start)
+        t = _trainer(args)
+        t.setup()
+        t.init()
+        t.cleanup()
+    torch.manual_seed(7)
+    expected = torch.rand(4)
+    assert len(draws) == 2
+    assert torch.equal(draws[0], expected) and torch.equal(draws[1], expected)
+
+
 def test_resume_continues_the_same_expert_and_refuses_the_other(tmp_path, fresh_options, tiny_source):
     first = _trainer(_args(tmp_path, HIGH_NOISE, steps=3))
     first.setup()
