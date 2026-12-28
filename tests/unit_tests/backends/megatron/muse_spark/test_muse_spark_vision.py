@@ -1825,6 +1825,7 @@ def test_the_lean_layers_are_megatrons_layers_bit_for_bit(_one_rank, lean):
     _same_bits(_tower_step(block, pixels, _LEAN_GRID, probe), _tower_step(loop, pixels, _LEAN_GRID, probe))
     assert took == [True, True]
     plan = vn._PLANS[loop.decoder]
+    assert all(m is not loop.decoder for m in plan.containers)  # the plan must not keep its weak key alive
     assert len(plan.layers) == len(loop.decoder.layers) and plan.window is not None and plan.frame is not None
     # a bf16 tower
     block.bfloat16(), loop.bfloat16()

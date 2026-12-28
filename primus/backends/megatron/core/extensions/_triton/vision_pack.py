@@ -88,14 +88,10 @@ def _unpack_qkv_grad_kernel(
     tl.store(dst + 2 * HD + i, g.to(DX.dtype.element_ty), mask=live)
 
 
-def _block(n: int) -> int:
-    """A program's extent along the heads / the head dim: the next power of two (Triton's arange);
-    the rest is masked."""
-    return 1 << max(n - 1, 0).bit_length()
-
-
 def _constants(heads: int, head_dim: int) -> dict:
-    return dict(NH=heads, HD=head_dim, HB=_block(heads), DB=_block(head_dim), num_warps=_WARPS)
+    # HB / DB: a program's extent along the heads / the head dim (Triton's arange: a power of two)
+    block = triton.next_power_of_2
+    return dict(NH=heads, HD=head_dim, HB=block(heads), DB=block(head_dim), num_warps=_WARPS)
 
 
 def _check(cond: bool, what: str):

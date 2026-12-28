@@ -124,8 +124,9 @@ class _Plan:
     linear_proj, pre_mlp_layernorm, linear_fc1, linear_fc2, window layer?, bf16x3 linears?)``, or
     None when the stack is not one the loop runs. ``links``: ``(parent._modules, name, module)`` of
     every module read, to see a replaced one. ``containers`` / ``linears``: the modules the loop
-    does not call. ``sizes``: ``(heads, head_dim)``; ``scale``: the attention's softmax scale.
-    ``told``: the hook that last kept the loop off (logged once per reason)."""
+    does not call (the block itself is not among them: it is the plan's weak key). ``sizes``:
+    ``(heads, head_dim)``; ``scale``: the attention's softmax scale. ``told``: the hook that last
+    kept the loop off (logged once per reason)."""
 
     __slots__ = ("layers", "links", "containers", "linears", "sizes", "scale", "window", "frame", "told")
 
@@ -313,7 +314,7 @@ def _fill(plan: _Plan, block) -> Optional[str]:
     if len(sizes) != 1:
         return "the layers' attentions differ in heads, head width or scale"
     # a module the loop skips must own no parameter: DDP's pre-hook on it then covers nothing
-    if any(p is not None for m in plan.containers for p in m._parameters.values()):
+    if any(p is not None for m in (block, *plan.containers) for p in m._parameters.values()):
         return "a block, layer, attention or MLP module owns a parameter"
     nh, hd, plan.scale = sizes.pop()
     plan.sizes = (nh, hd)
@@ -330,7 +331,7 @@ def _not_used(reason: str) -> None:
 
 def _plan(block) -> _Plan:
     plan = _Plan()
-    plan.layers, plan.containers, plan.linears = None, [block], []
+    plan.layers, plan.containers, plan.linears = None, [], []
     plan.window = plan.frame = plan.sizes = plan.scale = plan.told = None
     plan.links = [(block._modules, "layers", block._modules.get("layers"))]
     try:
@@ -344,7 +345,7 @@ def _plan(block) -> _Plan:
     return plan
 
 
-def _hook_reason(plan: _Plan) -> Optional[str]:
+def _hook_reason(plan: _Plan, block) -> Optional[str]:
     """The hook that the loop would skip (see the module docstring), or None."""
     for name in (
         "_global_forward_pre_hooks",
@@ -354,7 +355,7 @@ def _hook_reason(plan: _Plan) -> Optional[str]:
     ):
         if getattr(_torch_module, name, None):
             return "a global module hook is registered"
-    for module in plan.containers:
+    for module in (block, *plan.containers):
         if module._forward_hooks or module._backward_hooks or module._backward_pre_hooks:
             return f"a {type(module).__name__} has a forward or backward hook"
         for hook in module._forward_pre_hooks.values():
@@ -397,7 +398,7 @@ def lean_stack(block, hidden, rotary_pos_emb, packed_seq_params) -> Optional[tor
         plan = _PLANS[block] = _plan(block)
     if plan.layers is None or not torch.is_grad_enabled() or hidden.dim() != 2:
         return None
-    reason = _hook_reason(plan)
+    reason = _hook_reason(plan, block)
     if reason is not None:
         if reason != plan.told:
             plan.told = reason
