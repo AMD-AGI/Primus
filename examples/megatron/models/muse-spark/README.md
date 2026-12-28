@@ -139,6 +139,8 @@ GPUS_PER_NODE=1 bash ./runner/primus-cli direct -- train posttrain \
 | `MBS`, `GBS` | `1`, `2` | micro / global batch size |
 | `TRAIN_ITERS` | `20` | iterations |
 
+A switch that needs another one stops the run with a `ValueError` when that one is off: to run the tower without the FlyDSL attention, set `PRIMUS_VISION_FLYDSL_ATTENTION`, `PRIMUS_VISION_FUSED_ATTENTION` and `PRIMUS_VISION_LEAN_LAYERS` to `false`.
+
 The log's `tokens/s/GPU` counts `seq_length` per sample; read `unpadded tokens/s/GPU` (the samples' own tokens) or
 the step time. See `docs/04-technical-guides/native-sft-lora.md` (image question answering) for the batch layouts.
 

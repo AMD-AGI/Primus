@@ -362,6 +362,32 @@ def test_the_config_refuses_a_trainable_tower_without_the_tower():
     )
 
 
+def test_the_config_refuses_a_vision_switch_without_the_one_it_runs_on():
+    pytest.importorskip("megatron.core")
+    from tests.unit_tests.backends.megatron.muse_spark.test_muse_spark_vision_fields import (
+        KW,
+        _config_cls,
+    )
+
+    cls = _config_cls()
+    chain = [
+        "muse_spark_vision",
+        "muse_spark_vision_flydsl_attention",
+        "muse_spark_vision_fused_attention",
+        "muse_spark_vision_lean_layers",
+    ]
+    gemm = ["muse_spark_vision", "muse_spark_vision_bf16x3_gemm", "muse_spark_vision_bf16x1_backward"]
+    for names in (chain, gemm):
+        for i, name in enumerate(names):
+            assert getattr(cls(**KW, **dict.fromkeys(names[: i + 1], True)), name) is True
+            if i:  # every switch below it on, the one it runs on off
+                on = dict.fromkeys(names[: i - 1] + [name], True)
+                with pytest.raises(ValueError, match=f"{name} needs {names[i - 1]}: true"):
+                    cls(**KW, **on)
+    # a bf16 tower (no muse_spark_vision_fp32) keeps the bf16x3 switch: its linears run as without it
+    assert cls(**KW, **dict.fromkeys(gemm, True)).muse_spark_vision_fp32 is False
+
+
 @pytest.mark.parametrize("nonblocking", [False, True])
 def test_the_forward_step_drops_the_image_padding(nonblocking):
     from functools import partial

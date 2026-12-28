@@ -357,6 +357,16 @@ class MuseSparkTransformerConfig(TransformerConfig):
             raise ValueError(
                 "muse_spark_vision_trainable needs muse_spark_vision: true (the tower is not built)"
             )
+        # a switch that runs on top of another one: without that one the layers would keep the
+        # slower path and the run would only seem to use the switch
+        for name, needs in (
+            ("muse_spark_vision_fused_attention", "muse_spark_vision_flydsl_attention"),
+            ("muse_spark_vision_lean_layers", "muse_spark_vision_fused_attention"),
+            ("muse_spark_vision_bf16x3_gemm", "muse_spark_vision"),
+            ("muse_spark_vision_bf16x1_backward", "muse_spark_vision_bf16x3_gemm"),
+        ):
+            if getattr(self, name) and not getattr(self, needs):
+                raise ValueError(f"{name} needs {needs}: true")
         if self.muse_spark_vision:
             # the sizes the build uses (unset: RELEASED_VISION; in training the record patch
             # sets muse_spark_vision_fields from the checkpoint record before this runs), cut:
