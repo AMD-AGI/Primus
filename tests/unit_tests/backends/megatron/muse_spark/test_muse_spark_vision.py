@@ -1168,6 +1168,17 @@ def test_the_fused_attention_falls_back_to_megatrons_forward(_one_rank, fused, m
     assert attention._fused_plan(hidden, freqs, short) is None
     none = va.MuseSparkVisionPackedSeqParams(qkv_format="sbhd")
     assert attention._fused_plan(hidden, freqs, none) is None
+    # forward: a call that carries nothing but the fused arguments is fused; any other argument of
+    # Megatron's forward goes to Megatron's forward (whose core attention refuses a bias)
+    launches.clear()
+    fused_args = dict(rotary_pos_emb=freqs, packed_seq_params=params)
+    fused_out, _ = attention(hidden, None, attention_bias=None, **fused_args)
+    assert launches == ["pack"]
+    launches.clear()
+    with pytest.raises(ValueError, match="attention bias"):
+        attention(hidden, None, attention_bias=torch.zeros(1), **fused_args)
+    megatrons_out, _ = attention(hidden, None, None, **fused_args)  # a positional argument past the mask
+    assert launches == [] and megatrons_out.shape == fused_out.shape
     # the tables are formed once per angles tensor
     cos, sin = params.rope_tables(freqs)
     assert params.rope_tables(freqs)[0] is cos and cos.shape == (24, 16) and cos.dtype == torch.float32
@@ -1822,7 +1833,8 @@ def test_the_lean_layers_are_megatrons_layers_bit_for_bit(_one_rank, lean):
     _same_bits(want, _tower_step(loop, pixels, _LEAN_GRID, probe))
     # the plan is kept: the second step runs the loop again, on new values
     pixels = pixels.flip(0)
-    _same_bits(_tower_step(block, pixels, _LEAN_GRID, probe), _tower_step(loop, pixels, _LEAN_GRID, probe))
+    soft = _tower_step(block, pixels, _LEAN_GRID, probe)
+    _same_bits(soft, _tower_step(loop, pixels, _LEAN_GRID, probe))
     assert took == [True, True]
     plan = vn._PLANS[loop.decoder]
     assert all(m is not loop.decoder for m in plan.containers)  # the plan must not keep its weak key alive
@@ -1832,7 +1844,7 @@ def test_the_lean_layers_are_megatrons_layers_bit_for_bit(_one_rank, lean):
         for layer in tower.decoder.layers:
             layer.self_attention.core_attention.scale *= 4
     sharp = _tower_step(block, pixels, _LEAN_GRID, probe)
-    assert not torch.equal(sharp[0], want[0])
+    assert not torch.equal(sharp[0], soft[0])
     _same_bits(sharp, _tower_step(loop, pixels, _LEAN_GRID, probe))
     assert vn._PLANS[loop.decoder] is plan
     # a bf16 tower
@@ -1962,7 +1974,9 @@ def test_the_lean_layers_keep_the_pre_hooks_of_what_they_read(_one_rank, lean):
     declines(layer.self_attention.linear_proj.register_forward_hook(lambda module, args, out: None))
     declines(layer.mlp.linear_fc1.register_full_backward_hook(lambda module, gin, gout: None))
     declines(torch.nn.modules.module.register_module_forward_hook(lambda module, args, out: None))
-    assert calls == ["pre", "post"]  # run by Megatron's block
+    declines(loop.decoder.register_forward_hook(lambda module, args, out: calls.append("block")))
+    declines(loop.decoder.register_forward_pre_hook(lambda module, args: None))
+    assert calls == ["pre", "post", "block"]  # run by Megatron's block
     # a hook on a norm needs nothing: the loop calls the norms
     handle = layer.input_layernorm.register_forward_hook(lambda module, args, out: calls.append("norm"))
     _same_bits(want, _tower_step(loop, pixels, _LEAN_GRID, probe))
@@ -2132,6 +2146,10 @@ def test_the_lean_layers_decline_what_they_do_not_cover(_one_rank, lean, monkeyp
             "fp32_residual_connection",
         ),
         (lambda tower: setattr(tower.decoder, "final_layernorm", torch.nn.Identity()), "final norm"),
+        (
+            lambda tower: tower.decoder.register_parameter("extra", torch.nn.Parameter(torch.zeros(1))),
+            "owns a parameter",
+        ),
     ):
         _, other = _lean_towers()
         change(other)
@@ -2167,6 +2185,14 @@ def test_the_lean_layers_decline_what_they_do_not_cover(_one_rank, lean, monkeyp
     with caplog.at_level(logging.WARNING):
         through_the_block(other)
     assert "its attention is not the fused vision attention" in caplog.text
+    # a layer appended to the stack is seen at the next call: the plan is made again, with it
+    more_block, more_loop = _lean_towers()
+    block.decoder.layers.append(more_block.decoder.layers[-1])
+    loop.decoder.layers.append(more_loop.decoder.layers[-1])
+    deeper = _tower_step(block, pixels, _LEAN_GRID, probe)
+    assert not torch.equal(deeper[0], want[0])
+    _same_bits(deeper, _tower_step(loop, pixels, _LEAN_GRID, probe))
+    assert took[-1] is True and len(vn._PLANS[loop.decoder].layers) == len(loop.decoder.layers)
 
 
 def test_the_lean_linear_is_megatrons_linear_function(_one_rank):

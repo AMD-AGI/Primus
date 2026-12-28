@@ -123,7 +123,8 @@ class _Plan:
     """What the loop reads of one block. ``layers``: per layer ``(input_layernorm, linear_qkv,
     linear_proj, pre_mlp_layernorm, linear_fc1, linear_fc2, window layer?, bf16x3 linears?,
     core_attention)``, or None when the stack is not one the loop runs. ``links``:
-    ``(parent._modules, name, module)`` of every module read, to see a replaced one.
+    ``(parent._modules, name, module)`` of every module read, to see a replaced one, and the
+    name a layer appended to the stack would take (None).
     ``containers`` / ``linears``: the modules the loop does not call (the block itself is not
     among them: it is the plan's weak key). ``sizes``: ``(heads, head_dim)``; the softmax scale
     is read from the layer's core attention at each call, as the attention's own forward reads
@@ -331,6 +332,7 @@ def _plan(block) -> _Plan:
     plan.links = [(block._modules, "layers", block._modules.get("layers"))]
     try:
         plan.links += [(block.layers._modules, name, layer) for name, layer in block.layers._modules.items()]
+        plan.links.append((block.layers._modules, str(len(block.layers)), None))  # no layer after the last
         reason = _fill(plan, block)
     except AttributeError as exc:  # another Megatron's modules: not the stack the loop stands in for
         reason = f"{type(exc).__name__}: {exc}"
