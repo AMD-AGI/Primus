@@ -309,9 +309,9 @@ class MuseSparkGatedResidual(nn.Module):
     def gated(self, branch: torch.Tensor, residual: torch.Tensor) -> torch.Tensor:
         if self.compile and self.training and branch.is_cuda:
             post_weight = getattr(self.post_norm, "weight", None)
-            post_gain = None if post_weight is None else centered_gain(post_weight)
             nxt = self.__dict__.get("_next_norm")
             if nxt is not None and _next_norm_weight_ready(nxt, residual):
+                post_gain = None if post_weight is None else centered_gain(post_weight)
                 h, y = compiled(gated_residual_norm_math)(
                     branch,
                     residual,
@@ -330,6 +330,7 @@ class MuseSparkGatedResidual(nn.Module):
                 )
                 if out is not None:
                     return out
+            post_gain = None if post_weight is None else centered_gain(post_weight)
             return compiled(gated_residual_math)(
                 branch, residual, self.gate, post_gain, self.temperature, self.post_norm.eps
             )
