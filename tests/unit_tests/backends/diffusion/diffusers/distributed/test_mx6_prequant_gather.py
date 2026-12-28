@@ -361,7 +361,7 @@ def test_an_a6w4_weight_takes_the_a6w4_shard_weight_and_no_unit_group(fake_a6w4_
     assert type(model.blocks[1].up.weight.data) is MXFP6ShardWeight  # the other unit has no A6W4 weight
 
 
-def test_the_a6w4_shard_rule_is_turbos_and_keeps_the_bf16_gather(fake_a6w4_turbo):
+def test_the_a6w4_shard_rule_is_turbos_and_keeps_the_bf16_gather(fake_a6w4_turbo, records):
     model = _Model()
     for block in model.blocks:
         block.up.config = _config(backend=_BackendType.FLYDSL, a6w4=True)
@@ -584,6 +584,14 @@ class _Record:
 
     def __init__(self, tensor, *, dim):
         self.tensor, self.dim = tensor, dim
+
+
+@pytest.fixture
+def records(monkeypatch):
+    """A torch with FSDP2's ``AllGatherInput`` records (2.16): the dim-1 records of 2-D bf16 payloads and their 64-row rule are what a gather without the
+    one-pass copy-out uses there. A torch without them (2.14, 2.15) gathers flat payloads of shards of 32 rows.
+    """
+    monkeypatch.setattr(shard_mod, "AllGatherInput", _Record)
 
 
 def _a6w4_shard(rows=64, cols=64, dtype=torch.float32):
@@ -937,7 +945,7 @@ def test_with_a_route_the_a6w4_weights_take_shards_of_32_rows_and_uint8_payloads
 
 
 def test_without_a_route_the_a6w4_weights_keep_the_bf16_payloads_and_it_is_logged_once(
-    fake_turbo, monkeypatch, caplog
+    fake_turbo, records, monkeypatch, caplog
 ):
     _turbo(monkeypatch, route=NO_ROUTE)
     model = _build(monkeypatch, caplog, (4,))  # 64-row shards: the bf16 payloads take them
@@ -956,13 +964,91 @@ def test_without_a_route_the_a6w4_weights_keep_the_bf16_payloads_and_it_is_logge
     assert all(t.dtype == torch.bfloat16 for t in inputs[:2])
 
 
-def test_without_a_route_the_64_row_rule_applies(fake_turbo, monkeypatch, caplog):
+def test_without_a_route_the_64_row_rule_applies(fake_turbo, records, monkeypatch, caplog):
     _turbo(monkeypatch, route=NO_ROUTE)
     with pytest.raises(ValueError, match="no linear takes it.*fake a6w4"):
         _build(monkeypatch, caplog, (8,))  # 32-row shards need the one-pass copy-out
 
 
-def test_a_turbo_without_the_install_helper_is_the_no_route_case(fake_turbo, monkeypatch, caplog):
+@pytest.fixture
+def no_records(monkeypatch):
+    """A torch 2.14 / 2.15: no ``AllGatherInput`` records (the dgrad slabs are gathered rank-major) and no route for the one-pass copy-out."""
+    monkeypatch.setattr(shard_mod, "AllGatherInput", None)
+
+
+def test_without_the_records_the_a6w4_gather_takes_flat_payloads_and_32_row_shards(
+    fake_turbo, no_records, monkeypatch, caplog
+):
+    """Turbo's flat bf16 payloads serve a rank-major gather with shards of whole 32-row blocks on torch's own copy-out, so every Flux weight splits over
+    32 ranks without the one-pass copy-out; nothing is lost, so the default key's fallback is logged but is not a warning.
+    """
+    _turbo(monkeypatch, route=NO_ROUTE)
+    model = _build(monkeypatch, caplog, (8,))  # 32-row shards at world 8
+    assert _converted(model) == [True, True] and _marked(model) == []
+    assert "flat payloads of a rank-major gather: shards of 32 rows" in caplog.text
+    assert not _warnings(caplog, "takes no all-gather output function")
+    shard = _a6w4_shard(rows=32, cols=64)
+    inputs, metadata = _a6w4_pre(shard, world=8, module=model.blocks[0].up)
+    packer = shard._plan.packer
+    assert packer.flat_payloads is True and packer.one_pass_copy_out is False
+    assert metadata == (256, 64, 8, "rank_major")
+    assert len(inputs) == 4 and all(t.dtype == torch.bfloat16 and t.ndim == 1 for t in inputs)
+
+
+def test_without_the_records_a_turbo_that_predates_flat_payloads_keeps_the_64_row_rule(
+    fake_turbo, no_records, monkeypatch, caplog
+):
+    _turbo(monkeypatch, route=NO_ROUTE, flat=False)
+    with pytest.raises(ValueError, match="no linear takes it.*fake a6w4"):
+        _build(monkeypatch, caplog, (8,))
+    model = _build(monkeypatch, caplog, (4,))  # 64-row shards: the 2-D bf16 payloads take them
+    assert _converted(model) == [True, True]
+    assert _warnings(caplog, "takes no all-gather output function")  # the old message: a warning, 64 rows
+    shard = _a6w4_shard(rows=64, cols=64)
+    _a6w4_pre(shard, world=4, module=model.blocks[0].up)
+    packer = shard._plan.packer
+    assert (
+        packer.flat_payloads is False and packer.keyword_passed is False
+    )  # no keyword for a Turbo that predates it
+
+
+def test_without_the_records_an_explicit_true_is_still_refused_and_names_the_rows(
+    fake_turbo, no_records, monkeypatch, caplog
+):
+    _turbo(monkeypatch, route=NO_ROUTE)
+    with pytest.raises(
+        ValueError, match=rf"{re.escape(ONE_PASS)}: true cannot be honoured.*shards of 32 rows"
+    ):
+        _build(monkeypatch, caplog, (8,), **{KEY: True})
+
+
+def test_without_the_records_a_turbo_without_the_a6w4_gather_gets_the_named_refusal(
+    fake_turbo, no_records, monkeypatch, caplog
+):
+    """The build asks the shard rule whether it takes flat payloads before ``convert_weights`` checks the A6W4 surface. A Turbo with neither the
+    surface nor the copy-out names has no rule to ask: the refusal names what it lacks, not an AttributeError on the rule.
+    """
+    _turbo(monkeypatch, without=(*fake4.SURFACE, "a6w4_copy_out_route", "install_a6w4_copy_out"))
+    with pytest.raises(
+        ValueError, match=r"lacks A6W4ShardPacker, MXFP6A6W4PrequantizedWeight, mxfp6_a6w4_shard_unsupported"
+    ):
+        _build(monkeypatch, caplog, (8,))
+    assert shard_mod.a6w4_flat_payloads(shard_mod.turbo_ops()) is False
+
+
+def test_the_flat_rule_is_what_the_gather_converts_by_and_a_function_that_fails_is_not_needed(
+    fake_turbo, no_records, monkeypatch
+):
+    """With flat payloads an install that hooks no group (the route is gone) falls back to flat payloads of 32 rows, not to a refusal."""
+    _turbo(monkeypatch, route="all_gather_output_fn")
+    _install_hook(monkeypatch, fake4.FakeInstall("none", None, 0, 0))
+    _load(A6W4_GOOD, {"bf16_all_gather": True})
+    model = _Fsdp2Weights([(256, 64)])  # 32-row shards at world 8
+    assert gather.MXFP6A6W4CopyOutBuildHook().apply(model, None) is model
+    assert not gather.one_pass_modules(model)
+
+
+def test_a_turbo_without_the_install_helper_is_the_no_route_case(fake_turbo, records, monkeypatch, caplog):
     _turbo(monkeypatch, without=("a6w4_copy_out_route", "install_a6w4_copy_out"))
     model = _build(monkeypatch, caplog, (4,))
     assert _converted(model) == [True, True] and _marked(model) == []
@@ -975,7 +1061,7 @@ def test_a_turbo_with_only_the_route_function_cannot_install(fake_turbo, monkeyp
     assert _marked(model) == [] and "lacks install_a6w4_copy_out" in caplog.text
 
 
-def test_the_key_off_keeps_the_bf16_payloads_without_asking_turbo(fake_turbo, monkeypatch, caplog):
+def test_the_key_off_keeps_the_bf16_payloads_without_asking_turbo(fake_turbo, records, monkeypatch, caplog):
     ops = _turbo(monkeypatch)
     calls = []
     ops.a6w4_copy_out_route = lambda: calls.append(1) or "all_gather_output_fn"
@@ -1169,7 +1255,7 @@ def test_an_explicit_true_that_the_install_cannot_honour_is_refused(fake_turbo, 
 
 
 def test_a_function_that_cannot_be_installed_is_refused_when_a_weight_needs_32_row_shards(
-    fake_turbo, monkeypatch
+    fake_turbo, records, monkeypatch
 ):
     _install_hook(monkeypatch, fake4.FakeInstall("none", None, 0, 0))
     _load(A6W4_GOOD, {"bf16_all_gather": True})
@@ -1299,7 +1385,7 @@ def test_the_fake_packer_takes_the_keyword_the_turbo_packer_takes():
     cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "A6W4ShardPacker")
     init = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "__init__")
     assert [a.arg for a in init.args.args] == ["self", "n", "k", "world", "dtype", "device"]
-    assert [a.arg for a in init.args.kwonlyargs] == ["one_pass_copy_out"]
+    assert [a.arg for a in init.args.kwonlyargs] == ["one_pass_copy_out", "flat_payloads"]
     fake_init = fake4.FakeA6W4ShardPacker.__init__
     import inspect
 
@@ -1311,4 +1397,5 @@ def test_the_fake_packer_takes_the_keyword_the_turbo_packer_takes():
         "dtype",
         "device",
         "one_pass_copy_out",
+        "flat_payloads",
     ]

@@ -17,6 +17,9 @@ FSDP2 see, and bytes that let a test check the layout and the scale end to end:
   column payloads 2-D, ``[K, ns/2]`` (two 4-bit codes per byte: the high nibbles of rows ``2j`` and ``2j + 1`` of the shard's transpose) and
   ``[K, ns/32]`` (the sum of each 32-row block of codes modulo 256), so that the ranks' payloads concatenated along dim 1 are the K-major planes of the
   full weight (what FSDP2's copy-out of ``AllGatherInput(dim=1)`` records builds);
+* ``col_layout="rank_major"`` (a torch without ``AllGatherInput``): the packer returns the three payloads flat, as bf16 views of the bytes, which torch's
+  default copy-out concatenates rank-major; the gathered weight keeps the stacked column slabs ``[world, K, ns/2]`` / ``[world, K, ns/32]`` and
+  ``fp8_h16_col_regroup`` builds the K-major planes (the dim-1 concatenation) where the weight checks them, as Turbo's lazy ``_col_pack`` does;
 * the gathered weight (``gather``) reads the rows as they are, checks that its column planes are those of its rows (a layout the all-gather got wrong fails at
   the first use), owns its ``scale_inv`` (``refill`` writes it in place, as the real one does) and computes with the bf16 weight it rebuilds.
 
@@ -35,6 +38,9 @@ from torch.utils import _pytree as pytree
 
 #: the names of the FP8 surface a Turbo needs for the gather (``mx6_prequant_gather.FP8_TURBO_NAMES``)
 SURFACE = ("FP8H16ShardPacker", "FP8H16PrequantizedWeight", "fp8_h16_shard_unsupported", "fp8_weight_amax")
+
+#: what a torch without ``AllGatherInput`` needs on top (``mx6_prequant_gather.FP8_RANK_MAJOR_NAMES``)
+RANK_MAJOR_SURFACE = ("fp8_h16_col_regroup",)
 
 
 def fp8_h16_shard_unsupported(n: int, k: int, world: int) -> Optional[str]:
@@ -55,6 +61,14 @@ def _block_sums(code_rows: torch.Tensor) -> torch.Tensor:
     return (code_rows.to(torch.int32).view(rows // 32, 32, k).sum(1) % 256).to(torch.uint8).t().contiguous()
 
 
+def fp8_h16_col_regroup(g_col_q: torch.Tensor, g_col_s: torch.Tensor, n: int, k: int, world: int):
+    """Turbo's regroup: the stacked rank-major slabs (any dtype, flat or not) -> the K-major planes ``[K, N/2]`` / ``[K, N/32]`` (the dim-1 cat)."""
+    ns = n // world
+    q = g_col_q.view(torch.uint8).reshape(world, k, ns // 2)
+    s = g_col_s.view(torch.uint8).reshape(world, k, ns // 32)
+    return torch.cat(list(q), dim=1), torch.cat(list(s), dim=1)
+
+
 def _nibbles(code_rows: torch.Tensor) -> torch.Tensor:
     """``[rows, K]`` int8 codes -> ``[K, rows/2]`` uint8: the high nibbles of rows ``2j`` (low) and ``2j + 1`` (high) of every column."""
     hi = (code_rows.view(torch.uint8) >> 4).t().contiguous()  # [K, rows]
@@ -62,11 +76,15 @@ def _nibbles(code_rows: torch.Tensor) -> torch.Tensor:
 
 
 class FakeFP8H16ShardPacker:
-    """The fake of ``FP8H16ShardPacker``: ``(fp8 flat, col_q [K, ns/2], col_s [K, ns/32], scale_inv)`` of a shard and the weight's global amax."""
+    """The fake of ``FP8H16ShardPacker``: ``(fp8 flat, col_q [K, ns/2], col_s [K, ns/32], scale_inv)`` of a shard and the weight's global amax
+    (``col_layout="rank_major"``: the three payloads flat, as bf16 views)."""
 
     instances = []
 
-    def __init__(self, n, k, world, dtype, device):
+    def __init__(self, n, k, world, dtype, device, *, col_layout="k_major"):
+        if col_layout not in ("k_major", "rank_major"):
+            raise ValueError(f"col_layout must be one of ('k_major', 'rank_major'), got {col_layout!r}")
+        self.col_layout = col_layout
         reason = fp8_h16_shard_unsupported(n, k, world)
         if reason is not None:
             raise ValueError(f"FP8 pre-quantized gather: {reason}")
@@ -95,7 +113,10 @@ class FakeFP8H16ShardPacker:
         self.calls += 1
         self.amaxes.append(float(amax))
         codes, scale_inv = _codes(shard.detach().to(torch.bfloat16), amax)
-        return codes.view(torch.uint8).reshape(-1), _nibbles(codes), _block_sums(codes), scale_inv
+        planes = (codes.view(torch.uint8).reshape(-1), _nibbles(codes), _block_sums(codes))
+        if self.col_layout == "rank_major":
+            planes = tuple(t.reshape(-1).view(torch.bfloat16) for t in planes)
+        return (*planes, scale_inv)
 
 
 class FakeFP8GatheredWeight(torch.Tensor):
@@ -111,14 +132,14 @@ class FakeFP8GatheredWeight(torch.Tensor):
     refilled = 0
 
     @staticmethod
-    def __new__(cls, fp8, scale_inv, col_q, col_s, n, k, dtype):
+    def __new__(cls, fp8, scale_inv, col_q, col_s, n, k, dtype, world=0):
         return torch.Tensor._make_wrapper_subclass(
             cls, (n, k), strides=(k, 1), dtype=dtype, device=fp8.device, requires_grad=False
         )
 
-    def __init__(self, fp8, scale_inv, col_q, col_s, n, k, dtype):
+    def __init__(self, fp8, scale_inv, col_q, col_s, n, k, dtype, world=0):
         self._fp8, self._scale_inv, self._col_q, self._col_s = fp8, scale_inv, col_q, col_s
-        self._n, self._k, self._dtype = n, k, dtype
+        self._n, self._k, self._dtype, self._world = n, k, dtype, world
 
     @classmethod
     def gather(
@@ -135,11 +156,36 @@ class FakeFP8GatheredWeight(torch.Tensor):
         col_layout="k_major",
         requires_grad=False,
     ):
-        if col_layout != "k_major":
-            raise ValueError("the FP8 gather has no rank-major layout")
+        if col_layout not in ("k_major", "rank_major"):
+            raise ValueError(f"col_layout must be one of ('k_major', 'rank_major'), got {col_layout!r}")
         reason = fp8_h16_shard_unsupported(n, k, world)
         if reason is not None:
             raise ValueError(reason)
+        if col_layout == "rank_major":
+            # flat payloads of any dtype (the bf16 views of the packer's bytes): the weight keeps the stacked slabs where FSDP2 put them
+            for name, t, nbytes in (
+                ("g_fp8", g_fp8, n * k),
+                ("g_col_q", g_col_q, n * k // 2),
+                ("g_col_s", g_col_s, n * k // 32),
+            ):
+                if t.dim() != 1 or t.numel() * t.element_size() != nbytes:
+                    raise ValueError(
+                        f"{name} must be a flat payload of {nbytes} bytes, got {t.dtype} {tuple(t.shape)}"
+                    )
+            weight = cls(
+                g_fp8.view(torch.uint8).reshape(n, k),
+                scale_inv.detach().reshape(()).clone(),
+                g_col_q.view(torch.uint8),
+                g_col_s.view(torch.uint8),
+                n,
+                k,
+                dtype,
+                world,
+            )
+            if requires_grad:
+                weight.requires_grad_(True)
+            cls.built += 1
+            return weight
         for name, t, want in (
             ("g_fp8", g_fp8, (n * k,)),
             ("g_col_q", g_col_q, (k, n // 2)),
@@ -171,15 +217,24 @@ class FakeFP8GatheredWeight(torch.Tensor):
     def owned_buffers(self):
         return ()
 
+    def _col_pack(self):
+        """The K-major column planes: the gathered ones, or (rank-major) the regroup of the stacked slabs."""
+        if self._world:
+            return fp8_h16_col_regroup(self._col_q, self._col_s, self._n, self._k, self._world)
+        return self._col_q, self._col_s
+
     def full(self):
         """The bf16 weight of the rows and the scale, after the column planes were checked against the rows."""
         codes = self._fp8.view(torch.int8)
-        if not torch.equal(_nibbles(codes), self._col_q) or not torch.equal(_block_sums(codes), self._col_s):
+        col_q, col_s = self._col_pack()
+        if not torch.equal(_nibbles(codes), col_q) or not torch.equal(_block_sums(codes), col_s):
             raise AssertionError("the column planes of the gathered FP8 weight are not those of its rows")
         return (codes.float() * self._scale_inv).to(self._dtype)
 
     def _rewrap(self):
-        return type(self)(self._fp8, self._scale_inv, self._col_q, self._col_s, self._n, self._k, self._dtype)
+        return type(self)(
+            self._fp8, self._scale_inv, self._col_q, self._col_s, self._n, self._k, self._dtype, self._world
+        )
 
     def __repr__(self):
         return f"FakeFP8GatheredWeight({self._n}, {self._k})"
@@ -218,6 +273,7 @@ def fake_ops(*, without=()):
         FP8H16PrequantizedWeight=FakeFP8GatheredWeight,
         fp8_h16_shard_unsupported=fp8_h16_shard_unsupported,
         fp8_weight_amax=fake_fp8_weight_amax,
+        fp8_h16_col_regroup=fp8_h16_col_regroup,
     )
     for name in without:
         del surface[name]
