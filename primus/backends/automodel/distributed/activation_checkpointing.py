@@ -426,8 +426,8 @@ class _with_config_overrides:
     Entered on the thread that runs the recompute. Only entries whose value differs on that thread are patched, so on
     the training thread itself (a backward that runs there) this is just ``inner``. The patches and ``inner`` share
     one ``ExitStack``: if ``inner.__enter__`` raises, the patches are undone before the error propagates, and on exit
-    ``inner`` exits first, then the patches, even if ``inner.__exit__`` raises. ``on_carry(count)`` is called after a
-    successful enter that patched ``count`` entries.
+    ``inner`` exits first, then the patches, even if ``inner.__exit__`` raises. ``on_carry(count)`` is called once
+    ``inner`` is entered, when ``count`` entries were patched; if it raises, ``inner`` and the patches are undone too.
     """
 
     def __init__(self, inner: Any, overrides: Dict[str, Dict[str, Any]], on_carry=None) -> None:
@@ -450,9 +450,11 @@ class _with_config_overrides:
                     stack.enter_context(module.patch(changes))
                     carried += len(changes)
             result = stack.enter_context(self.inner)
+            # Still inside the stack: if on_carry raises, inner and the patches are undone before the error
+            # propagates.
+            if carried and self.on_carry is not None:
+                self.on_carry(carried)
             self._stack = stack.pop_all()
-        if carried and self.on_carry is not None:
-            self.on_carry(carried)
         return result
 
     def __exit__(self, *exc):
@@ -477,6 +479,7 @@ _TUNING_METHODS = ("autotune_to_one_config", "coordinate_descent_tuning", "_comb
 _TUNING_MARKER = "_primus_tuning_outside_checkpoint"
 # Methods replaced by install_tuning_outside_checkpoint, and what they were, for uninstall_tuning_outside_checkpoint.
 _TUNING_ORIGINALS: Dict[str, Any] = {}
+# Set by _install_for_context_parallelism (``global``) after its one warning that the tuning could not be wrapped.
 _TUNING_WARNED = False
 
 

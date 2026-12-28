@@ -536,7 +536,10 @@ class TestSelectiveKeepsAttention:
 
 
 def _in_thread(fn):
-    """Run ``fn`` on a new thread (which starts with no compile config overrides) and return its result."""
+    """Run ``fn`` on a new thread (which starts with no compile config overrides) and return its result.
+
+    ``fn`` returns what it saw; the assertions stay on the calling thread.
+    """
     import threading
 
     out = {}
@@ -544,7 +547,7 @@ def _in_thread(fn):
     def run():
         try:
             out["value"] = fn()
-        except BaseException as exc:  # noqa: BLE001 - re-raised on the calling thread
+        except Exception as exc:  # re-raised on the calling thread
             out["error"] = exc
 
     thread = threading.Thread(target=run)
@@ -613,12 +616,14 @@ class TestCarriedCompileConfig:
                 return False
 
         def worker():
-            with pytest.raises(RuntimeError, match="enter failed"):
+            try:
                 with ac._with_config_overrides(FailsOnEnter(), overrides):
                     pass
-            return compiler_config.compile_on_one_rank
+            except RuntimeError as exc:
+                return str(exc), compiler_config.compile_on_one_rank
+            return None, compiler_config.compile_on_one_rank
 
-        assert _in_thread(worker) is False
+        assert _in_thread(worker) == ("enter failed", False)
 
     def test_an_inner_context_that_fails_to_exit_still_undoes_the_overrides(self):
         compiler_config = _compiler_config()
@@ -632,13 +637,50 @@ class TestCarriedCompileConfig:
                 raise RuntimeError("exit failed")
 
         def worker():
-            with pytest.raises(RuntimeError, match="exit failed"):
+            inside = None
+            try:
                 with ac._with_config_overrides(FailsOnExit(), overrides) as entered:
-                    assert entered == "inner"
-                    assert compiler_config.compile_on_one_rank is True
-            return compiler_config.compile_on_one_rank
+                    inside = (entered, compiler_config.compile_on_one_rank)
+            except RuntimeError as exc:
+                return inside, str(exc), compiler_config.compile_on_one_rank
+            return inside, None, compiler_config.compile_on_one_rank
 
-        assert _in_thread(worker) is False
+        assert _in_thread(worker) == (("inner", True), "exit failed", False)
+
+    def test_an_on_carry_that_raises_leaves_nothing_set(self):
+        """``on_carry`` runs once the recompute context is entered; if it raises (a logging handler, say), the
+        recompute's dispatch mode and the overrides must both be gone from the thread."""
+        from torch.utils._python_dispatch import is_in_torch_dispatch_mode
+        from torch.utils.checkpoint import (
+            CheckpointPolicy,
+            create_selective_checkpoint_contexts,
+        )
+
+        compiler_config = _compiler_config()
+        overrides = {"torch.compiler.config": {"compile_on_one_rank": True}}
+        calls = []
+
+        def on_carry(count):
+            calls.append((count, compiler_config.compile_on_one_rank, is_in_torch_dispatch_mode()))
+            raise RuntimeError("on_carry failed")
+
+        def worker():
+            # SAC's own recompute context, as context_fn wraps it.
+            _, recompute_ctx = create_selective_checkpoint_contexts(
+                lambda *a, **k: CheckpointPolicy.PREFER_RECOMPUTE
+            )
+            try:
+                with ac._with_config_overrides(recompute_ctx, overrides, on_carry=on_carry):
+                    pass
+            except RuntimeError as exc:
+                error = str(exc)
+            else:
+                error = None
+            return error, compiler_config.compile_on_one_rank, is_in_torch_dispatch_mode()
+
+        assert _in_thread(worker) == ("on_carry failed", False, False)
+        # on_carry ran once, with the override set and the recompute mode entered
+        assert calls == [(1, True, True)]
 
 
 @pytest.fixture

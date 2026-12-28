@@ -470,7 +470,7 @@ def test_overrides_reach_a_recompute_on_another_thread(caplog, parallel_config, 
         try:
             loss.backward()
             result["after"] = compiler_config.compile_on_one_rank
-        except BaseException as exc:  # noqa: BLE001 - re-raised below
+        except Exception as exc:  # re-raised below
             result["error"] = exc
 
     with caplog.at_level("INFO"):
