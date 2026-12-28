@@ -1082,8 +1082,9 @@ copy-out below needs FSDP2's all-gather output function (`_default_all_gather_ou
 Both are in torch 2.16.0a0 (the ROCm 10.3 build the GPU evidence of this path was taken on) and neither is in a stock torch 2.11.0. On a torch
 without them the CPU tests of the K-major layout and of the one-pass copy-out skip (`pytest -rs` lists them), so only the rank-major fallback
 is covered there. The A6W4 weights pack one by one (no unit CUDA graph). A weight whose
-shard is not a multiple of 32 rows (whole MX blocks; 64 rows without the one-pass copy-out below: the bf16 payloads need an even number of scale-row
-bytes, which N = 3072 over 32 ranks does not give) or whose K is not a multiple of 1024 keeps the bf16 gather, and a Turbo without `A6W4ShardPacker` /
+shard is not a multiple of 32 rows (whole MX blocks; 64 rows with 2-D bf16 payloads, i.e. without the one-pass copy-out below on a torch that has the
+records: the 2-D bf16 payloads need an even number of scale-row bytes, which N = 3072 over 32 ranks does not give; a torch without the records gathers flat
+bf16 payloads, which take 32 rows, with a Turbo that has `A6W4ShardPacker(..., flat_payloads=True)`) or whose K is not a multiple of 1024 keeps the bf16 gather, and a Turbo without `A6W4ShardPacker` /
 `MXFP6A6W4PrequantizedWeight` / `mxfp6_a6w4_shard_unsupported` is refused at setup naming them; the backend needs no `flydsl_hybrid` (`default` or `flydsl`).
 `mxfp6_prequant_gather_one_pass_copy_out` (default true, A6W4 forward only: an explicit value without `mxfp6_prequant_gather: true` and
 `mxfp6_fprop_weight: mxfp4` is refused) hands FSDP2 uint8 payloads of those bytes, which Primus-Turbo's one-pass all-gather
@@ -1092,7 +1093,8 @@ ones), as native's A6W4 gather does. The `mxfp6_a6w4_copy_out` build hook (order
 `install_a6w4_copy_out` on the param groups that hold A6W4 weights, from the YAML and with no environment variable; the shard rule is then 32 rows of the shard
 group (the last mesh dimension under HSDP). A Primus-Turbo without the function, or a torch whose FSDP2 takes no all-gather output function
 (`a6w4_copy_out_route()` is `none`), keeps the bf16 payloads, the 64-row rule and torch's copy-out when the key is left at its default, and a warning says so (the
-same config takes 32-row shards where the function installs); so does a function that cannot be installed on every A6W4 group, when every weight also takes the bf16
+same config takes 32-row shards where the function installs; on a torch without `AllGatherInput` the flat payloads take 32-row shards as well and the message is not a
+warning); so does a function that cannot be installed on every A6W4 group, when every weight also takes the bf16
 payloads (else the build is refused, naming the key: set it false). A key set to `true` explicitly is refused in both cases instead of falling back. `false` keeps the bf16
 payloads everywhere. The bytes copied out are those of the bf16 payloads, so the numerics do not change; Turbo's function compares its bytes with torch's on the first
 gather of every layout and falls back, with a warning, on a mismatch.
