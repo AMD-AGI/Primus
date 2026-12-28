@@ -15,6 +15,10 @@ workspace: ${PRIMUS_WORKSPACE:./output}
 # The MI455X settings are the pretraining proxy's (see its header for each): FlyDSL attention,
 # FlyDSL grouped GEMM with the merged expert wgrad, the compiled norm / gate regions, the fused QK
 # norm + RoPE, the HIP Adam with the clip in its kernel, the batched small gradients, no host waits.
+# One switch more than there: PRIMUS_FUSED_ADAM_TOKEN_GRAD_SCALE=1 leaves the per-token loss's
+# gradient scale (1 / num_tokens over every gradient buffer after the backward) to that Adam kernel:
+# the buffers hold unscaled gradients until the optimizer step. Unset: the buffers are scaled.
+# The vision tower's switches are described where they are set below.
 #
 # Batches: sft_image_qa_pad_multiple 64 pads a micro-batch to its longest sample rounded up to a
 # multiple of 64 (the FlyDSL attention's block) instead of to seq_length, and sends the patches
@@ -74,18 +78,19 @@ modules:
       # the tower's attention on Primus-Turbo's gfx1250 FlyDSL varlen kernels (bf16 operands,
       # fp32 accumulation; one call per layer)
       muse_spark_vision_flydsl_attention: ${PRIMUS_VISION_FLYDSL_ATTENTION:true}
-      # with it: the QKV split and the RoPE around those kernels as one Triton launch (the
-      # tower's step is bound by the host's launch rate once its attention is fast)
+      # needs the switch above: the QKV split and the RoPE around those kernels as one Triton
+      # launch (the tower's step is bound by the host's launch rate once its attention is fast)
       muse_spark_vision_fused_attention: ${PRIMUS_VISION_FUSED_ATTENTION:true}
       # the fp32 tower's linear GEMMs as three bf16 GEMMs with fp32 accumulation (16 significant
       # bits of both operands; no effect on a bf16 tower)
       muse_spark_vision_bf16x3_gemm: ${PRIMUS_VISION_BF16X3_GEMM:true}
-      # a tier of the fp32 tower, off by default: the backward GEMMs of those linears from the
-      # leading bf16 pieces alone (one GEMM instead of three). The forward, and so the features
-      # and the loss, stay fp32-level; the gradients carry bf16 operand rounding
+      # a tier of the fp32 tower, off by default (needs the bf16x3 GEMM): the backward GEMMs of
+      # those linears from the leading bf16 pieces alone (one GEMM instead of three). The forward,
+      # and so the features and the loss, stay fp32-level; the gradients carry bf16 operand rounding
       muse_spark_vision_bf16x1_backward: ${PRIMUS_VISION_BF16X1_BACKWARD:false}
-      # the layers' operations as one loop instead of through Megatron's layer modules: the same
-      # kernels and bits, without the host time between them (the tower's forward is host-bound)
+      # needs the fused attention: the layers' operations as one loop instead of through Megatron's
+      # layer modules: the same kernels and bits, without the host time between them (the tower's
+      # forward is host-bound)
       muse_spark_vision_lean_layers: ${PRIMUS_VISION_LEAN_LAYERS:true}
       hidden_dropout: 0.0
       attention_dropout: 0.0
