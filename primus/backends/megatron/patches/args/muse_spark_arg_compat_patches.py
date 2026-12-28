@@ -11,7 +11,7 @@ values (so an env-driven example yaml can change one knob alone), or raises. Rew
 p2p CP, DeepEP at expert TP x EP == 1 or spanning nodes
 (without ``muse_spark_turbo_deepep_internode``), Turbo grouped GEMM with Megatron FSDP. Rejected: ``a2a+p2p`` CP and the fused Turbo router
 (``turbo_sync_free_moe_stage`` > 0 / ``moe_use_fused_router_with_aux_score``), and
-``muse_spark_mega_moe`` with ``overlap_moe_expert_parallel_comm``.
+``muse_spark_mega_moe`` with ``overlap_moe_expert_parallel_comm`` (the overlap is turned off).
 
 The DeepEP and Turbo grouped-GEMM checks read ``backend_args`` and
 ``module_config.params`` merged (``model_types.merged_args_of``: ``backend_args`` wins on a
@@ -54,7 +54,8 @@ that has the key (``MergedArgs`` writes), so ``backend_args`` and ``params`` agr
 * ``muse_spark_mega_moe`` with ``overlap_moe_expert_parallel_comm``: the a2a overlap's schedule
   plan runs the MoE layer stage by stage (route / dispatch / experts / combine callables), never
   ``MoELayer.forward``, which is what the Mega MoE replaces: the run would silently use the
-  token dispatcher and grouped GEMM experts instead. Rejected.
+  token dispatcher and grouped GEMM experts instead. The overlap is turned off, so that one config
+  can select either MoE path.
 """
 
 import os
@@ -73,7 +74,7 @@ from primus.backends.megatron.core.models.muse_spark.number_utils import (
     require_positive_int,
 )
 from primus.core.patches import PatchContext, register_patch
-from primus.core.utils.module_utils import warning_rank_0
+from primus.core.utils.module_utils import log_rank_0, warning_rank_0
 
 # the patch ids (registration, fail_fast label and log prefix)
 COVERING_WINDOW_PATCH = "megatron.args.muse_spark_covering_window"
@@ -388,16 +389,20 @@ def mega_moe_a2a_overlap_conflict(args) -> bool:
     backend="megatron",
     phase="build_args",
     condition=is_muse_spark_model_type,
-    description="Muse Spark: the a2a overlap bypasses the Mega MoE; reject muse_spark_mega_moe with it",
+    description="Muse Spark: the a2a overlap bypasses the Mega MoE; turn it off with muse_spark_mega_moe",
 )
 @fail_fast(MEGA_MOE_NO_A2A_OVERLAP_PATCH)
 def patch_muse_spark_mega_moe_no_a2a_overlap(ctx: PatchContext):
     params = getattr(ctx.extra.get("module_config"), "params", None)
-    namespaces = (params, ctx.extra.get("backend_args"), merged_args_of(ctx))
-    if any(args is not None and mega_moe_a2a_overlap_conflict(args) for args in namespaces):
-        raise ValueError(
-            "Muse Spark: muse_spark_mega_moe does not run with overlap_moe_expert_parallel_comm: the a2a "
-            "overlap's schedule plan calls the MoE layer's route / dispatch / experts / combine stages, not "
-            "the MoELayer.forward that the Mega MoE replaces, so the token dispatcher and grouped GEMM "
-            "experts would run instead. Turn one of them off."
+    namespaces = [
+        args for args in (params, ctx.extra.get("backend_args"), merged_args_of(ctx)) if args is not None
+    ]
+    mega_moe = any(config_flag(args, "muse_spark_mega_moe", False) for args in namespaces)
+    overlap = [args for args in namespaces if config_flag(args, "overlap_moe_expert_parallel_comm", False)]
+    if mega_moe and overlap:
+        for args in overlap:
+            setattr(args, "overlap_moe_expert_parallel_comm", False)
+        log_rank_0(
+            "[Patch:muse_spark_mega_moe_no_a2a_overlap] muse_spark_mega_moe: overlap_moe_expert_parallel_comm "
+            "turned off (its schedule plan runs the MoE layer's stages, not the forward the Mega MoE replaces)"
         )
