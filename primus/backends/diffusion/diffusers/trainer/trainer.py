@@ -929,6 +929,10 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
         meta = self._meta_build_mode()
         if meta:
             load_kwargs["meta"] = meta
+        # ``load`` may draw the random init from the global generators. A process starts with generators seeded at random,
+        # per process and per rank: seed first, with the same seed on every rank, so the init is the same on every rank and
+        # in every process
+        torch.manual_seed(int(training.get("seed", 0)))
         model = self.registration.primus_cls.load(
             args.model["config"],
             torch_dtype=getattr(torch, param_dtype),  # fp32 masters unless param_dtype: bfloat16
