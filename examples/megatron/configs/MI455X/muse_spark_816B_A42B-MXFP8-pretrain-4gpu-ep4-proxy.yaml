@@ -24,3 +24,7 @@ modules:
       moe_permute_quant_fusion: false
       moe_backward_permute_quant_fusion: false
       turbo_gemm_wgrad_accum_fusion: true
+      # the BF16 proxy's a2a overlap (and with it the DeepEP v2 host copy) stays off: MXFP8 runs host-bound (its
+      # GEMMs are faster, its MoE layers launch more kernels), so the paired schedule adds host time and was
+      # slower here; with the kernels' DeepEP copies the overlap also hung before the first iteration
+      overlap_moe_expert_parallel_comm: false
