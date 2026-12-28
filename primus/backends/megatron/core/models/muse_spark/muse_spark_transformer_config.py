@@ -151,6 +151,11 @@ class MuseSparkTransformerConfig(TransformerConfig):
     grouped GEMM with the combine; the dy dispatch, the norm's backward and the dgrad), Primus-Turbo's
     ``post_norm_overlap``. False runs them one after another (the grouped GEMM, then the combine; the dispatch,
     then the norm's backward and the dgrad). Same results either way. Parsed strictly (``bool_flag``)."""
+    muse_spark_mega_moe_wgrad_accum_merge: Optional[int] = None
+    """With ``muse_spark_mega_moe``: the most micro-batches the Mega MoE experts merge into one wgrad. Caps
+    Primus-Turbo's ``PRIMUS_TURBO_WGRAD_ACCUM_MERGE`` (one setting for every merged wgrad) when the Mega MoE
+    layers are built, so a config can merge more micro-batches on the other expert paths than Mega MoE's held
+    operands leave memory for. None: no cap."""
     residual_gate_init_value: float = -0.9
     """Initial value of every residual gate ``g`` for a run from random weights (a checkpoint
     load overwrites it). HF initialises ``g ~ N(0, 0.02)`` (beta = 0.5, alpha = 0.87): the
@@ -211,6 +216,11 @@ class MuseSparkTransformerConfig(TransformerConfig):
     fragile in bf16: against fp32, HF's own bf16 tower gives 13 % feature error and a median
     92 % error in the tower's parameter gradients, so training it in bf16 trains it on rounding
     noise. About 1.9B parameters: weights 4 instead of 2 bytes each."""
+    muse_spark_vision_flydsl_attention: bool = False
+    """Run the vision tower's attention on Primus-Turbo's gfx1250 FlyDSL flash attention (with
+    ``muse_spark_vision``) instead of ``scaled_dot_product_attention``: bf16 kernels, so an fp32
+    tower (``muse_spark_vision_fp32``) casts q / k / v to bf16 and the output back. A segment
+    the kernels cannot take raises; there is no fallback."""
 
     muse_spark_vision_batch_segments: bool = True
     """The vision attention runs the segments of one length (the equal 32x32 windows of an
@@ -310,6 +320,7 @@ class MuseSparkTransformerConfig(TransformerConfig):
             "muse_spark_vision_bf16x3_gemm",
             "muse_spark_vision_bf16x1_backward",
             "muse_spark_vision_lean_layers",
+            "muse_spark_vision_flydsl_attention",
             "muse_spark_mega_moe",
             "muse_spark_mega_moe_post_norm_overlap",
             "embedding_norm",
@@ -318,6 +329,11 @@ class MuseSparkTransformerConfig(TransformerConfig):
             # unset (None / blank) takes the field's own default, not False
             default = self.__dataclass_fields__[name].default
             setattr(self, name, bool_flag(getattr(self, name), name, default))
+        cap = self.muse_spark_mega_moe_wgrad_accum_merge
+        if cap is not None and (isinstance(cap, bool) or not isinstance(cap, int) or cap < 1):
+            raise ValueError(
+                f"muse_spark_mega_moe_wgrad_accum_merge must be a positive integer or null, got {cap!r}"
+            )
         # the vision tower's linear backend: checked here (every rank), not only when the
         # first stage builds the tower; an unset / blank value is the default
         backend = self.muse_spark_vision_linear_backend
@@ -353,6 +369,10 @@ class MuseSparkTransformerConfig(TransformerConfig):
             self.muse_spark_vision_num_layers = parse_vision_num_layers(self.muse_spark_vision_num_layers)
         if self.muse_spark_vision_fp32 and not self.muse_spark_vision:
             raise ValueError("muse_spark_vision_fp32 needs muse_spark_vision: true (the tower is not built)")
+        if self.muse_spark_vision_flydsl_attention and not self.muse_spark_vision:
+            raise ValueError(
+                "muse_spark_vision_flydsl_attention needs muse_spark_vision: true (the tower is not built)"
+            )
         if self.muse_spark_vision_trainable and not self.muse_spark_vision:
             raise ValueError(
                 "muse_spark_vision_trainable needs muse_spark_vision: true (the tower is not built)"

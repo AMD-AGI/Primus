@@ -125,6 +125,9 @@ class MuseSparkVisionTransformerConfig(TransformerConfig):
     modules' weights instead of through Megatron's block, layer, attention, MLP and linear
     modules where that applies (``muse_spark_vision_lean_layers``; ``vision_lean.lean_stack``):
     the same operations and bits, without the host time between them."""
+    vision_flydsl_attention: bool = False
+    """The attention runs on Primus-Turbo's gfx1250 FlyDSL kernels
+    (``muse_spark_vision_flydsl_attention``; :class:`MuseSparkVisionCoreAttention`)."""
 
     def __post_init__(self):
         if self.vision_layer_types is None:
@@ -207,6 +210,7 @@ def vision_config_from_text_config(text_config, fields: Optional[dict] = None, *
     kw["vision_bf16x3_gemm"] = config_flag(text_config, "muse_spark_vision_bf16x3_gemm", False)
     kw["vision_bf16x1_backward"] = config_flag(text_config, "muse_spark_vision_bf16x1_backward", False)
     kw["vision_lean_layers"] = config_flag(text_config, "muse_spark_vision_lean_layers", False)
+    kw["vision_flydsl_attention"] = config_flag(text_config, "muse_spark_vision_flydsl_attention", False)
     backend = getattr(text_config, "muse_spark_vision_linear_backend", None)
     if backend:
         kw["vision_linear_backend"] = backend

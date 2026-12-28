@@ -3142,6 +3142,11 @@ class PrimusTurboDeepEPTokenDispatcher(MoETokenDispatcher):
         # type "uniform" keeps token_indices=None and relies on the router's upstream
         # random-logits balancing.
         token_indices = None
+        # Experts the router computed with the probs (ascending: what DeepEP's stable sort of the map gives),
+        # so DeepEP gathers the probs without sorting the routing map (Muse Spark's fused top-k routing).
+        precomputed = getattr(routing_map, "_primus_dispatch_topk", None)
+        if precomputed is not None and self.deepep_dispatcher.tp_size == 1:
+            token_indices = precomputed[0]
         if self.moe_router_force_load_balancing and self.moe_router_force_load_balancing_type == "even":
             token_indices = (
                 torch.arange(num_tokens * self.config.moe_router_topk, device=hidden_states.device).view(

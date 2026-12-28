@@ -382,8 +382,10 @@ def test_the_vision_choice_reaches_the_converter(monkeypatch):
     seen = []
 
     class _Conv:
-        def __init__(self, log=None, num_layers=None, vision=False, vision_num_layers=None):
-            seen.append((vision, vision_num_layers))
+        def __init__(
+            self, log=None, num_layers=None, vision=False, vision_num_layers=None, turbo_attention=False
+        ):
+            seen.append((vision, vision_num_layers, turbo_attention))
 
         def convert(self, *a, **kw):
             return "ok"
@@ -392,7 +394,9 @@ def test_the_vision_choice_reaches_the_converter(monkeypatch):
     monkeypatch.setattr(conv, "refuse_existing_output", lambda d: (None, None))
     assert conv.convert("/hf", "/nonexistent-out", vision=True, vision_num_layers=4) == "ok"
     assert conv.convert("/hf", "/nonexistent-out") == "ok"
-    assert seen == [(True, 4), (False, None)]  # text only by default
+    assert conv.convert("/hf", "/nonexistent-out", turbo_attention=True) == "ok"
+    # text only and TE attention by default
+    assert seen == [(True, 4, False), (False, None, False), (False, None, True)]
 
 
 def _train_ctx(config, argv=()):
@@ -773,6 +777,86 @@ def test_get_image_features_of_no_image_is_empty(_one_rank):
     assert vg.vision_position_ids(empty).shape == (0, 2)
     assert vg.vision_pixel_shuffle_index(empty, 2).numel() == 0
     assert vg.vision_interpolation_indices_and_weights(empty, 4)[0].shape == (0, 4)
+
+
+def test_segment_attention_batches_equal_length_runs():
+    # consecutive equal-length segments run as one batched call; the result and the gradients are
+    # those of one call per segment (fp64, any mix of runs, empty segments, strided q / k / v)
+    pytest.importorskip("megatron.core")
+    from primus.backends.megatron.core.transformer.muse_spark import (
+        vision_attention as va,
+    )
+
+    def per_segment(q, k, v, bounds, scale):
+        s, b, nh, hd = q.shape
+        qq, kk, vv = (t.permute(1, 2, 0, 3) for t in (q, k, v))
+        outs = [
+            torch.nn.functional.scaled_dot_product_attention(
+                qq[:, :, a:e], kk[:, :, a:e], vv[:, :, a:e], scale=scale
+            )
+            for a, e in zip(bounds[:-1], bounds[1:])
+            if e > a
+        ]
+        return torch.cat(outs, 2).permute(2, 0, 1, 3).reshape(s, b, nh * hd)
+
+    torch.manual_seed(0)
+    cases = {
+        (0, 16, 32, 48, 60, 76, 92, 100): [(0, 3, 16), (48, 1, 12), (60, 2, 16), (92, 1, 8)],
+        (0, 100): [(0, 1, 100)],
+        (0, 16, 16, 32, 50, 66, 82, 100): [(0, 2, 16), (32, 1, 18), (50, 2, 16), (82, 1, 18)],
+        (0, 7, 30, 31, 100): [(0, 1, 7), (7, 1, 23), (30, 1, 1), (31, 1, 69)],
+    }
+    for bounds, runs in cases.items():
+        bounds = list(bounds)
+        assert [tuple(r) for r in va._equal_length_runs(bounds)] == runs
+        qkv = torch.randn(100, 2, 3, 24, dtype=torch.float64, requires_grad=True)
+        q, k, v = qkv.split(8, dim=-1)  # strided, as after the QKV split
+        g = torch.randn(100, 2, 24, dtype=torch.float64)
+        got = va.segment_attention(q, k, v, bounds, 0.3)
+        (got * g).sum().backward()
+        got_grad, qkv.grad = qkv.grad.clone(), None
+        want = per_segment(q, k, v, bounds, 0.3)
+        (want * g).sum().backward()
+        torch.testing.assert_close(got, want, rtol=0, atol=1e-12)
+        torch.testing.assert_close(got_grad, qkv.grad, rtol=0, atol=1e-12)
+
+
+def test_segment_attention_on_flydsl_is_one_varlen_call(monkeypatch):
+    # flydsl=True hands every segment of the layer to flydsl_attention in one call on the packed
+    # [b * s, heads, head_dim] sequence, batch i's segments at offset i * s (here a reference
+    # stand-in, as the kernels need gfx1250): the result and the gradients are those of SDPA
+    pytest.importorskip("megatron.core")
+    from primus.backends.megatron.core.transformer.muse_spark import (
+        vision_attention as va,
+    )
+
+    calls = []
+
+    def reference(q, k, v, segments, scale):
+        calls.append((tuple(q.shape), list(segments)))
+        outs = [
+            torch.nn.functional.scaled_dot_product_attention(
+                *(t[a:e].transpose(0, 1) for t in (q, k, v)), scale=scale
+            ).transpose(0, 1)
+            for a, e in zip(segments[:-1], segments[1:])
+            if e > a
+        ]
+        return torch.cat(outs)
+
+    monkeypatch.setattr(va, "flydsl_attention", reference)
+    torch.manual_seed(0)
+    bounds = [0, 16, 32, 32, 48, 60, 76, 92, 100]
+    qkv = torch.randn(100, 2, 3, 24, dtype=torch.float64, requires_grad=True)
+    q, k, v = qkv.split(8, dim=-1)
+    g = torch.randn(100, 2, 24, dtype=torch.float64)
+    got = va.segment_attention(q, k, v, bounds, 0.3, flydsl=True)
+    (got * g).sum().backward()
+    got_grad, qkv.grad = qkv.grad.clone(), None
+    want = va.segment_attention(q, k, v, bounds, 0.3)
+    (want * g).sum().backward()
+    assert calls == [((200, 3, 8), bounds[:-1] + [100 + x for x in bounds[:-1]] + [200])]
+    torch.testing.assert_close(got, want, rtol=0, atol=1e-12)
+    torch.testing.assert_close(got_grad, qkv.grad, rtol=0, atol=1e-12)
 
 
 def test_segment_attention_guards():
@@ -2366,6 +2450,12 @@ def test_vision_config_from_text_config():
         ).vision_bf16x1_backward
         is True
     )
+    # the FlyDSL attention switch: off unless the text config turns it on
+    assert c.vision_flydsl_attention is False
+    fly = vision_config_from_text_config(
+        _text_config(muse_spark_vision_fields=small, muse_spark_vision_flydsl_attention="true")
+    )
+    assert fly.vision_flydsl_attention is True
     with pytest.raises(ValueError, match="unknown Muse Spark vision config fields"):
         vision_config_from_text_config(_text_config(), dict(small, bogus=1))
 

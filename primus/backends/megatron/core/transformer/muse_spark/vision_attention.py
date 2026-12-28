@@ -21,6 +21,9 @@ on GPU, the math kernel on CPU). No mask inside a segment, no dropout. Segments 
 as one call with the segments as extra batch entries (``batch_equal``): the same math per
 segment, fewer and larger kernel launches.
 
+``flydsl`` (``muse_spark_vision_flydsl_attention``) runs all segments of a layer in one launch
+on Primus-Turbo's gfx1250 FlyDSL varlen flash attention (:func:`flydsl_attention`).
+
 ``flash`` (``muse_spark_vision_turbo_attention``) runs the same math on Primus-Turbo's gfx1250
 flash-attention kernels (FlyDSL, bf16 operands on the matrix cores with fp32 accumulation)
 instead: see :func:`_flash_plan` for how the segments become the kernels' batches. The kernels
@@ -51,6 +54,7 @@ __all__ = [
     "MuseSparkVisionPackedSeqParams",
     "MuseSparkVisionCoreAttention",
     "MuseSparkVisionSelfAttention",
+    "flydsl_attention",
     "segment_attention",
     "segment_bounds",
     "flash_unavailable_reason",
@@ -140,7 +144,9 @@ def _segment_plan(bounds: tuple, device):
     return perm.to(device), inverse.to(device), tuple(groups)
 
 
-def segment_attention(query, key, value, cu_seqlens, scale, checked=False, batch_equal=True, flash=False):
+def segment_attention(
+    query, key, value, cu_seqlens, scale, checked=False, batch_equal=True, flash=False, flydsl=False
+):
     """Bidirectional attention within each ``[cu[i], cu[i+1])`` segment.
 
     ``query`` / ``key`` / ``value``: ``[s, b, heads, head_dim]`` with as many key / value heads
@@ -150,7 +156,8 @@ def segment_attention(query, key, value, cu_seqlens, scale, checked=False, batch
     with ``s``). ``batch_equal``: segments of one length run as one attention call (see the
     module docstring); False runs one call per segment, the eager reference. ``flash``: run on
     Primus-Turbo's gfx1250 flash-attention kernels where they apply (:func:`_flash_plan`;
-    one sequence, fp32 or bf16, on a gfx1250 GPU), else as without it."""
+    one sequence, fp32 or bf16, on a gfx1250 GPU), else as without it. ``flydsl`` (first when
+    both are set): one :func:`flydsl_attention` call for every segment (the batch folded in)."""
     s, b, nh, hd = query.shape
     if key.shape[2] != nh or value.shape[2] != nh:
         raise ValueError(
@@ -176,6 +183,12 @@ def segment_attention(query, key, value, cu_seqlens, scale, checked=False, batch
         bounds = segment_bounds(cu_seqlens, s)
     if s == 0:
         return query.new_zeros((0, b, nh * hd))
+    if flydsl:
+        # one packed sequence [b*s, h, d]: batch i's segments at offset i*s
+        q, k, v = (t.transpose(0, 1).reshape(b * s, nh, hd) for t in (query, key, value))
+        segments = [i * s + x for i in range(b) for x in bounds[:-1]] + [b * s]
+        o = flydsl_attention(q, k, v, segments, scale)  # [b*s, h, d]
+        return o.view(b, s, nh * hd).transpose(0, 1).reshape(s, b, nh * hd)
     if flash:
         out = _flash_segment_attention(query, key, value, bounds, scale)
         if out is not None:
@@ -183,19 +196,42 @@ def segment_attention(query, key, value, cu_seqlens, scale, checked=False, batch
     plan = _segment_plan(tuple(bounds), query.device) if batch_equal else None
     if plan is not None:
         return _batched_segment_attention(query, key, value, plan, scale)
-    # [s, b, h, d] -> [b, h, s, d]
-    q, k, v = (t.permute(1, 2, 0, 3) for t in (query, key, value))
+    # no two segments of one length, or the eager reference (batch_equal False): one call per segment
+    runs = (
+        _equal_length_runs(bounds)
+        if batch_equal
+        else [(a, 1, e - a) for a, e in zip(bounds[:-1], bounds[1:]) if e > a]
+    )
     outs = []
     with _sdpa_backends():
-        for start, end in zip(bounds[:-1], bounds[1:]):
-            if end > start:
-                outs.append(
-                    F.scaled_dot_product_attention(
-                        q[:, :, start:end], k[:, :, start:end], v[:, :, start:end], dropout_p=0.0, scale=scale
-                    )
-                )
-    out = torch.cat(outs, dim=2)  # [b, h, s, d]
-    return out.permute(2, 0, 1, 3).reshape(s, b, nh * hd)
+        for start, n, length in runs:
+            # n consecutive segments of one length: one call with the segments as the batch
+            end = start + n * length
+            q, k, v = (
+                t[start:end]
+                .reshape(n, length, b, nh, hd)
+                .permute(0, 2, 3, 1, 4)
+                .reshape(n * b, nh, length, hd)
+                for t in (query, key, value)
+            )
+            o = F.scaled_dot_product_attention(q, k, v, dropout_p=0.0, scale=scale)  # [n*b, h, len, d]
+            outs.append(o.view(n, b, nh, length, hd).permute(0, 3, 1, 2, 4).reshape(n * length, b, nh * hd))
+    return outs[0] if len(outs) == 1 else torch.cat(outs, dim=0)
+
+
+def _equal_length_runs(bounds):
+    """``(start, n, length)`` for each maximal run of ``n`` consecutive non-empty segments of one
+    ``length`` (windows of one size are adjacent in the window-ordered sequence)."""
+    runs = []
+    for start, end in zip(bounds[:-1], bounds[1:]):
+        length = end - start
+        if length == 0:
+            continue
+        if runs and runs[-1][2] == length and runs[-1][0] + runs[-1][1] * length == start:
+            runs[-1][1] += 1
+        else:
+            runs.append([start, 1, length])
+    return runs
 
 
 def _batched_segment_attention(query, key, value, plan, scale):
@@ -231,6 +267,45 @@ def _batched_segment_attention(query, key, value, plan, scale):
             )
     out = outs[0] if len(outs) == 1 else torch.cat(outs, dim=0)
     return out if inverse is None else out.index_select(0, inverse)
+
+
+def _flydsl_impl():
+    from primus_turbo.pytorch.kernels.attention import (
+        attention_flydsl_gfx1250_mha_impl as impl,
+    )
+
+    return impl
+
+
+class _FlyDSLAttention(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, q, k, v, segments, scale):
+        o, lse = _flydsl_impl().flash_attn_flydsl_gfx1250_varlen_forward_impl(q, k, v, segments, scale)
+        ctx.save_for_backward(q, k, v, o, lse)
+        ctx.segments, ctx.scale = segments, scale
+        return o
+
+    @staticmethod
+    def backward(ctx, do):
+        dq, dk, dv = _flydsl_impl().flash_attn_flydsl_gfx1250_varlen_backward_impl(
+            do, *ctx.saved_tensors, ctx.segments, ctx.scale
+        )
+        return dq, dk, dv, None, None
+
+
+def flydsl_attention(q, k, v, segments, scale):
+    """Bidirectional attention within each ``[segments[i], segments[i+1])`` of packed
+    ``[tokens, heads, head_dim]`` q / k / v, in one launch per kernel, on Primus-Turbo's gfx1250
+    FlyDSL varlen kernels (any lengths; deterministic backward). The kernels are bf16: other
+    dtypes are cast to bf16 and the output back. Raises RuntimeError when the kernels cannot
+    take the problem: no silent fallback (Turbo's Triton attention backward is wrong at lengths
+    off its block size)."""
+    dtype = q.dtype
+    q, k, v = (t.to(torch.bfloat16).contiguous() for t in (q, k, v))
+    reason = _flydsl_impl().flydsl_gfx1250_varlen_unsupported_reason(q, k, v, segments)
+    if reason is not None:
+        raise RuntimeError(f"vision attention on FlyDSL: {reason}")
+    return _FlyDSLAttention.apply(q, k, v, list(segments), float(scale)).to(dtype)
 
 
 def _sdpa_backends():
@@ -647,7 +722,8 @@ class MuseSparkVisionCoreAttention(MegatronModule):
     images of different sizes still launches several small kernels per layer.
     ``vision_turbo_attention`` (``muse_spark_vision_turbo_attention``) runs the segments on
     Primus-Turbo's gfx1250 flash-attention kernels instead, usually one call per layer
-    (:func:`_flash_plan`); where they do not apply the layer runs as above."""
+    (:func:`_flash_plan`); where they do not apply the layer runs as above. With
+    ``vision_flydsl_attention``: one varlen call per layer (:func:`flydsl_attention`)."""
 
     def __init__(
         self,
@@ -673,6 +749,7 @@ class MuseSparkVisionCoreAttention(MegatronModule):
         if softmax_scale is None:
             softmax_scale = config.softmax_scale
         self.scale = softmax_scale if softmax_scale is not None else config.kv_channels**-0.5
+        self.flydsl = bool(getattr(config, "vision_flydsl_attention", False))
 
     def forward(
         self,
@@ -698,7 +775,15 @@ class MuseSparkVisionCoreAttention(MegatronModule):
             )
         # checked by MuseSparkVisionPackedSeqParams.__post_init__
         return segment_attention(
-            query, key, value, cu, self.scale, checked=True, batch_equal=self.batch_equal, flash=self.flash
+            query,
+            key,
+            value,
+            cu,
+            self.scale,
+            checked=True,
+            batch_equal=self.batch_equal,
+            flash=self.flash,
+            flydsl=self.flydsl,
         )
 
 
@@ -726,6 +811,7 @@ class MuseSparkVisionSelfAttention(SelfAttention):
             getattr(cfg, "vision_fused_attention", False)
             and isinstance(core, MuseSparkVisionCoreAttention)
             and core.flash
+            and not core.flydsl
             and self.attention_type == "self"
             and absent(self.q_layernorm)
             and absent(self.k_layernorm)
