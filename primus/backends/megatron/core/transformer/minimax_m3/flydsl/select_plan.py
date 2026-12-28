@@ -310,6 +310,23 @@ def _np2(x: int) -> int:
     return 1 << max(0, (int(x) - 1).bit_length())
 
 
+# The plan path's per-program budget: entries of the [rows, token chunks] run table the place kernel reads, and
+# of the [tokens, slots, blocks] one-hot both kernels build per step.
+_PLAN_HOT = 16384
+
+
+def _plan_chunking(S: int, n_rows: int, K: int, NB: int):
+    """``(tokens per program, tokens per step)`` of :func:`_post_kernel` and :func:`_place_kernel`.
+
+    The outputs do not depend on it: entries are placed in token order and the chunk table comes from the row
+    totals. Half the 128-token chunk puts twice as many programs in flight, and a 32-token step halves the steps
+    each one takes; both are taken only while the run table and the one-hot stay within ``_PLAN_HOT``."""
+    tc = _SUB // 2
+    if n_rows * -(-S // tc) <= _PLAN_HOT and 32 * _np2(K) * _np2(NB) <= _PLAN_HOT:
+        return tc, 32
+    return _SUB, 16
+
+
 def supported(B: int, H: int, S: int, n_blocks: int, topk: int) -> bool:
     """Shapes the fused path handles; anything else takes the original path. ``S`` is bounded
     through ``n_blocks`` (``S <= n_blocks * block_size``); the kernels take any ``S`` below that."""
@@ -423,15 +440,15 @@ def select_post_and_plan(
     NB = argmax.shape[-1]
     dev = topk_idx.device
     BG = B * H
-    tc = _SUB
-    nc = -(-S // tc)
     n_rows = BG * NB
+    tc, TT = (_SUB, 16) if wide else _plan_chunking(S, n_rows, K, NB)
+    nc = -(-S // tc)
     bi = torch.empty((B, H, S, K), dtype=torch.int64, device=dev)
     keys = torch.empty((B, H, S, K), dtype=torch.int32, device=dev)
     keys_c = torch.empty_like(keys)
     dead = torch.empty((B, H, S, K), dtype=torch.bool, device=dev)
     table = torch.empty((B, H, S, K), dtype=torch.int32, device=dev)
-    NBP, KP, TT = _np2(NB), _np2(K), 16
+    NBP, KP = _np2(NB), _np2(K)
     if wide:
         NBP = 2  # no one-hot over the blocks: the counting part is compiled out
         runs = table  # placeholder, not written (COUNT off)

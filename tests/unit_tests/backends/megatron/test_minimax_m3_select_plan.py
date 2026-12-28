@@ -54,9 +54,26 @@ def test_supported_bounds():
     assert not select_plan.supported(1, 4, 0, 0, 0)
 
 
+def test_plan_chunking():
+    """Half-size token chunks and 32-token steps where the run table and the one-hot stay within budget; the
+    128-token chunks otherwise. Both feed ``test_select_plan_matches_eager``."""
+    from primus.backends.megatron.core.transformer.minimax_m3.flydsl import select_plan
+
+    assert select_plan._plan_chunking(4096, 2 * 4 * 32, 16, 32) == (64, 32)  # MiniMax-M3, micro-batch 2
+    assert select_plan._plan_chunking(1000, 2 * 4 * 8, 4, 8) == (64, 32)
+    assert select_plan._plan_chunking(4096, 1 * 4 * 32, 18, 32) == (128, 16)  # one-hot of 32 x 32 x 32
+    assert select_plan._plan_chunking(8192, 4 * 4 * 64, 32, 64) == (128, 16)  # run table of 1024 x 128
+
+
 @pytest.mark.parametrize(
     "B, H, S, topk, local_blocks, init_blocks",
-    [(1, 4, 4096, 18, 1, 1), (2, 4, 1000, 4, 1, 0), (1, 2, 600, 16, 2, 1), (4, 4, 8192, 32, 1, 1)],
+    [
+        (1, 4, 4096, 18, 1, 1),
+        (2, 4, 1000, 4, 1, 0),
+        (1, 2, 600, 16, 2, 1),
+        (4, 4, 8192, 32, 1, 1),
+        (2, 4, 4096, 16, 1, 0),  # MiniMax-M3 at sequence 4096, micro-batch 2: the 64-token chunks
+    ],
 )
 def test_select_plan_matches_eager(B, H, S, topk, local_blocks, init_blocks):
     from primus.backends.megatron.core.transformer.minimax_m3.flydsl import select_plan
