@@ -83,11 +83,44 @@ primus_mlflow:
   # auto_benchmark reads -- so it adds no per-step cost and cannot perturb what
   # it measures.
   summary: true
-  # Name shown in the experiment's Models column. null derives it from the
-  # pipeline spec's transformer_cls, stripping the Transformer{2,3}DModel
-  # suffix. Checked against every transformer_cls the shipped model configs
-  # name: Flux, Flux3, Ideogram4, QwenImage21, Wan. No recipe config sets this,
-  # because the derivation is already right for all of them -- an override is
-  # for an architecture whose class name does not derive to a name worth
-  # putting on the Models page.
+  # End-of-run artifacts, all uploaded after the train loop returns, so none of
+  # this can move a step-time number.
+  #
+  # Logs default ON -- a few MB per rank, and where the [TRAIN] lines, patch
+  # results and warnings live. Traces and TraceLens cost real storage, so they
+  # are opt-in.
+  #
+  # Every level (debug/info/warning/error) is uploaded, trimmed to this run and
+  # passed through primus/core/utils/log_redact.py, which replaces recognised
+  # credential shapes and the values of secretish assignments -- above all the
+  # resolved config dump, written AFTER ${VAR} substitution. (The runner's
+  # `--env` echo is NOT in scope: it lands outside exp_root.) A BACKSTOP, not a
+  # guarantee: a secret under an innocuous name still travels, and a failed
+  # trim uploads the originals unredacted and says so. Do not treat an uploaded
+  # log as sanitised.
+  upload_logs: true
+  upload_traces: false
+  # Whose traces to upload AND analyse -- it governs upload_traces as well as
+  # the TraceLens report, so `upload_traces: true` alone still gives rank 0
+  # only. Wider than Megatron's mlflow_tracelens_ranks, whose trace upload takes
+  # no ranks at all. null means every rank, many gigabytes on a multinode run;
+  # a trace whose filename carries no rank is dropped by any non-null value.
+  upload_ranks: [0]
+  # Requires TraceLens in the image; never pip-installs at run time, because a
+  # job reaching for the network during teardown hangs there.
+  upload_tracelens_report: false
+  tracelens_output_format: csv          # xlsx or csv
+  # Budget PER CATEGORY, so all three enabled gives three times this; 0 disables
+  # it. A TOTAL, not a per-file maximum -- the first file in each category is
+  # kept whatever its size, so "never upload nothing" wins -- and it bounds the
+  # redacted copy staged under /tmp subject to the same rule.
+  #
+  # Traces keep the SMALLEST first, so one huge trace cannot starve other ranks;
+  # logs keep the LARGEST, because rank 0's carries the [TRAIN] and [PERF] lines.
+  # Whatever is dropped is named in a warning.
+  upload_max_bytes: 2147483648          # 2 GiB
+  # Name in the experiment's Models column. null derives it from the pipeline
+  # spec's transformer_cls, stripping the Transformer{2,3}DModel suffix, which
+  # is right for every shipped model config; an override is for an architecture
+  # whose class name does not derive to a useful name.
   logged_model_name: null
