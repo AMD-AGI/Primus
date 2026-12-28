@@ -2697,6 +2697,7 @@ class PrimusTurboGroupedLinear(TEGroupedLinear):
 
         self.register_buffer("quantized_weight_buffer", None, persistent=False)
         self.register_buffer("quantized_weight_t_buffer", None, persistent=False)
+        self.cache_quantized_weights = getattr(args, "turbo_grouped_gemm_cache_quantized_weights", True)
 
     def _ensure_weight_views(self) -> None:
         """Register per-expert weight{i} views after DDP param-buffer remap."""
@@ -2792,7 +2793,8 @@ class PrimusTurboGroupedLinear(TEGroupedLinear):
 
         if PrimusTurboLowPrecisionGlobalStateManager.is_turbo_fp8_enabled():
             quant_config = PrimusTurboLowPrecisionGlobalStateManager.get_turbo_quant_config()
-            if get_num_microbatches() == 1:
+            # Without the cache the op quantizes the bf16 weights itself on every call, as with one micro-batch.
+            if get_num_microbatches() == 1 or not getattr(self, "cache_quantized_weights", True):
                 return x, weights, fuse_wgrad_accum_pattern
             if is_first_microbatch:
                 (

@@ -44,6 +44,7 @@ are tested in ``test_ideogram4_cp_guards.py``.
 """
 
 import inspect
+import sys
 import types
 
 import pytest
@@ -113,14 +114,51 @@ def _clear(cls, names):
             delattr(cls, name)
 
 
+class FakeModelAdapter:
+    """Stand-in for AutoModel's ModelAdapter base."""
+
+    def post_process_prediction(self, out):
+        return out[0] if isinstance(out, tuple) else out
+
+
+_BASE_MODULE = "nemo_automodel.components.flow_matching.adapters.base"
+
+
+def _stub_automodel_base(monkeypatch):
+    """Provide AutoModel's adapter base when the image does not install AutoModel.
+
+    The adapter class subclasses ``ModelAdapter``; nothing here exercises the
+    base, so a stand-in is enough, as in ``test_ideogram4_adapter.py``.
+    """
+    try:
+        __import__(_BASE_MODULE)
+        return
+    except ImportError:
+        pass
+    for name in (
+        "nemo_automodel",
+        "nemo_automodel.components",
+        "nemo_automodel.components.flow_matching",
+        "nemo_automodel.components.flow_matching.adapters",
+    ):
+        monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
+    base_mod = types.ModuleType(_BASE_MODULE)
+    base_mod.ModelAdapter = FakeModelAdapter
+    monkeypatch.setitem(sys.modules, _BASE_MODULE, base_mod)
+    # The class is cached for identity stability; build it on the stand-in for
+    # this test only, and put the cache back afterwards.
+    monkeypatch.setattr(adapter, "_ADAPTER_CLS", None)
+
+
 @pytest.fixture
-def pristine():
+def pristine(monkeypatch):
     """The two classes as they were before any install, restored afterwards.
 
     ``install`` mutates class-level state on the model and on the cached adapter
     class, so without the restore one test's install would leak into every later
     test in the session, adapter tests included.
     """
+    _stub_automodel_base(monkeypatch)
     model_cls = Ideogram4Transformer2DModel
     adapter_cls = adapter.get_ideogram4_adapter_class()
     saved_model = _snapshot(model_cls, _MODEL_ATTRS)

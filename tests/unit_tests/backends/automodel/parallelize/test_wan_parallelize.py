@@ -32,8 +32,8 @@ def automodel(monkeypatch):
     return rec
 
 
-def _model():
-    return types.SimpleNamespace(blocks=["b0", "b1"])
+def _model(n=2):
+    return types.SimpleNamespace(blocks=[f"b{i}" for i in range(n)])
 
 
 class TestInstall:
@@ -142,6 +142,80 @@ class TestKeepSelfAttention:
         assert keeps["keep"] == [] and keeps["kept_linear"] == []
         assert automodel.full == [["b0", "b1"]]
         assert "primus_wan.ac_keep_ffn_up ignored" in caplog.text
+
+    @pytest.fixture
+    def wrapped(self, monkeypatch):
+        seen = []
+        monkeypatch.setattr(
+            wan.ac, "apply_keeping_self_attention", lambda *a, **k: seen.append(k["wrap_blocks"])
+        )
+        return seen
+
+    @pytest.mark.parametrize(
+        "setting, passed", [(None, None), (0, None), ("0", None), (1, 1), (34, 34), ("34", 34), (40, 40)]
+    )
+    def test_wrap_blocks_reaches_the_keep_wrapper(self, automodel, wrapped, set_option, setting, passed):
+        set_option("primus_wan.ac_keep_self_attention", True)
+        set_option("primus_wan.ac_wrap_blocks", setting)
+        automodel.sidecar._apply(_model(40), activation_checkpointing=True)
+        assert wrapped == [passed]
+        assert automodel.apply[-1]["activation_checkpointing"] is False, "parent must not wrap again"
+        assert automodel.full == []
+
+    @pytest.mark.parametrize("bad", [-1, "x", True, "2.5", 41])
+    def test_a_bad_wrap_blocks_is_refused_before_the_model_is_changed(
+        self, automodel, wrapped, set_option, monkeypatch, bad
+    ):
+        from primus.backends.automodel.models.wan import ffn_down_fused, kept_linear
+
+        changed = []
+        monkeypatch.setattr(kept_linear, "install", lambda model, **k: changed.append("kept_linear"))
+        monkeypatch.setattr(ffn_down_fused, "ensure", lambda: changed.append("ffn_down_fused") or True)
+        for key in ("primus_wan.ac_keep_self_attention", "primus_wan.ac_keep_qkv"):
+            set_option(key, True)
+        set_option("primus_perf.wan_ac_keep_ffn_down_fused", True)
+        set_option("primus_wan.ac_wrap_blocks", bad)
+        with pytest.raises(ValueError, match=r"^primus_wan\.ac_wrap_blocks must be"):
+            automodel.sidecar._apply(_model(40), activation_checkpointing=True)
+        assert wrapped == [] and changed == []
+
+    @pytest.mark.parametrize("setting", [34, -1, "x", False])
+    @pytest.mark.parametrize(
+        "value, reason, parent_wraps",
+        [
+            (False, "activation checkpointing is off", False),
+            ("selective", "is selective", False),
+            (True, "needs primus_wan.ac_keep_self_attention", True),
+        ],
+    )
+    def test_wrap_blocks_outside_the_keep_path_is_reported_never_refused(
+        self, automodel, wrapped, set_option, caplog, setting, value, reason, parent_wraps
+    ):
+        set_option("primus_wan.ac_wrap_blocks", setting)
+        with caplog.at_level("WARNING"):
+            automodel.sidecar._apply(_model(), activation_checkpointing=value)
+        assert wrapped == []
+        assert automodel.full == ([["b0", "b1"]] if parent_wraps else [])
+        assert "primus_wan.ac_wrap_blocks ignored: " in caplog.text and reason in caplog.text
+
+    @pytest.mark.parametrize("setting", [34, -1, "x"])
+    def test_wrap_blocks_is_reported_under_tensor_parallelism(
+        self, automodel, wrapped, set_option, caplog, setting
+    ):
+        set_option("primus_wan.ac_keep_self_attention", True)
+        set_option("primus_wan.ac_wrap_blocks", setting)
+        with caplog.at_level("WARNING"):
+            automodel.sidecar._apply(_model(), device_mesh=FakeDeviceMesh(2), activation_checkpointing=True)
+        assert wrapped == []
+        assert automodel.full == [["b0", "b1"]]
+        assert "primus_wan.ac_wrap_blocks ignored: tensor parallelism is on" in caplog.text
+
+    def test_an_unset_or_zero_wrap_blocks_is_not_reported(self, automodel, wrapped, set_option, caplog):
+        for setting in (None, 0, "0", ""):
+            set_option("primus_wan.ac_wrap_blocks", setting)
+            with caplog.at_level("WARNING"):
+                automodel.sidecar._apply(_model(), activation_checkpointing=False)
+        assert "ac_wrap_blocks" not in caplog.text
 
     def test_nothing_is_reported_without_keeps(self, automodel, keeps, caplog):
         with caplog.at_level("WARNING"):

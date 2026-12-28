@@ -203,13 +203,12 @@ def patch_fsdp2_bf16_master_weight_optimizer(ctx: PatchContext):
 def _precision_aware_turbo_mxfp8_condition(ctx: PatchContext) -> bool:
     """The precision-aware optimizer under Primus-Turbo MXFP8 on gfx1250 with BF16 primary weights (no
     ``--fp8-param-gather``). Any other run keeps Megatron's behaviour. The arch is probed last."""
-    from primus.backends.megatron.patches.turbo.utils import turbo_quantizes_mxfp8
-    from primus.core.utils.gpu_arch import is_gfx1250
+    from primus.backends.megatron.patches.turbo.utils import turbo_mxfp8_on_gfx1250
 
     args = get_args(ctx)
     if not getattr(args, "use_precision_aware_optimizer", False) or getattr(args, "fp8_param_gather", False):
         return False
-    return turbo_quantizes_mxfp8(args) and is_gfx1250()
+    return turbo_mxfp8_on_gfx1250(args)
 
 
 @register_patch(
@@ -228,7 +227,12 @@ def patch_precision_aware_for_turbo_mxfp8(ctx: PatchContext):
     ``use_precision_aware_optimizer_no_fp8_or_ds_fp8`` is False for every FP8 recipe but delayed scaling: MCore
     then keeps FP32 master params, which FP8 primary weights need. Primus-Turbo quantizes MXFP8 inside its GEMMs
     and the parameters stay BF16, so the flag stays True: the optimizer keeps the TE-managed master weights
-    (``decoupled_grad``) of the same run without FP8."""
+    (``decoupled_grad``) of the same run without FP8.
+
+    ``PRIMUS_FUSED_ADAM_MCORE_MASTER`` with ``PRIMUS_FUSED_ADAM_CLIP`` overrides this, as it overrides Megatron's
+    own True without FP8: the fused Adam + clip patch (``megatron.optimizer.te_fused_adam_clip``, priority 39,
+    so applied after this one) wraps ``__post_init__`` outside this wrapper and sets the flag False, which keeps
+    MCore's FP32 master shards."""
     from megatron.core.optimizer.optimizer_config import OptimizerConfig
 
     original_post_init = OptimizerConfig.__post_init__

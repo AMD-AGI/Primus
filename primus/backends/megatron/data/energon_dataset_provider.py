@@ -37,8 +37,14 @@ from primus.backends.megatron.data.dataloader import (
 )
 from primus.backends.megatron.data.dataset_provider import DatasetProvider
 from primus.backends.megatron.training.eval_batch import (
+    get_eval_global_batch_size,
     get_eval_micro_batch_size,
     get_eval_num_microbatches,
+)
+from primus.backends.megatron.training.eval_budget import (
+    assert_eval_budget_samples_applied,
+    assert_val_worker_divisibility,
+    get_val_num_workers,
 )
 from primus.core.utils.module_utils import log_rank_0
 
@@ -109,6 +115,12 @@ class EnergonDatasetProvider(DatasetProvider):
 
         args = get_args()
 
+        # The evaluation guards depend on the arguments alone, so every rank runs
+        # them, ahead of the rank gate: a refusal that only the dataloader ranks
+        # raise leaves the other ranks waiting in the next collective until it
+        # times out, instead of failing the run.
+        self._check_evaluation_config(args)
+
         # Check if we should create dataloaders on this rank
         # (Only first TP rank and first/last PP stage)
         if not self._is_dataloader_rank():
@@ -117,7 +129,11 @@ class EnergonDatasetProvider(DatasetProvider):
             )
             return None, None, None
 
-        require_restore = self._require_dataloader_restore(args)
+        # Under skip_train no training loader is built, so there is no loader
+        # position to restore and the restore key is not read: an evaluation-only
+        # run can reuse a training config that sets it.
+        skip_train = bool(getattr(args, "skip_train", False))
+        require_restore = False if skip_train else self._require_dataloader_restore(args)
         mp_context = getattr(args, "dataloader_mp_context", None)
         if mp_context is not None and mp_context != "fork":
             from primus.backends.megatron.patches.energon_fork_patches import (
@@ -133,13 +149,15 @@ class EnergonDatasetProvider(DatasetProvider):
         task_encoder = self.task_encoder_factory()
         log_rank_0(f"Created task encoder: {type(task_encoder).__name__}")
 
-        # Create worker config for distributed loading. energon_seed_offset changes
-        # the training data order only: validation keeps offset 0 so the evaluation
-        # set and its order stay fixed whatever the training order is.
+        # Create worker configs for distributed loading. Validation gets its own:
+        # energon_seed_offset changes the training data order only, so validation keeps
+        # offset 0 and the evaluation set and its order stay fixed; and the worker count
+        # decides how many samples an evaluation actually reads (see eval_budget), so
+        # validation uses val_num_workers rather than the training value.
         train_seed_offset = int(getattr(args, "energon_seed_offset", 0) or 0)
         worker_config = self._create_worker_config(args, seed_offset=train_seed_offset)
-        val_worker_config = (
-            worker_config if train_seed_offset == 0 else self._create_worker_config(args, seed_offset=0)
+        val_worker_config = self._create_worker_config(
+            args, seed_offset=0, num_workers=get_val_num_workers(args)
         )
         if train_seed_offset:
             log_rank_0(f"Energon training seed_offset: {train_seed_offset} (validation keeps 0)")
@@ -147,55 +165,70 @@ class EnergonDatasetProvider(DatasetProvider):
         # Get data path
         data_path = self._get_data_path(args)
 
-        # Create training dataset using Energon
-        log_rank_0(f"Creating training dataset from: {data_path}")
-        # virtual_epoch_length falls back to Energon's own default, 0: no EpochizeDataset.
-        # A nonzero length makes every worker materialise list(range(length // num_workers))
-        # before its first sample (see EpochizeDataset.__iter__), which for a "never ends"
-        # value such as 1e9 costs seconds of GIL-held CPU and gigabytes of memory per worker.
-        # The training stream repeats either way and the trainer stops on its iteration
-        # count, so the samples and their order do not depend on it. An explicit value is
-        # still passed through.
-        train_dataset = get_train_dataset(
-            data_path,
-            batch_size=args.micro_batch_size,
-            task_encoder=task_encoder,
-            worker_config=worker_config,
-            virtual_epoch_length=getattr(args, "virtual_epoch_length", 0),
-            max_samples_per_sequence=getattr(args, "max_samples_per_sequence", 100),
-            shuffle_buffer_size=getattr(args, "shuffle_buffer_size", None),
-            # Defaults match Energon's own defaults. A fully deterministic sample
-            # order (WAN cross-implementation parity runs) needs all four shuffle
-            # knobs off together: max_samples_per_sequence=null, shuffle_buffer_size=null,
-            # shuffle_over_epochs_multiplier=null and parallel_shard_iters=1, the
-            # last being required once shard shuffling is disabled.
-            shuffle_over_epochs_multiplier=getattr(args, "shuffle_over_epochs_multiplier", 1),
-            parallel_shard_iters=getattr(args, "parallel_shard_iters", None),
-        )
-
-        # Wrap in savable loader for checkpointing support
         prefetch_factor = getattr(args, "prefetch_factor", 2)
         log_rank_0(f"Dataloader prefetch_factor: {prefetch_factor}")
-        train_dataloader = get_savable_loader(
-            train_dataset, worker_config=worker_config, prefetch_factor=prefetch_factor
-        )
-        # The state envelope and its strict checks exist only for runs that need
-        # exact continuation; otherwise the saved state is the plain Energon state.
-        dp_rank = parallel_state.get_data_parallel_rank()
-        if require_restore:
-            train_dataloader = MegatronDataloaderWrapper(
-                train_dataloader,
-                data_parallel_rank=dp_rank,
-                data_parallel_world_size=parallel_state.get_data_parallel_world_size(),
-            )
+
+        # Megatron drops the train iterator under --skip-train, so building one
+        # is wasted work, and fatal for a dataset that holds only a validation
+        # split, which is a legitimate shape for an evaluation-only run.
+        if skip_train:
+            train_dataloader = None
+            log_rank_0("skip_train is set: not creating a training dataset")
         else:
-            train_dataloader = MegatronDataloaderWrapper(train_dataloader)
-        self._restore_train_dataloader_state(args, train_dataloader, dp_rank)
-        log_rank_0("Created training dataloader")
+            # Create training dataset using Energon
+            log_rank_0(f"Creating training dataset from: {data_path}")
+            # virtual_epoch_length falls back to Energon's own default, 0: no EpochizeDataset.
+            # A nonzero length makes every worker materialise list(range(length // num_workers))
+            # before its first sample (see EpochizeDataset.__iter__), which for a "never ends"
+            # value such as 1e9 costs seconds of GIL-held CPU and gigabytes of memory per worker.
+            # The training stream repeats either way and the trainer stops on its iteration
+            # count, so the samples and their order do not depend on it. An explicit value is
+            # still passed through.
+            train_dataset = get_train_dataset(
+                data_path,
+                batch_size=args.micro_batch_size,
+                task_encoder=task_encoder,
+                worker_config=worker_config,
+                virtual_epoch_length=getattr(args, "virtual_epoch_length", 0),
+                max_samples_per_sequence=getattr(args, "max_samples_per_sequence", 100),
+                shuffle_buffer_size=getattr(args, "shuffle_buffer_size", None),
+                # Defaults match Energon's own defaults. A fully deterministic sample
+                # order (WAN cross-implementation parity runs) needs all four shuffle
+                # knobs off together: max_samples_per_sequence=null, shuffle_buffer_size=null,
+                # shuffle_over_epochs_multiplier=null and parallel_shard_iters=1, the
+                # last being required once shard shuffling is disabled.
+                shuffle_over_epochs_multiplier=getattr(args, "shuffle_over_epochs_multiplier", 1),
+                parallel_shard_iters=getattr(args, "parallel_shard_iters", None),
+            )
+
+            # Wrap in savable loader for checkpointing support
+            train_dataloader = get_savable_loader(
+                train_dataset, worker_config=worker_config, prefetch_factor=prefetch_factor
+            )
+            # The state envelope and its strict checks exist only for runs that need
+            # exact continuation; otherwise the saved state is the plain Energon state.
+            dp_rank = parallel_state.get_data_parallel_rank()
+            if require_restore:
+                train_dataloader = MegatronDataloaderWrapper(
+                    train_dataloader,
+                    data_parallel_rank=dp_rank,
+                    data_parallel_world_size=parallel_state.get_data_parallel_world_size(),
+                )
+            else:
+                train_dataloader = MegatronDataloaderWrapper(train_dataloader)
+            self._restore_train_dataloader_state(args, train_dataloader, dp_rank)
+            log_rank_0("Created training dataloader")
 
         # Create validation dataloaders if evaluation is enabled
         valid_dataloaders = None
         if args.eval_iters > 0:
+            log_rank_0(
+                f"Validation budget: {args.eval_iters} iterations x {get_eval_num_microbatches(args)} "
+                f"microbatches x {get_eval_micro_batch_size(args)} per rank, "
+                f"{args.eval_iters * get_eval_global_batch_size(args)} samples across data-parallel ranks, "
+                f"val_num_workers={get_val_num_workers(args)}"
+            )
+
             try:
                 log_rank_0("Creating validation dataloaders...")
                 val_datasets = get_val_datasets(
@@ -225,6 +258,11 @@ class EnergonDatasetProvider(DatasetProvider):
                 ]
                 log_rank_0(f"Created {len(valid_dataloaders)} validation dataloaders")
             except Exception as e:
+                # An evaluation-only run has nothing else to do, and a recipe that sized the
+                # evaluation in samples asked for that evaluation: for either, a broken
+                # validation split is an error, not a reason to finish having done nothing.
+                if skip_train or getattr(args, "eval_budget_samples", None) is not None:
+                    raise
                 log_rank_0("=" * 80)
                 log_rank_0("WARNING: Could not create validation dataloaders")
                 log_rank_0(f"Reason: {e}")
@@ -245,6 +283,19 @@ class EnergonDatasetProvider(DatasetProvider):
         test_dataloader = None
 
         return train_dataloader, valid_dataloaders, test_dataloader
+
+    @staticmethod
+    def _check_evaluation_config(args: Any) -> None:
+        """Refuse an evaluation shape that would not read what it reports.
+
+        Both checks are pure functions of the arguments, and both run before
+        anything is built and outside the block in ``create_dataloaders`` that
+        turns validation construction errors into "evaluation disabled". The
+        worker check is skipped when evaluation is off, as no loader is built.
+        """
+        assert_eval_budget_samples_applied(args)
+        if args.eval_iters > 0:
+            assert_val_worker_divisibility(args)
 
     @staticmethod
     def _require_dataloader_restore(args: Any) -> bool:
@@ -348,7 +399,9 @@ class EnergonDatasetProvider(DatasetProvider):
 
         return is_first_tp_rank and is_valid_pp_stage
 
-    def _create_worker_config(self, args, seed_offset: int = 0) -> WorkerConfig:
+    def _create_worker_config(
+        self, args, *, seed_offset: int = 0, num_workers: Optional[int] = None
+    ) -> WorkerConfig:
         """
         Create Energon WorkerConfig for distributed loading.
 
@@ -358,6 +411,9 @@ class EnergonDatasetProvider(DatasetProvider):
             args: Megatron arguments.
             seed_offset: Energon's data-order seed (``WorkerConfig.seed_offset``),
                 which seeds the shard slicing and shuffling. 0 is Energon's default.
+            num_workers: Override the worker count (default: ``num_workers``).
+                Validation passes its own so it does not inherit the training
+                value (see eval_budget).
         """
         rank = parallel_state.get_data_parallel_rank()
         world_size = parallel_state.get_data_parallel_world_size()
@@ -366,7 +422,7 @@ class EnergonDatasetProvider(DatasetProvider):
         return WorkerConfig(
             rank=rank,
             world_size=world_size,
-            num_workers=getattr(args, "num_workers", 4),
+            num_workers=getattr(args, "num_workers", 4) if num_workers is None else num_workers,
             data_parallel_group=data_parallel_group,
             seed_offset=seed_offset,
             # Error handling belongs here, not on get_train_dataset/get_val_datasets: those

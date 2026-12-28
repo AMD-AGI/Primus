@@ -56,7 +56,7 @@ WHY FULL AC CAN KEEP THE SELF-ATTENTION OUTPUT (apply_keeping_self_attention):
 from __future__ import annotations
 
 import logging
-from typing import Any, List, Sequence, Tuple
+from typing import Any, List, Optional, Sequence, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -356,9 +356,18 @@ def apply_keeping_self_attention(
     *,
     log_prefix: str,
     extra_ops: Sequence[str] = (),
+    wrap_blocks: Optional[int] = None,
+    setting: str = "wrap_blocks",
 ) -> Tuple[str, int]:
-    """Full activation checkpointing of every block, keeping the self-attention outputs (see the module
-    docstring) and those of ``extra_ops``.
+    """Full activation checkpointing of every block (or of the first ``wrap_blocks`` blocks), keeping the
+    self-attention outputs (see the module docstring) and those of ``extra_ops``.
+
+    ``wrap_blocks``: ``None`` or 0 (the default) wraps every block, with the behaviour and log line of a build
+    without the setting. A positive integer wraps only the first ``wrap_blocks`` blocks, counted over
+    ``block_attrs`` in order, and logs ``wrapped N of M blocks``; the rest stay plain and keep all their
+    activations. Anything else (a bool, a non-integer, a negative number, more than the number of blocks)
+    raises ``ValueError`` naming ``setting`` before any block is touched. Callers that change the model before
+    this call should check the value first with ``check_wrap_blocks``.
 
     The wrappers are plain ones, so AutoModel's per-layer compile compiles the block inside each (as under full
     AC) and the policy runs on the checkpoint around it: the compiled block still calls the attention op through
@@ -371,30 +380,71 @@ def apply_keeping_self_attention(
         checkpoint_wrapper,
     )
 
-    block_lists = [getattr(model, attr) for attr in block_attrs if getattr(model, attr, None) is not None]
+    wrap_blocks = _check_wrap_blocks_type(wrap_blocks, setting)
+    block_lists = _keep_block_lists(model, block_attrs)
     if not block_lists:
         logger.warning(
             "%s activation checkpointing requested but the model has none of the block lists %s; "
-            "nothing checkpointed.",
+            "nothing checkpointed%s.",
             log_prefix,
             ", ".join(block_attrs),
+            f" ({setting}={wrap_blocks} not applied)" if wrap_blocks is not None else "",
         )
         return MODE_NO_BLOCKS, 0
+    total = sum(len(block_list) for block_list in block_lists)
+    wrap_blocks = check_wrap_blocks(model, block_attrs, wrap_blocks, setting=setting)
+    # (list, index) of every block in order, cut to the ones to wrap
+    targets = [(block_list, index) for block_list in block_lists for index in range(len(block_list))]
+    if wrap_blocks is not None:
+        targets = targets[:wrap_blocks]
     context_fn = make_keep_self_attention_context_fn(helpers, extra_ops)
-    count = 0
-    for block_list in block_lists:
-        for index, block in enumerate(block_list):
-            block_list[index] = checkpoint_wrapper(
-                block,
-                checkpoint_impl=CheckpointImpl.NO_REENTRANT,
-                context_fn=context_fn,
-                preserve_rng_state=True,
-            )
-            count += 1
+    for block_list, index in targets:
+        block_list[index] = checkpoint_wrapper(
+            block_list[index],
+            checkpoint_impl=CheckpointImpl.NO_REENTRANT,
+            context_fn=context_fn,
+            preserve_rng_state=True,
+        )
+    count = len(targets)
     logger.info(
-        "%s wrapped %d blocks with FULL activation checkpointing that keeps the self-attention outputs%s",
+        "%s wrapped %s blocks with FULL activation checkpointing that keeps the self-attention outputs%s",
         log_prefix,
-        count,
+        count if wrap_blocks is None else f"{count} of {total}",
         f" and those of {', '.join(extra_ops)}" if extra_ops else "",
     )
     return MODE_KEEP_SELF_ATTENTION, count
+
+
+def _keep_block_lists(model: Any, block_attrs: Sequence[str]) -> List[Any]:
+    return [getattr(model, attr) for attr in block_attrs if getattr(model, attr, None) is not None]
+
+
+def _check_wrap_blocks_type(wrap_blocks: Any, setting: str) -> Optional[int]:
+    """``None`` for unset or 0 (every block), else ``wrap_blocks`` checked to be a positive integer."""
+    if wrap_blocks is None:
+        return None
+    if isinstance(wrap_blocks, bool) or not isinstance(wrap_blocks, int) or wrap_blocks < 0:
+        raise ValueError(f"{setting} must be 0 (every block) or a positive integer, got {wrap_blocks!r}")
+    return wrap_blocks or None
+
+
+def check_wrap_blocks(
+    model: Any, block_attrs: Sequence[str], wrap_blocks: Any, *, setting: str = "wrap_blocks"
+) -> Optional[int]:
+    """Check ``wrap_blocks`` for ``apply_keeping_self_attention`` on ``model`` without touching the model.
+
+    Returns ``None`` for unset or 0 (every block), else the number of leading blocks to wrap. Raises
+    ``ValueError`` naming ``setting`` for a bool, a non-integer, a negative number, or more than the blocks
+    in ``block_attrs``. A model with none of the block lists passes (``apply_keeping_self_attention`` then
+    wraps nothing and says so).
+    """
+    wrap_blocks = _check_wrap_blocks_type(wrap_blocks, setting)
+    block_lists = _keep_block_lists(model, block_attrs)
+    if wrap_blocks is None or not block_lists:
+        return wrap_blocks
+    total = sum(len(block_list) for block_list in block_lists)
+    if wrap_blocks > total:
+        raise ValueError(
+            f"{setting} must be at most the number of blocks ({total}) when set, got {wrap_blocks!r}"
+        )
+    return wrap_blocks

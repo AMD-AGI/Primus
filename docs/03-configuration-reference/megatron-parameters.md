@@ -77,8 +77,10 @@ models:
 | `test_mode` | `false` | Lightweight test path (fewer steps / checks). |
 | `train_iters` | `null` (`1000` in `pre_trainer.yaml`) | Total training iterations (mutually exclusive with sample-based stopping in typical setups). |
 | `train_samples` | `null` | Total training samples (when using sample-based training). |
-| `eval_iters` | `32` (`0` in `pre_trainer.yaml`) | Validation iterations per eval. |
+| `eval_iters` | `32` (`0` in `pre_trainer.yaml`) | Validation iterations per eval. Overridden by `eval_budget_samples` when that is set, including `eval_iters: 0`. |
 | `eval_interval` | `2000` (`1000` in `pre_trainer.yaml`) | Run validation every this many iterations. |
+| `eval_budget_samples` | `null` | *Primus:* size each evaluation in samples. Must be a positive multiple of `eval_global_batch_size`; any other value is refused at startup with the nearest reachable counts. `eval_iters` is then `eval_budget_samples / eval_global_batch_size`, so the budget stays the same when the batch size changes. It overrides `eval_iters`, including `eval_iters: 0`. `null` keeps `eval_iters`. |
+| `val_num_workers` | `0` | *Primus:* DataLoader workers for the Energon validation loader only. Energon splits each rank's batch quota (`eval_iters` x microbatches per iteration) across its workers, and when that does not divide evenly the workers with the shorter quota leave samples unread. `0` reads every sample of the evaluation budget; a larger value that would give some worker a partial microbatch quota is refused at startup for Energon validation, and the error lists the counts that work. |
 | `eval_global_batch_size` | `null` (= `global_batch_size`) | Samples per validation iteration. Lets evaluation read a split the training global batch does not divide. Must be divisible by `eval_micro_batch_size` x data-parallel size (Megatron checks this at startup). |
 | `eval_micro_batch_size` | `null` (= `micro_batch_size`) | Microbatch size during validation; a forward-only pass can often afford a larger one. The loss is token-weighted, so over the same samples it changes only by reduction order. With `dataloader_type: cyclic` Megatron shuffles a set truncated to a multiple of the microbatch size, so a different value can select different validation samples; `single` reads them in order. A value different from `micro_batch_size` is rejected at startup with `turbo_sync_free_moe_stage >= 2`, `tp_comm_overlap` or `cuda_graph_impl: local` / `transformer_engine`: their buffers are sized from `micro_batch_size` at init. |
 | `full_validation` | `false` | Run a full pass over validation data. |
@@ -607,6 +609,7 @@ models:
 | `use_deprecated_20241209_moe_layer` | `false` | *Primus:* legacy MoE layer implementation. |
 | `moe_router_force_load_balancing_type` | `even` | *Primus:* Control the force load balancing type for the MoE router. Choices: even, uniform. |
 | `moe_router_triton_gemm` | `false` | *Primus:* run an FP32 router's gating GEMM and its backward on Triton kernels, as accurate as Megatron's FP32 GEMMs (BF16 input and weight, no bias, 16-256 experts, hidden a multiple of 256; other calls keep Megatron's path). Not together with `moe_router_bwd_bf16`. |
+| `moe_skip_idle_dtoh_sync` | `false` | *Primus:* the all-to-all dispatcher skips its device-to-host event wait in a dispatch that copied nothing to the host (EP = TP = 1, dropless routing, `moe_permute_fusion`, and `use_turbo_grouped_gemm` keeping `tokens_per_expert` on the device); any host copy keeps the wait. Removes one host block per MoE layer; no numerical change. |
 | `moe_router_fwd_flydsl` | *(removed)* | Removed with its gfx1250 FlyDSL kernel; an FP32 router's logits GEMM is Megatron's again unless `moe_router_triton_gemm` is set. Primus no longer reads this key. |
 
 
@@ -723,13 +726,14 @@ When the routed experts run on TE GEMMs (not on Primus-Turbo's grouped GEMM: `Se
 | `pp_cost_b` | `null` | `zero-bubble-heuristic` only: backward cost per stage (scalar or list; `null` = default 1000). |
 | `pp_cost_w` | `null` | `zero-bubble-heuristic` only: weight-grad cost per stage (scalar or list; `null` = default 1000). |
 
-`pp_warmup`, `light_log_sync`, `light_log_sync_events` and `dump_pp_data` are *Primus* helpers defined in `primus_megatron_module.yaml` (not `primus_pipeline.yaml`):
+`pp_warmup`, `light_log_sync`, `light_log_sync_events`, `nccl_lazy_init` and `dump_pp_data` are *Primus* helpers defined in `primus_megatron_module.yaml` (not `primus_pipeline.yaml`):
 
 | Parameter | Default | Description |
 |-----------|---------|-------------|
 | `pp_warmup` | `false` | *Primus:* warm-up PP stages to reduce first-iteration latency. |
 | `light_log_sync` | `false` | *Primus:* per-step logging off the NCCL queue: the `interval-time` timer's barrier and the single-node log forwarding use a gloo group, that timer syncs the compute stream only, and `training_log`'s zero accumulators need no host copy. Other timers are untouched; logged loss, lr and grad norm are unchanged. Requires `enable_gloo_process_groups`. |
-| `light_log_sync_events` | `false` | *Primus:* requires `light_log_sync`. `training_log` is written one step late from asynchronous device-to-host copies; the interval time is the GPU time between CUDA events (rank-local). The logging itself adds no host sync, but Megatron's learning-rate reduction over the model-parallel group (`all_reduce` then `.item()`; skipped when TP=PP=1) and `train()`'s per-step `optimizer.get_loss_scale().item()` still do. Refused with MoE, MTP, the DSA indexer loss and RL steps. |
+| `light_log_sync_events` | `false` | *Primus:* requires `light_log_sync`. `training_log` is written one step late from asynchronous device-to-host copies; the interval time is the GPU time between CUDA events (rank-local). The logging itself adds no host sync, but Megatron's learning-rate reduction over the model-parallel group (`all_reduce` then `.item()`; skipped when TP=PP=1) and `train()`'s per-step `optimizer.get_loss_scale().item()` still do. Refused with MTP, the DSA indexer loss, RL steps, and an MoE model that records a metric in the MoE metrics tracker: a load-balancing auxiliary loss, the z-loss (`moe_z_loss_coeff` set, also to 0), the DeepSeek-V4 or MiniMax-M3 indexer loss. MoE without them (a `moe_router_load_balancing_type` without `aux_loss`, such as `none` or `sinkhorn`, and no `moe_z_loss_coeff`) is supported; a metric that shows up in the tracker anyway stops the run at the next `training_log`. |
+| `nccl_lazy_init` | `null` | *Primus:* the NCCL process groups Megatron creates through `parallel_state.create_group` get `pg_options.lazy_init`, so a group's communicator is created at its first collective instead of at group creation (PyTorch >= 2.17 creates it at creation; one RCCL communicator holds about 2.1 GiB of device memory on gfx1250). `null`: on for a single gfx1250 GPU only (world size 1); `true`: on for every GPU and world size; `false`: off. No effect on a PyTorch without `lazy_init`. Validated on one GPU only. |
 | `dump_pp_data` | `false` | *Primus:* dump PP tensors for debugging. |
 
 ### 11.5 Muse Spark (`models/megatron/muse_spark/muse_spark_base.yaml`)
@@ -774,6 +778,11 @@ The post-training hook `runner/helpers/hooks/train/posttrain/megatron/01_convert
 - Node 0 writes `<checkpoint>.started` (this launch's id) when it takes the lock. A node that starts waiting after node 0 already failed and removed its lock (for example in the convert-phase patches, before the converter runs) reads it and stops within 60 s instead of 1800 s. Any failure inside the converter's `convert()` writes `<checkpoint>.failed`.
 - The audio tower is not ported: its tensors (`model.audio_tower.*`) are logged with their count and not converted. Without `muse_spark_vision` the vision tensors (`model.vision_tower.*`, `model.vision_adapter.*`, `model.vision_projection.*`) are set aside the same way, and the checkpoint's `vision_config` is not read; with it they are converted (a cut tower converts its first `muse_spark_vision_num_layers` layers and sets the others aside). Any other HF tensor the converter does not map fails the conversion.
 
+### 11.7 hipBLASLt tuning file per build (`primus_megatron_module.yaml`)
+
+| Parameter | Default | Description |
+|-----------|---------|-------------|
+| `hipblaslt_tuning_match_build` | `true` | *Primus:* gfx1250 tuning files only. A hipBLASLt tuning file names kernels by their solution index in one hipBLASLt build, and another build drops the rows whose index no longer names the same kernel, without a message. The gfx1250 files are named `<name>-gfx1250-hipblaslt_<build>-rocm_<version>.txt`, with `<build>` spelled as `HIPBLASLT_VERSION_TWEAK` in `$ROCM_PATH/include/hipblaslt/hipblaslt-version.h` (the commit; a `-dirty` suffix does not count). When `HIPBLASLT_TUNING_OVERRIDE_FILE` names such a file of another build than the installed one, whether a launch script, the shell or a recipe's `env:` set it, the run uses the installed build's file in the same directory (the last in name order if there are several) and logs the switch. If the directory has none, or the header gives no commit, the run keeps the file and the log says why. Any other value of the variable is left as it is, without a log line. The header has to be the one of the hipBLASLt library the run loads. `false`: off, the variable is used as set. |
 
 ---
 

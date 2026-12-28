@@ -77,7 +77,9 @@ mi455x_hipblaslt_tuning "$(dirname "${SCRIPT}")/hipblaslt_tuning/minimax_m3-gfx1
 # the step has no host sync, no separate grad scale and no parameter copy. Megatron then logs no
 # grad norm. The other two need the first. The BF16 writeback needs separate FP32 master
 # parameters, which the config's precision-aware optimizer (BF16 grads and moments) does not keep,
-# so the default is 0.
+# so the default is 0. The M3.1-Flash experiments set them to 1, with
+# PRIMUS_FUSED_ADAM_MCORE_MASTER for the FP32 masters, in their `env:` block, which replaces the
+# values exported here.
 export PRIMUS_FUSED_ADAM_CLIP=${PRIMUS_FUSED_ADAM_CLIP:-0}
 export PRIMUS_FUSED_ADAM_BF16_WRITEBACK=${PRIMUS_FUSED_ADAM_BF16_WRITEBACK:-${PRIMUS_FUSED_ADAM_CLIP}}
 export PRIMUS_STATIC_BF16_LOSS_SCALE_CPU=${PRIMUS_STATIC_BF16_LOSS_SCALE_CPU:-${PRIMUS_FUSED_ADAM_CLIP}}

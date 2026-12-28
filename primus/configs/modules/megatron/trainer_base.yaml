@@ -255,6 +255,19 @@ eval_iters: 32
 # transformer_engine (their buffers are sized from micro_batch_size at init).
 eval_global_batch_size: null # int
 eval_micro_batch_size: null # int
+# Size the evaluation by samples rather than iterations. Must be a positive multiple
+# of eval_global_batch_size; any other value is refused at startup with the nearest
+# reachable counts. eval_iters is then eval_budget_samples / eval_global_batch_size,
+# so the budget stays correct when the batch size changes. It overrides eval_iters,
+# including eval_iters: 0. Leave null to keep using eval_iters directly.
+eval_budget_samples: null
+# Dataloader workers for Energon validation only. Energon splits each rank's batch
+# quota (eval_iters x microbatches per iteration) across its workers; when that does
+# not divide evenly, the workers with the shorter quota silently leave the tail of
+# their slice unread. 0 reads every sample of the evaluation budget; a larger value
+# that would give some worker a partial microbatch quota is refused at startup for
+# Energon validation.
+val_num_workers: 0
 full_validation: false
 multiple_validation_sets: false
 eval_interval: 2000
