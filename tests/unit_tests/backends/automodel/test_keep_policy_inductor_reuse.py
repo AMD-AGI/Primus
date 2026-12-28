@@ -17,8 +17,9 @@ WHY THIS TEST EXISTS:
   a consumed scale output, each with a canary that compiles the same block without the fix and must get
   different gradients (so the test cannot pass vacuously on an Inductor that stops reusing). The fix applies
   unless every kept op is declared safe (``reuse_safe_ops``), and each declaration is checked here on real Wan
-  blocks, narrow and at a Wan model's width, with Inductor's reuse on: gradients bit-identical, the kept ops run
-  once, and every output of a declared kept op leaves the compiled forward (what makes it safe at any shape).
+  blocks, narrow and at a Wan model's width, with Inductor's reuse on: gradients bit-identical, the kept ops and
+  the self-attention forward run once (so the attention-only case does not pass on gradients alone), and every
+  output of a declared kept op leaves the compiled forward (what makes it safe at any shape).
   An undeclared kept op on a Wan block shows both checks biting: its output stays inside the compiled forward, and
   without the fix its gradients deviate from the same blocks compiled without checkpointing by well more than
   rounding. The CPU tests check the compile options, that AutoModel's per-layer compile passes them (and the hook
@@ -32,6 +33,7 @@ diffusers too, and its fused FFN-down case Primus-Turbo.
 import copy
 import math
 import operator
+import re
 
 import pytest
 
@@ -448,6 +450,57 @@ def _kept_outputs_leaving(graph, names):
     return calls
 
 
+def _is_attention_forward(func):
+    """An op named like an attention forward, listed by the keep policy or not."""
+    name = str(func)
+    return bool(re.search("attn|attention", name)) and not re.search("backward|bwd", name)
+
+
+def _record_attention_decisions(monkeypatch):
+    """Record what the keep policy decides for each attention forward in the forward pass, as ``(is self-attention,
+    decision)``, by wrapping the policy ``make_keep_self_attention_context_fn`` hands to SAC. Returns the list it
+    appends to."""
+    import torch.utils.checkpoint as checkpoint
+
+    calls = []
+    stock = checkpoint.create_selective_checkpoint_contexts
+
+    def contexts(policy_fn, *args, **kwargs):
+        def policy(ctx, func, *op_args, **op_kwargs):
+            decision = policy_fn(ctx, func, *op_args, **op_kwargs)
+            if not ctx.is_recompute and _is_attention_forward(func):
+                calls.append((ac.is_self_attention(op_args), decision))
+            return decision
+
+        return stock(policy, *args, **kwargs)
+
+    monkeypatch.setattr(checkpoint, "create_selective_checkpoint_contexts", contexts)
+    return calls
+
+
+def _attention_runs_mode():
+    """A dispatch mode that counts the self-attention forwards that run while it is active. Around the backward it
+    counts the recompute's: an output SAC hands back from its cache does not run. The compiler ignores it, as it
+    ignores SAC's own modes."""
+    from torch.utils._python_dispatch import TorchDispatchMode
+
+    class AttentionRuns(TorchDispatchMode):
+        @classmethod
+        def ignore_compile_internals(cls):
+            return True
+
+        def __init__(self):
+            super().__init__()
+            self.self_attention = 0
+
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            if _is_attention_forward(func) and ac.is_self_attention(args):
+                self.self_attention += 1
+            return func(*args, **(kwargs or {}))
+
+    return AttentionRuns()
+
+
 # Kept ops, as the Wan parallelizer routes them, on top of the self-attention the policy always keeps.
 KEPT_CASES = [
     "attention",
@@ -469,7 +522,8 @@ WAN_CASES = [(kept, NARROW) for kept in KEPT_CASES] + [
 def test_a_wan_block_with_reuse_on_hands_back_the_kept_outputs(monkeypatch, kept, shape):
     """Backs each ``REUSE_SAFE_OPS`` declaration: inner-compiled Wan blocks under the keep policy, with Inductor's
     in-place and buffer reuse on, give gradients bit-identical to the same blocks compiled without checkpointing,
-    in as many graphs, and the routed linears run once per step. Declared-safe keeps compile with Inductor's
+    in as many graphs, and the routed linears and the self-attention forward run once per step (the policy keeps
+    self-attention; the gradients would match without it). Declared-safe keeps compile with Inductor's
     settings, and every output of a kept op leaves the compiled forward (returned, or saved for the backward),
     which is what the declaration claims and holds at any shape. An undeclared kept op makes the blocks compile
     keep-safe (its reference compiles with the same options, which change Inductor's code enough to move a last
@@ -519,6 +573,7 @@ def test_a_wan_block_with_reuse_on_hands_back_the_kept_outputs(monkeypatch, kept
         "post_grad_custom_post_pass",
         lambda graph: seen.extend(_kept_outputs_leaving(graph, names)),
     )
+    attention = _record_attention_decisions(monkeypatch)
 
     dim, _, heads, count = shape
     torch.manual_seed(0)
@@ -537,6 +592,7 @@ def test_a_wan_block_with_reuse_on_hands_back_the_kept_outputs(monkeypatch, kept
         torch._dynamo.reset()
         counters.clear()
         seen.clear()
+        attention.clear()
         model = _WanBlocks(*shape).to("cuda", torch.bfloat16)
         model.load_state_dict(reference.state_dict())
         if "kept_linear" in kept:
@@ -561,16 +617,18 @@ def test_a_wan_block_with_reuse_on_hands_back_the_kept_outputs(monkeypatch, kept
         h, e, t = (v.clone().requires_grad_(True) for v in (hidden, enc, temb))
         for p in model.parameters():
             p.grad = None
-        model(h, e, t, rot).float().square().sum().backward()
+        loss = model(h, e, t, rot).float().square().sum()
+        with _attention_runs_mode() as recomputed:
+            loss.backward()
         grads = [h.grad, e.grad, t.grad] + [p.grad for p in model.parameters()]
         stats = (counters["stats"]["unique_graphs"], sum(counters["graph_break"].values()), linear_calls["n"])
-        return grads, stats, compiled_keep_safe, list(seen)
+        return grads, stats, compiled_keep_safe, list(seen), (list(attention), recomputed.self_attention)
 
     canary_deviation = None
     try:
-        want, want_stats, _, _ = run(False)
+        want, want_stats, _, _, _ = run(False)
         again = run(False)[0]
-        got, got_stats, keep_safe, kept_calls = run(True)
+        got, got_stats, keep_safe, kept_calls, attention_calls = run(True)
         if kept == "undeclared_biasless_up":
             plain = run(False, keep_safe=False)[0]
             try:
@@ -584,6 +642,16 @@ def test_a_wan_block_with_reuse_on_hands_back_the_kept_outputs(monkeypatch, kept
     assert _same_grads(again, want), "the reference is not deterministic"
     assert _same_grads(got, want)
     assert got_stats == want_stats, "(graphs, graph breaks, routed-linear calls) differ from no checkpointing"
+    # The gradients match whether or not the policy keeps self-attention, so check that it does: an attention
+    # forward the policy does not list would be recomputed, and every other check above would still pass.
+    decisions, recomputed = attention_calls
+    assert (
+        sum(1 for is_self, _ in decisions if is_self) == count
+    ), f"expected one self-attention forward per block in the forward; the policy saw {decisions}"
+    assert recomputed == 0, (
+        f"the self-attention forward ran {recomputed} more times in the recompute, so the keep policy does not keep "
+        f"it (its decisions in the forward: {decisions})"
+    )
     if extra_ops:
         assert kept_calls, "no kept op in the compiled graphs, so the check of their outputs saw nothing"
     if kept == "undeclared_biasless_up":
