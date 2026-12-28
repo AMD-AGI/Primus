@@ -205,6 +205,9 @@ def _stub_turbo_kernels(monkeypatch, events):
     kernels.__path__ = []
     kernels.advance_weight_generation = lambda: events.append("advance")
     monkeypatch.setitem(sys.modules, kernels.__name__, kernels)
+    heap = ModuleType("primus_turbo.flydsl.mega.gfx1250.balance_heap")
+    heap.check_grads_gathered = lambda: events.append("check")
+    monkeypatch.setitem(sys.modules, heap.__name__, heap)
 
 
 @pytest.mark.parametrize(
@@ -260,7 +263,29 @@ def test_patched_train_step_restarts_the_balance_counts_every_pass(
         result = training.train_step(*head, forward_backward_func)
     assert result == "result"
     restart = ["restart"] if balance else []
-    assert events == restart + ["pass"] + restart + ["pass", "advance"]
+    replay = ["check", "restart"] if balance else []
+    assert events == restart + ["pass"] + replay + ["pass", "advance"]
+
+
+def test_replay_rejects_a_partial_backward(monkeypatch):
+    events = []
+    _stub_turbo_kernels(monkeypatch, events)
+    mega_moe = ModuleType("primus.backends.megatron.core.extensions.mega_moe")
+    mega_moe.restart_balance_counts = lambda: events.append("restart")
+    monkeypatch.setitem(sys.modules, mega_moe.__name__, mega_moe)
+
+    def pending():
+        raise RuntimeError("balance: layer 2 gradient slots not gathered")
+
+    heap = sys.modules["primus_turbo.flydsl.mega.gfx1250.balance_heap"]
+    heap.check_grads_gathered = pending
+    _, kwargs = mega_moe_patches._restart_balance_counts_per_pass(
+        (), {"forward_backward_func": lambda: events.append("pass")}
+    )
+    kwargs["forward_backward_func"]()
+    with pytest.raises(RuntimeError, match="gradient slots not gathered"):
+        kwargs["forward_backward_func"]()
+    assert events == ["restart", "pass"]
 
 
 def test_patched_train_step_without_forward_backward_func_is_loud(monkeypatch):

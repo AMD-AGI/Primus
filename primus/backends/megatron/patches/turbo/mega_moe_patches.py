@@ -178,8 +178,20 @@ def _restart_balance_counts_per_pass(args, kwargs):
             "argument or as a keyword; cannot restart the balance's micro-batch counts per pass"
         )
 
+    replay = False
+
     @functools.wraps(forward_backward_func)
     def _forward_backward(*fb_args, **fb_kwargs):
+        nonlocal replay
+        if replay:
+            # Megatron zeroes main_grad before each pass, but cannot clear Turbo's private
+            # slots. Reject a truncated backward instead of mixing its shares into the replay.
+            from primus_turbo.flydsl.mega.gfx1250.balance_heap import (
+                check_grads_gathered,
+            )
+
+            check_grads_gathered()
+        replay = True
         restart_balance_counts()
         return forward_backward_func(*fb_args, **fb_kwargs)
 
