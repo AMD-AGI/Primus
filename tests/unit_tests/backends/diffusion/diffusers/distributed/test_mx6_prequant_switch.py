@@ -164,7 +164,7 @@ def test_the_hook_with_the_switch_converts_what_both_gathers_take_and_says_so(
     assert [type(b.small.weight.data) is torch.Tensor for b in model.blocks] == [True, True]
     assert len(gather.one_pass_modules(model)) == 4  # the converted A6W4 weights carry the uint8 mark
     assert "A6W4 payloads are uint8 for the one-pass copy-out (4 weights)" in caplog.text
-    assert "the gather carries FP8 payloads from the A6W4 -> FP8 switch step on" in caplog.text
+    assert "the gather carries FP8 payloads (k_major) from the A6W4 -> FP8 switch step on" in caplog.text
     assert "2 keep the bf16 gather" in caplog.text and "fake fp8: 512 x 128" in caplog.text
 
 
@@ -209,15 +209,66 @@ def test_a_turbo_without_the_gather_reset_is_refused(switch_turbo, monkeypatch, 
         _build(monkeypatch, caplog)
 
 
-def test_a_torch_without_the_all_gather_records_is_refused_at_the_model_build_not_at_the_switch_step(
-    switch_turbo, monkeypatch, caplog
-):
-    """The A6W4 payloads run without the records, so only the FP8 payloads of the switch need them: refuse at the build, with nothing wrapped."""
+@pytest.fixture
+def no_records(switch_turbo, monkeypatch):
+    """A torch 2.14 / 2.15: no ``AllGatherInput`` records, and no route for the one-pass copy-out (the A6W4 gather keeps the bf16 payloads)."""
     monkeypatch.setattr(shard_mod, "AllGatherInput", None)
+    monkeypatch.setattr(shard_mod, "_TURBO", fake4.fake_ops(route=NO_ROUTE))
+
+
+def test_a_torch_without_the_all_gather_records_builds_with_the_switch_and_gathers_the_fp8_weight_rank_major(
+    no_records, monkeypatch, caplog
+):
+    """The FP8 payloads are flat bf16 views there, which torch's own copy-out takes: no records and no one-pass copy-out are needed (the A6W4 payloads
+    are the bf16 ones, shards of 64 rows). The same weights are converted as with the records, and the log names the layout.
+    """
+    assert shard_mod.fp8_gather_layout() == "rank_major"
+    model = _build(monkeypatch, caplog)
+    assert [type(b.up.weight.data) is MXFP6A6W4ShardWeight for b in model.blocks] == [True, True]
+    assert [type(b.small.weight.data) is torch.Tensor for b in model.blocks] == [True, True]
+    assert not gather.one_pass_modules(
+        model
+    )  # the bf16 A6W4 payloads: nothing for the copy-out hook to install
+    assert "the gather carries FP8 payloads (rank_major) from the A6W4 -> FP8 switch step on" in caplog.text
+    assert "2 keep the bf16 gather" in caplog.text and "fake fp8: 512 x 128" in caplog.text
+
+
+@pytest.mark.parametrize("explicit", [False, True], ids=["default_key", "explicit_true"])
+def test_a_torch_without_the_records_still_refuses_an_explicit_one_pass_key_it_cannot_honour(
+    no_records, monkeypatch, caplog, explicit
+):
+    """Only the FP8 gather stopped needing the function: an explicit ``true`` for the A6W4 gather's uint8 payloads is still refused, a default is not."""
+    if not explicit:
+        _build(monkeypatch, caplog)
+        assert (
+            "the gather carries FP8 payloads (rank_major) from the A6W4 -> FP8 switch step on" in caplog.text
+        )
+        assert "so the A6W4 gather keeps the bf16 payloads and torch's copy-out" in caplog.text
+        return
+    with pytest.raises(ValueError, match=r"mxfp6_prequant_gather_one_pass_copy_out: true cannot be honoured"):
+        _build(monkeypatch, caplog, **{g.KEY: True})
+
+
+def test_a_torch_without_the_records_and_a_turbo_without_the_regroup_is_refused_at_the_model_build(
+    no_records, monkeypatch, caplog
+):
+    """The rank-major FP8 weight needs Turbo's regroup of the stacked slabs: refused at the build, naming it, with nothing wrapped."""
+    monkeypatch.setattr(shard_mod, "_TURBO_FP8", fake8.fake_ops(without=fake8.RANK_MAJOR_SURFACE))
     model = _SwitchModel()
-    with pytest.raises(ValueError, match=r"A6W4 -> FP8 forward switch.*AllGatherInput.*no rank-major layout"):
+    with pytest.raises(
+        ValueError,
+        match=r"A6W4 -> FP8 forward switch.*rank-major on this torch.*lacks ops.fp8_prequant.fp8_h16_col_regroup",
+    ):
         _build(monkeypatch, caplog, model=model)
     assert all(type(b.up.weight.data) is torch.Tensor for b in model.blocks)
+
+
+def test_a_torch_with_the_records_does_not_ask_the_turbo_for_the_regroup(switch_turbo, monkeypatch, caplog):
+    """The K-major gather is the one the older Turbo has: no new symbol is asked of it where the records exist."""
+    monkeypatch.setattr(shard_mod, "_TURBO_FP8", fake8.fake_ops(without=fake8.RANK_MAJOR_SURFACE))
+    model = _build(monkeypatch, caplog)
+    assert "the gather carries FP8 payloads (k_major) from the A6W4 -> FP8 switch step on" in caplog.text
+    assert type(model.blocks[0].up.weight.data) is MXFP6A6W4ShardWeight
 
 
 def test_the_copy_engine_all_gather_is_refused_with_the_switch_at_the_model_build(switch_turbo, monkeypatch):
@@ -278,6 +329,19 @@ def test_a_copy_out_that_is_not_on_every_a6w4_group_is_refused_with_the_switch(
     assert [
         name for name, _ in gather.one_pass_modules(model)
     ]  # the uint8 mark is still on: nothing went back to bf16 payloads
+
+
+@pytest.mark.parametrize("report", [g.NOTHING, g.PARTIAL], ids=["none_hooked", "partial"])
+def test_without_the_records_a_copy_out_that_is_not_on_every_group_is_the_a6w4_gathers_business_alone(
+    no_records, monkeypatch, caplog, report
+):
+    """The rank-major FP8 payloads are bf16 and need no function, so with the switch the A6W4 gather goes back to its bf16 payloads as without it."""
+    g._install_hook(monkeypatch, report, shape=(2,))
+    g._load(SWITCH_GOOD, {"bf16_all_gather": True})
+    model = g._Fsdp2Weights([(512, 256), (256, 512)])
+    with caplog.at_level("WARNING"):
+        assert gather.MXFP6A6W4CopyOutBuildHook().apply(model, None) is model
+    assert not gather.one_pass_modules(model) and "keeps the bf16 payloads" in caplog.text
 
 
 def test_the_copy_out_on_every_group_is_logged_as_before_with_the_switch(switch_turbo, monkeypatch, caplog):
@@ -363,12 +427,35 @@ def test_the_fp8_packer_is_built_once_per_mesh_and_policy(switch_turbo, records)
     assert len(fake8.FakeFP8H16ShardPacker.instances) == 2
 
 
-def test_the_fp8_gather_refuses_a_torch_without_the_records(switch_turbo, monkeypatch):
+def test_without_the_records_the_fp8_gather_hands_fsdp_three_flat_bf16_payloads_and_names_its_layout(
+    switch_turbo, monkeypatch
+):
     monkeypatch.setattr(shard_mod, "AllGatherInput", None)
+    lin = _lin()
+    shard = MXFP6A6W4ShardWeight(_grid(128, 256, -7))
+    shard_mod.set_fp8_gather(lin, _amax_of(shard._tensor))
+    inputs, metadata = _pre(shard, lin)
+    assert len(inputs) == 3 and all(t.dtype == torch.bfloat16 and t.dim() == 1 for t in inputs)
+    # the bytes of the three payloads of the K-major gather: rows, then the shard's two column planes
+    assert [t.numel() * 2 for t in inputs] == [128 * 256, 256 * 64, 256 * 4]
+    tag, n, k, world, scale_inv, layout = metadata
+    assert (tag, n, k, world, layout) == (shard_mod.FP8_METADATA, 256, 256, 2, "rank_major")
+    assert torch.equal(scale_inv, torch.tensor(2.0**-7))
+    assert [p.col_layout for p in fake8.FakeFP8H16ShardPacker.instances] == ["rank_major"]
+
+
+def test_with_the_records_the_fp8_packer_is_built_without_a_layout_keyword(switch_turbo, records):
+    """A Turbo that predates ``col_layout`` is never handed it: the K-major gather builds the packer as before."""
     lin, shard = _lin(), MXFP6A6W4ShardWeight(torch.randn(128, 256))
     shard_mod.set_fp8_gather(lin, _amax_of(shard._tensor))
-    with pytest.raises(RuntimeError, match="AllGatherInput.*no rank-major layout"):
-        _pre(shard, lin)
+
+    class Strict(fake8.FakeFP8H16ShardPacker):
+        def __init__(self, n, k, world, dtype, device):  # the old signature: no col_layout
+            super().__init__(n, k, world, dtype, device)
+
+    shard_mod._TURBO_FP8.FP8H16ShardPacker = Strict
+    inputs, metadata = _pre(shard, lin)
+    assert len(inputs) == 3 and len(metadata) == 5 and inputs[1].dim == 1
 
 
 @pytest.mark.parametrize("policy", [None, _Mp(None), _Mp(torch.float32)])
@@ -388,17 +475,36 @@ def test_the_registry_does_not_keep_modules_alive(switch_turbo):
     assert ref() is None
 
 
-def _gathered_outputs(shards, amax):
-    """What FSDP2's all-gather and copy-out give the post-all-gather hook: the rows rank-major, the column planes along dim 1."""
+def _gathered_outputs(shards, amax, layout="k_major"):
+    """What FSDP2's all-gather and copy-out give the post-all-gather hook: the rows rank-major, the column planes along dim 1 (``k_major``) or,
+    on a torch without the records, all three payloads flat and rank-major, as torch's default copy-out leaves them.
+    """
     packer = fake8.FakeFP8H16ShardPacker(
-        len(shards) * shards[0].shape[0], shards[0].shape[1], len(shards), torch.float32, "cpu"
+        len(shards) * shards[0].shape[0],
+        shards[0].shape[1],
+        len(shards),
+        torch.float32,
+        "cpu",
+        col_layout=layout,
     )
     packs = [packer(x, amax) for x in shards]
+    if layout == "rank_major":
+        return [torch.cat([p[i] for p in packs]) for i in range(3)], packs[0][3]
     return [
         torch.cat([p[0] for p in packs]),
         torch.cat([p[1] for p in packs], dim=1),
         torch.cat([p[2] for p in packs], dim=1),
     ], packs[0][3]
+
+
+def _fp8_meta(layout, n, k, world, scale_inv):
+    base = (shard_mod.FP8_METADATA, n, k, world, scale_inv)
+    return (
+        base + (layout,) if layout == "rank_major" else base
+    )  # a K-major gather's metadata has no layout entry
+
+
+LAYOUTS = ["k_major", "rank_major"]
 
 
 def _grid(n, k, exp):
@@ -408,14 +514,15 @@ def _grid(n, k, exp):
     return w
 
 
-def test_post_all_gather_builds_the_fp8_weight_checks_its_planes_and_refills_the_scale(switch_turbo):
+@pytest.mark.parametrize("layout", LAYOUTS)
+def test_post_all_gather_builds_the_fp8_weight_checks_its_planes_and_refills_the_scale(switch_turbo, layout):
     world, n, k = 2, 256, 256
     full = _grid(n, k, -8)
     shards = list(full.chunk(world))
-    outputs, scale_inv = _gathered_outputs(shards, _amax_of(full))
+    outputs, scale_inv = _gathered_outputs(shards, _amax_of(full), layout)
     s = MXFP6A6W4ShardWeight(shards[0])
     weight, to_free = s.fsdp_post_all_gather(
-        outputs, (shard_mod.FP8_METADATA, n, k, world, scale_inv), torch.bfloat16
+        outputs, _fp8_meta(layout, n, k, world, scale_inv), torch.bfloat16
     )
     assert weight.shape == (n, k) and weight.dtype == torch.bfloat16 and to_free == ()
     assert torch.equal(
@@ -424,22 +531,23 @@ def test_post_all_gather_builds_the_fp8_weight_checks_its_planes_and_refills_the
     # the next step: the weights moved and their amax with them. FSDP2 re-uses the unsharded parameter, writes the new gathered bytes
     # into the buffers it holds and calls the hook with out=
     moved = _grid(n, k, -6)
-    outputs2, scale_inv2 = _gathered_outputs(list(moved.chunk(world)), _amax_of(moved))
+    outputs2, scale_inv2 = _gathered_outputs(list(moved.chunk(world)), _amax_of(moved), layout)
     assert not torch.equal(scale_inv, scale_inv2)
     for held, new in zip(outputs, outputs2):
         held.copy_(new)
-    meta = (shard_mod.FP8_METADATA, n, k, world, scale_inv2)
+    meta = _fp8_meta(layout, n, k, world, scale_inv2)
     assert s.fsdp_post_all_gather(outputs, meta, torch.bfloat16, out=weight) is None
     assert torch.equal(weight.full(), moved.to(torch.bfloat16)) and fake8.FakeFP8GatheredWeight.refilled == 1
 
 
-def test_a_gathered_weight_with_a_wrong_plane_layout_fails_at_the_first_use(switch_turbo):
+@pytest.mark.parametrize("layout", LAYOUTS)
+def test_a_gathered_weight_with_a_wrong_plane_layout_fails_at_the_first_use(switch_turbo, layout):
     world, n, k = 2, 256, 256
     full = torch.randn(n, k)
-    outputs, scale_inv = _gathered_outputs(list(full.chunk(world)), _amax_of(full))
-    outputs[1] = outputs[1].flip(1).contiguous()  # the dgrad planes gathered in another order
+    outputs, scale_inv = _gathered_outputs(list(full.chunk(world)), _amax_of(full), layout)
+    outputs[1] = outputs[1].flip(-1).contiguous()  # the dgrad planes gathered in another order
     weight, _ = MXFP6A6W4ShardWeight(full.chunk(world)[0]).fsdp_post_all_gather(
-        outputs, (shard_mod.FP8_METADATA, n, k, world, scale_inv), torch.bfloat16
+        outputs, _fp8_meta(layout, n, k, world, scale_inv), torch.bfloat16
     )
     with pytest.raises(AssertionError, match="column planes of the gathered FP8 weight"):
         weight.full()

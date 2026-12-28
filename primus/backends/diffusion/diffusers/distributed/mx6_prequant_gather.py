@@ -43,8 +43,11 @@ MXFP4 dgrad planes after it, scaled by the weight's current global amax (the nat
 ``quantization/schedule.py`` flip it). A weight is converted then only when it is eligible for both gathers (``fp8_h16_shard_unsupported`` on top
 of the A6W4 rule); the others keep the bf16 gather throughout, where the native recipe would keep gathering A6W4 payloads for an A6W4-only weight
 and gather bf16 after the switch (the summary line names how many and why; by the Flux dimensions every A6W4 projection is eligible for both at 8 and 32 ranks). The FP8
-payloads are uint8 only, so the switch needs the one-pass copy-out: a Turbo or torch that cannot install it, or a group that cannot take it, is an error
-here, never a fallback to the bf16 payloads. Needs Primus-Turbo's ``ops.fp8_prequant`` and ``dist.reset_fsdp2_gather_layout``.
+payloads follow the torch (``mx6_prequant_shard.fp8_gather_layout``). With FSDP2's ``AllGatherInput`` records they are uint8, so the switch needs the one-pass
+copy-out: a Turbo or torch that cannot install it, or a group that cannot take it, is an error here, never a fallback to the bf16 payloads. Without the
+records (torch 2.14, 2.15) the three payloads are flat bf16 views that torch's own copy-out takes, and Turbo's weight regroups the column slabs where the
+data gradient reads them: no one-pass copy-out is needed, only a Turbo with ``fp8_h16_col_regroup``. Needs Primus-Turbo's ``ops.fp8_prequant`` and
+``dist.reset_fsdp2_gather_layout``.
 
 The A6W4 gather's payloads are uint8 (shards of 32 rows, which is every Flux weight at 32 ranks) when ``mxfp6_prequant_gather_one_pass_copy_out``
 is on, which is the default, and Primus-Turbo's one-pass all-gather output function (``install_a6w4_copy_out``) copies them out: the second build
@@ -181,6 +184,9 @@ FP8_TURBO_NAMES = (
 )
 GATHER_RESET_NAME = "reset_fsdp2_gather_layout"
 
+#: what a torch without ``AllGatherInput`` needs on top: Turbo's regroup of the rank-major column slabs
+FP8_RANK_MAJOR_NAMES = ("fp8_h16_col_regroup",)
+
 
 #: what a Turbo with the one-pass copy-out of the A6W4 gather has (``primus_turbo.pytorch.ops.mxfp6_prequant``)
 A6W4_COPY_OUT_NAMES = ("a6w4_copy_out_route", "install_a6w4_copy_out")
@@ -189,8 +195,8 @@ A6W4_COPY_OUT_NAMES = ("a6w4_copy_out_route", "install_a6w4_copy_out")
 def resolve_one_pass_copy_out(ops: Any, required: bool = False) -> bool:
     """Whether the A6W4 gather takes uint8 payloads and Turbo's one-pass copy-out: the key (default on) and a Turbo and torch that can install
     it. When they cannot, a key left at its default keeps the bf16 payloads and warns once (the build hook runs once); a key set to true
-    explicitly is refused, naming it: the setting cannot be honoured. ``required`` (the A6W4 -> FP8 switch, whose FP8 payloads are uint8 only):
-    refused in both cases.
+    explicitly is refused, naming it: the setting cannot be honoured. ``required`` (the A6W4 -> FP8 switch with the K-major FP8 gather, whose
+    FP8 payloads are uint8 only): refused in both cases.
     """
     if not one_pass_from_options():
         return False
@@ -261,19 +267,26 @@ def require_kernel_all_gather() -> None:
         )
 
 
-def require_all_gather_input() -> None:
-    """Raise unless this torch's FSDP2 can gather a payload along dim 1 (``AllGatherInput``): the FP8 weight has no rank-major layout, and the A6W4 payloads
-    run without the records, so a torch without them would train to the switch step and fail there. Refused here, at the model build.
+def require_fp8_layout(ops: Any) -> str:
+    """The layout of the FP8 gather on this torch (``k_major`` with ``AllGatherInput``, else ``rank_major``); raises when it is rank-major and Turbo
+    (``ops``: ``ops.fp8_prequant``) has no regroup for it, which would train to the switch step and fail there: refused here, at the model build.
     """
-    from primus.backends.diffusion.diffusers.distributed import (
-        mx6_prequant_shard as shard_mod,
+    from primus.backends.diffusion.diffusers.distributed.mx6_prequant_shard import (
+        fp8_gather_layout,
     )
 
-    if shard_mod.AllGatherInput is None:
+    layout = fp8_gather_layout()
+    missing = (
+        [f"ops.fp8_prequant.{name}" for name in FP8_RANK_MAJOR_NAMES if not hasattr(ops, name)]
+        if layout == "rank_major"
+        else []
+    )
+    if missing:
         raise ValueError(
-            f"{KEY} with the A6W4 -> FP8 forward switch (fprop_switch_step) needs a torch whose FSDP2 gathers a payload along dim 1 "
-            "(torch.distributed.fsdp.experimental.AllGatherInput): the FP8 weight has no rank-major layout"
+            f"{KEY} with the A6W4 -> FP8 forward switch (fprop_switch_step) gathers the FP8 weight rank-major on this torch (its FSDP2 has no "
+            f"AllGatherInput records), which needs a Primus-Turbo with the regroup of the stacked column slabs: primus_turbo.pytorch lacks {', '.join(missing)}"
         )
+    return layout
 
 
 def _both_gathers(a6w4_rule, fp8_rule):
@@ -388,20 +401,26 @@ class MXFP6PrequantGatherBuildHook:
         world = shard_group_size(pmesh.fsdp_mesh)
         # the payload format is chosen before the weights, whose eligibility depends on it; a model without an A6W4 linear has no choice
         has_a6w4 = any(is_a6w4(module) for _, module in float6_unit_weights(model))
-        # the A6W4 -> FP8 forward switch changes the payloads at the switch step: the FP8 ones are uint8 only (no fallback to the bf16 ones)
+        # the A6W4 -> FP8 forward switch changes the payloads at the switch step: with the records the FP8 ones are uint8 only (no fallback to the
+        # bf16 ones), so they need the one-pass copy-out; without them they are flat bf16 views and torch's copy-out takes them
         fp8_switch = has_a6w4 and fp8_switch_from_options()
+        fp8_layout = None
         if fp8_switch:
             require_fp8_ops(turbo_fp8_ops(), turbo_dist())
-            require_all_gather_input()
+            fp8_layout = require_fp8_layout(turbo_fp8_ops())
             require_kernel_all_gather()
-        one_pass = has_a6w4 and resolve_one_pass_copy_out(turbo_ops(), required=fp8_switch)
+        one_pass = has_a6w4 and resolve_one_pass_copy_out(turbo_ops(), required=fp8_layout == "k_major")
         converted, skipped = convert_weights(model, world, one_pass_copy_out=one_pass, fp8_switch=fp8_switch)
         # what the copy-out hook (450) installs for is the A6W4 weights that were converted, which convert_weights marked
         uint8 = sum(one_pass_copy_out_of(module) for _, module in float6_unit_weights(model))
         message = (
             f"mxfp6_prequant_gather: {converted} weights pre-quantize their FSDP2 all-gather over {world} ranks"
             + (f"; A6W4 payloads are uint8 for the one-pass copy-out ({uint8} weights)" if uint8 else "")
-            + ("; the gather carries FP8 payloads from the A6W4 -> FP8 switch step on" if fp8_switch else "")
+            + (
+                f"; the gather carries FP8 payloads ({fp8_layout}) from the A6W4 -> FP8 switch step on"
+                if fp8_switch
+                else ""
+            )
             + (f"; {sum(skipped.values())} keep the bf16 gather ({dict(skipped)})" if skipped else "")
         )
         log(message)
@@ -431,6 +450,7 @@ class MXFP6A6W4CopyOutBuildHook:
 
     def apply(self, model: Any, config: Any) -> Any:
         from primus.backends.diffusion.diffusers.distributed.mx6_prequant_shard import (
+            fp8_gather_layout,
             is_a6w4_shard,
             set_one_pass_copy_out,
             turbo_ops,
@@ -444,7 +464,7 @@ class MXFP6A6W4CopyOutBuildHook:
         if report.groups and report.hooked == report.groups:
             log(f"mxfp6_prequant_gather: {report.summary()}")
             return model
-        if fp8_switch_from_options():
+        if fp8_switch_from_options() and fp8_gather_layout() == "k_major":
             raise ValueError(
                 f"{ONE_PASS_KEY}: {report.summary()}, so Turbo's one-pass copy-out is not on every A6W4 group, and the FP8 gather of the "
                 f"A6W4 -> FP8 switch copies uint8 payloads out only through it (there is no bf16-payload format to fall back to): turn the gather "
