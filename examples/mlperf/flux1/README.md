@@ -141,7 +141,8 @@ FSDP2 has the `AllGatherInput` records (torch 2.16), the A6W4 payloads are uint8
 (torch 2.14, 2.15), the A6W4 payloads and, from the switch step, the FP8 payloads are flat bf16 views gathered rank-major with torch's own copy-out,
 and Primus-Turbo regroups the stacked MXFP4 column slabs where the data gradient reads them; that needs a Primus-Turbo with
 `A6W4ShardPacker(..., flat_payloads=True)` and `fp8_h16_col_regroup`, and the build log names the path taken. The rank-major path adds that regroup,
-which has not been measured in a training run, and has not run together with `all_gather_backend: rccl_sdma`.
+which has not been measured in a training run. A short 2-GPU smoke on torch 2.15 ran the rank-major path on the reduced Flux, also together with
+`all_gather_backend: rccl_sdma` and across the A6W4 to FP8 switch, with finite loss and gradient norm; it did not compare the run with the K-major gather.
 
 A CPU test, `tests/unit_tests/backends/diffusion/diffusers/mlperf/test_recipe_setup_a6w4.py` (run in the `--dist-only` pass, as it starts a
 shell), sources each `config_*_diffusers_a6w4.sh` and runs the trainer's setup checks on the recipe YAML it selects (every key declared, run
