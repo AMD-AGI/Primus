@@ -14,6 +14,9 @@ write of the output row):
   (``centered_norm_math``);
 * :func:`gated_residual_fwd`: ``round(alpha * residual + beta * round(norm(u)))``, ``u = branch`` or ``round(branch *
   post_gain)`` (``gated_residual_math``); the gate coefficients are computed once per program;
+
+Both take the norm weight and form its centered gain in the kernel (bitwise ``centered_gain``: ``1 + w`` rounded in
+the weight's dtype), returning it for the backward: no separate add / cast launches per call.
 * :func:`o_norm_gate`: ``round(round(norm(x per head)) * sigmoid(gate))`` (``o_norm_gate_math``) with its backward,
   as an autograd Function.
 
@@ -81,10 +84,20 @@ def _num_cus(device) -> int:
 
 
 @triton.jit
-def _centered_fwd_kernel(X, GAIN, Y, n_rows, eps, H: tl.constexpr):
+def _centered_gain(W, GAIN, cols, pid):
+    # 1 + w rounded in w's dtype, as centered_gain
+    w = tl.load(W + cols)
+    gain = (w.to(tl.float32) + 1.0).to(W.dtype.element_ty).to(tl.float32)
+    if pid == 0:
+        tl.store(GAIN + cols, gain)
+    return gain
+
+
+@triton.jit
+def _centered_fwd_kernel(X, W, GAIN, Y, n_rows, eps, H: tl.constexpr):
     cols = tl.arange(0, H)
-    gain = tl.load(GAIN + cols)
     pid, nprog = tl.program_id(0), tl.num_programs(0)
+    gain = _centered_gain(W, GAIN, cols, pid)
     x_next = tl.load(X + pid * H + cols)
     for row in range(pid, n_rows, nprog):
         x = x_next.to(tl.float32)
@@ -111,6 +124,7 @@ def _gated_residual_fwd_kernel(
     B,
     RES,
     GATE,
+    PW,
     PGAIN,
     Y,
     n_rows,
@@ -124,8 +138,11 @@ def _gated_residual_fwd_kernel(
     w = tl.load(GATE + cols) / temperature
     beta = tl.sigmoid(w)
     alpha = tl.sqrt(tl.maximum(tl.sigmoid(-w) * (1.0 + beta), 1e-3))
-    pg = tl.load(PGAIN + cols)
     pid, nprog = tl.program_id(0), tl.num_programs(0)
+    if HAS_POST:
+        pg = _centered_gain(PW, PGAIN, cols, pid)
+    else:
+        pg = w
     if STAGES == 0:
         # the next row's loads issued by hand before this row's reduction
         b_next = tl.load(B + pid * H + cols)
@@ -158,35 +175,42 @@ def _rows(x):
     return x.reshape(-1, h).contiguous(), h
 
 
-def centered_norm_fwd(x: torch.Tensor, gain: torch.Tensor, eps: float) -> torch.Tensor:
-    """``centered_norm_math(x, gain, eps)`` (``gain``: the centered gain, fp32). The caller checks :func:`takes`."""
+def centered_norm_fwd(x: torch.Tensor, weight: torch.Tensor, eps: float):
+    """``centered_norm_math(x, centered_gain(weight), eps)`` and that gain (fp32), formed in the kernel. The caller
+    checks :func:`takes`."""
     x2, h = _rows(x)
     n = x2.shape[0]
     per_cu, warps = _CENTERED_CFG.get(h, (4, 4))
     y = torch.empty_like(x2)
+    gain = torch.empty(weight.shape, dtype=torch.float32, device=weight.device)
     grid = (min(n, per_cu * _num_cus(x.device)),)
-    _centered_fwd_kernel[grid](x2, gain.float().contiguous(), y, n, float(eps), H=h, num_warps=warps)
-    return y.view(x.shape)
+    _centered_fwd_kernel[grid](x2, weight.contiguous(), gain, y, n, float(eps), H=h, num_warps=warps)
+    return y.view(x.shape), gain
 
 
-def gated_residual_fwd(branch, residual, gate, post_gain, temperature: float, eps: float) -> torch.Tensor:
-    """``gated_residual_math(branch, residual, gate, post_gain, temperature, eps)`` (``post_gain``: the post norm's
-    centered gain, fp32, or None for a weightless post norm). The caller checks :func:`takes` and the shapes.
+def gated_residual_fwd(branch, residual, gate, post_weight, temperature: float, eps: float):
+    """``gated_residual_math(branch, residual, gate, centered_gain(post_weight), temperature, eps)`` and that gain
+    (fp32, formed in the kernel; None for a weightless post norm, ``post_weight`` None). The caller checks
+    :func:`takes` and the shapes.
     """
     b2, h = _rows(branch)
     r2 = residual.reshape(-1, h).contiguous()
     n = b2.shape[0]
-    has_post = post_gain is not None
+    has_post = post_weight is not None
     per_cu, warps, stages = _GATED_CFG.get((h, has_post), (2, 16 if h >= 8192 else 8, 0))
     y = torch.empty_like(r2)
     gate32 = gate.float().contiguous()
-    pg = post_gain.float().contiguous() if has_post else gate32
+    pw = post_weight.contiguous() if has_post else gate32
+    post_gain = (
+        torch.empty(post_weight.shape, dtype=torch.float32, device=branch.device) if has_post else None
+    )
     grid = (min(n, per_cu * _num_cus(branch.device)),)
     _gated_residual_fwd_kernel[grid](
         b2,
         r2,
         gate32,
-        pg,
+        pw,
+        post_gain if has_post else gate32,
         y,
         n,
         float(temperature),
@@ -196,29 +220,40 @@ def gated_residual_fwd(branch, residual, gate, post_gain, temperature: float, ep
         STAGES=stages,
         num_warps=warps,
     )
-    return y.view(residual.shape)
+    return y.view(residual.shape), post_gain
 
 
 @triton.jit
-def _o_norm_gate_fwd_kernel(X, G, Y, eps, HD: tl.constexpr, HEADS: tl.constexpr):
+def _gate_offsets(rows, nh, npg, s_tok, s_grp, HD: tl.constexpr):
+    # head row -> its gate in a [tokens, groups, npg * HD] view (row strides s_tok / s_grp)
+    tok = rows // nh
+    h = rows % nh
+    base = tok.to(tl.int64) * s_tok + (h // npg).to(tl.int64) * s_grp + (h % npg) * HD
+    return base[:, None] + tl.arange(0, HD)[None, :]
+
+
+@triton.jit
+def _o_norm_gate_fwd_kernel(X, G, Y, eps, nh, npg, s_tok, s_grp, HD: tl.constexpr, HEADS: tl.constexpr):
     rows = tl.program_id(0) * HEADS + tl.arange(0, HEADS)
     off = rows[:, None] * HD + tl.arange(0, HD)[None, :]
     x = tl.load(X + off).to(tl.float32)
     r = tl.rsqrt(tl.sum(x * x, axis=1) / HD + eps)
     y = (x * r[:, None]).to(Y.dtype.element_ty).to(tl.float32)
-    s = tl.sigmoid(tl.load(G + off).to(tl.float32))
+    s = tl.sigmoid(tl.load(G + _gate_offsets(rows, nh, npg, s_tok, s_grp, HD)).to(tl.float32))
     tl.store(Y + off, (y * s).to(Y.dtype.element_ty))
 
 
 @triton.jit
-def _o_norm_gate_bwd_kernel(X, G, GO, DX, DG, eps, HD: tl.constexpr, HEADS: tl.constexpr):
+def _o_norm_gate_bwd_kernel(
+    X, G, GO, DX, DG, eps, nh, npg, s_tok, s_grp, HD: tl.constexpr, HEADS: tl.constexpr
+):
     rows = tl.program_id(0) * HEADS + tl.arange(0, HEADS)
     off = rows[:, None] * HD + tl.arange(0, HD)[None, :]
     x = tl.load(X + off).to(tl.float32)
     r = tl.rsqrt(tl.sum(x * x, axis=1) / HD + eps)[:, None]
     n = x * r
     y = n.to(DX.dtype.element_ty).to(tl.float32)
-    s = tl.sigmoid(tl.load(G + off).to(tl.float32))
+    s = tl.sigmoid(tl.load(G + _gate_offsets(rows, nh, npg, s_tok, s_grp, HD)).to(tl.float32))
     go = tl.load(GO + off).to(tl.float32)
     # autograd rounds the gradients of the bf16 tensors: the gate and the head norm output
     tl.store(DG + off, (go * y * ((1.0 - s) * s)).to(DG.dtype.element_ty))
@@ -234,25 +269,49 @@ def _heads_per_program(n_heads: int, head_dim: int) -> int:
     return hp
 
 
+def _gate_rows(gate, n_heads, head_dim):
+    """``gate`` as (tensor, heads per token, heads per group, token stride, group stride): a view
+    [tokens, groups, heads per group * head_dim] of it read in place (the gate slice of a packed QKV), else a
+    contiguous copy."""
+    if gate.dim() >= 2 and gate.stride(-1) == 1 and gate.shape[-1] % head_dim == 0:
+        try:
+            g3 = gate.view(-1, gate.shape[-2], gate.shape[-1])
+        except RuntimeError:
+            g3 = None
+        if g3 is not None and n_heads % g3.shape[0] == 0 and g3.stride(0) * g3.shape[0] < 2**31:
+            return g3, n_heads // g3.shape[0], g3.shape[-1] // head_dim, g3.stride(0), g3.stride(1)
+    g2 = gate.contiguous()
+    return g2, n_heads, n_heads, n_heads * head_dim, 0
+
+
 class _ONormGate(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, gate, head_dim, eps):
-        x2, g2 = x.contiguous(), gate.contiguous()
+        x2 = x.contiguous()
         n_heads = x2.numel() // head_dim
         hp = _heads_per_program(n_heads, head_dim)
+        g2, *gate_rows = _gate_rows(gate, n_heads, head_dim)
         y = torch.empty_like(x2)
         _o_norm_gate_fwd_kernel[(n_heads // hp,)](
-            x2, g2, y, float(eps), HD=head_dim, HEADS=hp, num_warps=8 if hp * head_dim >= 8192 else 4
+            x2,
+            g2,
+            y,
+            float(eps),
+            *gate_rows,
+            HD=head_dim,
+            HEADS=hp,
+            num_warps=8 if hp * head_dim >= 8192 else 4,
         )
         ctx.save_for_backward(x2, g2)
-        ctx.head_dim, ctx.eps, ctx.hp, ctx.gate_shape = head_dim, eps, hp, gate.shape
+        ctx.head_dim, ctx.eps, ctx.hp = head_dim, eps, hp
+        ctx.gate_shape, ctx.gate_rows = gate.shape, gate_rows
         return y.view(x.shape)
 
     @staticmethod
     def backward(ctx, go):
         x2, g2 = ctx.saved_tensors
         hp = ctx.hp
-        dx, dg = torch.empty_like(x2), torch.empty_like(g2)
+        dx, dg = torch.empty_like(x2), torch.empty(ctx.gate_shape, dtype=g2.dtype, device=g2.device)
         _o_norm_gate_bwd_kernel[(x2.numel() // ctx.head_dim // hp,)](
             x2,
             g2,
@@ -260,11 +319,12 @@ class _ONormGate(torch.autograd.Function):
             dx,
             dg,
             float(ctx.eps),
+            *ctx.gate_rows,
             HD=ctx.head_dim,
             HEADS=hp,
             num_warps=8 if hp * ctx.head_dim >= 8192 else 4,
         )
-        return dx.view(go.shape), dg.view(ctx.gate_shape), None, None
+        return dx.view(go.shape), dg, None, None
 
 
 def o_norm_gate(x: torch.Tensor, gate: torch.Tensor, head_dim: int, eps: float) -> torch.Tensor:

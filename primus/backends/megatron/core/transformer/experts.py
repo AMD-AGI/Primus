@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 from typing import Optional, Tuple, Union
 
 import torch
@@ -47,6 +48,14 @@ def _use_fused_clamped_geglu(mlp, x: torch.Tensor) -> bool:
     from primus.backends.megatron.core.fusions.fused_clamped_geglu import eligible
 
     return eligible(x.shape, x.dtype, x.device, cfg.activation_func_clamp_value, cfg.glu_linear_offset)
+
+
+def _shared_group_offs(tokens_per_expert):
+    try:
+        from primus_turbo.pytorch.ops import shared_group_offs
+    except ImportError:
+        return contextlib.nullcontext()
+    return shared_group_offs(tokens_per_expert)
 
 
 def is_turbo_fused_grouped_mlp_supported() -> Tuple[bool, Optional[str]]:
@@ -430,39 +439,44 @@ class PrimusGroupedMLP(TEGroupedMLP):
             # Probs already applied, so reset to 1.
             permuted_probs = torch.ones_like(permuted_probs)
 
-        expert_fc1_manager = off_interface(
-            self.offload_expert_fc1, permuted_local_hidden_states, "expert_fc1"
-        )
-        with expert_fc1_manager as permuted_local_hidden_states:
-            fc1_output, bias_parallel = apply_module(self.linear_fc1)(
-                permuted_local_hidden_states, tokens_per_expert
+        with _shared_group_offs(tokens_per_expert):
+            expert_fc1_manager = off_interface(
+                self.offload_expert_fc1, permuted_local_hidden_states, "expert_fc1"
             )
-        if self.offload_expert_fc1:
-            fc1_output = expert_fc1_manager.group_offload(
-                fc1_output,
-                forced_released_tensors=[permuted_local_hidden_states],
-                delay_offload=self.config.delay_offload_until_cuda_graph,
-            )
-
-        moe_act_manager = off_interface(self.offload_moe_act, fc1_output, "moe_act")
-
-        if self.activation_recompute:
-            self.activation_checkpoint = tensor_parallel.CheckpointWithoutOutput()
-            with moe_act_manager as fc1_output:
-                bias_act_output = self.activation_checkpoint.checkpoint(
-                    self.bias_act_func_with_mask, fc1_output, bias_parallel, permuted_probs, tokens_per_expert
+            with expert_fc1_manager as permuted_local_hidden_states:
+                fc1_output, bias_parallel = apply_module(self.linear_fc1)(
+                    permuted_local_hidden_states, tokens_per_expert
                 )
-        else:
-            with moe_act_manager as fc1_output:
-                # Honor use_turbo_fused_act_with_probs independently of activation
-                # recomputation. The helper falls back to bias_act_func when disabled.
-                bias_act_output = self.bias_act_func_with_mask(
+            if self.offload_expert_fc1:
+                fc1_output = expert_fc1_manager.group_offload(
                     fc1_output,
-                    bias_parallel,
-                    permuted_probs,
-                    tokens_per_expert,
+                    forced_released_tensors=[permuted_local_hidden_states],
+                    delay_offload=self.config.delay_offload_until_cuda_graph,
                 )
-        output, output_bias = apply_module(self.linear_fc2)(bias_act_output, tokens_per_expert)
+
+            moe_act_manager = off_interface(self.offload_moe_act, fc1_output, "moe_act")
+
+            if self.activation_recompute:
+                self.activation_checkpoint = tensor_parallel.CheckpointWithoutOutput()
+                with moe_act_manager as fc1_output:
+                    bias_act_output = self.activation_checkpoint.checkpoint(
+                        self.bias_act_func_with_mask,
+                        fc1_output,
+                        bias_parallel,
+                        permuted_probs,
+                        tokens_per_expert,
+                    )
+            else:
+                with moe_act_manager as fc1_output:
+                    # Honor use_turbo_fused_act_with_probs independently of activation
+                    # recomputation. The helper falls back to bias_act_func when disabled.
+                    bias_act_output = self.bias_act_func_with_mask(
+                        fc1_output,
+                        bias_parallel,
+                        permuted_probs,
+                        tokens_per_expert,
+                    )
+            output, output_bias = apply_module(self.linear_fc2)(bias_act_output, tokens_per_expert)
         if self.activation_recompute:
             self.activation_checkpoint.discard_output_and_register_recompute(output)
 
