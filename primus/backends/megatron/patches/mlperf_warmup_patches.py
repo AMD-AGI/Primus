@@ -246,8 +246,10 @@ def _param_group_lrs(optimizer):
 
     A decoupled lr gives some groups their own value, so the list can have more than one entry.
     """
-    inner = getattr(optimizer, "optimizer", optimizer)
-    return list(dict.fromkeys(group.get("lr") for group in inner.param_groups))
+    # ``param_groups`` is defined on a Megatron optimizer, aggregated over a ChainedOptimizer's
+    # members and present on a bare torch optimizer; ``.optimizer`` is not (a ChainedOptimizer
+    # with more than one member asserts on it).
+    return list(dict.fromkeys(group.get("lr") for group in optimizer.param_groups))
 
 
 def _reset_optimizer_state(optimizer):

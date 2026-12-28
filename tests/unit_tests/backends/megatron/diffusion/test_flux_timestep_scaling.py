@@ -12,6 +12,10 @@ from types import SimpleNamespace
 
 import torch
 
+from tests.utils import skip_if_no_cuda
+
+skip_if_no_cuda()
+
 from primus.backends.megatron.core.models.diffusion.flux.model import Flux
 
 

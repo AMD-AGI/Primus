@@ -16,6 +16,10 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from tests.utils import skip_if_no_cuda
+
+skip_if_no_cuda()
+
 from primus.backends.megatron.core.models.diffusion.flux.model import Flux
 
 H, F = 1024, 4096  # the Flux 3072 / 12288 ratio, small enough for a CPU test
@@ -129,12 +133,24 @@ def test_tensor_parallelism_is_refused_at_trainer_startup(monkeypatch, tp):
         _build_trainer(monkeypatch, single_block_reference_init=True, tensor_model_parallel_size=tp)
 
 
+@pytest.mark.parametrize("pp", [2, 4])
+def test_pipeline_parallelism_is_refused_at_trainer_startup(monkeypatch, pp):
+    """The single blocks are picked by their position in the whole model, which PP splits by stage."""
+    with pytest.raises(
+        ValueError, match="single_block_reference_init requires pipeline_model_parallel_size=1"
+    ):
+        _build_trainer(monkeypatch, single_block_reference_init=True, pipeline_model_parallel_size=pp)
+
+
 @pytest.mark.parametrize(
     "params",
     [
         {"single_block_reference_init": True, "tensor_model_parallel_size": 1},
         {"single_block_reference_init": True},
+        {"single_block_reference_init": True, "tensor_model_parallel_size": None},
+        {"single_block_reference_init": True, "pipeline_model_parallel_size": None},
         {"single_block_reference_init": False, "tensor_model_parallel_size": 2},
+        {"single_block_reference_init": False, "pipeline_model_parallel_size": 2},
     ],
 )
 def test_other_settings_start_normally(monkeypatch, params):

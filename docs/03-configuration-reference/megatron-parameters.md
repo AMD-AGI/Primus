@@ -150,7 +150,7 @@ models:
 | `lr_warmup_iters` | `0` (`40` in `pre_trainer.yaml`) | Linear warmup steps. |
 | `lr_warmup_samples` | `0` | Warmup in samples. |
 | `lr_warmup_init` | `0.0` | LR at the start of warmup. |
-| `reference_lr_warmup` | `false` | *Primus (Flux):* use the MLPerf Flux reference's warmup, `lr = peak * (step + 1) / lr_warmup_iters` for the 0-indexed step below `lr_warmup_iters` (the reference's torchtitan `LambdaLR`), instead of Megatron's `num_steps / lr_warmup_steps`, which runs the first step at LR 0 and lags the reference by one step. Refused at startup together with `nemo_aligned_lr_warmup`, which is a different formula, `(step + 1) / (warmup + 1)`, with `rampup_batch_size` (the factor assumes a fixed batch size) and with `lr_warmup_init` other than `0.0`. |
+| `reference_lr_warmup` | `false` | *Primus:* use the MLPerf Flux reference's warmup, `lr = peak * (step + 1) / lr_warmup_iters` for the 0-indexed step below `lr_warmup_iters` (the reference's torchtitan `LambdaLR`), instead of Megatron's `num_steps / lr_warmup_steps`, which runs the first step at LR 0 and lags the reference by one step. Refused at startup together with `nemo_aligned_lr_warmup`, which is a different formula, `(step + 1) / (warmup + 1)`, with `rampup_batch_size` (the factor assumes a fixed batch size) and with `lr_warmup_init` other than `0.0`. |
 | `min_lr` | `2.5e-5` (`0.0` in `pre_trainer.yaml`) | Minimum LR after decay. |
 | `lr_wsd_decay_style` | `exponential` | Weight-decay schedule style for WSD when used. |
 | `lr_wsd_decay_samples` | `null` | WSD decay window in samples. |
@@ -545,7 +545,7 @@ models:
 | `init_method_std` | `0.02` | Standard deviation for weight init. |
 | `apply_query_key_layer_scaling` | `false` | Scale Q/K by layer index (deprecated GPT-3 trick). |
 | `attention_softmax_in_fp32` | `false` | Force softmax in FP32. |
-| `single_block_reference_init` | `false` | *Primus (Flux, `flux_base.yaml`):* initialize the single blocks' split linears (QKV, `fc1` and attention projection, `fc2`) from the Xavier bound of the reference's fused `linear1` / `linear2`; Megatron's per-piece Xavier bound is 1.10x to 1.73x wider. The draw is made in fp32 and copied into the weights (a draw straight into a bf16 tensor is biased). Refused at startup with `tensor_model_parallel_size` above 1. |
+| `single_block_reference_init` | `false` | *Primus (Flux, `flux_base.yaml`):* initialize the single blocks' split linears (QKV, `fc1` and attention projection, `fc2`) from the Xavier bound of the reference's fused `linear1` / `linear2`; Megatron's per-piece Xavier bound is 1.10x to 1.73x wider. The draw is made in fp32 and copied into the weights (a draw straight into a bf16 tensor is biased). The redraw consumes the default RNG stream, so later draws from it differ from a run without the key (`per_step_rng_reseed` keeps the training noise independent of it). Refused at startup with `tensor_model_parallel_size` above 1, or `pipeline_model_parallel_size` above 1 (Flux does not support pipeline parallelism). |
 
 ### 10.4 Kernel fusion flags
 

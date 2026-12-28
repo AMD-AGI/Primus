@@ -517,4 +517,5 @@ class TestReferenceLrWarmupGuard:
         ],
     )
     def test_the_other_warmups_are_untouched_when_the_key_is_off(self, monkeypatch, overrides):
-        self._validate(monkeypatch, reference_lr_warmup=False, **overrides)
+        args = self._validate(monkeypatch, reference_lr_warmup=False, **overrides)
+        assert args._validate_args_called is True

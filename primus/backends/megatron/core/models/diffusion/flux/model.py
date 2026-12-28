@@ -32,6 +32,7 @@ Reference:
     - Megatron-Core: Heterogeneous TransformerBlock patterns
 """
 
+import math
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
 
@@ -317,12 +318,16 @@ class Flux(DiffusionModule):
         covers only these single-block pieces; every other Megatron init still draws directly
         into bf16.
 
-        The bounds come from the weight shapes, which tensor parallelism shards, so the trainer
-        refuses the key with tensor_model_parallel_size above 1 (FluxConfig does not carry the
-        TP size, so it cannot be checked here).
-        """
-        import math
+        The bounds come from the weight shapes, which tensor parallelism shards, and the single
+        blocks are selected by their position in the whole model (Flux does not support pipeline
+        parallelism), so the trainer refuses the key with tensor_model_parallel_size or
+        pipeline_model_parallel_size above 1 (FluxConfig carries neither size, so it cannot be
+        checked here).
 
+        The redraw consumes the default RNG stream, so with the key on every later draw from that
+        stream (the init of modules built afterwards, and sampling until a reseed) differs from a
+        run without it; per_step_rng_reseed keeps the training noise independent of it.
+        """
         from primus.core.utils.module_utils import log_rank_0
 
         b1 = b2 = float("nan")

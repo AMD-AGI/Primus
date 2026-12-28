@@ -35,13 +35,37 @@ def test_standard_overrides_skip_bias_and_1d():
     assert {"wd_mult": 0.0} in [dict(v) for v in overrides.values()]
 
 
-def test_wd_skip_dropped_others_kept():
-    config = OptimizerConfig(weight_decay=0.1, decoupled_lr=1e-3)
+@pytest.mark.parametrize("apply_wd_to_qk_layernorm", [False, True])
+def test_wd_skip_dropped_others_kept(apply_wd_to_qk_layernorm):
+    config = OptimizerConfig(
+        weight_decay=0.1, decoupled_lr=1e-3, apply_wd_to_qk_layernorm=apply_wd_to_qk_layernorm
+    )
     overrides = get_standard_config_overrides(config)
     kept = without_wd_skip(overrides)
     assert all(dict(v).get("wd_mult", 1.0) != 0.0 for v in kept.values())
     assert len(kept) == len(overrides) - 1
     assert any("max_lr" in dict(v) for v in kept.values())
+
+
+def test_the_patch_refuses_to_run_as_a_no_op(monkeypatch):
+    """If no wd_mult = 0 entry stands alone, keeping the skip silently would defeat the key."""
+    combined = {"key": {"wd_mult": 0.0, "max_lr": 1e-3}}
+    training_pkg = types.ModuleType("megatron.training")
+    training = types.ModuleType("megatron.training.training")
+    training.get_standard_config_overrides = lambda config: combined
+    training_pkg.training = training
+    monkeypatch.setitem(sys.modules, "megatron.training", training_pkg)
+    monkeypatch.setitem(sys.modules, "megatron.training.training", training)
+    import megatron
+
+    monkeypatch.setattr(megatron, "training", training_pkg, raising=False)
+    monkeypatch.setattr(core_optimizer, "get_standard_config_overrides", lambda config: combined)
+
+    rwd.patch_reference_weight_decay(_ctx(reference_weight_decay=True))
+
+    for module in (training, core_optimizer):
+        with pytest.raises(ValueError, match="hold no wd_mult = 0 entry"):
+            module.get_standard_config_overrides(OptimizerConfig(weight_decay=0.1))
 
 
 def test_patch_is_off_unless_the_key_is_set():

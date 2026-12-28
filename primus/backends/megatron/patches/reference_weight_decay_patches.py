@@ -45,6 +45,13 @@ def patch_reference_weight_decay(ctx: PatchContext):
     def get_standard_config_overrides(config):
         overrides = original(config=config)
         kept = without_wd_skip(overrides)
+        if len(kept) == len(overrides):
+            raise ValueError(
+                "reference_weight_decay is set, but Megatron's standard optimizer overrides hold no "
+                "wd_mult = 0 entry on its own to drop, so the run would keep skipping the weight decay "
+                "of biases and 1-D parameters. Unset reference_weight_decay, or update the patch for "
+                "this Megatron version."
+            )
         log_rank_0(
             f"[reference_weight_decay] weight decay on all parameters: dropped "
             f"{len(overrides) - len(kept)} wd_mult=0 override(s)"

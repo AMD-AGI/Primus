@@ -75,6 +75,10 @@ class _Optimizer:
     def __init__(self):
         self.optimizer = torch.optim.SGD([torch.nn.Parameter(torch.zeros(1))], lr=0.0, weight_decay=0.1)
 
+    @property
+    def param_groups(self):
+        return self.optimizer.param_groups
+
     def zero_grad(self, set_to_none=True):
         pass
 
@@ -198,17 +202,29 @@ def test_the_reset_log_line_reports_the_lr_the_first_real_step_runs_at(monkeypat
 def test_the_logged_lrs_list_each_distinct_group_value_in_order():
     """A decoupled lr gives some groups their own lr; groups that share one are listed once."""
     params = [torch.nn.Parameter(torch.zeros(1)) for _ in range(3)]
-    optimizer = SimpleNamespace(
-        optimizer=torch.optim.SGD(
-            [
-                {"params": [params[0]], "lr": 0.25},
-                {"params": [params[1]], "lr": 0.5},
-                {"params": [params[2]], "lr": 0.25},
-            ]
-        )
+    sgd = torch.optim.SGD(
+        [
+            {"params": [params[0]], "lr": 0.25},
+            {"params": [params[1]], "lr": 0.5},
+            {"params": [params[2]], "lr": 0.25},
+        ]
     )
+    optimizer = SimpleNamespace(optimizer=sgd, param_groups=sgd.param_groups)
     assert wp._param_group_lrs(optimizer) == [0.25, 0.5]
-    assert wp._param_group_lrs(optimizer.optimizer) == [0.25, 0.5]  # a bare torch optimizer, as in FSDP2
+    assert wp._param_group_lrs(sgd) == [0.25, 0.5]  # a bare torch optimizer, as in FSDP2
+
+
+def test_the_logged_lrs_of_a_chained_optimizer_come_from_the_aggregated_param_groups():
+    """Megatron's ChainedOptimizer asserts on ``.optimizer`` once it holds more than one member."""
+
+    class _Chained:
+        param_groups = [{"lr": 0.5}, {"lr": 0.25}]
+
+        @property
+        def optimizer(self):
+            raise AssertionError("ChainedOptimizer has more than one optimizer when accessing self.optimizer")
+
+    assert wp._param_group_lrs(_Chained()) == [0.5, 0.25]
 
 
 def test_first_real_step_calibrates_the_grad_ready_counts_afresh(monkeypatch):

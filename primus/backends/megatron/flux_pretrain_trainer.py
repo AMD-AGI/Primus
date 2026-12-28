@@ -108,14 +108,22 @@ class FluxPretrainTrainer(DiffusionPretrainTrainer):
         self.nemo_chimera_init = getattr(params, "nemo_chimera_init", False)
 
         # single_block_reference_init takes its Xavier bounds from the single blocks' weight
-        # shapes, which tensor parallelism shards. FluxConfig is never given the TP size, so the
-        # refusal has to be made here, from the argument.
+        # shapes, which tensor parallelism shards. Flux does not support pipeline parallelism at
+        # all, and the key picks the single blocks by their position in the whole model. FluxConfig
+        # is never given either size, so the refusal has to be made here, from the arguments.
         if getattr(params, "single_block_reference_init", False):
-            tp_size = getattr(params, "tensor_model_parallel_size", 1)
+            tp_size = getattr(params, "tensor_model_parallel_size", 1) or 1
+            pp_size = getattr(params, "pipeline_model_parallel_size", 1) or 1
             if tp_size != 1:
                 raise ValueError(
                     f"single_block_reference_init requires tensor_model_parallel_size=1 (got {tp_size}): "
                     "the Xavier bounds come from the weight shapes, which tensor parallelism shards."
+                )
+            if pp_size != 1:
+                raise ValueError(
+                    f"single_block_reference_init requires pipeline_model_parallel_size=1 (got {pp_size}): "
+                    "Flux does not support pipeline parallelism, and the single blocks are selected by "
+                    "their position in the whole model."
                 )
 
         # These come from the 'overrides' section in the YAML
