@@ -2287,6 +2287,17 @@ class PrimusTurboLayerNormColumnParallelLinear(TELayerNormColumnParallelLinear):
             if getattr(self, "_skip_fused_norm", False):
                 # x arrives normalized by fused_residual_rmsnorm, which applies the +1 itself
                 norm_out = x
+            elif (
+                os.environ.get("PRIMUS_LNLINEAR_RMSNORM_G90", "0") == "1"
+                and x.is_cuda
+                and x.dtype in (torch.bfloat16, torch.float16)
+            ):
+                # same Triton RMSNorm as PrimusTurboRMSNorm (rmsnorm_g90): faster bwd than the Turbo op
+                from primus.backends.megatron.core.transformer.v4_attention_kernels._triton_common.rmsnorm_g90 import (
+                    rmsnorm_g90,
+                )
+
+                norm_out = rmsnorm_g90(x, norm_weight, self.eps)
             else:
                 norm_out = rmsnorm(x, norm_weight, self.eps)
         else:
@@ -3294,4 +3305,11 @@ class PrimusTurboRMSNorm(te.pytorch.RMSNorm):
             # uniform value, gradients ~0). The fused-residual path does the
             # same thing -- see fused_residual_rmsnorm.py.
             weight = weight + 1
+        from primus.backends.megatron.core.transformer.v4_attention_kernels._triton_common.rmsnorm_g90 import (
+            rmsnorm_g90,
+            rmsnorm_g90_enabled,
+        )
+
+        if rmsnorm_g90_enabled() and x.is_cuda and x.dtype in (torch.bfloat16, torch.float16):
+            return rmsnorm_g90(x, weight, self.eps)  # 1.5-1.6x faster fwd+bwd than the Turbo op
         return rmsnorm(x, weight, self.eps)

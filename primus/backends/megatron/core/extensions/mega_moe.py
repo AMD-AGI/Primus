@@ -26,6 +26,7 @@ routing weight. Both flavours take them; the ops own how each is applied.
 import contextlib
 import functools
 import inspect
+import os
 from typing import Optional, Tuple
 
 import torch
@@ -549,11 +550,26 @@ class PrimusTurboMegaMoELayer(MegatronModule):
             if value is not None
         }
         # dense probs [T, E], aux-loss grad baked in
-        probs, _ = self.router(hidden_states, padding_mask, **router_kwargs)
+        probs, routing_map = self.router(hidden_states, padding_mask, **router_kwargs)
         probs = probs.reshape(-1, self.config.num_moe_experts)
 
-        # dense -> sparse top-k
-        topk_weights, topk_idx = probs.topk(self.router.topk, dim=-1)
+        # Prefer fused-router indices (PRIMUS_MEGA_MOE_SKIP_RE_TOPK) to avoid a second
+        # bitonicSortKVInPlace on the dense map — the idle bubble after that sort was
+        # ~0.4 ms/layer on case 23. Falls back to probs.topk when the map has no stamp.
+        fused = getattr(routing_map, "_primus_dispatch_topk", None) if routing_map is not None else None
+        if (
+            fused is not None
+            and os.environ.get("PRIMUS_MEGA_MOE_SKIP_RE_TOPK", "1").strip().lower()
+            not in ("0", "false", "off", "no")
+        ):
+            if len(fused) == 3:
+                # MuseSpark stamp: (ascending, topk_order, weights)
+                _, topk_idx, topk_weights = fused
+            else:
+                (topk_idx,) = fused
+                topk_weights = probs.gather(1, topk_idx.long()).to(torch.float32)
+        else:
+            topk_weights, topk_idx = probs.topk(self.router.topk, dim=-1)
 
         x = hidden_states.reshape(-1, self.hidden_size)
         if self.config.moe_latent_size:

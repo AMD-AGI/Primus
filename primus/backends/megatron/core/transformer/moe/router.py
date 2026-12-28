@@ -52,7 +52,12 @@ class PrimusTopKRouter(TopKRouter):
             self.config.moe_router_topk_scaling_factor,
         )
 
+        # Preserve fused top-k indices stamped by mega_moe_host_sync (DISPATCH_TOPK_ATTR)
+        # across the bool view / copy.
+        _dispatch_topk = getattr(routing_map, "_primus_dispatch_topk", None)
         routing_map = routing_map.bool()
+        if _dispatch_topk is not None:
+            setattr(routing_map, "_primus_dispatch_topk", _dispatch_topk)
 
         if self._post_softmax_topk():
             # Turbo's kernel takes the softmax over all experts (pre_softmax semantics). Renormalizing

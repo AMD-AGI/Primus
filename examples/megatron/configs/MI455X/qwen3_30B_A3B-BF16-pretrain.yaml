@@ -1,0 +1,127 @@
+###############################################################################
+# Copyright (c) 2026, Advanced Micro Devices, Inc. All rights reserved.
+#
+# See LICENSE for license information.
+###############################################################################
+#
+# Qwen3-30B-A3B BF16 pretraining on 1 node of 4x MI455X (gfx1250).
+#
+# Adapted from examples/megatron/configs/MI355X/qwen3_30B_A3B-BF16-pretrain.yaml
+# following MI455X/gpt_oss_20B-BF16-pretrain.yaml and
+# MI455X/llama3.1_8B-BF16-pretrain.yaml.
+# Full 48-layer model, EP4, seq 4096, no activation recompute. Attention runs
+# on Primus-Turbo FlyDSL kernels (PRIMUS_TURBO_ATTN_BACKEND=flydsl); DeepEP
+# and sync-free MoE are off on gfx1250.
+###############################################################################
+
+work_group: ${PRIMUS_TEAM:amd}
+user_name: ${PRIMUS_USER:root}
+exp_name: ${PRIMUS_EXP_NAME:qwen3_30B_A3B-pretrain}
+workspace: ${PRIMUS_WORKSPACE:./output}
+
+env:
+  PYTORCH_CUDA_ALLOC_CONF: "expandable_segments:True"
+
+modules:
+  pre_trainer:
+    framework: megatron
+    config: pre_trainer.yaml
+
+    # model to run
+    model: ${PRIMUS_MODEL:qwen3_30B_A3B}.yaml
+    overrides:
+      # log
+      wandb_project: "Primus_Qwen3_30B_A3B_Pretrain"
+      stderr_sink_level: DEBUG
+      log_avg_skip_iterations: 2
+      log_avg_reset_interval: 50
+
+      # balanced expert load for benchmarking
+      moe_router_force_load_balancing: true
+
+      # hyper parameters
+      train_iters: 10
+      micro_batch_size: 8
+      global_batch_size: 32
+      seq_length: ${PRIMUS_SEQ_LENGTH:4096}
+      max_position_embeddings: ${PRIMUS_MAX_POSITION_EMBEDDINGS:4096}
+      lr: 1.0e-5
+      min_lr: 0.0
+      lr_warmup_iters: 2
+      lr_decay_iters: null
+      lr_decay_style: cosine
+      weight_decay: 0.1
+      adam_beta1: 0.9
+      adam_beta2: 0.95
+      eod_mask_loss: true
+      init_method_std: 0.008
+      norm_epsilon: 1.0e-6
+
+      # recompute: off
+      recompute_granularity: null
+      recompute_method: null
+      recompute_num_layers: null
+
+      # parallel
+      tensor_model_parallel_size: ${PRIMUS_TP:1}
+      pipeline_model_parallel_size: ${PRIMUS_PP:1}
+      expert_model_parallel_size: ${PRIMUS_EP:4}
+      overlap_grad_reduce: true
+      overlap_param_gather: true
+      ddp_num_buckets: 24
+      ddp_average_in_collective: true
+      overlap_moe_expert_parallel_comm: false
+
+      # data
+      mock_data: true
+      # unused by causal flash attention; building it per micro-batch slows MoE on Megatron-core 0.19
+      create_attention_mask_in_dataloader: false
+      train_data_path: ${PRIMUS_TOKENIZED_DATA_PATH:null}
+      valid_data_path: null
+      test_data_path: null
+
+      # optimizer
+      use_precision_aware_optimizer: true
+      main_grads_dtype: bf16
+      exp_avg_dtype: bf16
+      exp_avg_sq_dtype: bf16
+
+      # fusion
+      enable_experimental: true
+      apply_rope_fusion: true
+      gradient_accumulation_fusion: true
+      moe_use_legacy_grouped_gemm: false
+      moe_use_fused_router_with_aux_score: true
+      moe_router_fusion: true
+      moe_router_dtype: fp32
+      moe_shared_expert_overlap: false
+
+      # ckpt
+      finetune: false
+      auto_continue_train: false
+      load: null
+      no_load_optim: null
+      no_load_rng: null
+      save: null
+      save_interval: 20000
+      no_save_optim: null
+      no_save_rng: null
+      disable_last_saving: true
+      ckpt_format: torch
+      eval_iters: 0
+
+      # cross entropy
+      cross_entropy_loss_fusion: true
+      cross_entropy_fusion_impl: "te"
+
+      # primus-turbo
+      enable_primus_turbo: true
+      use_turbo_attention: true
+      use_turbo_grouped_gemm: true
+      use_turbo_fused_qk_rmsnorm_rope: true
+      use_turbo_norm_te_linear: true
+      use_turbo_rms_norm: true
+      # DeepEP times out on gfx1250 ("DeepEP error: CPU recv timeout")
+      use_turbo_deepep: false
+      # sync-free MoE off on MI455X
+      turbo_sync_free_moe_stage: 0
