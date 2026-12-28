@@ -6,8 +6,11 @@
 
 """Worker of ``test_mx6_prequant_switch_cpu.py`` (gloo, CPU, 2 ranks or an HSDP 2 x 2 mesh): the A6W4 -> FP8 gather switch on real FSDP2.
 
-The weights are A6W4 pre-quantized shards (``MXFP6A6W4ShardWeight``, uint8 payloads, the fake one-pass copy-out installed on the real param
-groups) of linears that the real ``FpropSwitchSchedule`` drives: ``fprop_switch_step: 3``, ``mxfp6_prequant_gather: true``. Primus-Turbo is
+The weights are A6W4 pre-quantized shards (``MXFP6A6W4ShardWeight``) of linears that the real ``FpropSwitchSchedule`` drives: ``fprop_switch_step: 3``,
+``mxfp6_prequant_gather: true``. With ``layout="k_major"`` (a torch with ``AllGatherInput``) the payloads are uint8 and the fake one-pass copy-out is
+installed on the real param groups; with ``"rank_major"`` (a torch without the records: ``AllGatherInput`` is switched off in the shard module) the A6W4
+payloads are bf16 views, the FP8 ones are flat bf16 views too, torch's own copy-out takes all of them and the gathered FP8 weight regroups its stacked
+column slabs where it reads them. Primus-Turbo is
 replaced by ``fixtures/fake_mxfp6_a6w4_prequant.py`` (the A6W4 payloads: the shard's bf16 bytes), ``fixtures/fake_fp8_h16_prequant.py`` (the FP8
 packer, gathered weight, amax helper and gather reset: int8 codes scaled by the global amax, planes that are checked against the rows at every use)
 and a reset of FSDP2's gather state that uses torch's own ``_init_extensions``. What is checked is the Primus wiring on real FSDP2:
@@ -18,7 +21,7 @@ and a reset of FSDP2's gather state that uses torch's own ``_init_extensions``. 
 * the masters after the run equal a single-process reference whose forward weight is the bf16 weight before the switch and the quantized one
   (``scale_inv`` from the current master abs-max) from it on: a stale ``scale_inv`` after a refill, or an amax one step late, breaks it
   (``no_refill`` runs the same with the refill disabled and requires the masters to differ);
-* every gather went through the copy-out function, none fell back; the gathered FP8 weight is built once per parameter after the flip and refilled in
+* K-major: every gather went through the copy-out function, none fell back (rank-major: no function is installed); the gathered FP8 weight is built once per parameter after the flip and refilled in
   place on the rest; the reset ran at train begin (check), at the flip and at the end of the run (restore);
 * a resume at or after the switch step starts in FP8 at once; a rollback below it gathers A6W4 again and flips again; an evaluation pass after the last
   optimizer step gathers the weights it has now (the pass refreshes the amax on entry);
@@ -183,11 +186,11 @@ def _reference_loss(full_params, kind, x):
         return torch.func.functional_call(net, _forward_params(net, kind), (x,))
 
 
-def run(rank, world, port, reshard, hsdp=False, scenario="train"):
+def run(rank, world, port, reshard, hsdp=False, scenario="train", layout="k_major"):
     os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port))
     dist.init_process_group("gloo", rank=rank, world_size=world)
     try:
-        _run(reshard, hsdp, scenario)
+        _run(reshard, hsdp, scenario, layout)
     finally:
         dist.destroy_process_group()
 
@@ -208,7 +211,7 @@ def _agree(value, what):
     assert all(v == seen[0] for v in seen), f"{what} differs between ranks: {seen}"
 
 
-def _run(reshard, hsdp, scenario):
+def _run(reshard, hsdp, scenario, layout="k_major"):
     # ---- Turbo and torch stand-ins
     shard_mod._TURBO = fake4.fake_ops()
     shard_mod._TURBO_FP8 = fake8.fake_ops()
@@ -218,7 +221,11 @@ def _run(reshard, hsdp, scenario):
         cls.instances.clear()
     fake8.FakeFP8GatheredWeight.built = fake8.FakeFP8GatheredWeight.refilled = 0
     fake8.FakeFP8GatheredWeight.skip_refill = scenario == "no_refill"
-    assert shard_mod.AllGatherInput is not None, "this torch has no AllGatherInput records"
+    if layout == "rank_major":
+        shard_mod.AllGatherInput = None  # a torch whose FSDP2 cannot gather along dim 1 (the worker is a spawned process: nothing to restore)
+    else:
+        assert shard_mod.AllGatherInput is not None, "this torch has no AllGatherInput records"
+    assert shard_mod.fp8_gather_layout() == layout
     options.load({SECTION: PRECISION})
     # the Turbo recipe stand-in behind the schedule's recipe, state and preserve helpers (the real ones need a GPU stack)
     fds.reset_log()
@@ -239,14 +246,15 @@ def _run(reshard, hsdp, scenario):
     want = _reference(start, STEPS)
     SEEN.clear()
 
-    # ---- the model: A6W4 shards with uint8 payloads under real FSDP2, the one-pass copy-out installed on its groups
+    # ---- the model: A6W4 shards under real FSDP2; K-major: uint8 payloads, the one-pass copy-out installed on its groups; rank-major: bf16 payloads
     net = _build(True)
     lins = [lin for block in net.blocks for lin in (block.lin1, block.lin2)]
     for lin in lins:
-        set_one_pass_copy_out(lin, True)
+        set_one_pass_copy_out(lin, layout == "k_major")
     pmesh = SimpleNamespace(fsdp_mesh=mesh, dims=SimpleNamespace(cp=1), dp_size=dist.get_world_size())
     apply_fsdp(net, pmesh, autocast_dtype=torch.bfloat16, reshard_after_forward=reshard, bf16_all_gather=True)
-    gather.MXFP6A6W4CopyOutBuildHook().apply(net, None)
+    if layout == "k_major":
+        gather.MXFP6A6W4CopyOutBuildHook().apply(net, None)
     sharded = {
         f"blocks.{i}.lin{j}.weight": getattr(block, f"lin{j}").weight
         for i, block in enumerate(net.blocks)
@@ -344,12 +352,18 @@ def _run(reshard, hsdp, scenario):
     fp8_calls = [p.calls for p in fake8.FakeFP8H16ShardPacker.instances]
     assert a6w4_calls == [a6w4_steps * gpf] * 4 if a6w4_steps else not a6w4_calls, a6w4_calls
     assert fp8_calls == [fp8_steps * gpf] * 4, fp8_calls
-    (copy_out,) = fake4.FakeCopyOut.instances
-    assert (copy_out.calls, copy_out.fallback_calls, copy_out.layouts_distrusted) == (
-        2 * steps_run * gpf,
-        0,
-        0,
-    ), vars(copy_out)
+    if layout == "k_major":
+        (copy_out,) = fake4.FakeCopyOut.instances
+        assert (copy_out.calls, copy_out.fallback_calls, copy_out.layouts_distrusted) == (
+            2 * steps_run * gpf,
+            0,
+            0,
+        ), vars(copy_out)
+    else:
+        assert (
+            not fake4.FakeCopyOut.instances
+        )  # torch's own copy-out took every payload, bf16 views of the bytes
+    assert {p.col_layout for p in fake8.FakeFP8H16ShardPacker.instances} == {layout}
     builds = 4 * (
         2 if scenario == "rollback" else 1
     )  # every reset drops the unsharded parameter: the next gather builds a new weight

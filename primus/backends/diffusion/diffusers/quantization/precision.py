@@ -83,7 +83,8 @@ Torch-free, so the choices are validated (and a typo fails) before Primus-Turbo 
                       The bytes are those of the bf16 payloads. A Turbo or torch with no way to install it keeps the bf16 payloads
                       (and warns) when the key is left at its default, and refuses an explicit true; false keeps them everywhere.
                       Refused unless ``mxfp6_prequant_gather: true`` and ``mxfp6_fprop_weight: mxfp4`` are on (an explicit value
-                      would be ignored). Refused false with the A6W4 -> FP8 switch: the FP8 gather has no bf16 payloads
+                      would be ignored). Refused false with the A6W4 -> FP8 switch: the FP8 gather of a torch with AllGatherInput has no bf16 payloads
+                      (the check does not look at the torch)
 
 Capabilities a mode needs: ``fp8`` -> ``fp8``; ``mxfp8``, ``mxfp6`` and ``mxfp4`` -> ``mx`` and the format itself in the
 model's ``mx_formats`` (a model that declares ``mx`` alone covers every MX format). An ``mxfp6`` linear with
@@ -479,8 +480,8 @@ class Precision:
         if self.mxfp6_prequant_gather and not self.mxfp6_prequant_gather_one_pass_copy_out:
             raise ValueError(
                 f"{key} with {SECTION}.mxfp6_prequant_gather: true gathers the weights as A6W4 payloads before the switch and as FP8 payloads "
-                f"after it, and the FP8 payloads exist only as the uint8 ones of Turbo's one-pass copy-out: {ONE_PASS_KEY}: false is refused "
-                "(leave it at its default, true)"
+                f"after it, and the FP8 payloads exist only as the uint8 ones of Turbo's one-pass copy-out on a torch whose FSDP2 has AllGatherInput "
+                f"(this check does not look at the torch): {ONE_PASS_KEY}: false is refused (leave it at its default, true)"
             )
         fused = [k for k in FUSED_OP_KEYS if options.flag(k, False)]
         if fused:
