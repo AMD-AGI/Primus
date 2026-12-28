@@ -1233,6 +1233,56 @@ def test_the_fused_attention_releases_its_buffers_with_the_graph(fused):
     assert ((first - want).norm() / want.norm()).item() < 5e-2
 
 
+def _needs_the_kernels(reason):
+    """Skip unless the kernels behind a switch run here (a gfx1250 GPU with Primus-Turbo)."""
+    if not torch.cuda.is_available():
+        pytest.skip("needs a GPU")
+    why = reason()
+    if why is not None:
+        pytest.skip(f"the kernels do not run here: {why}")
+
+
+def _same_as_the_reference(got, want, scale):
+    """A kernel's result against its plain-torch reference. The kernel may contract ``x * c +
+    y * s`` into an fma: fp32 results agree to a few fp32 steps of the operands (``scale``),
+    bf16 results are equal or, in a small share of them, one bf16 step apart."""
+    assert got.dtype == want.dtype and got.shape == want.shape
+    diff = (got.float() - want.float()).abs()
+    slack = scale * 2.0**-20
+    if got.dtype == torch.bfloat16:
+        assert int((diff > 0).sum()) <= max(2, got.numel() // 500)
+        slack = want.float().abs() * 2.0**-7 + slack
+    assert bool((diff <= slack).all())
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_the_pack_kernels_match_their_references_on_the_gpu(dtype, monkeypatch):
+    """The Triton kernels themselves, which the tests above replace by their references, at the
+    released tower's heads and head dim."""
+    pytest.importorskip("megatron.core")
+    pytest.importorskip("triton")
+    from primus.backends.megatron.core.extensions._triton import vision_pack as vp
+    from primus.backends.megatron.core.transformer.muse_spark import (
+        vision_attention as va,
+    )
+
+    monkeypatch.setattr(va, "_FUSED", None)  # resolved here, forgotten after the test
+    _needs_the_kernels(va.fused_unavailable_reason)
+    heads, hd = 16, 96
+    gen = torch.Generator(device="cuda").manual_seed(0)
+    for tokens in (1, 1601):
+        x = torch.randn(tokens, heads * 3 * hd, device="cuda", generator=gen).to(dtype)
+        angles = 3 * torch.randn(tokens, hd, device="cuda", generator=gen)
+        cos, sin = angles.cos(), angles.sin()
+        got, want = vp.pack_qkv(x, cos, sin, heads, hd), vp.reference_pack_qkv(x, cos, sin, heads, hd)
+        assert torch.equal(got[2], want[2])  # v is not rotated
+        _same_as_the_reference(got, want, 2 * float(x.float().abs().max()))
+        grads = [torch.randn(tokens, heads, hd, device="cuda", generator=gen).bfloat16() for _ in range(3)]
+        got = vp.unpack_qkv_grad(*grads, cos, sin, torch.full_like(x, -3.0), heads, hd)
+        want = vp.reference_unpack_qkv_grad(*grads, cos, sin, torch.empty_like(x), heads, hd)
+        _same_as_the_reference(got, want, 2 * float(max(g.float().abs().max() for g in grads)))
+
+
 # ---------------------------------------------------------------- the linears' bf16x3 GEMM
 def _fake_bf16x3_kernels(gemms, splits):
     """Stand-ins for the kernels of vision_linear on the CPU, with their contract: the hipBLASLt
@@ -1775,6 +1825,37 @@ def test_the_vision_layers_run_their_linears_as_bf16x3(_one_rank, bf16x3):
     gemms.clear()
     tower.bfloat16()(pixels.bfloat16(), grid)
     assert gemms == []
+
+
+@pytest.mark.parametrize("leading", [False, True])
+def test_the_bf16x3_gemm_matches_the_fp32_linear_on_the_gpu(leading, monkeypatch):
+    """The hipBLASLt GEMM and the split kernel themselves, which the tests above replace by
+    stand-ins, on a QKV linear of the released tower: forward and gradients against float64."""
+    pytest.importorskip("megatron.core")
+    from primus.backends.megatron.core.transformer.muse_spark import vision_linear as vl
+
+    monkeypatch.setattr(vl, "_BACKEND", None)  # resolved here, forgotten after the test
+    _needs_the_kernels(vl.bf16x3_unavailable_reason)
+    gen = torch.Generator(device="cuda").manual_seed(0)
+    rows, width = 1024, 1536
+    x = torch.randn(rows, width, device="cuda", generator=gen).requires_grad_()
+    w = torch.nn.Parameter(0.02 * torch.randn(3 * width, width, device="cuda", generator=gen))
+    b = torch.nn.Parameter(torch.randn(3 * width, device="cuda", generator=gen))
+    seed = torch.randn(rows, 3 * width, device="cuda", generator=gen)
+    holder = SimpleNamespace(config=SimpleNamespace(vision_bf16x1_backward=leading))
+    out = vl.bf16x3_linear(holder, x, w, b)
+    assert type(out.grad_fn).__name__ == "_Bf16x3LinearBackward"  # not the small input's fp32 GEMM
+    dx, dw, db = torch.autograd.grad(out, (x, w, b), seed)
+    x64, w64, b64, g64 = (t.detach().cpu().double() for t in (x, w, b, seed))
+
+    def error(got, want):
+        return ((got.detach().cpu().double() - want).norm() / want.norm()).item()
+
+    assert error(out, x64 @ w64.T + b64) < 5e-5
+    assert error(db, g64.sum(0)) < 1e-5
+    for got, want in ((dx, g64 @ w64), (dw, g64.T @ x64)):
+        # three GEMMs: 16 bits of both operands; the leading pieces alone: bf16 operands
+        assert (1e-4 < error(got, want) < 1e-2) if leading else (error(got, want) < 5e-5)
 
 
 # ---------------------------------------------------------------- the lean layer loop
