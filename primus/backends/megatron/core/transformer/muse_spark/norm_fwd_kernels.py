@@ -14,6 +14,9 @@ write of the output row):
   (``centered_norm_math``);
 * :func:`gated_residual_fwd`: ``round(alpha * residual + beta * round(norm(u)))``, ``u = branch`` or ``round(branch *
   post_gain)`` (``gated_residual_math``); the gate coefficients are computed once per program;
+
+Both take the norm weight and form its centered gain in the kernel (bitwise ``centered_gain``: ``1 + w`` rounded in
+the weight's dtype), returning it for the backward: no separate add / cast launches per call.
 * :func:`o_norm_gate`: ``round(round(norm(x per head)) * sigmoid(gate))`` (``o_norm_gate_math``) with its backward,
   as an autograd Function.
 
@@ -81,10 +84,20 @@ def _num_cus(device) -> int:
 
 
 @triton.jit
-def _centered_fwd_kernel(X, GAIN, Y, n_rows, eps, H: tl.constexpr):
+def _centered_gain(W, GAIN, cols, pid):
+    # 1 + w rounded in w's dtype, as centered_gain
+    w = tl.load(W + cols)
+    gain = (w.to(tl.float32) + 1.0).to(W.dtype.element_ty).to(tl.float32)
+    if pid == 0:
+        tl.store(GAIN + cols, gain)
+    return gain
+
+
+@triton.jit
+def _centered_fwd_kernel(X, W, GAIN, Y, n_rows, eps, H: tl.constexpr):
     cols = tl.arange(0, H)
-    gain = tl.load(GAIN + cols)
     pid, nprog = tl.program_id(0), tl.num_programs(0)
+    gain = _centered_gain(W, GAIN, cols, pid)
     x_next = tl.load(X + pid * H + cols)
     for row in range(pid, n_rows, nprog):
         x = x_next.to(tl.float32)
@@ -111,6 +124,7 @@ def _gated_residual_fwd_kernel(
     B,
     RES,
     GATE,
+    PW,
     PGAIN,
     Y,
     n_rows,
@@ -124,8 +138,11 @@ def _gated_residual_fwd_kernel(
     w = tl.load(GATE + cols) / temperature
     beta = tl.sigmoid(w)
     alpha = tl.sqrt(tl.maximum(tl.sigmoid(-w) * (1.0 + beta), 1e-3))
-    pg = tl.load(PGAIN + cols)
     pid, nprog = tl.program_id(0), tl.num_programs(0)
+    if HAS_POST:
+        pg = _centered_gain(PW, PGAIN, cols, pid)
+    else:
+        pg = w
     if STAGES == 0:
         # the next row's loads issued by hand before this row's reduction
         b_next = tl.load(B + pid * H + cols)
@@ -158,35 +175,40 @@ def _rows(x):
     return x.reshape(-1, h).contiguous(), h
 
 
-def centered_norm_fwd(x: torch.Tensor, gain: torch.Tensor, eps: float) -> torch.Tensor:
-    """``centered_norm_math(x, gain, eps)`` (``gain``: the centered gain, fp32). The caller checks :func:`takes`."""
+def centered_norm_fwd(x: torch.Tensor, weight: torch.Tensor, eps: float):
+    """``centered_norm_math(x, centered_gain(weight), eps)`` and that gain (fp32), formed in the kernel. The caller
+    checks :func:`takes`."""
     x2, h = _rows(x)
     n = x2.shape[0]
     per_cu, warps = _CENTERED_CFG.get(h, (4, 4))
     y = torch.empty_like(x2)
+    gain = torch.empty(weight.shape, dtype=torch.float32, device=weight.device)
     grid = (min(n, per_cu * _num_cus(x.device)),)
-    _centered_fwd_kernel[grid](x2, gain.float().contiguous(), y, n, float(eps), H=h, num_warps=warps)
-    return y.view(x.shape)
+    _centered_fwd_kernel[grid](x2, weight.contiguous(), gain, y, n, float(eps), H=h, num_warps=warps)
+    return y.view(x.shape), gain
 
 
-def gated_residual_fwd(branch, residual, gate, post_gain, temperature: float, eps: float) -> torch.Tensor:
-    """``gated_residual_math(branch, residual, gate, post_gain, temperature, eps)`` (``post_gain``: the post norm's
-    centered gain, fp32, or None for a weightless post norm). The caller checks :func:`takes` and the shapes.
+def gated_residual_fwd(branch, residual, gate, post_weight, temperature: float, eps: float):
+    """``gated_residual_math(branch, residual, gate, centered_gain(post_weight), temperature, eps)`` and that gain
+    (fp32, formed in the kernel; None for a weightless post norm, ``post_weight`` None). The caller checks
+    :func:`takes` and the shapes.
     """
     b2, h = _rows(branch)
     r2 = residual.reshape(-1, h).contiguous()
     n = b2.shape[0]
-    has_post = post_gain is not None
+    has_post = post_weight is not None
     per_cu, warps, stages = _GATED_CFG.get((h, has_post), (2, 16 if h >= 8192 else 8, 0))
     y = torch.empty_like(r2)
     gate32 = gate.float().contiguous()
-    pg = post_gain.float().contiguous() if has_post else gate32
+    pw = post_weight.contiguous() if has_post else gate32
+    post_gain = torch.empty(post_weight.shape, dtype=torch.float32, device=branch.device) if has_post else None
     grid = (min(n, per_cu * _num_cus(branch.device)),)
     _gated_residual_fwd_kernel[grid](
         b2,
         r2,
         gate32,
-        pg,
+        pw,
+        post_gain if has_post else gate32,
         y,
         n,
         float(temperature),
@@ -196,7 +218,7 @@ def gated_residual_fwd(branch, residual, gate, post_gain, temperature: float, ep
         STAGES=stages,
         num_warps=warps,
     )
-    return y.view(residual.shape)
+    return y.view(residual.shape), post_gain
 
 
 @triton.jit

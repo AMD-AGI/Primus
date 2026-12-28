@@ -130,13 +130,16 @@ class _CenteredNormAccum(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, x, weight, eps):
-        gain = centered_gain(weight)  # HF's gain, rounded in the weight's dtype outside the compiled region
-        ctx.save_for_backward(x, weight, gain)
         ctx.eps = eps
         kernels = _fwd_kernels(x)
-        if kernels is not None:
-            return kernels.centered_norm_fwd(x, gain, eps)
-        return compiled(centered_norm_math)(x, gain, eps)
+        if kernels is not None and weight.shape == x.shape[-1:]:
+            out, gain = kernels.centered_norm_fwd(x, weight, eps)
+        else:
+            # HF's gain, rounded in the weight's dtype outside the compiled region
+            gain = centered_gain(weight)
+            out = compiled(centered_norm_math)(x, gain, eps)
+        ctx.save_for_backward(x, weight, gain)
+        return out
 
     @staticmethod
     def backward(ctx, g):
@@ -158,8 +161,6 @@ class _GatedResidualAccum(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, branch, residual, gate, post_weight, temperature, eps):
-        post_gain = None if post_weight is None else centered_gain(post_weight)
-        ctx.save_for_backward(branch, residual, gate, post_weight, post_gain)
         ctx.temperature, ctx.eps = temperature, eps
         kernels = _fwd_kernels(branch)
         if (
@@ -167,9 +168,14 @@ class _GatedResidualAccum(torch.autograd.Function):
             and residual.shape == branch.shape
             and residual.dtype == branch.dtype
             and gate.shape == branch.shape[-1:]
+            and (post_weight is None or post_weight.shape == gate.shape)
         ):
-            return kernels.gated_residual_fwd(branch, residual, gate, post_gain, temperature, eps)
-        return compiled(gated_residual_math)(branch, residual, gate, post_gain, temperature, eps)
+            out, post_gain = kernels.gated_residual_fwd(branch, residual, gate, post_weight, temperature, eps)
+        else:
+            post_gain = None if post_weight is None else centered_gain(post_weight)
+            out = compiled(gated_residual_math)(branch, residual, gate, post_gain, temperature, eps)
+        ctx.save_for_backward(branch, residual, gate, post_weight, post_gain)
+        return out
 
     @staticmethod
     def backward(ctx, g):

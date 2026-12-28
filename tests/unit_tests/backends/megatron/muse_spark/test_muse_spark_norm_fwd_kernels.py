@@ -50,9 +50,10 @@ def test_centered_norm_fwd(shape):
     x = (torch.randn(*shape, device="cuda", generator=gen) * 2).bfloat16()
     w = (torch.randn(shape[-1], device="cuda", generator=gen) * 0.1).bfloat16()
     gain = (1.0 + w).float()
-    got = k.centered_norm_fwd(x, gain, 1e-5)
+    got, got_gain = k.centered_norm_fwd(x, w, 1e-5)
     assert got.shape == x.shape and got.dtype == x.dtype
-    assert torch.equal(got, k.centered_norm_fwd(x, gain, 1e-5))
+    assert torch.equal(got_gain, gain)
+    assert torch.equal(got, k.centered_norm_fwd(x, w, 1e-5)[0])
     x64 = x.double()
     ref = x64 * torch.rsqrt(x64.pow(2).mean(-1, keepdim=True) + 1e-5) * gain.double()
     _not_worse(got, cn.centered_norm_math(x, gain, 1e-5), ref)
@@ -68,12 +69,12 @@ def test_gated_residual_fwd(rows, h, with_post, gate_init):
     branch = (torch.randn(rows, h, device="cuda", generator=gen) * 3).bfloat16()
     residual = (torch.randn(rows, h, device="cuda", generator=gen) * 10).bfloat16()
     gate = gate_init + 0.3 * torch.randn(h, device="cuda", generator=gen)  # fp32, as the module keeps it
-    pg = (
-        (1.0 + (torch.randn(h, device="cuda", generator=gen) * 0.1).bfloat16()).float() if with_post else None
-    )
-    got = k.gated_residual_fwd(branch, residual, gate, pg, 0.3, 1e-8)
+    pw = (torch.randn(h, device="cuda", generator=gen) * 0.1).bfloat16() if with_post else None
+    pg = (1.0 + pw).float() if with_post else None
+    got, got_pg = k.gated_residual_fwd(branch, residual, gate, pw, 0.3, 1e-8)
     assert got.shape == residual.shape and got.dtype == residual.dtype
-    assert torch.equal(got, k.gated_residual_fwd(branch, residual, gate, pg, 0.3, 1e-8))
+    assert (got_pg is None) if pg is None else torch.equal(got_pg, pg)
+    assert torch.equal(got, k.gated_residual_fwd(branch, residual, gate, pw, 0.3, 1e-8)[0])
     u = branch.double() if pg is None else _r16(branch.double() * pg.double())
     post = _r16(u * torch.rsqrt(u.pow(2).mean(-1, keepdim=True) + 1e-8))
     wt = gate.double() / 0.3
