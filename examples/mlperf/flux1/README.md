@@ -132,9 +132,10 @@ numbers of that submission: the MXFP6 activation x MXFP4 weight forward, the MXF
 gather and, from the switch step, the delayed tensorwise FP8 forward.
 
 > [!NOTE]
-> This recipe has not run on a GPU yet, and FSDP2 has not run on more than one node with the A6W4 forward. The YAML sets
-> `all_gather_backend: rccl_sdma`: from the switch step the copy-engine gather carries the FP8 payloads, and that pair is accepted
-> by the setup checks and has not run on a GPU either. Do not quote a time-to-train for it.
+> This recipe has run only as a short 2-GPU smoke on a reduced Flux on torch 2.15, including `all_gather_backend: rccl_sdma` with
+> the FP8 payloads across the switch. It has not run at full size or on more than one node. The YAML sets
+> `all_gather_backend: rccl_sdma`: from the switch step the copy-engine gather carries the FP8 payloads, and the setup checks
+> accept that pair. Do not quote a time-to-train for it.
 
 The pre-quantized gather follows the torch, with no key in the YAML (`mxfp6_prequant_gather_one_pass_copy_out` stays at its default, on). Where
 FSDP2 has the `AllGatherInput` records (torch 2.16), the A6W4 payloads are uint8 and Primus-Turbo's one-pass copy-out is installed. Where it has not
