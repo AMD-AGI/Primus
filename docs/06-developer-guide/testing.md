@@ -105,6 +105,13 @@ workflow-level env var, so there is one switch to flip. A full run also goes on 
 a failed test step of the torch jobs, so a unit-test failure does not skip the model
 E2E tests; the job still fails. A slim run stops at the first failure.
 
+A pull request runs only the trainer suites that its changes can reach.
+`tools/ci/select_tests.py` works them out from the changed paths and describes the rules;
+the "Decide E2E scope" step logs its reasons. A change to a backend runs its own suite and
+those of the backends that import it, which is none for AutoModel, for example. Docs and
+unit tests run none, shared code and unknown paths run all. Pushes and full runs run every
+suite, and so does an error in the script.
+
 Two kinds of case belong in the weekly tier: extended coverage that is not worth
 a PR's wall clock — secondary architectures, extra precisions, variants of a
 feature whose primary path stays per-PR — and new E2E cases during burn-in,

@@ -603,11 +603,11 @@ jobs:
           M=1; T=1
           git config --global --add safe.directory "${GITHUB_WORKSPACE}" 2>/dev/null || true
           if [[ "${{ github.event_name }}" == "pull_request" ]]; then
-            base="${{ github.event.pull_request.base.sha }}"
-            git fetch --no-tags --depth=200 origin "${{ github.base_ref }}" 2>/dev/null || true
-            changed="$(git diff --name-only "${base}" HEAD 2>/dev/null || true)"
+            # HEAD merges the PR into main: its first parent is that main.
+            git fetch --no-tags --depth=2 origin "$(git rev-parse HEAD)" 2>/dev/null || true
+            changed="$(git diff --name-only --no-renames HEAD^1 HEAD 2>/dev/null || true)"
             if [[ -n "${changed}" ]]; then
-              e2e="$(printf '%s\n' "${changed}" | python tools/ci/select_tests.py)"
+              e2e="$(printf '%s\n' "${changed}" | python tools/ci/select_tests.py || echo all)"
               echo "Selected torch E2E scope: ${e2e:-<none>}"
               if [[ "${e2e}" != "all" ]]; then
                 echo "${e2e}" | grep -qw megatron   || M=0
@@ -876,11 +876,10 @@ jobs:
           # diff failure). On PRs, narrow to the suites the changed files affect.
           M=1; T=1
           if [[ "${{ github.event_name }}" == "pull_request" ]]; then
-            base="${{ github.event.pull_request.base.sha }}"
-            git fetch --no-tags --depth=200 origin "${{ github.base_ref }}" 2>/dev/null || true
-            changed="$(git diff --name-only "${base}" HEAD 2>/dev/null || true)"
+            git fetch --no-tags --depth=2 origin "$(git rev-parse HEAD)" 2>/dev/null || true
+            changed="$(git diff --name-only --no-renames HEAD^1 HEAD 2>/dev/null || true)"
             if [[ -n "${changed}" ]]; then
-              e2e="$(printf '%s\n' "${changed}" | python3 tools/ci/select_tests.py)"
+              e2e="$(printf '%s\n' "${changed}" | python3 tools/ci/select_tests.py || echo all)"
               echo "Selected torch E2E scope: ${e2e:-<none>}"
               if [[ "${e2e}" != "all" ]]; then
                 echo "${e2e}" | grep -qw megatron   || M=0
@@ -1210,11 +1209,11 @@ jobs:
           # relevant (maxtext / shared) changes are detected.
           X=1
           if [[ "${{ github.event_name }}" == "pull_request" ]]; then
-            base="${{ github.event.pull_request.base.sha }}"
-            git fetch --no-tags --depth=200 origin "${{ github.base_ref }}" 2>/dev/null || true
-            changed="$(git diff --name-only "${base}" HEAD 2>/dev/null || true)"
+            # HEAD merges the PR into main: its first parent is that main.
+            git fetch --no-tags --depth=2 origin "$(git rev-parse HEAD)" 2>/dev/null || true
+            changed="$(git diff --name-only --no-renames HEAD^1 HEAD 2>/dev/null || true)"
             if [[ -n "${changed}" ]]; then
-              e2e="$(printf '%s\n' "${changed}" | python tools/ci/select_tests.py)"
+              e2e="$(printf '%s\n' "${changed}" | python tools/ci/select_tests.py || echo all)"
               echo "Selected jax E2E scope: ${e2e:-<none>}"
               if [[ "${e2e}" != "all" ]]; then
                 echo "${e2e}" | grep -qw maxtext || X=0
@@ -1314,11 +1313,10 @@ jobs:
           # MaxText E2E holds no GPU.
           X=1
           if [[ "${{ github.event_name }}" == "pull_request" ]]; then
-            base="${{ github.event.pull_request.base.sha }}"
-            git fetch --no-tags --depth=200 origin "${{ github.base_ref }}" 2>/dev/null || true
-            changed="$(git diff --name-only "${base}" HEAD 2>/dev/null || true)"
+            git fetch --no-tags --depth=2 origin "$(git rev-parse HEAD)" 2>/dev/null || true
+            changed="$(git diff --name-only --no-renames HEAD^1 HEAD 2>/dev/null || true)"
             if [[ -n "${changed}" ]]; then
-              e2e="$(printf '%s\n' "${changed}" | python3 tools/ci/select_tests.py)"
+              e2e="$(printf '%s\n' "${changed}" | python3 tools/ci/select_tests.py || echo all)"
               echo "Selected jax E2E scope: ${e2e:-<none>}"
               if [[ "${e2e}" != "all" ]]; then
                 echo "${e2e}" | grep -qw maxtext || X=0
