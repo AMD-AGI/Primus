@@ -108,9 +108,7 @@ def validation_loader(tmp_path, monkeypatch):
         monkeypatch.setattr(provider_module.parallel_state, "get_data_parallel_rank", lambda: 0)
         monkeypatch.setattr(provider_module.parallel_state, "get_data_parallel_world_size", lambda: 1)
         monkeypatch.setattr(provider_module.parallel_state, "get_data_parallel_group", lambda: None)
-        provider = provider_module.EnergonDatasetProvider(
-            task_encoder_factory=lambda: EncodedDiffusionTaskEncoder()
-        )
+        provider = provider_module.EnergonDatasetProvider(task_encoder_factory=EncodedDiffusionTaskEncoder)
         _, valid, _ = provider.create_dataloaders(trainer_config=None, train_val_test_num_samples=[0, 0, 0])
         return valid[0]
 
