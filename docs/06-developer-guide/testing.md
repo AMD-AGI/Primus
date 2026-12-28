@@ -105,12 +105,20 @@ workflow-level env var, so there is one switch to flip. A full run also goes on 
 a failed test step of the torch jobs, so a unit-test failure does not skip the model
 E2E tests; the job still fails. A slim run stops at the first failure.
 
-A pull request runs only the trainer suites that its changes can reach.
+A pull request runs only the trainer suites and unit tests that its changes can reach.
 `tools/ci/select_tests.py` works them out from the changed paths and describes the rules;
-the "Decide E2E scope" step logs its reasons. A change to a backend runs its own suite and
-those of the backends that import it, which is none for AutoModel, for example. Docs and
-unit tests run none, shared code and unknown paths run all. Pushes and full runs run every
-suite, and so does an error in the script.
+the "Decide test scope" step logs its reasons. Pushes and full runs run everything, and so
+does an error in the script.
+
+- **Trainer suites:** a change to a backend runs its own suite and those of the backends
+  that import it, which is none for AutoModel, for example. Docs, tools and unit tests run none,
+  shared code and unknown paths run all.
+- **Unit tests:** a changed file runs the test files that import or name it, directly or
+  through other files; a change to the runner runs those that launch training. A module that
+  a test finds only by a name put together at run time is not seen: import it in the test, or
+  name its file there.
+
+To run the unit tests that CI would: `PRIMUS_CI_UNIT_TESTS="$(git diff --name-only --no-renames origin/main...HEAD | python tools/ci/select_tests.py unit)" pytest tests/unit_tests/`.
 
 Two kinds of case belong in the weekly tier: extended coverage that is not worth
 a PR's wall clock — secondary architectures, extra precisions, variants of a

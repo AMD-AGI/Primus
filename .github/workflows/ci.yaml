@@ -495,7 +495,6 @@ jobs:
           pip install -r requirements.txt
           IN
       - name: Set UT_LOG_PATH
-        id: setup # the last step before the tests
         run: |
           ts="$(date +%Y%m%d-%H%M%S)"
           commit_id="${GITHUB_SHA::7}"
@@ -511,6 +510,41 @@ jobs:
             echo "UT_LOG_PATH=${PRIMUS_WORKDIR}/ut_out/${TAG}-${ts}-${commit_id}" >> $GITHUB_ENV
           else
             echo "UT_LOG_PATH=${PRIMUS_WORKDIR}/ut_out/others-${ts}-${commit_id}" >> $GITHUB_ENV
+          fi
+      - name: Decide test scope (torch)
+        id: setup # the last step before the tests
+        run: |
+          # Fail-safe: default to running everything (push/release/dispatch, or any
+          # diff failure). On PRs, narrow to what the changed files affect. Computed
+          # inside the container (git + select_tests.py), result read back on the runner.
+          docker exec -i -e GITHUB_WORKSPACE="${CWS}" -e TMPDIR="${UT_TMPDIR}" -w "${CWS}" "${UT_CONTAINER}" bash -s <<'IN'
+          set -e
+          M=1; T=1; U=all
+          git config --global --add safe.directory "${GITHUB_WORKSPACE}" 2>/dev/null || true
+          if [[ "${{ github.event_name }}" == "pull_request" ]]; then
+            # HEAD merges the PR into main: its first parent is that main.
+            git fetch --no-tags --depth=2 origin "$(git rev-parse HEAD)" 2>/dev/null || true
+            changed="$(git diff --name-only --no-renames HEAD^1 HEAD 2>/dev/null || true)"
+            if [[ -n "${changed}" ]]; then
+              e2e="$(printf '%s\n' "${changed}" | python tools/ci/select_tests.py || echo all)"
+              U="$(printf '%s\n' "${changed}" | python tools/ci/select_tests.py unit || echo all)"
+              echo "Selected torch E2E scope: ${e2e:-<none>}"
+              if [[ "${e2e}" != "all" ]]; then
+                echo "${e2e}" | grep -qw megatron   || M=0
+                echo "${e2e}" | grep -qw torchtitan || T=0
+              fi
+            fi
+          fi
+          printf '%s %s %s\n' "$M" "$T" "$U" > "${GITHUB_WORKSPACE}/.e2e_scope"
+          IN
+          read RM RT UNIT < "${GITHUB_WORKSPACE}/.e2e_scope"
+          echo "RUN_MEGATRON_E2E=${RM:-1}" >> "$GITHUB_ENV"
+          echo "RUN_TORCHTITAN_E2E=${RT:-1}" >> "$GITHUB_ENV"
+          echo "PRIMUS_CI_UNIT_TESTS=${UNIT:-all}" >> "$GITHUB_ENV"
+          if [[ "${PRIMUS_CI_FULL:-0}" == "1" ]]; then
+            echo "**Test tier:** full — every model E2E plus the slow unit tests." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "**Test tier:** slim — one model E2E per architecture (\`-m 'not weekly'\`); the siblings run in the weekend scheduled build." >> "$GITHUB_STEP_SUMMARY"
           fi
       - name: Run CLI Shell and Runner Tests
         run: |
@@ -531,7 +565,7 @@ jobs:
           #       `_limit_layers_for_projection` dense-layer handling (num_layers collapses to 1 instead of 2).
           # Note HSA_NO_SCRATCH_RECLAIM=1 must be set to avoid RCCL perf hit (TAS-8N Node), rocm ver:70125424
           docker exec -i \
-            -e GITHUB_WORKSPACE="${CWS}" -e HSA_NO_SCRATCH_RECLAIM=1 -e PRIMUS_CI_FULL \
+            -e GITHUB_WORKSPACE="${CWS}" -e HSA_NO_SCRATCH_RECLAIM=1 -e PRIMUS_CI_FULL -e PRIMUS_CI_UNIT_TESTS \
             -e NVTE_CK_IS_V3_ATOMIC_FP32 -e PRIMUS_TURBO_ATTN_V3_ATOMIC_FP32 \
             -e TMPDIR="${UT_TMPDIR}" -e TORCHINDUCTOR_CACHE_DIR \
             -w "${CWS}" "${UT_CONTAINER}" bash -s <<'IN'
@@ -592,39 +626,6 @@ jobs:
           IN
           echo "COVERAGE_PROCESS_START=${CWS}/.coveragerc_e2e" >> "$GITHUB_ENV"
           echo "COVERAGE_FILE=${CWS}/.coverage_e2e" >> "$GITHUB_ENV"
-      - name: Decide E2E scope (torch)
-        run: |
-          # Fail-safe: default to running all E2E (push/release/dispatch, or any
-          # diff failure). On PRs, narrow to the suites the changed files affect.
-          # Computed inside the container (git + select_tests.py), result read back
-          # on the runner to export RUN_*_E2E for the (host-side) skip guards.
-          docker exec -i -e GITHUB_WORKSPACE="${CWS}" -e TMPDIR="${UT_TMPDIR}" -w "${CWS}" "${UT_CONTAINER}" bash -s <<'IN'
-          set -e
-          M=1; T=1
-          git config --global --add safe.directory "${GITHUB_WORKSPACE}" 2>/dev/null || true
-          if [[ "${{ github.event_name }}" == "pull_request" ]]; then
-            # HEAD merges the PR into main: its first parent is that main.
-            git fetch --no-tags --depth=2 origin "$(git rev-parse HEAD)" 2>/dev/null || true
-            changed="$(git diff --name-only --no-renames HEAD^1 HEAD 2>/dev/null || true)"
-            if [[ -n "${changed}" ]]; then
-              e2e="$(printf '%s\n' "${changed}" | python tools/ci/select_tests.py || echo all)"
-              echo "Selected torch E2E scope: ${e2e:-<none>}"
-              if [[ "${e2e}" != "all" ]]; then
-                echo "${e2e}" | grep -qw megatron   || M=0
-                echo "${e2e}" | grep -qw torchtitan || T=0
-              fi
-            fi
-          fi
-          printf '%s %s\n' "$M" "$T" > "${GITHUB_WORKSPACE}/.e2e_scope"
-          IN
-          read RM RT < "${GITHUB_WORKSPACE}/.e2e_scope"
-          echo "RUN_MEGATRON_E2E=${RM:-1}" >> "$GITHUB_ENV"
-          echo "RUN_TORCHTITAN_E2E=${RT:-1}" >> "$GITHUB_ENV"
-          if [[ "${PRIMUS_CI_FULL:-0}" == "1" ]]; then
-            echo "**Test tier:** full — every model E2E plus the slow unit tests." >> "$GITHUB_STEP_SUMMARY"
-          else
-            echo "**Test tier:** slim — one model E2E per architecture (\`-m 'not weekly'\`); the siblings run in the weekend scheduled build." >> "$GITHUB_STEP_SUMMARY"
-          fi
       - name: Run Primus Model Tests -- Megatron-LM
         if: ${{ success() || (failure() && env.PRIMUS_CI_FULL == '1' && steps.setup.outcome == 'success') }}
         env:
@@ -871,16 +872,16 @@ jobs:
       - run: echo "🎉 Begin Primus Unit Test (gfx950)."
       # No submodules: the workload checks out its own copy with them.
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
-      - name: Decide E2E scope (torch)
+      - name: Decide test scope (torch)
         run: |
-          # Fail-safe: default to running all E2E (push/release/dispatch, or any
-          # diff failure). On PRs, narrow to the suites the changed files affect.
-          M=1; T=1
+          # As in run-unittest-torch.
+          M=1; T=1; U=all
           if [[ "${{ github.event_name }}" == "pull_request" ]]; then
             git fetch --no-tags --depth=2 origin "$(git rev-parse HEAD)" 2>/dev/null || true
             changed="$(git diff --name-only --no-renames HEAD^1 HEAD 2>/dev/null || true)"
             if [[ -n "${changed}" ]]; then
               e2e="$(printf '%s\n' "${changed}" | python3 tools/ci/select_tests.py || echo all)"
+              U="$(printf '%s\n' "${changed}" | python3 tools/ci/select_tests.py unit || echo all)"
               echo "Selected torch E2E scope: ${e2e:-<none>}"
               if [[ "${e2e}" != "all" ]]; then
                 echo "${e2e}" | grep -qw megatron   || M=0
@@ -890,6 +891,7 @@ jobs:
           fi
           echo "RUN_MEGATRON_E2E=${M}" >> "$GITHUB_ENV"
           echo "RUN_TORCHTITAN_E2E=${T}" >> "$GITHUB_ENV"
+          echo "PRIMUS_CI_UNIT_TESTS=${U}" >> "$GITHUB_ENV"
       # The GPU steps run in order on one MI355X workload, submitted by the first of them.
       - name: Install Primus on an MI355X workload
         id: gpu
@@ -925,6 +927,7 @@ jobs:
         shell: bash .github/scripts/safe_job.sh {0}
         env:
           SAFE_API_KEY: ${{ secrets.SAFE_API_KEY }}
+          STEP_ENV: PRIMUS_CI_UNIT_TESTS
         run: |
           set -e
           export HSA_NO_SCRATCH_RECLAIM=1

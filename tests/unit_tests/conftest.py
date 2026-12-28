@@ -42,6 +42,22 @@ _MULTI_PROCESS = re.compile(
     r"|init_process_group|device_count\(\)|cuda:[1-9]|MASTER_PORT"
 )
 
+# What `tools/ci/select_tests.py unit` prints: test files, "all" (as when unset) or "none". Not passed to pytest
+# as arguments, which tests/conftest.py goes by when it sets up the session.
+_SELECTED = (os.environ.get("PRIMUS_CI_UNIT_TESTS") or "all").split()
+
+
+def pytest_ignore_collect(collection_path):
+    if _SELECTED != ["all"] and collection_path.match("test_*.py"):
+        # None leaves it to pytest's own rules.
+        return collection_path.relative_to(Path(__file__).parents[2]).as_posix() not in _SELECTED or None
+
+
+def pytest_sessionfinish(session, exitstatus):
+    # A pass that has none of the selected tests is not a failure.
+    if _SELECTED != ["all"] and exitstatus == pytest.ExitCode.NO_TESTS_COLLECTED:
+        session.exitstatus = pytest.ExitCode.OK
+
 
 def pytest_addoption(parser):
     parser.addoption(
