@@ -11,8 +11,9 @@ LN-modulate options of the diffusion AdaLN on Primus-Turbo's ``ln_modulate`` op:
 CPU: the keys are off by default, they need no ``fp6``, the option bits AdaLN derives from the config, the errors
 on a Primus-Turbo without the op (the keys, the default fused path and the sum pass raise; the plain-ops
 settings still build), the Flux config refusing the keys where they would do nothing, the other-pass fallback of
-the sum pass and the post-grad pass on a traced graph. The trainer passing the keys to the model config is tested
-in ``diffusion/training/test_flux_model_creation.py``.
+the sum pass and the post-grad pass on a traced graph, and ``enable_primus_turbo: false`` building the plain ops
+without the op. The trainer passing the keys to the model config is tested in
+``diffusion/training/test_flux_model_creation.py``.
 
 GPU: AdaLN's fused LN-modulate with the options against the same op without them (strided chunks bit for bit the
 contiguous copies; the single-pass backward's dx bit for bit the two-kernel backward, dscale and dshift within one
@@ -324,6 +325,26 @@ class TestAdaLNWithoutTurboOp:
     def test_with_the_op_adaln_is_fused(self):
         assert nm.AdaLN(self._config(), n_adaln_chunks=3).use_fused_ln_modulate is True
 
+    @needs_flux_validation
+    def test_turbo_off_builds_the_plain_ops_without_asking_for_the_op(self, monkeypatch):
+        _no_turbo_probe(monkeypatch)
+        cfg = _flux_config(enable_primus_turbo=False, use_cpu_initialization=True)
+        for module in (
+            nm.AdaLN(cfg, n_adaln_chunks=3),
+            nm.AdaLNContinuous(cfg, conditioning_embedding_dim=256),
+        ):
+            assert module._adaln_plain_ops is True and module.use_fused_ln_modulate is False
+
+    @needs_flux_validation
+    @pytest.mark.parametrize("turbo", [True, None])
+    def test_turbo_on_or_unset_still_raises_without_the_op(self, monkeypatch, turbo):
+        monkeypatch.setattr(nm, "_turbo_ln_mod_error", ImportError("no op"))
+        cfg = _flux_config(enable_primus_turbo=turbo, use_cpu_initialization=True)
+        with pytest.raises(RuntimeError, match="adaln_plain_ops: true"):
+            nm.AdaLN(cfg, n_adaln_chunks=3)
+        with pytest.raises(RuntimeError, match="adaln_plain_ops: true"):
+            nm.AdaLNContinuous(cfg, conditioning_embedding_dim=256)
+
 
 def _flux_config(**overrides):
     from primus.backends.megatron.core.models.diffusion.flux.config import FluxConfig
@@ -339,6 +360,122 @@ def _flux_config(**overrides):
     )
     defaults.update(overrides)
     return FluxConfig(**defaults)
+
+
+def _no_turbo_probe(monkeypatch):
+    """Primus-Turbo's ln_modulate op is not asked for at all: its check fails the test when it runs."""
+    monkeypatch.setattr(
+        nm, "turbo_ln_modulate_error", lambda: pytest.fail("Primus-Turbo's ln_modulate op was asked for")
+    )
+
+
+@pytest.fixture
+def warned(monkeypatch):
+    """The rank-0 warnings the Flux config logs."""
+    import primus.core.utils.module_utils as module_utils
+
+    seen = []
+    monkeypatch.setattr(module_utils, "warning_rank_0", lambda msg, *args, **kwargs: seen.append(msg))
+    return seen
+
+
+@needs_flux_validation
+class TestFluxTurboOff:
+    """``enable_primus_turbo: false`` runs AdaLN's plain ops as ``adaln_plain_ops: true`` does: the config needs no
+    ln_modulate op (Primus-Turbo's check does not run) and warns once. With it true or not given, the requirement
+    stays."""
+
+    def test_the_plain_ops_are_selected_without_asking_for_the_op(self, monkeypatch, warned):
+        _no_turbo_probe(monkeypatch)
+        cfg = _flux_config(enable_primus_turbo=False)
+        assert cfg.adaln_plain_ops is True
+        assert nm.fused_ln_modulate_enabled(cfg) is False
+        assert nm.ln_modulate_opts(cfg) == 0
+
+    def test_one_warning_names_the_key_the_override_and_the_silencer(self, warned):
+        _flux_config(enable_primus_turbo=False)
+        assert len(warned) == 1
+        # adaln_plain_ops is overridden whatever it was given as: an explicit false is no way to keep the fused op
+        assert "enable_primus_turbo: false" in warned[0] and "adaln_plain_ops is set to true" in warned[0]
+        assert "enable_primus_turbo: true" in warned[0] and "adaln_plain_ops: true to silence" in warned[0]
+
+    def test_an_explicit_adaln_plain_ops_false_is_overridden(self, warned):
+        cfg = _flux_config(enable_primus_turbo=False, adaln_plain_ops=False)
+        assert cfg.adaln_plain_ops is True and len(warned) == 1
+
+    def test_adaln_plain_ops_true_silences_the_warning(self, monkeypatch, warned):
+        _no_turbo_probe(monkeypatch)
+        cfg = _flux_config(enable_primus_turbo=False, adaln_plain_ops=True)
+        assert cfg.adaln_plain_ops is True and nm.fused_ln_modulate_enabled(cfg) is False
+        assert warned == []
+
+    @pytest.mark.parametrize("turbo", [True, None])
+    def test_turbo_on_or_unset_keeps_the_requirement(self, monkeypatch, warned, turbo):
+        monkeypatch.setattr(nm, "_turbo_ln_mod_error", ImportError("no op"))
+        cfg = _flux_config(enable_primus_turbo=turbo)
+        assert cfg.adaln_plain_ops is False and warned == []
+        with pytest.raises(RuntimeError, match=r"Primus-Turbo.*ln_modulate.*adaln_plain_ops: true"):
+            nm.fused_ln_modulate_enabled(cfg)
+
+    @pytest.mark.parametrize("key", KEYS)
+    def test_the_keys_are_refused_with_turbo_off(self, warned, key):
+        given = {key: True, **WITH[key], "enable_primus_turbo": False, "enable_torch_compile": True}
+        with pytest.raises(ValueError, match=rf"{key}.*enable_primus_turbo: false.*would do nothing") as err:
+            _flux_config(**given)
+        # alone it is the one setting named: adaln_plain_ops, which it sets itself, is not what the user gave
+        assert "which enable_primus_turbo: false turns off" in str(err.value)
+        assert "adaln_plain_ops" not in str(err.value) and warned == []
+
+    @pytest.mark.parametrize("key", KEYS)
+    def test_the_refusal_names_every_setting_that_applies_and_its_fix_works(self, warned, key):
+        """With the plain ops and Turbo off both set, ``enable_primus_turbo: true`` alone is refused again: the
+        message names both fixes, and following it builds."""
+        given = {key: True, **WITH[key], "enable_torch_compile": True}
+        with pytest.raises(ValueError) as err:
+            _flux_config(**given, enable_primus_turbo=False, adaln_plain_ops=True)
+        msg = str(err.value)
+        assert "enable_primus_turbo: false and adaln_plain_ops: true turn off" in msg
+        assert "set enable_primus_turbo: true and adaln_plain_ops: false." in msg
+        assert getattr(_flux_config(**given, enable_primus_turbo=True, adaln_plain_ops=False), key)
+
+    def test_the_refusal_names_the_compile_switch_too(self, warned):
+        with pytest.raises(ValueError) as err:
+            _flux_config(
+                adaln_ln_modulate_strided=True,
+                enable_primus_turbo=False,
+                enable_torch_compile=True,
+                torch_compile_fused_ln_modulate=False,
+            )
+        msg = str(err.value)
+        assert "enable_primus_turbo: false and torch_compile.fused_ln_modulate: false turn off" in msg
+        assert "enable_primus_turbo: true and torch_compile.fused_ln_modulate: true." in msg
+
+    def test_the_turbo_gemm_backend_is_refused_with_turbo_off(self, warned):
+        with pytest.raises(ValueError) as err:
+            _flux_config(enable_primus_turbo=False, adaln_gemm_backend="turbo")
+        msg = str(err.value)
+        assert "adaln_gemm_backend: turbo" in msg and "enable_primus_turbo: false" in msg
+        # the way out, both ways
+        assert "adaln_gemm_backend: hipblaslt" in msg and "enable_primus_turbo: true" in msg
+        assert warned == []  # refused before the plain ops are selected
+
+    @pytest.mark.parametrize("turbo", [True, None])
+    def test_the_turbo_gemm_backend_stays_valid_with_turbo_on_or_unset(self, turbo):
+        cfg = _flux_config(enable_primus_turbo=turbo, adaln_gemm_backend="turbo")
+        assert cfg.adaln_gemm_backend == "turbo" and cfg.adaln_plain_ops is False
+
+    def test_the_torch_gemm_backend_and_the_wgrad_key_are_not_refused_with_turbo_off(self, warned):
+        """``adaln_wgrad_main_grad`` on ``hipblaslt`` adds into ``main_grad`` on torch: no Turbo op to refuse."""
+        cfg = _flux_config(enable_primus_turbo=False, adaln_wgrad_main_grad=True)
+        assert cfg.adaln_gemm_backend == "hipblaslt" and cfg.adaln_wgrad_main_grad and cfg.adaln_plain_ops
+        assert len(warned) == 1
+
+    @pytest.mark.parametrize("key", KEYS)
+    def test_the_keys_stay_valid_with_turbo_on(self, key):
+        cfg = _flux_config(
+            **{key: True, **WITH[key], "enable_primus_turbo": True, "enable_torch_compile": True}
+        )
+        assert getattr(cfg, key) and cfg.adaln_plain_ops is False
 
 
 @needs_flux_validation

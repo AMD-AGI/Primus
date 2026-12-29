@@ -652,6 +652,8 @@ class FluxPretrainTrainer(DiffusionPretrainTrainer):
             "adaln_plain_ops",
             False,
         )
+        # enable_primus_turbo: false runs AdaLN's plain ops, as adaln_plain_ops: true does (FluxConfig).
+        config_params["enable_primus_turbo"] = getattr(params, "enable_primus_turbo", None)
         config_params["adaln_always_jit_fuser"] = getattr(
             params,
             "adaln_always_jit_fuser",

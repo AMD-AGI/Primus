@@ -414,7 +414,8 @@ _triton_modulate.register_autograd(
 # ``primus_turbo.pytorch.ops.normalization``, the Megatron [S, B, H] layout of ``adaln_modulate`` /
 # ``gated_residual_adaln``); opaque custom ops, and ``*_v2`` as ``triton_op`` that Inductor can see through
 # (``use_triton_ops``). Primus calls them from ``_fused_eager_ln_modulate``. Without them AdaLN raises when it is
-# built (``fused_ln_modulate_enabled``), unless its plain ops are asked for.
+# built (``fused_ln_modulate_enabled``), unless its plain ops are asked for: ``adaln_plain_ops: true``, which
+# ``enable_primus_turbo: false`` also sets (``FluxConfig``).
 #
 # ``opts`` is an int (so it traces), set per AdaLN from its config by ``ln_modulate_opts``; 0 is the two-kernel
 # backward with scale / shift copied contiguous.
@@ -483,6 +484,7 @@ def fused_ln_modulate_enabled(config) -> bool:
     """Whether AdaLN / AdaLNContinuous run the fused LayerNorm + modulate (Primus-Turbo's ``ln_modulate`` op).
 
     It is the default. ``adaln_plain_ops`` turns it off: both modules run the plain LayerNorm and modulate ops.
+    ``enable_primus_turbo: false`` sets ``adaln_plain_ops`` when the Flux config is built, so it needs no op either.
     With torch.compile enabled, ``torch_compile_fused_ln_modulate: false`` builds them without the fused op too
     (the switch is not read with torch.compile off): AdaLN then runs LayerNorm and its ``modulate``, and
     AdaLNContinuous LayerNorm and Primus's Triton modulate kernel, which is not the plain op. When it is on and

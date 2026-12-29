@@ -209,6 +209,9 @@ class FluxConfig(BaseDiffusionConfig):
     use_dual_fp8_output_projection: bool = False
     use_triton_ops: bool = False
     adaln_plain_ops: bool = False
+    # Megatron's enable_primus_turbo as the trainer forwards it (None: not given). False selects AdaLN's plain ops,
+    # as adaln_plain_ops: true does (see __post_init__), so no Primus-Turbo ln_modulate op is needed.
+    enable_primus_turbo: Optional[bool] = None
     adaln_always_jit_fuser: bool = False
 
     # FSDP2 prefetch depth: number of layers to prefetch ahead for all-gather overlap.
@@ -289,7 +292,21 @@ class FluxConfig(BaseDiffusionConfig):
                 "and single transformer blocks have different checkpoint schemas"
             )
 
+        # Refused before enable_primus_turbo: false sets adaln_plain_ops, so the messages see what was given.
         self._validate_ln_modulate_options()
+        self._validate_adaln_gemm_backend()
+
+        if self.enable_primus_turbo is False and not self.adaln_plain_ops:
+            # Primus-Turbo is off for this run: AdaLN runs its plain ops, as adaln_plain_ops: true does, and
+            # needs no ln_modulate op from it.
+            self.adaln_plain_ops = True
+            from primus.core.utils.module_utils import warning_rank_0
+
+            warning_rank_0(
+                "enable_primus_turbo: false selects AdaLN's plain LayerNorm and modulate ops, not Primus-Turbo's "
+                "ln_modulate op: adaln_plain_ops is set to true, whatever it was given as (the fused op needs "
+                "enable_primus_turbo: true). Set adaln_plain_ops: true to silence this warning."
+            )
 
         # Xavier uniform for Megatron parallel linear layers (common Flux reference default).
         self.init_method = nn.init.xavier_uniform_
@@ -303,9 +320,10 @@ class FluxConfig(BaseDiffusionConfig):
         """Refuse LN-modulate keys that would do nothing.
 
         The ``adaln_ln_modulate_*`` keys option AdaLN's fused LayerNorm + modulate op. ``adaln_plain_ops`` runs the
-        plain ops instead. Under torch.compile, ``torch_compile_fused_ln_modulate: false`` builds AdaLN and
-        AdaLNContinuous without the fused op as well (AdaLN runs LayerNorm and its ``modulate``, AdaLNContinuous
-        LayerNorm and Primus's Triton modulate kernel); with torch.compile off that switch is not read. None of
+        plain ops instead, and so does ``enable_primus_turbo: false``. Under torch.compile,
+        ``torch_compile_fused_ln_modulate: false`` builds AdaLN and AdaLNContinuous without the fused op as well
+        (AdaLN runs LayerNorm and its ``modulate``, AdaLNContinuous LayerNorm and Primus's Triton modulate
+        kernel); with torch.compile off that switch is not read. None of
         these paths reads the keys.
         ``adaln_ln_modulate_bwd_fused_sum`` is an Inductor pass on the opaque ``ln_modulate_backward`` op: the
         Flux compile step installs it, so it needs torch.compile, and it does not match the ``triton_op`` pair
@@ -316,15 +334,23 @@ class FluxConfig(BaseDiffusionConfig):
         keys = [k for k in LN_MODULATE_KEYS if getattr(self, k)]
         if not keys:
             return
-        off = fix = None
+        # Every setting that turns the fused op off is named with its fix: setting one alone would be refused again
+        # by the next.
+        off, fix = [], []
+        if self.enable_primus_turbo is False:
+            off.append("enable_primus_turbo: false")
+            fix.append("enable_primus_turbo: true")
         if self.adaln_plain_ops:
-            off, fix = "adaln_plain_ops: true", "adaln_plain_ops: false"
-        elif self.enable_torch_compile and not self.torch_compile_fused_ln_modulate:
-            off, fix = "torch_compile.fused_ln_modulate: false", "torch_compile.fused_ln_modulate: true"
+            off.append("adaln_plain_ops: true")
+            fix.append("adaln_plain_ops: false")
+        if self.enable_torch_compile and not self.torch_compile_fused_ln_modulate:
+            off.append("torch_compile.fused_ln_modulate: false")
+            fix.append("torch_compile.fused_ln_modulate: true")
         if off:
             raise ValueError(
-                f"{', '.join(keys)} option AdaLN's fused LayerNorm + modulate, which {off} turns off, so they "
-                f"would do nothing. Unset them or set {fix}."
+                f"{', '.join(keys)} option AdaLN's fused LayerNorm + modulate, which {' and '.join(off)} "
+                f"turn{'s' if len(off) == 1 else ''} off, so they would do nothing. Unset them or set "
+                f"{' and '.join(fix)}."
             )
         if self.adaln_ln_modulate_bwd_fused_sum:
             if not self.enable_torch_compile:
@@ -348,6 +374,21 @@ class FluxConfig(BaseDiffusionConfig):
                     "torch_compile_strategy: double_stack compiles the double blocks only, so the key would do "
                     "nothing. Use per_block, whole_model, single_stack, stack or full_dit, or unset the key."
                 )
+
+    def _validate_adaln_gemm_backend(self):
+        """Refuse ``adaln_gemm_backend: turbo`` with ``enable_primus_turbo: false``.
+
+        The AdaLN modulation linear's Turbo GEMMs are Primus-Turbo's, which that switch turns off, as it does the
+        fused LayerNorm + modulate op the ``adaln_ln_modulate_*`` keys option. ``adaln_wgrad_main_grad`` is not
+        refused: on ``hipblaslt`` it adds the weight gradient into ``main_grad`` on torch (no Turbo op, no
+        ownership record), as Megatron's ``gradient_accumulation_fusion`` does.
+        """
+        if self.enable_primus_turbo is False and self.adaln_gemm_backend == "turbo":
+            raise ValueError(
+                "adaln_gemm_backend: turbo runs the AdaLN modulation linear on Primus-Turbo's AdaLN GEMMs, which "
+                "enable_primus_turbo: false turns off. Set adaln_gemm_backend: hipblaslt or "
+                "enable_primus_turbo: true."
+            )
 
     def validate(self):
         """

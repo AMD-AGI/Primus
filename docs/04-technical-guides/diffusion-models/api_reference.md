@@ -177,20 +177,27 @@ Complete configuration class for Flux models, inheriting from `BaseDiffusionConf
 | `adaln_ln_modulate_strided` | bool | False | AdaLN's fused LayerNorm + modulate reads the scale / shift chunks in place. Opt-in, see [AdaLN options](#adaln-options) |
 | `adaln_ln_modulate_single_pass_bwd` | bool | False | The LayerNorm + modulate backward as one pass over the gradient and x. Opt-in, see [AdaLN options](#adaln-options) |
 | `adaln_ln_modulate_bwd_fused_sum` | bool | False | An Inductor pass folds the sum of the norm output's two incoming gradients into that backward. Opt-in, see [AdaLN options](#adaln-options) |
-| `adaln_gemm_backend` | str | `hipblaslt` | `hipblaslt` is torch's matmul (hipBLASLt); `turbo` runs the AdaLN modulation linear's GEMMs on Primus-Turbo's AdaLN GEMMs where they serve the shape. Opt-in, see [AdaLN options](#adaln-options) |
+| `adaln_gemm_backend` | str | `hipblaslt` | `hipblaslt` is torch's matmul (hipBLASLt); `turbo` runs the AdaLN modulation linear's GEMMs on Primus-Turbo's AdaLN GEMMs where they serve the shape; refused with `enable_primus_turbo: false`. Opt-in, see [AdaLN options](#adaln-options) |
 | `adaln_wgrad_main_grad` | bool | False | The AdaLN modulation linear's weight gradient goes into `main_grad`. Opt-in, see [AdaLN options](#adaln-options) |
-| `adaln_plain_ops` | bool | False | AdaLN runs its plain LayerNorm and modulate ops instead of Primus-Turbo's fused `ln_modulate` op. Needed on a Primus-Turbo without that op (the released `rocm/primus` images v26.9 to v26.11); the LN-modulate keys are refused with it. See [AdaLN options](#adaln-options) |
+| `adaln_plain_ops` | bool | False | AdaLN runs its plain LayerNorm and modulate ops instead of Primus-Turbo's fused `ln_modulate` op. Needed on a Primus-Turbo without that op (the released `rocm/primus` images v26.9 to v26.11); the LN-modulate keys are refused with it. `enable_primus_turbo: false` selects it too, with a warning that this key silences; it overrides an `adaln_plain_ops: false`, since the fused op needs `enable_primus_turbo: true`. See [AdaLN options](#adaln-options) |
 
 #### AdaLN options
 
 Opt-in speed options of the AdaLN modules, in two groups. They are `BaseDiffusionConfig` fields, default to off, are
 set under the model overrides and need neither `fp6` nor a particular precision recipe.
 
-**Requirement.** Flux's AdaLN runs its fused LayerNorm + modulate on Primus-Turbo's `ln_modulate` op whether or not a key
-is set, so a Flux model needs a Primus-Turbo that has it. The Primus-Turbo that Primus's CI builds has it; the released
-`rocm/primus` images v26.9 to v26.11 ship one without it, and there AdaLN raises when it is built. On such a Primus-Turbo
-set `adaln_plain_ops: true`, which runs AdaLN's plain LayerNorm and modulate ops (there is no fallback). The AdaLN GEMMs of
-`adaln_gemm_backend: turbo` come from Primus-Turbo too; without them it warns and runs torch.
+**Requirement.** With `enable_primus_turbo: true`, or when it is not given (a `FluxConfig` built outside the trainer),
+Flux's AdaLN runs its fused LayerNorm + modulate on Primus-Turbo's `ln_modulate` op whether or not a key is set, so the
+model needs a Primus-Turbo that has it. The Primus-Turbo that
+Primus's CI builds has it; the released `rocm/primus` images v26.9 to v26.11 ship one without it, and there AdaLN raises
+when it is built. On such a Primus-Turbo set `adaln_plain_ops: true`, which runs AdaLN's plain LayerNorm and modulate ops
+(there is no fallback). With `enable_primus_turbo: false` (the TE-spec recipes; also the value when a recipe does not
+set it) AdaLN runs the same plain ops and needs no `ln_modulate` op, even where `adaln_plain_ops: false` is given:
+`FluxConfig` sets `adaln_plain_ops` to true and logs one rank-0 warning that `enable_primus_turbo: false` selects the
+plain ops, and `adaln_plain_ops: true` silences it. The AdaLN GEMMs of `adaln_gemm_backend: turbo` come from
+Primus-Turbo too: without them it warns and runs torch, and `enable_primus_turbo: false` refuses that backend
+(`adaln_wgrad_main_grad` is not refused: on `hipblaslt` it adds the gradient into `main_grad` on torch, with no Turbo
+op).
 
 **Fused LayerNorm + modulate.** AdaLN's fused LayerNorm + modulate runs on Primus-Turbo's `ln_modulate`
 op (`primus_turbo.pytorch.ops.normalization`). Three speed keys pick its options; one of them is not bit-identical
@@ -202,8 +209,8 @@ op (`primus_turbo.pytorch.ops.normalization`). Three speed keys pick its options
 | `adaln_ln_modulate_single_pass_bwd` | `false` | The LN-modulate backward as one pass over the gradient and x, over 16 sequence slices. dx is bit-identical to the two-kernel backward; dscale and dshift are regrouped fp32 sums. |
 | `adaln_ln_modulate_bwd_fused_sum` | `false` | Needs `adaln_ln_modulate_single_pass_bwd` and torch.compile. An Inductor post-grad pass folds the sum of the norm output's two incoming gradients (a single block's attention and MLP) into that pass (`ln_modulate_backward2`, bit-identical to the separate add). |
 
-The keys option the fused op, so the config refuses them with `adaln_plain_ops: true` (AdaLN's plain ops) and, when
-torch.compile is enabled, with `torch_compile.fused_ln_modulate: false`: with torch.compile on, that switch builds AdaLN
+The keys option the fused op, so the config refuses them with `adaln_plain_ops: true` or `enable_primus_turbo: false`
+(AdaLN's plain ops; the message names every setting that applies and the value each needs) and, when torch.compile is enabled, with `torch_compile.fused_ln_modulate: false`: with torch.compile on, that switch builds AdaLN
 and AdaLNContinuous without the fused op (AdaLN runs LayerNorm and its modulate, AdaLNContinuous LayerNorm and Primus's
 Triton modulate kernel); with torch.compile off it is not read. None of these calls the fused op. It also refuses
 `adaln_ln_modulate_bwd_fused_sum` without torch.compile (the compile step installs the pass), with
@@ -213,8 +220,9 @@ only; the pass is for the single blocks).
 `adaln_ln_modulate_bwd_fused_sum` warns and leaves Inductor's `post_grad_custom_post_pass` alone when another pass is
 already installed.
 
-On a Primus-Turbo without `ln_modulate`, AdaLN raises when it is built and the message names the setting that runs
-AdaLN's plain LayerNorm and modulate ops instead, `adaln_plain_ops: true` (see the requirement above).
+With `enable_primus_turbo: true` on a Primus-Turbo without `ln_modulate`, AdaLN raises when it is built and the message
+names the setting that runs AdaLN's plain LayerNorm and modulate ops instead, `adaln_plain_ops: true` (see the
+requirement above).
 
 **Modulation linear.** The linear at the end of AdaLN's modulation network is bf16; the keys carry no `mxfp6_`
 prefix. They act on the `ColumnParallelLinear` of every `AdaLN` (all joint and single blocks); `AdaLNContinuous` (the

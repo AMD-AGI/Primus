@@ -178,6 +178,12 @@ class TestPlan:
             True,
         )
 
+    def test_wgrad_main_grad_with_turbo_off_uses_no_turbo_gemm(self):
+        """``enable_primus_turbo: false`` keeps the key (FluxConfig refuses only the Turbo GEMM backend with it): the
+        plan runs the weight gradient on torch, whatever else the config says."""
+        plan = al.adaln_linear_plan(_cfg(adaln_wgrad_main_grad=True, enable_primus_turbo=False))
+        assert plan == (True, False, True, True)
+
     def test_cuda_graphs_forbid_the_overwrite(self):
         plan = al.adaln_linear_plan(_cfg(adaln_wgrad_main_grad=True, enable_cuda_graph=True))
         assert plan == (True, False, True, False)
