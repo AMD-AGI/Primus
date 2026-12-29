@@ -28,13 +28,12 @@ When TE's current size can be read, it only enlarges: a workspace that is
 already at least that size, such as one another patch set, is left alone.
 When TE's size getter cannot be read, the size of the workspace TE already
 holds is used instead (so a request does not shrink it); when TE holds none
-either, the request is installed as asked, with a warning that it could be
-below TE's default: an explicit request from the user is honoured rather than
-dropped.
+either, a request of at least TE's 64 MiB default is installed, with a warning,
+and a smaller one is not applied.
 
 TE keeps the getter in ``transformer_engine.pytorch.cpp_extensions.gemm``
-(``get_cublas_workspace``, memoized with ``lru_cache``) or, in other TE
-releases (e.g. TE 2.8 on rocm/primus images), in
+(``get_cublas_workspace``, memoized with ``lru_cache``; TE 2.21 in the rocm/primus
+images) or, in older TE releases (e.g. TE 2.8), in
 ``transformer_engine.pytorch.module.base`` (``get_workspace`` over the module
 global ``_cublas_workspace``, and ``get_multi_stream_cublas_workspace`` over
 ``_multi_stream_cublas_workspace``, the per-stream workspaces of
@@ -64,6 +63,8 @@ import os
 import re
 import sys
 import traceback
+from types import ModuleType
+from typing import Optional, Tuple
 
 from primus.core.patches import PatchContext, register_patch
 from primus.core.utils.module_utils import log_rank_0, warning_rank_0
@@ -72,35 +73,44 @@ ENV_VAR = "PRIMUS_TE_GEMM_WORKSPACE_MIB"
 _BYTES_PER_MIB = 1024 * 1024
 
 
-def requested_workspace_mib(warn: bool = True):
-    """The workspace ``PRIMUS_TE_GEMM_WORKSPACE_MIB`` asks for, in MiB; None when it is unset or
-    not a positive whole number (``int()``'s rule; then, with ``warn``, a warning names the value)."""
-    raw = os.getenv(ENV_VAR, "").strip()
+def parse_workspace_mib(name: str, warn: bool = True) -> Tuple[str, Optional[int]]:
+    """The workspace size environment variable ``name`` (in MiB) as ``(state, mib)``: ``("unset", None)``
+    when it is unset or blank, ``("value", n)`` for a positive whole number n, ``("off", None)`` for a whole
+    number <= 0, and ``("malformed", None)`` otherwise (``int()``'s rule; with ``warn``, one warning per
+    variable and value names it)."""
+    raw = os.getenv(name, "").strip()
     if not raw:
-        return None
+        return "unset", None
     try:
-        requested = int(raw)
+        value = int(raw)
     except ValueError:
-        requested = 0
-    if requested > 0:
-        return requested
-    if warn and raw not in _MALFORMED_WARNED:
-        # once per value and process: several patches read the variable in the same phase
-        _MALFORMED_WARNED.add(raw)
-        warning_rank_0(f"{ENV_VAR}={raw!r} is not a positive whole number of MiB (e.g. 128); ignored")
-    return None
+        if warn:
+            # once per value and process: several patches read the variable in the same phase
+            _warn_once(f"{name}={raw!r} is not a whole number of MiB (e.g. 128); ignored")
+        return "malformed", None
+    return ("value", value) if value > 0 else ("off", None)
 
 
-# the malformed values requested_workspace_mib has warned about in this process
-_MALFORMED_WARNED = set()
+def requested_workspace_mib(warn: bool = True) -> Optional[int]:
+    """The workspace ``PRIMUS_TE_GEMM_WORKSPACE_MIB`` asks for, in MiB; None when it is unset or
+    not a positive whole number (then, with ``warn``, a warning names the value)."""
+    state, mib = parse_workspace_mib(ENV_VAR, warn=warn)
+    if state == "off" and warn:
+        _warn_once(
+            f"{ENV_VAR}={os.getenv(ENV_VAR, '').strip()!r} is not a positive whole number of MiB; ignored"
+        )
+    return mib
 
+
+# TE's hipBLASLt GEMM workspace default on ROCm, in MiB: the floor when TE's own size cannot be read
+_TE_DEFAULT_MIB = 64
 
 # appended to every warning that skips a resize (te_gemm_module / enlarge_te_gemm_workspace)
 _SKIP_HINT = "GEMMs that need a larger workspace can fail with 'HIPBLASLT Error: 6'"
 
 
 # the modules that hold TE's workspace getter, searched in this order (the getter moved between
-# TE releases: cpp_extensions.gemm, or module.base on TE 2.8)
+# TE releases: cpp_extensions.gemm, or module.base on older TE such as 2.8)
 TE_WORKSPACE_MODULES = (
     "transformer_engine.pytorch.cpp_extensions.gemm",
     "transformer_engine.pytorch.module.base",
@@ -179,7 +189,7 @@ def _warn_once(message: str) -> None:
     warning_rank_0(message)
 
 
-def te_gemm_module(source: str):
+def te_gemm_module(source: str) -> Optional[ModuleType]:
     """The first module of ``TE_WORKSPACE_MODULES`` that imports and has the workspace API (the size
     getter ``get_cublas_workspace_size_bytes`` and ``get_cublas_workspace`` or ``get_workspace``);
     otherwise None, with one warning naming ``source`` (who asks for the resize, e.g.
@@ -212,7 +222,8 @@ def te_gemm_module(source: str):
         reasons.append(f"{name} has no {', '.join(missing)}")
     if broken is not None:
         _warn_broken(
-            f"{asks} but Transformer Engine fails to import; TE's GEMM workspace is not resized ({_SKIP_HINT})",
+            f"{asks} but Transformer Engine fails to import; TE's GEMM workspace is not resized "
+            f"({_SKIP_HINT})",
             broken,
         )
     else:
@@ -328,9 +339,9 @@ def _enlarge_one(te_gemm, mib: int, source: str, patch_id: str = BASE_PATCH_ID) 
 
     The current size is the size getter's (an integral byte count; a numpy integer counts as
     one). When the getter cannot be read, the size of the workspace TE already holds is used;
-    when TE holds none either, the request is installed as asked (logged as
-    ``unknown -> <mib> MiB``) with a warning that it could be below TE's default. Model patches
-    that call this with their own default ask for more than any TE default.
+    when TE holds none either, a request of at least ``_TE_DEFAULT_MIB`` (TE's ROCm default) is
+    installed as asked (logged as ``unknown -> <mib> MiB``) and a smaller one is not applied, so the
+    workspace never shrinks below TE's default.
 
     After the getter is replaced, the allocated workspaces are dropped
     (``_drop_allocated_workspace``: memoized getters, module.base's single and multi-stream
@@ -381,10 +392,18 @@ def _enlarge_one(te_gemm, mib: int, source: str, patch_id: str = BASE_PATCH_ID) 
                 f"{tag} TE GEMM workspace size getter unreadable ({reason}); the held workspace is "
                 f"{previous_bytes // _BYTES_PER_MIB} MiB"
             )
+        elif mib < _TE_DEFAULT_MIB:
+            # the size is unknown and nothing is held: a request below TE's default could shrink the
+            # workspace and cause the very 'HIPBLASLT Error: 6' this patch exists to avoid
+            warning_rank_0(
+                f"{tag} TE GEMM workspace size cannot be read ({reason}) and {source} asks for {mib} MiB, "
+                f"below TE's {_TE_DEFAULT_MIB} MiB default; not resized"
+            )
+            return
         else:
             warning_rank_0(
-                f"{tag} TE GEMM workspace size cannot be read ({reason}); "
-                f"installing the {mib} MiB {source} asks for, which could be below TE's default"
+                f"{tag} TE GEMM workspace size cannot be read ({reason}); installing the {mib} MiB "
+                f"{source} asks for"
             )
     requested_bytes = mib * _BYTES_PER_MIB
 
@@ -409,7 +428,8 @@ def _enlarge_one(te_gemm, mib: int, source: str, patch_id: str = BASE_PATCH_ID) 
         te_gemm.get_cublas_workspace_size_bytes = old_getter
         warning_rank_0(
             f"{tag} TE GEMM workspace resize to {mib} MiB did not take effect (the size getter "
-            f"now gives {now!r} bytes); the size getter is restored and the allocated workspaces are left as they are ({source}; {_SKIP_HINT})"
+            f"now gives {now!r} bytes); the size getter is restored and the allocated workspaces are left "
+            f"as they are ({source}; {_SKIP_HINT})"
         )
         return
     has_held = hasattr(te_gemm, _WORKSPACE_GLOBAL)
@@ -417,15 +437,16 @@ def _enlarge_one(te_gemm, mib: int, source: str, patch_id: str = BASE_PATCH_ID) 
     try:
         not_dropped = _drop_allocated_workspace(te_gemm, requested_bytes, repeats)
     except Exception as exc:  # noqa: BLE001 - e.g. out of memory for the userbuffers' copies
-        # the getter and the held single workspace go back together, so they agree on the size (the
-        # userbuffers' copies are allocated first, so a failure after them leaves them installed)
+        # the getter and the held single workspace go back together, so they agree on the size; the
+        # memoized getters and module.base's per-stream workspaces were already cleared and are rebuilt
+        # lazily at the restored size
         te_gemm.get_cublas_workspace_size_bytes = old_getter
         if has_held:
             setattr(te_gemm, _WORKSPACE_GLOBAL, old_held)
         warning_rank_0(
             f"{tag} TE GEMM workspace resize to {mib} MiB failed while the allocated workspaces were "
-            f"replaced ({type(exc).__name__}: {exc}); the size getter and the held workspace are "
-            f"restored ({source}; {_SKIP_HINT})"
+            f"replaced ({type(exc).__name__}: {exc}); the size getter and the held workspace are restored, "
+            f"the other workspaces are rebuilt at that size ({source}; {_SKIP_HINT})"
         )
         return
     if not_dropped:
@@ -462,11 +483,25 @@ def _other_workspace_modules(te_gemm) -> list:
 def enlarge_te_gemm_workspace(te_gemm, mib: int, source: str, patch_id: str = BASE_PATCH_ID) -> None:
     """``_enlarge_one`` on ``te_gemm`` (the module ``te_gemm_module`` returned), then on every other
     TE workspace module with the API (``_other_workspace_modules``), so each getter TE reads is
-    resized, not only the first one found. Same rules and messages as ``_enlarge_one`` for each;
-    warns and skips, never raises."""
-    _enlarge_one(te_gemm, mib, source, patch_id)
-    for module in _other_workspace_modules(te_gemm):
+    resized, not only the first one found, all to one size: ``mib`` or the largest a module already
+    has. Same rules and messages as ``_enlarge_one`` for each; warns and skips, never raises."""
+    modules = [te_gemm, *_other_workspace_modules(te_gemm)]
+    value = _as_int(mib)
+    if value is not None and value > 0:
+        # one size for every module: the request, or the largest size a module already has
+        largest = max((s for s in (_readable_mib(m) for m in modules) if s is not None), default=0)
+        mib = max(value, largest)
+    for module in modules:
         _enlarge_one(module, mib, source, patch_id)
+
+
+def _readable_mib(module) -> Optional[int]:
+    """The size ``module``'s getter gives, in whole MiB, or None when it cannot be read."""
+    try:
+        size = _as_int(module.get_cublas_workspace_size_bytes())
+    except Exception:  # noqa: BLE001 - unreadable: no size
+        return None
+    return None if size is None else size // _BYTES_PER_MIB
 
 
 @register_patch(
