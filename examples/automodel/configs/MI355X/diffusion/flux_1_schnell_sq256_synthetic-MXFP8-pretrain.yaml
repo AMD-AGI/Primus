@@ -11,17 +11,18 @@
 #
 # Speed settings for one node of 8 MI355X GPUs. Fused QKV projections feed the fused q/k
 # RMSNorm + RoPE op, which also adds the QKV bias and takes BF16 rotary tables (primus_perf.flux_*).
-# Attention runs the AITER backend with its non-deterministic backward, so two runs differ in the last
-# digits. The optimizer is Primus's Triton AdamW, and the Inductor coordinate-descent tuning is turned on.
+# Primus-Turbo's attention runs its AITER kernels with the non-deterministic backward, so two runs differ
+# in the last digits. The optimizer is Primus's Triton AdamW, which lives in the TorchTitan backend, so the
+# run also imports that package. The Inductor coordinate-descent tuning is turned on.
 # The per-step host reads are off: no termination-signal poll, and the loss is logged to the remote
-# loggers every 20 steps. Fused GELU
-# and the single-stream adaLN need stock BF16 linears, which the converted layers are not, so they stay off.
+# loggers every 20 steps. Fused GELU and the single-stream adaLN need stock BF16 linears, which the
+# converted layers are not, so they stay off.
 #
 # The `env:` block fixes the settings that never change for this recipe. A value in the block wins over
 # the shell's, so the report path, which differs per run, goes on the launch line. Why each line is there:
-#   PRIMUS_TURBO_GEMM_BACKEND, PRIMUS_TURBO_AUTO_TUNE, PRIMUS_TURBO_STRICT_DISPATCH: FlyDSL as the GEMM
-#     library, autotuning off so that repeated runs agree, and strict dispatch so that a GEMM FlyDSL cannot
-#     run is an error, not a silent fallback.
+#   PRIMUS_TURBO_AUTO_TUNE, PRIMUS_TURBO_STRICT_DISPATCH: autotuning off so that repeated runs agree, and
+#     strict dispatch so that a GEMM FlyDSL cannot run is an error, not a silent fallback. FlyDSL itself
+#     is the MX linear's own default, primus_turbo.mx_gemm_backend.
 #   PRIMUS_TURBO_ATTN_BACKEND: the AITER attention kernels, which the non-deterministic backward uses.
 #   NCCL_MAX_CTAS, NCCL_MIN_CTAS: cap RCCL's collectives at 64 workgroups, so that they take fewer compute
 #     units from the GEMMs they overlap with.
@@ -45,7 +46,6 @@ exp_name: ${PRIMUS_EXP_NAME:flux_1_schnell_sq256_synthetic-MXFP8-pretrain}
 workspace: ${PRIMUS_WORKSPACE:./output}
 
 env:
-  PRIMUS_TURBO_GEMM_BACKEND: "fp8:flydsl,fp4:flydsl"
   PRIMUS_TURBO_AUTO_TUNE: "0"
   PRIMUS_TURBO_STRICT_DISPATCH: "1"
   PRIMUS_TURBO_ATTN_BACKEND: "AITER"
@@ -62,9 +62,15 @@ modules:
 
     overrides:
       model:
+        # The Hugging Face Hub id instead of the preset's local path: fetched automatically wherever the hub is
+        # reachable (pretrain mode reads only the transformer config). Set a local directory to run offline.
+        pretrained_model_name_or_path: black-forest-labs/FLUX.1-schnell
         # The q/k RMSNorm + RoPE op reads the fused QKV projection's output.
         fuse_qkv_projections: true
         compact_fused_qkv_projections: true
+      # The model preset's float32 storage with bfloat16 compute stays: FSDP2 casts
+      # the parameters as it gathers them, so AdamW keeps fp32 master weights and the
+      # MX linear sees bfloat16 weights.
       step_scheduler:
         max_steps: 25
         local_batch_size: 32
@@ -82,6 +88,14 @@ modules:
           latent_h: 32
           latent_w: 32
           text_seq_len: 256
+          # More samples than the run draws, so no epoch boundary falls inside it:
+          # each boundary restarts the DataLoader workers and slows that step.
+          # The module's default (2048) is exhausted within a few steps.
+          num_samples: 16384
+          # Already the module's default; set here too so the recipe keeps one
+          # shape for torch.compile even if that default changes. A short last
+          # batch would recompile.
+          drop_last: true
       fsdp:
         activation_checkpointing: false
       checkpoint:
