@@ -159,6 +159,62 @@ def validate_eval_micro_batch_size(args) -> None:
         )
 
 
+def _lr_warmup_configured(args) -> bool:
+    """Whether Megatron's scheduler gets a non-empty warmup from the run's settings.
+
+    ``get_optimizer_param_scheduler`` sets ``lr_warmup_steps`` to ``lr_warmup_fraction`` times the
+    decay length when the fraction is not null, whatever the other two say; otherwise to
+    ``lr_warmup_iters`` times the global batch size (iteration-based training) or to
+    ``lr_warmup_samples`` (sample-based training). Megatron's own argument validation, which runs
+    before this one, requires the setting of the other mode to be zero, so a run has a warmup
+    exactly when the fraction is positive or, with a null fraction, one of the two is. The patched
+    branch is taken only for ``lr_warmup_steps > 0``, and Megatron does not reject a negative
+    setting, which gives a negative ``lr_warmup_steps``: as inert as zero, so it counts as none.
+    """
+    fraction = getattr(args, "lr_warmup_fraction", None)
+    if fraction is not None:
+        return fraction > 0
+    return (getattr(args, "lr_warmup_iters", 0) or 0) > 0 or (getattr(args, "lr_warmup_samples", 0) or 0) > 0
+
+
+def validate_reference_lr_warmup(args) -> None:
+    """Refuse the settings ``reference_lr_warmup`` does not reproduce the reference under.
+
+    The patch (``lr_schedule_patches``) installs ``peak * (step + 1) / warmup_steps``, which is
+    the MLPerf Flux reference's warmup only for a fixed batch size and a warmup that starts at
+    zero, and it only replaces the scheduler's warmup branch, which a run with no warmup never
+    enters. Patch failures are only logged, so the checks have to stop the run here rather than in
+    the patch: a refusal raised there leaves the run training on a schedule the recipe did not ask
+    for.
+    """
+    if not getattr(args, "reference_lr_warmup", False):
+        return
+    if getattr(args, "nemo_aligned_lr_warmup", False):
+        raise ValueError(
+            "reference_lr_warmup and nemo_aligned_lr_warmup are mutually exclusive: they are two "
+            "different warmup formulas. Set only one."
+        )
+    if getattr(args, "rampup_batch_size", None):
+        raise ValueError(
+            "reference_lr_warmup does not support rampup_batch_size: the warmup factor assumes the "
+            "scheduler advances by the full global batch size every step, and the reference has no "
+            "batch-size ramp-up. Set rampup_batch_size to null."
+        )
+    lr_warmup_init = getattr(args, "lr_warmup_init", 0.0)
+    if lr_warmup_init:
+        raise ValueError(
+            f"reference_lr_warmup needs lr_warmup_init: 0.0 (got {lr_warmup_init}): the reference "
+            "warmup scales the peak lr from zero."
+        )
+    if not _lr_warmup_configured(args):
+        raise ValueError(
+            "reference_lr_warmup needs a warmup: none of lr_warmup_iters, lr_warmup_samples and "
+            "lr_warmup_fraction is positive (0 or null), so the scheduler has no warmup and the "
+            "patched warmup branch would never run. Set lr_warmup_iters (or lr_warmup_samples or "
+            "lr_warmup_fraction), or set reference_lr_warmup to false."
+        )
+
+
 def _primus_turbo_installed() -> bool:
     return importlib.util.find_spec("primus_turbo") is not None
 
@@ -579,6 +635,7 @@ def validate_args_on_rocm(args):
     validate_fsdp2_optimizer_exclusivity(args)
     validate_cross_entropy_exclusivity(args)
     validate_eval_micro_batch_size(args)
+    validate_reference_lr_warmup(args)
 
     use_turbo_gemm = getattr(args, "use_turbo_gemm", False)
     # Turbo FP8 linear check
