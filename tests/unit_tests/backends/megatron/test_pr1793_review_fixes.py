@@ -78,6 +78,46 @@ def test_qk_norm_rope_bshd_supported_accepts_qwen_shape():
     assert qk_norm_rope_bshd_supported(qkv, freqs, (R * D, D, D)) is None
 
 
+def test_qk_norm_rope_bshd_supported_accepts_qwen_mbs1():
+    # Production Qwen3-30B-A3B: S=4096, B=1, NG=4, R=8, D=128.
+    # FlyDSL rejects this (B*NG=4 not a multiple of rows_per_wave=8); Triton must still accept.
+    S, B, NG, R, D = 4096, 1, 4, 8, 128
+    qkv = torch.empty(S, B, NG, (R + 2) * D)
+    freqs = torch.empty(S, D)
+    assert qk_norm_rope_bshd_supported(qkv, freqs, (R * D, D, D)) is None
+
+
+def test_select_qk_fusion_backend_triton_overrides_flydsl_tile_reject():
+    from primus.backends.megatron.patches.turbo.qk_rmsnorm_rope_patches import (
+        _select_qk_fusion_backend,
+    )
+
+    flydsl_tile = (
+        "qk_rmsnorm_rope: B*NG=4 must be a multiple of rows_per_wave=8 "
+        "(head_dim 128) for the vectorized row tiling"
+    )
+    use_triton, why = _select_qk_fusion_backend(flydsl_tile, triton_requested=True, triton_why=None)
+    assert use_triton is True and why is None
+
+    # gfx950-only FlyDSL reject must also yield to Triton when Triton accepts.
+    use_triton, why = _select_qk_fusion_backend(
+        "fused QK RMSNorm + RoPE requires gfx950, got gfx1250",
+        triton_requested=True,
+        triton_why=None,
+    )
+    assert use_triton is True and why is None
+
+    # Triton reject keeps FlyDSL reason (FlyDSL-OK → FlyDSL; else unfused).
+    use_triton, why = _select_qk_fusion_backend(None, triton_requested=True, triton_why="bad shape")
+    assert use_triton is False and why is None
+    use_triton, why = _select_qk_fusion_backend(flydsl_tile, triton_requested=True, triton_why="bad")
+    assert use_triton is False and why == flydsl_tile
+
+    # Triton not requested: never clear a FlyDSL reject.
+    use_triton, why = _select_qk_fusion_backend(flydsl_tile, triton_requested=False, triton_why=None)
+    assert use_triton is False and why == flydsl_tile
+
+
 def test_qk_norm_rope_bshd_supported_rejects_non_pow2_heads():
     S, B, NG, R, D = 4, 2, 3, 2, 16  # NG=3 is not a power of two
     qkv = torch.empty(S, B, NG, (R + 2) * D)
