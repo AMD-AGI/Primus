@@ -310,21 +310,24 @@ def _np2(x: int) -> int:
     return 1 << max(0, (int(x) - 1).bit_length())
 
 
-# The plan path's per-program budget: entries of the [rows, token chunks] run table the place kernel reads, and
-# of the [tokens, slots, blocks] one-hot both kernels build per step.
+# Only switch to smaller chunks when both padded Triton tiles fit this per-program budget.
+# The original launch remains the fallback, including for the wide path.
 _PLAN_HOT = 16384
+_PLAN_DEFAULT = (_SUB, 16)
+_PLAN_SMALL_CHUNK = (_SUB // 2, 32)
 
 
 def _plan_chunking(S: int, n_rows: int, K: int, NB: int):
     """``(tokens per program, tokens per step)`` of :func:`_post_kernel` and :func:`_place_kernel`.
 
     The outputs do not depend on it: entries are placed in token order and the chunk table comes from the row
-    totals. Half the 128-token chunk puts twice as many programs in flight, and a 32-token step halves the steps
-    each one takes; both are taken only while the run table and the one-hot stay within ``_PLAN_HOT``."""
-    tc = _SUB // 2
-    if n_rows * -(-S // tc) <= _PLAN_HOT and 32 * _np2(K) * _np2(NB) <= _PLAN_HOT:
-        return tc, 32
-    return _SUB, 16
+    totals. Smaller chunks expose more programs and larger steps reduce the work per program."""
+    tc, step = _PLAN_SMALL_CHUNK
+    nc = -(-S // tc)
+    # Match runs[RP, NCP] in _place_kernel and the one-hot [TT, KP, NBP] in both kernels.
+    if _np2(n_rows) * _np2(nc) <= _PLAN_HOT and step * _np2(K) * _np2(NB) <= _PLAN_HOT:
+        return _PLAN_SMALL_CHUNK
+    return _PLAN_DEFAULT
 
 
 def supported(B: int, H: int, S: int, n_blocks: int, topk: int) -> bool:
@@ -441,7 +444,7 @@ def select_post_and_plan(
     dev = topk_idx.device
     BG = B * H
     n_rows = BG * NB
-    tc, TT = (_SUB, 16) if wide else _plan_chunking(S, n_rows, K, NB)
+    tc, TT = _PLAN_DEFAULT if wide else _plan_chunking(S, n_rows, K, NB)
     nc = -(-S // tc)
     bi = torch.empty((B, H, S, K), dtype=torch.int64, device=dev)
     keys = torch.empty((B, H, S, K), dtype=torch.int32, device=dev)
