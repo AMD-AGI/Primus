@@ -98,6 +98,7 @@ Parsed by `primus/core/config/yaml_loader.py` for patterns `${VAR}` (required) a
 | `PRIMUS_TRAIN_ITERS` | per-recipe | User | Megatron example YAMLs (e.g. Mistral Large 4) | `train_iters` override. |
 | `PRIMUS_LR` / `PRIMUS_MIN_LR` / `PRIMUS_LR_WARMUP_ITERS` | per-recipe | User | Mistral Large 4 pretrain YAMLs | `lr`, `min_lr` and `lr_warmup_iters` overrides. |
 | `PRIMUS_FREEZE_ROUTED_EXPERTS` | per-recipe | User | Mistral Large 4 SFT YAMLs | `freeze_routed_experts` override: `true` freezes the 128 routed experts (fine-tuning on few GPUs). |
+| `PRIMUS_TURBO_ATTENTION` | `true` | User | Mistral Large 4 pretrain YAMLs | `use_turbo_attention` override: `false` saves a checkpoint the SFT recipes (TE attention) can load; Turbo's `core_attention._extra_state` differs from TE's. |
 | `PRIMUS_TURBO_DEEPEP` | `false` | User | Megatron MoE example YAMLs (e.g. Mistral Large 4) | `use_turbo_deepep` override: Primus-Turbo DeepEP token dispatch. |
 | `PRIMUS_TURBO_DEEPEP_NUM_CU` | `32` | User | Mistral Large 4 example YAMLs | `turbo_deepep_num_cu` override: CUs used by DeepEP (at most 32 at EP >= 16; the EP8 recipe in the header uses 64). |
 | `PRIMUS_TURBO_GEMM` | per-SKU | User | Mistral Large 4 SFT YAMLs | `use_turbo_gemm` override: Primus-Turbo's dense GEMM (default `true` on MI355X, `false` on MI300X / MI325X). |

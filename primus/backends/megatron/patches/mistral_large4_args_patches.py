@@ -38,6 +38,7 @@ from primus.backends.megatron.core.models.mistral_large4.mistral_large4_layout i
     DEFAULT_FIRST_K_DENSE_REPLACE,
     LAYER_LISTS,
     MODEL_TYPE,
+    checkpoint_iteration_dir,
     cut_layout_config,
     experts_on_turbo_grouped_gemm,
     first_k_dense_count,
@@ -59,7 +60,7 @@ from primus.backends.megatron.core.models.mistral_large4.mistral_large4_layout i
 from primus.backends.megatron.patches.te_patches.hipblaslt_workspace_patches import (
     ENV_VAR,
     enlarge_te_gemm_workspace,
-    requested_workspace_mib,
+    parse_workspace_mib,
     te_gemm_module,
 )
 from primus.core.config.preset_loader import PresetLoader
@@ -186,6 +187,11 @@ def _hf_path(ctx: PatchContext):
     return _param(ctx, "hf_path")
 
 
+def _expanded(path):
+    """``path`` with ``~`` expanded, or None when it is unset."""
+    return None if is_unset(path) else os.path.expanduser(str(path))
+
+
 def _loaded_checkpoint(ctx: PatchContext):
     """The checkpoint directory the run loads: ``load`` when it holds a Megatron checkpoint
     (Megatron resumes from it first), else ``pretrained_checkpoint`` when it holds one; None when
@@ -237,6 +243,11 @@ def _write_layout_beside_save(save_dir: str) -> None:
         # recorded without its snapshot (only tests set the file alone): read it now
         with open(cfg_file) as f:
             cfg = cut_layout_config(json.load(f), n)
+    # the copy inside the iteration just saved: a later save with another layout replaces the
+    # directory-level copy, while an older iteration (a rollback, ckpt_step) keeps its own
+    it_dir = checkpoint_iteration_dir(save_dir)
+    if it_dir is not None:
+        write_layout_config(cfg, it_dir)
     dst = os.path.join(save_dir, CHECKPOINT_CONFIG_NAME)
     if os.path.abspath(dst) != os.path.abspath(cfg_file) and os.path.isfile(dst):
         with open(dst) as f:
@@ -382,9 +393,14 @@ def _layout_config_file(ctx: PatchContext):
     ``num_layers``; otherwise it refuses (``_loaded_checkpoint_without_copy``)."""
     ckpt = _loaded_checkpoint(ctx)
     if ckpt is not None:
-        f = os.path.join(ckpt, CHECKPOINT_CONFIG_NAME)
-        if os.path.isfile(f):
-            return f
+        # the iteration Megatron loads (ckpt_step, else the tracker's) first: its own copy describes
+        # those weights, also after a later save with another layout replaced the directory's copy
+        step = _param(ctx, "ckpt_step") if ckpt == _expanded(_param(ctx, "load")) else None
+        it_dir = checkpoint_iteration_dir(ckpt, None if is_unset(step) else int(step))
+        for d in ([it_dir] if it_dir else []) + [ckpt]:
+            f = os.path.join(d, CHECKPOINT_CONFIG_NAME)
+            if os.path.isfile(f):
+                return f
     hf = _hf_path(ctx)
     if _has_local_config(hf):
         return os.path.join(os.path.expanduser(str(hf)), "config.json")
@@ -397,6 +413,10 @@ def _loaded_checkpoint_without_copy(ctx: PatchContext):
     before saves carried it); None when nothing is loaded or the loaded checkpoint has its copy."""
     ckpt = _loaded_checkpoint(ctx)
     if ckpt is None or os.path.isfile(os.path.join(ckpt, CHECKPOINT_CONFIG_NAME)):
+        return None
+    step = _param(ctx, "ckpt_step") if ckpt == _expanded(_param(ctx, "load")) else None
+    it_dir = checkpoint_iteration_dir(ckpt, None if is_unset(step) else int(step))
+    if it_dir is not None and os.path.isfile(os.path.join(it_dir, CHECKPOINT_CONFIG_NAME)):
         return None
     return ckpt
 
@@ -1271,10 +1291,15 @@ def patch_mistral_large4_te_gemm_workspace(ctx: PatchContext):
             "(hipBLASLt error 6 with TE's default workspace); use_turbo_grouped_gemm, or moe_grouped_gemm "
             "false (SequentialMLP), are the tested paths"
         )
-    # warn=True: this patch also runs when the base patch is disabled, so a malformed value is
-    # reported here too (not silently replaced by the floor)
-    requested = requested_workspace_mib(warn=True)
-    # this patch applies the size itself (it does not rely on the base patch, which may be disabled):
+    # this patch reads the variable itself, as it also runs when the base patch is left out of
+    # PRIMUS_PATCHES: a value <= 0 turns this resize off too; a malformed one is warned about
+    state, requested = parse_workspace_mib(ENV_VAR)
+    if state == "off":
+        log_rank_0(
+            f"[Patch:{_TE_WS_PATCH_ID}] {ENV_VAR}={os.environ.get(ENV_VAR, '').strip()!r}: TE's GEMM workspace "
+            "is not resized"
+        )
+        return
     # the user's value when set, else the model's default; resizes only grow
     mib = TE_GEMM_WORKSPACE_MIB if requested is None else requested
     if requested is not None and requested < TE_GEMM_WORKSPACE_MIB:

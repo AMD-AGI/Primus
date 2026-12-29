@@ -4737,7 +4737,6 @@ def test_te_gemm_workspace_enlarges_without_the_environment(monkeypatch):
         ("1024", 1024, True),
         ("512", 512, True),
         ("512MiB", 512, False),  # not a whole number: this model's 512 MiB default
-        ("0", 512, False),
         ("abc", 512, False),
     ],
 )
@@ -5531,3 +5530,72 @@ def test_converter_reads_hf_booleans_strictly():
         loader._check_routing({"use_expert_bias": "true"})
     with pytest.raises(ValueError, match="not a boolean"):
         loader._check_routing({"norm_topk_prob": "ture"})
+
+
+def test_pp_kv_lora_rank_comes_from_the_config_and_a_disagreement_is_refused():
+    """The receiver's carrier rows use the config's kv_lora_rank, the one the decoder block packs
+    from (review on #1440: args first could size the P2P buffer from Megatron's default 32 while
+    the sender packs 512); a config and args that disagree raise instead of hanging the stages."""
+    from primus.backends.megatron.patches import mistral_large4_pp_shape_patches as m
+
+    assert m._live_kv_lora_rank(7, config=SimpleNamespace(kv_lora_rank=512), args=SimpleNamespace()) == 512
+    assert m._live_kv_lora_rank(7, config=None, args=SimpleNamespace(kv_lora_rank=256)) == 256
+    assert m._live_kv_lora_rank(7, config=None, args=None) == 7
+    assert (
+        m._live_kv_lora_rank(
+            7, config=SimpleNamespace(kv_lora_rank=512), args=SimpleNamespace(kv_lora_rank=512)
+        )
+        == 512
+    )
+    with pytest.raises(ValueError, match="kv_lora_rank is 512 in the model config but 32"):
+        m._live_kv_lora_rank(
+            7, config=SimpleNamespace(kv_lora_rank=512), args=SimpleNamespace(kv_lora_rank=32)
+        )
+
+
+@pytest.mark.parametrize("value", ["0", "-1"])
+def test_te_gemm_workspace_a_value_at_or_below_zero_turns_the_resize_off(value, monkeypatch):
+    """PRIMUS_TE_GEMM_WORKSPACE_MIB <= 0 turns this model's resize off as well (review on #1440: it re-applied
+    512 MiB even with the base patch left out), so a user can always keep TE's workspace as it is."""
+    m = mistral_large4_args_patches
+    monkeypatch.setattr(m, "warning_rank_0", lambda *a, **k: None)
+    monkeypatch.setattr(m, "log_rank_0", lambda *a, **k: None)
+    monkeypatch.setenv(m.ENV_VAR, value)
+    gemm = _stub_te_gemm(monkeypatch)
+    m.patch_mistral_large4_te_gemm_workspace(_ctx("before_train", params=_ws_params(moe_grouped_gemm=False)))
+    assert gemm.get_cublas_workspace_size_bytes() == 64 * 1024 * 1024
+
+
+def test_layout_copy_is_kept_per_iteration_and_the_loaded_iteration_reads_its_own(tmp_path, monkeypatch):
+    """Review on #1440: the copy was written once per save directory, so a later save with another layout
+    replaced it and an older iteration (a rollback, ckpt_step) read a layout that did not match its weights.
+    Each save now also writes the copy inside the iteration it saved, and a run reads the copy of the
+    iteration it loads (ckpt_step, else the tracker's) before the directory's."""
+    import json
+
+    from primus.backends.megatron.patches import mistral_large4_args_patches as P
+
+    save = tmp_path / "save"
+    monkeypatch.setattr(P, "log_rank_0", lambda *a, **k: None)
+    monkeypatch.setattr(P, "warning_rank_0", lambda *a, **k: None)
+    layouts = {
+        5: {"text_config": {"num_hidden_layers": 2, "tag": "A"}},
+        10: {"text_config": {"num_hidden_layers": 4, "tag": "B"}},
+    }
+    for it, cfg in layouts.items():
+        (save / f"iter_{it:07d}").mkdir(parents=True)
+        (save / "latest_checkpointed_iteration.txt").write_text(str(it))
+        monkeypatch.setitem(P._RUN_LAYOUT, "cfg_file", str(tmp_path / f"cfg{it}.json"))
+        monkeypatch.setitem(P._RUN_LAYOUT, "num_layers", cfg["text_config"]["num_hidden_layers"])
+        monkeypatch.setitem(P._RUN_LAYOUT, "cfg", cfg)
+        P._write_layout_beside_save(str(save))
+    read = lambda d: json.loads((d / "mistral_large4_config.json").read_text())["text_config"]["tag"]
+    assert read(save) == "B" and read(save / "iter_0000010") == "B" and read(save / "iter_0000005") == "A"
+    params = SimpleNamespace(model_type="mistral_large4", stage="sft", hf_path="org/hub-id", load=str(save))
+    ctx = _ctx("build_args", SimpleNamespace(num_layers=4), params)
+    assert P._layout_config_file(ctx) == str(save / "iter_0000010" / "mistral_large4_config.json")
+    params.ckpt_step = 5
+    ctx = _ctx("build_args", SimpleNamespace(num_layers=2), params)
+    assert P._layout_config_file(ctx) == str(save / "iter_0000005" / "mistral_large4_config.json")
+    (save / "mistral_large4_config.json").unlink()  # the directory's copy gone: the iteration's still counts
+    assert P._loaded_checkpoint_without_copy(ctx) is None

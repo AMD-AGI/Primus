@@ -10,7 +10,7 @@ workspace: ${PRIMUS_WORKSPACE:./output}
 #   PRIMUS_LR / PRIMUS_MIN_LR / PRIMUS_LR_WARMUP_ITERS set the schedule.
 #   Checkpoints: ckpt_format torch_dist (as the SFT recipes), which Megatron reshards on load to
 #   another TP / PP / EP. A resume or a hand-off to the SFT recipes also needs the same attention
-#   backend: set use_turbo_attention: false (the SFT recipes' value) before saving if the next run
+#   backend: set PRIMUS_TURBO_ATTENTION=false (use_turbo_attention: false, the SFT recipes' value) before saving if the next run
 #   uses CP > 1, deterministic mode or the SFT recipes (see the comment at ckpt_format).
 #   model: primus/configs/models/megatron/mistral_Large_4_1T_A52B.yaml
 #   Defaults are the full-scale layout.
@@ -101,13 +101,14 @@ modules:
       load: null
       save: null
       save_interval: 20000
-      disable_last_saving: true
+      # save null: nothing is saved; with a save directory set, the last iteration is saved
+      disable_last_saving: false
       # torch_dist (nothing is saved by default: save null): resharded on load to another
       # TP / PP / EP, the format of the SFT recipes. The attention backend must still match
       # (use_turbo_attention: its core_attention._extra_state differs from TE's; with CP > 1 or
       # deterministic mode the model switches Turbo attention off): for a checkpoint the next run
       # loads with TE attention (CP > 1, deterministic mode, the SFT recipes), set
-      # use_turbo_attention: false before saving
+      # PRIMUS_TURBO_ATTENTION=false before saving
       ckpt_format: torch_dist
       eval_iters: 0
 
@@ -116,7 +117,8 @@ modules:
       # Primus-Turbo attention (dense path, CP1). With context parallelism > 1 the model patch
       # mistral_large4.turbo_attention_cp switches it off: the Turbo kernel's CP is Ulysses with a
       # one-rank ring, which does not match MLA's p2p ring; TE's attention runs the p2p ring there
-      use_turbo_attention: true
+      # PRIMUS_TURBO_ATTENTION=false for a checkpoint the SFT recipes (TE attention) load
+      use_turbo_attention: ${PRIMUS_TURBO_ATTENTION:true}
       use_turbo_grouped_gemm: true
       use_turbo_rms_norm: true
       # DeepEP off: the preset's moe_token_dispatcher_type alltoall (see the header).

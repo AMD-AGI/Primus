@@ -118,6 +118,32 @@ def holds_megatron_checkpoint(path) -> bool:
     return os.path.isfile(os.path.join(text, TRACKER_FILENAME))
 
 
+def checkpoint_iteration_dir(path, step=None):
+    """The iteration directory of the checkpoint in ``path`` that Megatron loads or just saved:
+    ``iter_<step:07d>`` for an explicit ``step`` (``ckpt_step``), else the tracker's
+    (``TRACKER_FILENAME``: a number, or ``release``); None when ``path`` holds no tracker, the tracker
+    cannot be read, or the directory does not exist."""
+    if not holds_megatron_checkpoint(path):
+        return None
+    base = os.path.expanduser(str(path).strip())
+    if step is None:
+        try:
+            with open(os.path.join(base, TRACKER_FILENAME)) as f:
+                text = f.read().strip()
+        except OSError:
+            return None
+        if text == "release":
+            sub = "release"
+        elif text.isdigit():
+            sub = f"iter_{int(text):07d}"
+        else:
+            return None
+    else:
+        sub = f"iter_{int(step):07d}"
+    d = os.path.join(base, sub)
+    return d if os.path.isdir(d) else None
+
+
 # false-like texts (flag_utils.FALSE_TEXT) and the YAML null spellings: not a precision format
 _UNSET_FORMAT_TEXT = tuple(FALSE_TEXT) + ("none", "null", "~")
 # the format names each precision arg takes: Megatron's fp8 formats (e4m3, hybrid) and its fp4

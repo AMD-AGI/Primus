@@ -94,7 +94,8 @@ modules:
       eval_iters: 0
       no_save_optim: true
       no_save_rng: true
-      disable_last_saving: true
+      # save null: nothing is saved; with a save directory set, the last iteration is saved
+      disable_last_saving: false
       ckpt_format: torch_dist
       # strict load: a model tensor the converted checkpoint does not hold ("unexpected" in Megatron's
       # terms) fails the load instead of keeping its random init. Checkpoint tensors the model does

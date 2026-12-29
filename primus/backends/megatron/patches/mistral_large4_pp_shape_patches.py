@@ -170,15 +170,22 @@ def _current_run_needs_carrier(config=None, args=_UNREAD) -> bool:
 
 
 def _live_kv_lora_rank(fallback: int, config=None, args=_UNREAD) -> int:
-    """``kv_lora_rank`` of the run calling a wrapper now, from the same source as the carrier
-    decision (``_current_run_needs_carrier``): Megatron's global args when this process has them,
-    else the model ``config`` the schedule passes; ``fallback`` (the installing run's) only when
-    neither names a rank. ``args`` as for ``_current_run_needs_carrier``."""
+    """``kv_lora_rank`` of the run calling a wrapper now: the model ``config``'s when the schedule
+    passes one (the decoder block packs the carrier rows from ``config.kv_lora_rank``, so the
+    receiver's shape must come from the same value), else Megatron's global args, else ``fallback``
+    (the installing run's). When both the config and the args name a rank and they differ, a
+    ValueError says so (the sender's and the receiver's P2P shapes would disagree and the stages
+    would hang or read a corrupted buffer). ``args`` as for ``_current_run_needs_carrier``."""
     if args is _UNREAD:
         args = _global_args()
-    rank = getattr(args, "kv_lora_rank", None)
-    if rank is None:
-        rank = getattr(config, "kv_lora_rank", None)
+    from_config = getattr(config, "kv_lora_rank", None)
+    from_args = getattr(args, "kv_lora_rank", None)
+    if from_config is not None and from_args is not None and int(from_config) != int(from_args):
+        raise ValueError(
+            f"Mistral Large 4: kv_lora_rank is {from_config} in the model config but {from_args} in Megatron's "
+            "args; the pipeline's KV carrier rows are sized from the config, so both must agree"
+        )
+    rank = from_config if from_config is not None else from_args
     return int(rank) if rank is not None else int(fallback)
 
 
