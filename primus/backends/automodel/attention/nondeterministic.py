@@ -100,12 +100,40 @@ def cp_kernel_if_available() -> Optional[Callable]:
     return flash_attn_bf16_nondet_cp
 
 
+def warm_backend_cache() -> None:
+    """Parse ``PRIMUS_TURBO_ATTN_BACKEND`` now, in eager mode, rather than at the first attention call.
+
+    ``flash_attn_func`` reads the backend through ``GlobalBackendManager.get_attn_backend``, which parses
+    the variable on first use and stores the result in a class-level dict. The first call otherwise
+    happens inside the compiled transformer blocks, where torch.compile tracks that store, cannot
+    rebuild the enum-keyed dicts the cache already holds (the GEMM backend variable's parse) and gives up
+    on the whole frame: every block then runs eagerly. A Primus-Turbo without these symbols has nothing
+    to warm. A variable naming an unknown backend raises ``KeyError`` here, as it would at the first call.
+    """
+    try:
+        from primus_turbo.pytorch.core.backend import (
+            GlobalBackendManager,
+            PrecisionType,
+        )
+
+        GlobalBackendManager.get_attn_backend(PrecisionType.BF16_FP16_FP32)
+    except (ImportError, AttributeError) as exc:
+        logger.info(
+            "%s could not warm Primus-Turbo's attention backend cache (%s); torch.compile may "
+            "run the attention blocks eagerly if PRIMUS_TURBO_ATTN_BACKEND is set.",
+            _LOG_PREFIX,
+            exc,
+        )
+
+
 def install(configured_backend: Optional[str] = None) -> bool:
     """Rebind the target backends to the non-deterministic bf16 kernel."""
 
     def probe() -> None:
         # Raise before rebinding anything; see install_override's ``probe``.
         from primus_turbo.pytorch.ops import flash_attn_func  # noqa: F401
+
+        warm_backend_cache()
 
     cp_kernel = cp_kernel_if_available()
     description = "non-deterministic bf16 flash attention (deterministic=False)"

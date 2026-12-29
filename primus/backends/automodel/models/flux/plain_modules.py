@@ -33,3 +33,12 @@ def is_plain_layer_norm(m) -> bool:
         and len(m.normalized_shape) == 1
         and has_no_hooks(m)
     )
+
+
+def is_mx_linear(m) -> bool:
+    """A ``MXLinear`` with a bias and no hooks: its GEMM is ``m.forward_no_bias(x)``, and a fused op that
+    follows may take over the bias add. Imported late, so that this module stays importable without the
+    quantization layer."""
+    from primus.backends.automodel.quantization.mx_linear import MXLinear
+
+    return type(m) is MXLinear and m.bias is not None and has_no_hooks(m)

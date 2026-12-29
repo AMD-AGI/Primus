@@ -18,6 +18,15 @@ architecture-dependent grid (``workgroups_per_cu``). Small
 tensors are batched into one launch per dtype combination through a
 chunk -> tensor table, so models with many small parameters are not bound by
 per-launch overhead. All math runs in FP32 and matches TE ``multi_tensor_adam``.
+
+Both entry points take an optional ``clip_coef``, a one-element FP32 tensor on
+the parameters' device: each gradient element is then scaled by it before the
+update as ``grad.mul_(clip_coef)`` scales it on the GPU (the coefficient cast to
+the gradient's dtype, the FP32 product rounded to that dtype), without the
+separate pass over the gradients. The gradient in memory is left as it was. With
+decoupled weight decay (AdamW) the scaled gradient is only ever multiplied, so
+the update is bit-identical to that multiply followed by the step; in L2 mode
+the compiler may fuse the product into the weight-decay add.
 """
 
 import functools
@@ -71,11 +80,20 @@ def _adam_update(
 
 
 @triton.jit
+def _clipped(g, clip_coef_ptr, G_DTYPE: tl.constexpr):
+    """``grad.mul_(clip_coef)`` on loaded gradient values, as torch computes it on the GPU: the coefficient
+    cast to the gradient's dtype, the FP32 product rounded to that dtype (both no-ops for FP32)."""
+    coef = tl.load(clip_coef_ptr).to(G_DTYPE).to(tl.float32)
+    return (g * coef).to(G_DTYPE).to(tl.float32)
+
+
+@triton.jit
 def _adam_kernel(
     p_ptr,
     g_ptr,
     m_ptr,
     v_ptr,
+    clip_coef_ptr,
     n_elements,
     lr,
     beta1,
@@ -84,6 +102,7 @@ def _adam_kernel(
     weight_decay,
     bias_correction1,
     bias_correction2,
+    HAS_CLIP: tl.constexpr,
     ADAM_W_MODE: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
@@ -96,6 +115,8 @@ def _adam_kernel(
 
         p = tl.load(p_ptr + offs, mask=mask).to(tl.float32)
         g = tl.load(g_ptr + offs, mask=mask).to(tl.float32)
+        if HAS_CLIP:
+            g = _clipped(g, clip_coef_ptr, g_ptr.dtype.element_ty)
         m = tl.load(m_ptr + offs, mask=mask).to(tl.float32)
         v = tl.load(v_ptr + offs, mask=mask).to(tl.float32)
         p, m, v = _adam_update(
@@ -113,6 +134,7 @@ def _adam_multi_tensor_kernel(
     meta_ptr,
     chunk_tensor_ptr,
     chunk_local_ptr,
+    clip_coef_ptr,
     lr,
     beta1,
     beta2,
@@ -125,6 +147,7 @@ def _adam_multi_tensor_kernel(
     M_DTYPE: tl.constexpr,
     V_DTYPE: tl.constexpr,
     ALIGN: tl.constexpr,
+    HAS_CLIP: tl.constexpr,
     ADAM_W_MODE: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
     CHUNK_BLOCKS: tl.constexpr,
@@ -144,6 +167,8 @@ def _adam_multi_tensor_kernel(
         mask = offs < n_elements
         p = tl.load(p_ptr + offs, mask=mask).to(tl.float32)
         g = tl.load(g_ptr + offs, mask=mask).to(tl.float32)
+        if HAS_CLIP:
+            g = _clipped(g, clip_coef_ptr, G_DTYPE)
         m = tl.load(m_ptr + offs, mask=mask).to(tl.float32)
         v = tl.load(v_ptr + offs, mask=mask).to(tl.float32)
         p, m, v = _adam_update(
@@ -174,6 +199,14 @@ def _bias_corrections(beta1, beta2, step, bias_correction):
     return 1.0, 1.0
 
 
+def _check_clip_coef(clip_coef, device) -> None:
+    if clip_coef.numel() != 1 or clip_coef.dtype != torch.float32 or clip_coef.device != device:
+        raise ValueError(
+            f"clip_coef must be a one-element float32 tensor on {device}, got {tuple(clip_coef.shape)} "
+            f"{clip_coef.dtype} on {clip_coef.device}"
+        )
+
+
 def triton_adam_step_(
     param: torch.Tensor,
     grad: torch.Tensor,
@@ -189,11 +222,15 @@ def triton_adam_step_(
     bias_correction: bool = True,
     adam_w_mode: bool = True,
     grid_size: int = 0,
+    clip_coef: torch.Tensor = None,
 ) -> None:
-    """In-place Adam/AdamW update of one tensor, matching TE ``multi_tensor_adam`` math."""
+    """In-place Adam/AdamW update of one tensor, matching TE ``multi_tensor_adam`` math. With ``clip_coef``
+    the gradient is scaled by it first, as ``grad.mul_(clip_coef)`` would (module docstring)."""
     n_elements = param.numel()
     if n_elements == 0:
         return
+    if clip_coef is not None:
+        _check_clip_coef(clip_coef, param.device)
     bias_correction1, bias_correction2 = _bias_corrections(beta1, beta2, step, bias_correction)
     max_grid = grid_size if grid_size > 0 else default_grid_size(param.device.index)
     grid = (min(triton.cdiv(n_elements, _BLOCK_SIZE), max_grid),)
@@ -202,6 +239,7 @@ def triton_adam_step_(
         grad,
         exp_avg,
         exp_avg_sq,
+        grad if clip_coef is None else clip_coef,  # not read without HAS_CLIP
         n_elements,
         lr,
         beta1,
@@ -210,6 +248,7 @@ def triton_adam_step_(
         weight_decay,
         bias_correction1,
         bias_correction2,
+        HAS_CLIP=clip_coef is not None,
         ADAM_W_MODE=bool(adam_w_mode),
         BLOCK_SIZE=_BLOCK_SIZE,
     )
@@ -241,6 +280,7 @@ def triton_multi_tensor_adam_step_(
     adam_w_mode: bool = True,
     cache: dict = None,
     rows: list = None,
+    clip_coef: torch.Tensor = None,
 ) -> None:
     """In-place Adam/AdamW update of many ``(param, grad, exp_avg, exp_avg_sq)`` tuples in one launch.
 
@@ -248,10 +288,13 @@ def triton_multi_tensor_adam_step_(
     ``_MULTI_TENSOR_ALIGN_BYTES``-aligned. ``cache`` keeps the device tables
     across calls and is reused while the addresses and sizes are unchanged.
     ``rows`` may pass precomputed ``[p_addr, g_addr, m_addr, v_addr, numel]``
-    lists matching ``tensors``.
+    lists matching ``tensors``. With ``clip_coef`` every gradient is scaled by
+    it first, as ``grad.mul_(clip_coef)`` would (module docstring).
     """
     if not tensors:
         return
+    if clip_coef is not None:
+        _check_clip_coef(clip_coef, tensors[0][0].device)
     if rows is None:
         rows = [[t.data_ptr() for t in ts] + [ts[0].numel()] for ts in tensors]
     if cache is not None and cache.get("rows") == rows:
@@ -265,6 +308,7 @@ def triton_multi_tensor_adam_step_(
     p, g, m, v = tensors[0]
     _adam_multi_tensor_kernel[(tables[1].numel(),)](
         *tables,
+        tables[0] if clip_coef is None else clip_coef,  # not read without HAS_CLIP
         lr,
         beta1,
         beta2,
@@ -277,6 +321,7 @@ def triton_multi_tensor_adam_step_(
         M_DTYPE=_TL_DTYPES[m.dtype],
         V_DTYPE=_TL_DTYPES[v.dtype],
         ALIGN=_MULTI_TENSOR_ALIGN_BYTES,
+        HAS_CLIP=clip_coef is not None,
         ADAM_W_MODE=bool(adam_w_mode),
         BLOCK_SIZE=_MULTI_TENSOR_BLOCK_SIZE,
         CHUNK_BLOCKS=_MULTI_TENSOR_CHUNK_BLOCKS,

@@ -8,7 +8,9 @@
 
 The single-tensor ``torch.optim.AdamW`` / ``Adam`` for-loop implementation is
 the reference; the per-tensor and batched kernels must agree with it and with
-each other, independent of grid size, chunk boundaries and table caching.
+each other, independent of grid size, chunk boundaries and table caching. With
+``clip_coef`` they must match ``grad.mul_(clip_coef)`` followed by the step bit
+for bit.
 """
 
 import pytest
@@ -116,3 +118,66 @@ def test_bf16_params_with_fp32_states():
     ref_p, _, _ = _reference(p0.float(), g.float(), 1, True)
     assert p.dtype == torch.bfloat16
     torch.testing.assert_close(p.float(), ref_p, rtol=1.6e-2, atol=1e-2)
+
+
+def _clip_step(batched, p, g, m, v, clip_coef=None, adam_w_mode=True):
+    if batched:
+        ta.triton_multi_tensor_adam_step_(
+            [(p, g, m, v)], step=2, clip_coef=clip_coef, adam_w_mode=adam_w_mode, **HP
+        )
+    else:
+        ta.triton_adam_step_(p, g, m, v, step=2, clip_coef=clip_coef, adam_w_mode=adam_w_mode, **HP)
+
+
+@pytest.mark.parametrize("coef", [0.3712, 1.0, 0.0, float("nan")])
+@pytest.mark.parametrize("g_dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("batched", [False, True])
+def test_clip_coef_is_bit_identical_to_the_multiply_then_the_step(batched, g_dtype, coef):
+    """``clip_coef`` in the kernel against ``grad.mul_(clip_coef)`` on the GPU and the unclipped kernel: the same
+    parameters and moments bit for bit (a zero coefficient is an infinite norm's, NaN a NaN norm's), and the gradient
+    in memory untouched."""
+    gen = torch.Generator(device="cuda").manual_seed(1)
+    p0 = torch.randn(70_001, device="cuda", generator=gen)
+    g0 = (torch.randn(70_001, device="cuda", generator=gen) * 30).to(g_dtype)
+    m0, v0 = torch.rand_like(p0), torch.rand_like(p0)
+    clip = torch.tensor(coef, device="cuda", dtype=torch.float32)
+
+    ref = [p0.clone(), g0.clone(), m0.clone(), v0.clone()]
+    ref[1].mul_(clip)
+    _clip_step(batched, *ref)
+    got = [p0.clone(), g0.clone(), m0.clone(), v0.clone()]
+    _clip_step(batched, *got, clip_coef=clip)
+    assert torch.equal(got[1], g0)
+    for i in (0, 2, 3):
+        torch.testing.assert_close(got[i], ref[i], rtol=0, atol=0, equal_nan=True)
+
+
+@pytest.mark.parametrize("batched", [False, True])
+def test_clip_coef_in_l2_mode_is_within_rounding(batched):
+    gen = torch.Generator(device="cuda").manual_seed(2)
+    p0 = torch.randn(9_000, device="cuda", generator=gen)
+    g0 = torch.randn(9_000, device="cuda", generator=gen)
+    clip = torch.tensor(0.25, device="cuda")
+    ref = [p0.clone(), g0 * clip, torch.zeros_like(p0), torch.zeros_like(p0)]
+    _clip_step(batched, *ref, adam_w_mode=False)
+    got = [p0.clone(), g0.clone(), torch.zeros_like(p0), torch.zeros_like(p0)]
+    _clip_step(batched, *got, clip_coef=clip, adam_w_mode=False)
+    for i in (0, 2, 3):
+        torch.testing.assert_close(got[i], ref[i], rtol=1e-6, atol=1e-7)
+
+
+_BAD_CLIP_COEFS = {
+    "float64": lambda: torch.tensor(0.5, dtype=torch.float64, device="cuda"),
+    "two_elements": lambda: torch.tensor([0.5, 0.5], device="cuda"),
+    "on_the_cpu": lambda: torch.tensor(0.5),
+}
+
+
+@pytest.mark.parametrize("bad", sorted(_BAD_CLIP_COEFS))
+@pytest.mark.parametrize("batched", [False, True])
+def test_clip_coef_must_be_one_fp32_element_on_the_device(batched, bad):
+    p = torch.randn(100, device="cuda")
+    g, m, v = torch.randn_like(p), torch.zeros_like(p), torch.zeros_like(p)
+    coef = _BAD_CLIP_COEFS[bad]()
+    with pytest.raises(ValueError, match="clip_coef"):
+        _clip_step(batched, p, g, m, v, clip_coef=coef)

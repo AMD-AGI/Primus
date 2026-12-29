@@ -12,6 +12,7 @@ WHAT THESE ARE DEFENDING:
   looked at its flag would rewrite diffusers' FLUX classes in a run that trains another model.
   Each condition must decline unless its flag is set, decline for another configured transformer,
   and apply when the config names FLUX or names no class at all (a ``from_pretrained`` fine-tune).
+  The q/k op's own options change only what the op is handed, so alone they apply nothing.
 
   The fused ops compute projections from their weights, which would skip the forward of a linear
   that a low-precision swap replaced, so they must take only a stock ``torch.nn.Linear``.
@@ -69,6 +70,24 @@ class TestFluxPatchConditions:
     def test_applies_when_no_class_is_named(self, module_name, flag, set_option):
         set_option(flag, True)
         assert _condition(module_name)(_ctx(None)) is True
+
+    @pytest.mark.parametrize("option", ["flux_qkv_bias_in_op", "flux_qk_rope_bf16_tables"])
+    def test_a_qk_norm_rope_option_alone_applies_nothing(self, option, set_option):
+        """These change only what the fused q/k op is handed, so without the op they do nothing."""
+        set_option(f"primus_perf.{option}", True)
+        assert _condition("flux_qk_norm_rope_patches")(_ctx("FluxTransformer2DModel")) is False
+
+
+def test_qk_norm_rope_keys_are_declared():
+    """An undeclared key is reported by the trainer as a probable typo."""
+    import importlib
+
+    from primus.backends.automodel import options
+
+    importlib.import_module("primus.backends.automodel.patches.flux_qk_norm_rope_patches")
+    keys = ("flux_fused_qk_norm_rope", "flux_qkv_bias_in_op", "flux_qk_rope_bf16_tables")
+    options.load({"primus_perf": dict.fromkeys(keys, True)})
+    assert options.undeclared() == []
 
 
 class SwappedLinear(torch.nn.Linear):

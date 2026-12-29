@@ -23,6 +23,16 @@ Group options the kernels do not implement (amsgrad, maximize, capturable,
 differentiable, tensor hyper-parameters) and ``closure`` use the stock step.
 Individual tensors the kernels cannot take (dtype, layout, placement) are
 updated by torch's functional Adam in the same step.
+
+``clip_coef``: set by a caller for one step (AutoModel's ``primus_train.clip_in_adam``
+sets it to the gradient-clip coefficient, a one-element FP32 tensor on the device,
+and clears it after the step), it scales every gradient the step reads as
+``grad.mul_(clip_coef)`` does on the GPU, without that pass over the gradients:
+inside the kernels for the tensors they take (the gradient in memory stays as it
+was), and by that multiply for the rest. For FP32 gradients the update is
+bit-identical to the multiply followed by the step. The optimizer never sets or
+clears it, and a ``closure`` with it set is refused, since a closure recomputes
+the gradients the coefficient was computed for.
 """
 
 from collections import defaultdict
@@ -52,6 +62,19 @@ def _local(t, placements):
     return t if triton_supports(t) else None
 
 
+@torch.no_grad()
+def _scale_grads(grads, clip_coef) -> None:
+    """``grad.mul_(clip_coef)`` on each gradient's local shard, the coefficient cast to the gradient's
+    dtype as torch's clip does on the GPU: what the kernels apply. One multiply per device and dtype."""
+    groups = defaultdict(list)
+    for g in grads:
+        local = g._local_tensor if isinstance(g, DTensor) else g
+        if local.numel():
+            groups[(local.device, local.dtype)].append(local)
+    for (device, dtype), tensors in groups.items():
+        torch._foreach_mul_(tensors, clip_coef.to(device=device, dtype=dtype).reshape(()))
+
+
 class TritonFusedAdamW(torch.optim.AdamW):
     """``torch.optim.AdamW`` whose default path runs grid-stride / batched Triton kernels."""
 
@@ -67,6 +90,8 @@ class TritonFusedAdamW(torch.optim.AdamW):
         self._group_steps = None
         self._step_overrides = {}
         self._steps_dirty = False
+        # The gradient-clip coefficient for the next step, set and cleared by the caller (module docstring).
+        self.clip_coef = None
 
     def state_dict(self):
         self._sync_steps()
@@ -155,10 +180,31 @@ class TritonFusedAdamW(torch.optim.AdamW):
         self._steps_dirty = False
 
     def step(self, closure=None):
+        clip = self.clip_coef
         if closure is not None or not all(self._group_supported(g) for g in self.param_groups):
+            if clip is not None:
+                if closure is not None:
+                    raise ValueError(
+                        "TritonFusedAdamW: clip_coef is set, but a closure recomputes the gradients "
+                        "it was computed for"
+                    )
+                # The stock step reads the gradients as they are, so they are scaled first.
+                _scale_grads(
+                    [p.grad for g in self.param_groups for p in g["params"] if p.grad is not None], clip
+                )
             self._sync_steps()
             self._group_steps = None
             return super().step(closure)
+
+        coefs = {}
+
+        def coef_on(device):
+            """``clip_coef`` as the kernels take it on ``device``: FP32, made once per step."""
+            if clip is None:
+                return None
+            if device not in coefs:
+                coefs[device] = clip.to(device=device, dtype=torch.float32).reshape(())
+            return coefs[device]
 
         if self._group_steps is None or len(self._group_steps) != len(self.param_groups):
             self._sync_steps()
@@ -185,7 +231,12 @@ class TritonFusedAdamW(torch.optim.AdamW):
                 tensors, rows = zip(*batches.pop(key))
                 cache = self._batch_tables[(group_idx, dtypes, launches[key])]
                 triton_multi_tensor_adam_step_(
-                    list(tensors), rows=list(rows), cache=cache, step=value, **hparams
+                    list(tensors),
+                    rows=list(rows),
+                    cache=cache,
+                    step=value,
+                    clip_coef=coef_on(tensors[0][0].device),
+                    **hparams,
                 )
                 launches[key] += 1
 
@@ -222,7 +273,13 @@ class TritonFusedAdamW(torch.optim.AdamW):
                     if len(batches[key]) == _TENSORS_PER_BATCHED_LAUNCH:
                         launch(key)
                 else:
-                    triton_adam_step_(*tensors, step=value, grid_size=self.grid_size, **hparams)
+                    triton_adam_step_(
+                        *tensors,
+                        step=value,
+                        grid_size=self.grid_size,
+                        clip_coef=coef_on(p_local.device),
+                        **hparams,
+                    )
             for key in list(batches):
                 launch(key)
             if stepped:
@@ -232,6 +289,8 @@ class TritonFusedAdamW(torch.optim.AdamW):
                 for p in skipped:
                     del overrides[p]
             if leftovers:
+                if clip is not None:
+                    _scale_grads([p.grad for p, _, _ in leftovers], clip)
                 self._torch_step(group, leftovers)
         return None
 

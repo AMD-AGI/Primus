@@ -27,13 +27,6 @@ from torch.distributed.checkpoint.state_dict import (
     get_model_state_dict,
 )
 
-try:
-    from torch.distributed.fsdp._fully_shard._fsdp_api import AllGather
-except ImportError:
-    # Only FSDP_ALL_GATHER_IMPL=copy needs this private symbol. Importing the
-    # trainer should still succeed on a torch that does not have it.
-    AllGather = None
-
 from primus.backends.diffusion.distributed import (
     create_device_mesh,
     load_checkpoint_dtcp,
@@ -42,118 +35,19 @@ from primus.backends.diffusion.distributed import (
 )
 from primus.backends.diffusion.utils.log import logger
 
-_SDMA_ALL_GATHER = None
-
-
-def _sdma_all_gather():
-    """Load the copy-engine all-gather without importing the Megatron package."""
-    global _SDMA_ALL_GATHER
-    if _SDMA_ALL_GATHER is None:
-        import importlib.util
-        from pathlib import Path
-
-        path = Path(__file__).resolve().parents[2] / "megatron/core/distributed/sdma_param_gather.py"
-        spec = importlib.util.spec_from_file_location("_flux_sdma_param_gather", path)
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-        _SDMA_ALL_GATHER = module.all_gather_into_tensor_sdma
-    return _SDMA_ALL_GATHER
-
-
-if AllGather is not None:
-
-    class _CopyEngineAllGather(AllGather):
-        """Parameter all-gather on the GPU copy engines.
-
-        Copies are queued on side streams, then the FSDP all-gather stream waits
-        for those streams. That wait is device-side, so the host returns before
-        the copies finish and FSDP's completion event overlaps them with compute.
-        """
-
-        def allocate(self, size, *, dtype, device):
-            return torch.empty(*size, dtype=dtype, device=device)
-
-        def __call__(self, output_tensor, input_tensor, group, async_op=False):
-            del async_op
-            handle = _sdma_all_gather()(output_tensor, input_tensor, group=group, async_op=True)
-            # Queue the stream dependency. FSDP only waits on a dist.Work, so the
-            # completion event recorded on this stream is what overlaps the copies.
-            handle.wait()
-            return None
-
-else:
-
-    class _CopyEngineAllGather:  # type: ignore[no-redef]
-        def __init__(self):
-            raise ImportError(
-                "FSDP_ALL_GATHER_IMPL=copy requires "
-                "torch.distributed.fsdp._fully_shard._fsdp_api.AllGather"
-            )
-
-
-# FSDP all-gather group ranks -> (zero-CTA RCCL twin of that group, spans more than one node)
-_RCCL_SDMA_GROUPS: dict[tuple[int, ...], tuple[dist.ProcessGroup, bool]] = {}
-_RCCL_SDMA_ALL_GATHER_CLS = None
-
-
-def _prepare_rccl_sdma_groups(fsdp_group: dist.ProcessGroup) -> None:
-    """Create a zero-CTA twin of every FSDP all-gather group. Collective over all ranks.
-
-    RCCL takes its copy-engine all-gather (hierarchical across nodes) only on a
-    zero-CTA communicator over registered buffers. FSDP's own groups come from
-    the device mesh, and torch's nccl2 engine creates mesh subgroup communicators
-    before the group is named, so symm_mem.rendezvous cannot find them. A twin
-    with the same ranks in the same order, on nccl-lazy, creates its communicator
-    on first use, after it is named, and carries the zero-CTA policy itself.
-    """
-    ranks = tuple(dist.get_process_group_ranks(fsdp_group))
-    if ranks in _RCCL_SDMA_GROUPS:
-        return
-    import socket
-
-    entries: list = [None] * dist.get_world_size()
-    dist.all_gather_object(entries, (ranks, socket.gethostname()))
-    host_of_rank = [host for _ranks, host in entries]
-    backend = "nccl-lazy" if dist.is_backend_available("nccl-lazy") else "nccl"
-    for group_ranks in sorted({group_ranks for group_ranks, _host in entries}):
-        options = dist.ProcessGroupNCCL.Options()
-        options.config.cta_policy = dist.ProcessGroupNCCL.NCCL_CTA_POLICY_ZERO
-        group = dist.new_group(
-            list(group_ranks),
-            backend=backend,
-            pg_options=options,
-            group_desc="FLUX_RCCL_SDMA_ALL_GATHER",
-        )
-        spans_nodes = len({host_of_rank[rank] for rank in group_ranks}) > 1
-        _RCCL_SDMA_GROUPS[group_ranks] = (group, spans_nodes)
-
-
-def _rccl_sdma_all_gather(group: dist.ProcessGroup):
-    """SymmMemAllGather that runs on ``group`` instead of the group FSDP passes in."""
-    global _RCCL_SDMA_ALL_GATHER_CLS
-    if _RCCL_SDMA_ALL_GATHER_CLS is None:
-        from torch.distributed.fsdp._fully_shard._fsdp_collectives import (
-            SymmMemAllGather,
-        )
-
-        class _RcclSdmaAllGather(SymmMemAllGather):
-            def __call__(self, output_tensor, input_tensor, group, async_op=False):
-                # FSDP passes its mesh group; self._group has the same ranks in the same order.
-                del group
-                return super().__call__(output_tensor, input_tensor, self._group, async_op)
-
-        _RCCL_SDMA_ALL_GATHER_CLS = _RcclSdmaAllGather
-    return _RCCL_SDMA_ALL_GATHER_CLS(group, "NCCL")
-
-
-def _pin_symm_mem_pools() -> None:
-    import ctypes
-
-    from torch.distributed import _symmetric_memory as symm_mem
-
-    for pool in list(getattr(symm_mem, "_symm_mem_pools", {}).values()):
-        ctypes.pythonapi.Py_IncRef(ctypes.py_object(pool))
-
+# The copy-engine all-gathers live in a light common module so that the AutoModel backend
+# shares them without importing this package; the names stay importable from here.
+from primus.core.utils.fsdp_copy_engine_gather import (  # noqa: F401
+    _RCCL_SDMA_ALL_GATHER_CLS,
+    _RCCL_SDMA_GROUPS,
+    AllGather,
+    _CopyEngineAllGather,
+    _pin_symm_mem_pools,
+    _prepare_rccl_sdma_groups,
+    _rccl_sdma_all_gather,
+    _sdma_all_gather,
+    reserve_symm_ring_depth,
+)
 
 from .base import BaseWanTrainer
 
@@ -503,6 +397,8 @@ class FSDP2Trainer(BaseWanTrainer):
             import os as _os
 
             _depth = max(1, int(_os.environ.get("FLUX_FSDP_FWD_PREFETCH", "1") or 1))
+            # The symmetric-buffer ring of the copy-engine all-gather needs depth + 2 slots.
+            reserve_symm_ring_depth(_depth)
             for _i, cur in enumerate(fwd_order[:-1]):
                 cur.set_modules_to_forward_prefetch(fwd_order[_i + 1 : _i + 1 + _depth])
             if self.rank == 0:

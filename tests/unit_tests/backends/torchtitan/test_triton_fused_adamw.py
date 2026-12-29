@@ -345,3 +345,95 @@ def test_patch_swaps_adamw_in_optimizers_container():
         assert all(type(opt) is torch.optim.Adam for opt in other.optimizers)
     finally:
         OptimizersContainer.__init__ = original_init
+
+
+def _clip_pair(params, coef, steps=3, local=lambda t: t, **kwargs):
+    """Two TritonFusedAdamW on copies of ``params``: one steps on gradients scaled by ``grad.mul_(coef)`` (on their
+    local shards), the other with ``clip_coef`` set for each step. Returns both and the second's unscaled gradients.
+    """
+    from primus.backends.torchtitan.components.optimizer.triton_adamw import (
+        TritonFusedAdamW,
+    )
+
+    a_params = params()
+    b_params = params()
+    a = TritonFusedAdamW(a_params, **HPARAMS, **kwargs)
+    b = TritonFusedAdamW(b_params, **HPARAMS, **kwargs)
+    clip = torch.tensor(coef, device="cuda")
+    for step in range(steps):
+        gen = torch.Generator(device="cuda").manual_seed(1000 + step)
+        for pa, pb in zip(a_params, b_params):
+            g = torch.randn(local(pa).shape, device="cuda", generator=gen, dtype=local(pa).dtype) * 30
+            pa.grad, pb.grad = _like(pa, g.clone()), _like(pb, g.clone())
+        raw = [local(p.grad).clone() for p in b_params]
+        for p in a_params:
+            local(p.grad).mul_(clip)
+        a.step()
+        b.clip_coef = clip
+        b.step()
+        b.clip_coef = None
+    torch.cuda.synchronize()
+    return (a, a_params), (b, b_params), raw
+
+
+def _like(p, local_grad):
+    from torch.distributed.tensor import DTensor
+
+    if isinstance(p, DTensor):
+        return DTensor.from_local(local_grad, p.device_mesh, p.placements, run_check=False)
+    return local_grad
+
+
+def _assert_same(pair_a, pair_b, local=lambda t: t):
+    (a, a_params), (b, b_params) = pair_a, pair_b
+    for pa, pb in zip(a_params, b_params):
+        torch.testing.assert_close(local(pb), local(pa), rtol=0, atol=0, equal_nan=True)
+        for name in ("exp_avg", "exp_avg_sq"):
+            torch.testing.assert_close(
+                local(b.state[pb][name]), local(a.state[pa][name]), rtol=0, atol=0, equal_nan=True
+            )
+
+
+@requires_gpu
+@pytest.mark.parametrize("coef", [0.3712, float("nan")])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_clip_coef_is_bit_identical_to_scaling_the_gradients_first(dtype, coef):
+    """Batched, per-tensor and torch-fallback (float64) tensors in one step; the kernels leave the gradients as they
+    were."""
+
+    def params():
+        return _params(SHAPES, dtype) + [
+            torch.nn.Parameter(torch.randn(500, device="cuda", dtype=torch.float64, generator=_gen()))
+        ]
+
+    pair_a, pair_b, raw = _clip_pair(params, coef)
+    _assert_same(pair_a, pair_b)
+    _, b_params = pair_b
+    assert all(torch.equal(p.grad, r) for p, r in zip(b_params[:-1], raw[:-1]))
+
+
+def _gen():
+    return torch.Generator(device="cuda").manual_seed(7)
+
+
+@requires_gpu
+@pytest.mark.parametrize("kwargs", [dict(amsgrad=True), dict(maximize=True)])
+def test_clip_coef_scales_the_gradients_before_the_stock_step(kwargs):
+    pair_a, pair_b, _ = _clip_pair(lambda: _params(SHAPES[:6]), 0.3712, **kwargs)
+    _assert_same(pair_a, pair_b)
+
+
+def test_clip_coef_on_dtensor_local_shards(single_rank_mesh):
+    from torch.distributed.tensor import Shard, distribute_tensor
+
+    def params():
+        return [
+            torch.nn.Parameter(distribute_tensor(p.detach(), single_rank_mesh, [Shard(0)]))
+            for p in _params(SHAPES[:5])
+        ]
+
+    def local(t):
+        return t._local_tensor
+
+    pair_a, pair_b, _ = _clip_pair(params, 0.3712, local=local)
+    _assert_same(pair_a, pair_b, local=local)
