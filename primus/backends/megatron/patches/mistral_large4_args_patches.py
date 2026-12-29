@@ -1255,9 +1255,10 @@ def patch_mistral_large4_te_gemm_workspace(ctx: PatchContext):
     none of it.
 
     * This patch applies the size itself, whether or not the base patch
-      ``megatron.te.hipblaslt_gemm_workspace`` runs: ``TE_GEMM_WORKSPACE_MIB``,
-      or ``PRIMUS_TE_GEMM_WORKSPACE_MIB`` when that is larger. A smaller value does not lower the
-      model's floor (logged); these GEMMs fail with hipBLASLt error 6 below it.
+      ``megatron.te.hipblaslt_gemm_workspace`` runs: ``PRIMUS_TE_GEMM_WORKSPACE_MIB`` when the user
+      sets it, else ``TE_GEMM_WORKSPACE_MIB`` (the model's default). A user value is honoured as
+      given; one below ``TE_GEMM_WORKSPACE_MIB`` is warned about, since these GEMMs failed with
+      hipBLASLt error 6 below it (measured on gfx950).
 
     Every request goes through the base patch's grow-only rule: a value at or below the current
     workspace changes nothing."""
@@ -1274,14 +1275,13 @@ def patch_mistral_large4_te_gemm_workspace(ctx: PatchContext):
     # reported here too (not silently replaced by the floor)
     requested = requested_workspace_mib(warn=True)
     # this patch applies the size itself (it does not rely on the base patch, which may be disabled):
-    # the model's floor, or a larger user value; resizes only grow, so a smaller user value
-    # cannot remove the protection of these GEMMs
-    mib = TE_GEMM_WORKSPACE_MIB if requested is None else max(requested, TE_GEMM_WORKSPACE_MIB)
+    # the user's value when set, else the model's default; resizes only grow
+    mib = TE_GEMM_WORKSPACE_MIB if requested is None else requested
     if requested is not None and requested < TE_GEMM_WORKSPACE_MIB:
-        log_rank_0(
+        warning_rank_0(
             f"[Patch:{_TE_WS_PATCH_ID}] {ENV_VAR}={requested} is below the {TE_GEMM_WORKSPACE_MIB} MiB "
-            "this model's TE expert GEMMs need (hipBLASLt error 6 below it, measured on gfx950; the floor "
-            f"is applied on every ROCm GPU architecture); {TE_GEMM_WORKSPACE_MIB} MiB is applied"
+            "this model's TE expert GEMMs needed (hipBLASLt error 6 below it, measured on gfx950); "
+            f"{requested} MiB is applied as asked"
         )
     source = f"{_TE_WS_PATCH_ID} (experts on TE GEMMs)"
     te_gemm = te_gemm_module(source)

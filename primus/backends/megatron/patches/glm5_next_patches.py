@@ -189,11 +189,16 @@ def patch_glm5_next_te_gemm_workspace(ctx: PatchContext):
 
     if torch.version.hip is None:
         return
-    import transformer_engine.pytorch.cpp_extensions.gemm as te_gemm
+    from primus.backends.megatron.patches.te_patches.hipblaslt_workspace_patches import (
+        enlarge_te_gemm_workspace,
+        te_gemm_module,
+    )
 
-    size = int(os.environ.get("PRIMUS_TE_GEMM_WORKSPACE_MB", "512")) * 1024 * 1024
-    if te_gemm.get_cublas_workspace_size_bytes() >= size:
-        return
-    te_gemm.get_cublas_workspace_size_bytes = lambda: size
-    te_gemm.get_cublas_workspace.cache_clear()
-    log_rank_0(f"[Patch:megatron.glm5_next.te_gemm_workspace] TE GEMM workspace -> {size >> 20} MiB")
+    # PRIMUS_TE_GEMM_WORKSPACE_MB is in MiB (name kept so GLM-5.3 runs see no rename). The shared
+    # helpers find TE's workspace getter where this TE keeps it (cpp_extensions.gemm, or
+    # module.base on TE 2.8) and only enlarge it.
+    mib = int(os.environ.get("PRIMUS_TE_GEMM_WORKSPACE_MB", "512"))
+    source = f"PRIMUS_TE_GEMM_WORKSPACE_MB={mib}"
+    te_gemm = te_gemm_module(source)
+    if te_gemm is not None:
+        enlarge_te_gemm_workspace(te_gemm, mib, source, "megatron.glm5_next.te_gemm_workspace")

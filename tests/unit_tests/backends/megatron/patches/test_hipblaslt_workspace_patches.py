@@ -698,3 +698,58 @@ def test_every_loaded_workspace_module_is_resized(monkeypatch, warnings):
     assert gemm.get_cublas_workspace_size_bytes() == 128 * MIB
     assert base.get_cublas_workspace_size_bytes() == 128 * MIB
     assert warnings == []
+
+
+# ---- GLM-5.3's own workspace patch goes through the same helpers (TE 2.8: module.base) ----------------------------
+
+
+def _fake_te_module(name, size_mib=64):
+    module = types.ModuleType(name)
+    module.get_cublas_workspace_size_bytes = lambda: size_mib * MIB
+
+    @functools.lru_cache(maxsize=None)
+    def get_cublas_workspace():
+        return module.get_cublas_workspace_size_bytes()
+
+    module.get_cublas_workspace = get_cublas_workspace
+    return module
+
+
+@pytest.fixture
+def glm5(monkeypatch):
+    import sys
+
+    from primus.backends.megatron.patches import glm5_next_patches
+
+    monkeypatch.setitem(sys.modules, "torch", types.SimpleNamespace(version=types.SimpleNamespace(hip="6.4")))
+    monkeypatch.setattr(patches, "log_rank_0", lambda *a, **k: None)
+    return glm5_next_patches
+
+
+@pytest.mark.parametrize("where", ["transformer_engine.pytorch.cpp_extensions.gemm",
+                                   "transformer_engine.pytorch.module.base"])
+def test_glm5_next_enlarges_the_workspace_wherever_te_keeps_it(monkeypatch, glm5, where):
+    module = _fake_te_module(where)
+    _resolver(monkeypatch, {where: module})
+    monkeypatch.delenv("PRIMUS_TE_GEMM_WORKSPACE_MB", raising=False)
+    glm5.patch_glm5_next_te_gemm_workspace(None)
+    assert module.get_cublas_workspace_size_bytes() == 512 * MIB
+    assert module.get_cublas_workspace() == 512 * MIB
+
+
+def test_glm5_next_reads_its_own_variable_in_mib_and_never_shrinks(monkeypatch, glm5):
+    module = _fake_te_module("transformer_engine.pytorch.cpp_extensions.gemm")
+    _resolver(monkeypatch, {"transformer_engine.pytorch.cpp_extensions.gemm": module})
+    monkeypatch.setenv("PRIMUS_TE_GEMM_WORKSPACE_MB", "256")
+    glm5.patch_glm5_next_te_gemm_workspace(None)
+    assert module.get_cublas_workspace_size_bytes() == 256 * MIB
+    big = _fake_te_module("transformer_engine.pytorch.cpp_extensions.gemm", size_mib=1024)
+    _resolver(monkeypatch, {"transformer_engine.pytorch.cpp_extensions.gemm": big})
+    glm5.patch_glm5_next_te_gemm_workspace(None)
+    assert big.get_cublas_workspace_size_bytes() == 1024 * MIB
+
+
+def test_glm5_next_skips_without_te(monkeypatch, glm5, warnings):
+    _resolver(monkeypatch, {})
+    glm5.patch_glm5_next_te_gemm_workspace(None)        # warns, never raises
+    assert any("PRIMUS_TE_GEMM_WORKSPACE_MB" in w for w in warnings)

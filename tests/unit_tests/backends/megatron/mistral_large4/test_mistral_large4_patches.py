@@ -4733,7 +4733,7 @@ def test_te_gemm_workspace_enlarges_without_the_environment(monkeypatch):
 @pytest.mark.parametrize(
     "value,applied,valid",
     [
-        ("128", 512, True),  # below the model's floor: the floor is kept
+        ("128", 128, True),  # below the model's default: honoured as asked, with a warning
         ("1024", 1024, True),
         ("512", 512, True),
         ("512MiB", 512, False),  # not a whole number: this model's 512 MiB default
@@ -4742,10 +4742,10 @@ def test_te_gemm_workspace_enlarges_without_the_environment(monkeypatch):
     ],
 )
 def test_te_gemm_workspace_user_value(value, applied, valid, monkeypatch):
-    """This model's patch applies max(PRIMUS_TE_GEMM_WORKSPACE_MIB, 512) itself, so it does not
-    depend on the base patch (which can be disabled) and a smaller value cannot lower the floor.
-    The base patch, when it runs after it, changes nothing more (resizes only grow). The
-    environment is left as the user set it."""
+    """This model's patch applies PRIMUS_TE_GEMM_WORKSPACE_MIB when the user sets a valid value,
+    else its 512 MiB default, itself, so it does not depend on the base patch (which can be
+    disabled). A value below 512 is honoured and warned about. The base patch, when it runs after
+    it, changes nothing more (resizes only grow). The environment is left as the user set it."""
     import os
 
     from primus.backends.megatron.patches.te_patches import (
@@ -4755,7 +4755,7 @@ def test_te_gemm_workspace_user_value(value, applied, valid, monkeypatch):
     m = mistral_large4_args_patches
     env = m.ENV_VAR
     logged, base_logged = [], []
-    monkeypatch.setattr(m, "warning_rank_0", lambda *a, **k: None)
+    monkeypatch.setattr(m, "warning_rank_0", lambda msg, *a, **k: logged.append(msg))
     monkeypatch.setattr(m, "log_rank_0", lambda msg, *a, **k: logged.append(msg))
     monkeypatch.setattr(base, "warning_rank_0", lambda *a, **k: None)
     monkeypatch.setattr(base, "log_rank_0", lambda msg, *a, **k: base_logged.append(msg))
