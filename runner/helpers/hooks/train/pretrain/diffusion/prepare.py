@@ -262,8 +262,8 @@ def _refuse_old_image_packages(pins: list[Any]) -> None:
         if installed is not None and not req.specifier.contains(installed, prereleases=True):
             _fail(
                 f"{req.name} {installed} is installed, but model.impl: diffusers needs {req.name}{req.specifier}. "
-                f"This hook does not install {req.name}: the PyPI wheel does not load on ROCm. Use an image that ships "
-                f"{req.name} built for ROCm at that version, such as the one built from "
+                f"This hook does not install {req.name}: the PyPI wheel's compiled extensions do not load on ROCm. "
+                f"Use an image that ships {req.name} built for ROCm at that version, such as the one built from "
                 ".github/workflows/docker/Dockerfile (it builds torchao from source)."
             )
 

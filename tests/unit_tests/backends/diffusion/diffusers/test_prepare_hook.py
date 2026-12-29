@@ -84,8 +84,8 @@ def test_install_is_no_deps_against_the_pins_as_constraints(prepare, monkeypatch
 
 @pytest.mark.parametrize("installed", ["0.15.0", "0.15.0.dev20260301+rocm", "0.9.0"])
 def test_old_torchao_is_refused_before_any_pip_call(prepare, monkeypatch, capsys, installed):
-    """A torchao below the pin is never replaced from PyPI (that wheel does not load on ROCm): the hook stops and
-    names the image to use."""
+    """A torchao below the pin is never replaced from PyPI (that wheel's compiled extensions do not load on ROCm): the
+    hook stops and names the image to use."""
     monkeypatch.delenv("PRIMUS_SKIP_PIP", raising=False)
     _installed_torchao(monkeypatch, installed)
     calls = []
@@ -95,7 +95,7 @@ def test_old_torchao_is_refused_before_any_pip_call(prepare, monkeypatch, capsys
     err = capsys.readouterr().err
     assert not calls
     assert f"torchao {installed} is installed" in err and "torchao>=0.16.0" in err
-    assert ".github/workflows/docker/Dockerfile" in err and "does not load on ROCm" in err
+    assert ".github/workflows/docker/Dockerfile" in err and "compiled extensions do not load on ROCm" in err
 
 
 def test_torchao_is_never_named_to_pip(prepare, monkeypatch):
