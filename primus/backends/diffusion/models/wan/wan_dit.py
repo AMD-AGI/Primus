@@ -555,17 +555,19 @@ class WanModel(nn.Module):
         assert seq_lens.max() <= seq_len
         x = torch.cat([torch.cat([u, u.new_zeros(1, seq_len - u.size(1), u.size(2))], dim=1) for u in x])
 
-        # time embeddings
-        if t.dim() == 1:
-            # [B] -> [B, seq_len]: per-sample timestep broadcast across the sequence.
-            # Must unsqueeze before expand, otherwise the batch dim (B) is wrongly
-            # aligned with seq_len and breaks for batch_size > 1.
-            t = t.unsqueeze(1).expand(t.size(0), seq_len)
+        # A per-video timestep needs one projection. The blocks and head broadcast
+        # the singleton token axis. Separated timesteps still need every token.
+        # A local reduction over many scaled FP16 gradients can overflow
+        # before the scaled SP gather. Keep the original accumulation order.
+        if t.dim() == 1 and x.dtype == torch.float16 and torch.is_grad_enabled():
+            t = t.unsqueeze(1).expand(-1, seq_len)
+        per_video = t.dim() == 1
+        time_len = 1 if per_video else seq_len
         with torch.amp.autocast("cuda", dtype=torch.float32):
             bt = t.size(0)
             t_flat = t.flatten()
             e = self.time_embedding(
-                sinusoidal_embedding_1d(self.freq_dim, t_flat).unflatten(0, (bt, seq_len)).float()
+                sinusoidal_embedding_1d(self.freq_dim, t_flat).unflatten(0, (bt, time_len)).float()
             )
             e0 = self.time_projection(e).unflatten(2, (6, self.dim))
             assert e.dtype == torch.float32 and e0.dtype == torch.float32
@@ -577,6 +579,14 @@ class WanModel(nn.Module):
         # --- Ulysses SP: split sequence-dim tensors across SP ranks ---
         original_seq_len = None
         if sp_group is not None:
+            if per_video:
+                # Split one row per rank so broadcast backward sums the local
+                # token gradients before the existing scaled all-gather.
+                # Preserve zero conditioning on any Ulysses padding tokens.
+                sp_size = dist.get_world_size(sp_group)
+                rows = sp_size if seq_len % sp_size == 0 else seq_len
+                e = e.expand(-1, rows, -1)
+                e0 = e0.expand(-1, rows, -1, -1)
             (x, e, e0), original_seq_len = sp_split([x, e, e0], dim=1, group=sp_group)
 
         # context (text embeddings — NOT sliced, full text on every SP rank)
