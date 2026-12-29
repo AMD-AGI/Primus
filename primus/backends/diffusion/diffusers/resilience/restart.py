@@ -24,13 +24,15 @@ reach a newer checkpoint (a relaunch that does resets the count). Run one wrappe
 (the command that starts all nodes), not one per node. The command runs in its own process group. SIGTERM/SIGINT
 sent to the wrapper are forwarded to that group, so a shell-script launcher, the torchrun it starts and the ranks
 all get them, and the wrapper then exits with 128 + signal without relaunching (also when the signal arrives
-between two launches). Exit status: 0 on success, otherwise the last failing status (a child killed by signal N
-counts as 128 + N).
+between two launches). ``--target-step N`` ends the chain when the run has finished: a valid checkpoint at or
+beyond step N and the run summary, which the run writes after the final weights and the export. Exit status: 0 on
+success, otherwise the last failing status (a child killed by signal N counts as 128 + N).
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import os
 import re
@@ -49,6 +51,9 @@ _PAYLOAD = (
     ".metadata",  # DCP checkpoint (FSDP2, DDP)
     "zero1_state.pt",  # ZeRO-1 checkpoint (no DCP metadata)
 )
+#: What ``metrics/summary.py`` writes at the end of a finished run (atomically, after the final weights and the
+#: export); a test keeps the name equal to ``summary.FILE_NAME``.
+_SUMMARY = "run_summary.json"
 
 
 def is_valid_checkpoint(path: str) -> bool:
@@ -68,6 +73,17 @@ def list_checkpoints(output_dir: str) -> List[Tuple[int, str]]:
         if m and os.path.isdir(os.path.join(output_dir, name)):
             found.append((int(m.group(1)), os.path.join(output_dir, name)))
     return sorted(found)
+
+
+def run_finished(output_dir: str, target_step: int) -> bool:
+    """The run reached ``target_step`` and wrote its last artefact. A valid ``step_N`` is not enough: ``final/`` (not
+    written atomically), the export and the run summary come after it, and a kill in between would otherwise end
+    the chain as a success."""
+    try:
+        with open(os.path.join(output_dir, _SUMMARY)) as f:
+            return int(json.load(f)["steps_completed"]) >= target_step
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
 
 
 def latest_valid_checkpoint(output_dir: str) -> Optional[Tuple[int, str]]:
@@ -111,10 +127,11 @@ def run_with_restarts(
 
     ``max_restarts`` counts *consecutive* restarts that did not get past the previous latest checkpoint: a
     relaunch that reaches a newer checkpoint resets the count, so a long job may be restarted many times, while a
-    crash loop stops after ``max_restarts`` tries. ``target_step``: stop as soon as a valid checkpoint at or
-    beyond it exists, even after a failed launch (a job killed after its final save has finished its work).
-    ``interrupted()`` returns the signal number once the wrapper itself was asked to stop (SIGTERM/SIGINT), checked
-    before every launch and after it; the chain then ends with status 128 + signal, without a relaunch."""
+    crash loop stops after ``max_restarts`` tries. ``target_step``: stop once the run has finished (see
+    :func:`run_finished`), even after a failed launch: a job killed after its last artefact has finished its work,
+    one killed before it is launched again and finishes it. ``interrupted()`` returns the signal number once the
+    wrapper itself was asked to stop (SIGTERM/SIGINT), checked before every launch and after it; the chain then ends
+    with status 128 + signal, without a relaunch."""
     first = True
     no_progress = 0
     last_step = -1
@@ -127,7 +144,7 @@ def run_with_restarts(
         quarantine_partial(output_dir)
         latest = latest_valid_checkpoint(output_dir)
         step, path = latest if latest else (0, None)
-        if target_step is not None and step >= target_step:
+        if target_step is not None and step >= target_step and run_finished(output_dir, target_step):
             return 0
         if not first:
             no_progress = 0 if step > last_step else no_progress + 1
@@ -190,7 +207,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument(
         "--max-restarts", type=int, default=3, help="consecutive restarts without a newer checkpoint"
     )
-    parser.add_argument("--target-step", type=int, default=None)
+    parser.add_argument(
+        "--target-step",
+        type=int,
+        default=None,
+        help="end the chain when the run has finished: a valid checkpoint at or beyond this step and the run "
+        "summary (written after the final weights and the export)",
+    )
     parser.add_argument("cmd", nargs=argparse.REMAINDER, help="-- then the launch command")
     args = parser.parse_args(argv)
     cmd = args.cmd[1:] if args.cmd[:1] == ["--"] else args.cmd

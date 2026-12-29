@@ -6,6 +6,7 @@
 
 """Restart wrapper: latest valid checkpoint, partial directories ignored/quarantined, bounded retries."""
 
+import json
 import os
 import sys
 
@@ -214,12 +215,85 @@ def test_a_signal_that_arrived_while_the_child_started_is_still_delivered(tmp_pa
     assert restart.normalize_exit_code(launcher(None, 0)) == 128 + signal.SIGTERM
 
 
+def _summary(out, steps_completed):
+    """What a finished run writes last (``metrics/summary.py``), reduced to the field the wrapper reads."""
+    (out / restart._SUMMARY).write_text(json.dumps({"steps_completed": steps_completed}))
+
+
 def test_target_step_reached_means_done(tmp_path):
     _make(tmp_path, 50)
+    _summary(tmp_path, 50)  # the run also finished writing its final weights, the export and the summary
     assert (
         restart.run_with_restarts(lambda p, s: pytest.fail("must not launch"), str(tmp_path), target_step=50)
         == 0
     )
+
+
+def test_target_step_is_not_done_before_the_run_summary_exists(tmp_path):
+    """A valid step_N exists once the last checkpoint is saved, but final/, the export and the summary come after it:
+    a launch killed in between has not finished, and the chain must run it again."""
+    _make(tmp_path, 50)
+    launches = []
+
+    def launch(path, step):
+        launches.append((path, step))
+        _summary(tmp_path, 50)  # the relaunch finishes the run
+        return 0
+
+    assert restart.run_with_restarts(launch, str(tmp_path), target_step=50) == 0
+    assert launches == [(str(tmp_path / "step_50"), 50)]
+
+
+def test_a_summary_of_an_earlier_shorter_run_does_not_count(tmp_path):
+    _make(tmp_path, 100)
+    _summary(tmp_path, 60)  # an earlier run of this directory ended at step 60
+    assert not restart.run_finished(str(tmp_path), 100)
+    (tmp_path / restart._SUMMARY).write_text("{")  # a torn or unreadable file
+    assert not restart.run_finished(str(tmp_path), 100)
+    (tmp_path / restart._SUMMARY).write_text("{}")  # no steps_completed
+    assert not restart.run_finished(str(tmp_path), 100)
+    _summary(tmp_path, 100)
+    assert restart.run_finished(str(tmp_path), 100)
+    assert not restart.run_finished(str(tmp_path / "missing"), 1)
+
+
+def test_the_summary_name_is_the_one_a_run_writes():
+    from primus.backends.diffusion.diffusers.metrics.summary import FILE_NAME
+
+    assert restart._SUMMARY == FILE_NAME
+
+
+def test_a_run_killed_while_writing_final_is_not_finished_and_a_relaunch_finishes_it(tmp_path):
+    """With the real loop: killed inside ``save_pretrained(final)``, the last checkpoint exists but the run is not
+    finished; the relaunch resumes from it, writes final/ and the summary, and then it is."""
+    from primus.backends.diffusion.diffusers.metrics.register import MetricsCallback
+    from primus.backends.diffusion.diffusers.protocols import ExtensionPoints
+    from tests.unit_tests.backends.diffusion.diffusers.resilience.helpers import (
+        build_loop,
+    )
+
+    out = tmp_path / "run"
+    ext = ExtensionPoints()
+    ext.add_step_callback(MetricsCallback())
+    loop = build_loop(3, out=out, save_steps=3, ext=ext)
+
+    def killed(path, dtype=None):
+        os.makedirs(path, exist_ok=True)
+        (out / "final" / "config.json").write_text("{")  # a partial file
+        raise KeyboardInterrupt("killed while writing final/")
+
+    loop.engine.save_pretrained = killed
+    with pytest.raises(KeyboardInterrupt):
+        loop.run(resume=False)
+    assert restart.latest_valid_checkpoint(str(out))[0] == 3  # the checkpoint is complete ...
+    assert not restart.run_finished(str(out), 3)  # ... the run is not
+
+    ext2 = ExtensionPoints()
+    ext2.add_step_callback(MetricsCallback())
+    relaunched = build_loop(3, out=out, save_steps=3, ext=ext2)
+    relaunched.run(resume=True)
+    assert relaunched.step == 3 and (out / "final").is_dir()
+    assert restart.run_finished(str(out), 3)
 
 
 def test_cli_relaunches_a_command_with_placeholders(tmp_path):
