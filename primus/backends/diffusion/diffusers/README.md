@@ -631,10 +631,12 @@ Before each launch it renames any `step_N` without a complete checkpoint (`COMPL
 resume path. It stops on exit 0, or after `--max-restarts` *consecutive* relaunches that did not reach a newer
 checkpoint (a relaunch that does resets the count); `--target-step` ends the chain once the run has finished at that
 step: a complete checkpoint at it and a `run_summary.json` that records at least that many steps (the summary is
-written after the final checkpoint and the export, so a run killed in between is relaunched and finishes). SIGTERM/SIGINT
+written after the final checkpoint and the export, so a run killed in between is relaunched and finishes). SIGTERM, SIGINT and SIGHUP
 to the wrapper are forwarded to the child's whole process group (the child is started in its own session, so a shell
-launcher and the processes below it get the signal) and end the chain with 128 + signal, without a relaunch, also when the
-signal arrives between two launches; a child killed by signal N is reported as 128 + N.
+launcher and the processes below it get the signal; SIGHUP is what a shell sends its job when the terminal or the SSH
+session closes) and end the chain with 128 + signal, without a relaunch, also when the signal arrives between two
+launches; a wrapper started with SIGHUP ignored (`nohup`) keeps ignoring it, and SIGKILL cannot be forwarded; a child
+killed by signal N is reported as 128 + N.
 
 ## Precision (FP8 / MXFP8 / MXFP4)
 
