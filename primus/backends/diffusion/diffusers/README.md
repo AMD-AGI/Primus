@@ -629,7 +629,7 @@ key fails `options.validate()`.
 primus_diffusion_precision:
   linear: mxfp4            # bf16 (default, no swap) | fp8 | mxfp8 | mxfp4
   fp8_granularity: tensorwise # fp8 only: tensorwise (the only one; rowwise and blockwise are not supported)
-  fp8_format: e4m3         # fp8 and mxfp8: e4m3 (default) | e5m2 | hybrid
+  fp8_format: e4m3         # fp8: e4m3 (default) | e5m2 | hybrid (also the gradient format, see below); mxfp8: e4m3 only
   mxfp4_backward: fp8      # mxfp4: mxfp4 (default) | fp8 | bf16 (precision of both backward GEMMs)
   mxfp4_sensitive_layers: true   # optional band of first/last blocks kept above MXFP4
   mxfp4_sensitive_start: 2       # (mxfp4_sensitive_end: 8, mxfp4_sensitive_precision: tw_fp8 | bf16)
@@ -638,6 +638,13 @@ primus_diffusion_precision:
   fprop_after_switch: fp8        # must equal mxfp4_backward (a forward-only switch needs a Turbo op with per-pass precision: refused)
   eval_precision: same           # same | bf16: forward of the quantized linears in eval() mode
 ```
+
+`fp8_format` is also the format of the output gradient in the backward of a `linear: fp8` layer (Primus-Turbo's `gemm_fp8`
+reads it from the same field): `e4m3` quantizes gradients as E4M3, `e5m2` runs forward and gradients in E5M2, and only
+`hybrid` gives E4M3 forward with E5M2 gradients. That is the recipe `mxfp4_backward: fp8` and the sensitive band use. The default
+is `e4m3`; what it does to training compared with `hybrid` has not been measured. A key set to a non-default value that no linear of the chosen recipe reads
+(for example `mxfp4_sensitive_layers` under `linear: mxfp8`, or `mxfp4_sensitive_start` while the band is off) is accepted
+and logs one warning at setup, naming it, so a recipe that does not do what its YAML says is visible.
 
 `groups` names come from the model's `precision_groups()` (FQN globs). Flux (`models/flux/quant.py`, unfused layout):
 `qkv` (double-block q/k/v, native's `qkv` kind), `image` and `text` (the two streams of the double blocks) and `single`
