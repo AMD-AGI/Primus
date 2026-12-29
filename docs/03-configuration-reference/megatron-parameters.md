@@ -611,6 +611,18 @@ models:
 | `moe_router_triton_gemm` | `false` | *Primus:* run an FP32 router's gating GEMM and its backward on Triton kernels, as accurate as Megatron's FP32 GEMMs (BF16 input and weight, no bias, 16-256 experts, hidden a multiple of 256; other calls keep Megatron's path). Not together with `moe_router_bwd_bf16`. |
 | `moe_skip_idle_dtoh_sync` | `false` | *Primus:* the all-to-all dispatcher skips its device-to-host event wait in a dispatch that copied nothing to the host (EP = TP = 1, dropless routing, `moe_permute_fusion`, and `use_turbo_grouped_gemm` keeping `tokens_per_expert` on the device); any host copy keeps the wait. Removes one host block per MoE layer; no numerical change. |
 | `moe_router_fwd_flydsl` | *(removed)* | Removed with its gfx1250 FlyDSL kernel; an FP32 router's logits GEMM is Megatron's again unless `moe_router_triton_gemm` is set. Primus no longer reads this key. |
+| `moe_replica_planner` | `null` | *Primus:* dynamic expert replication: copy hot experts into replica slots on lightly loaded EP ranks (`ultraep` or `moonep`; `null` is off). Turbo DeepEP or Megatron's alltoall dispatcher, BF16 Turbo grouped GEMM only. See [MoE expert replication](../04-technical-guides/moe-expert-replication.md). |
+| `moe_replica_placement` | `per_step` | *Primus:* plan replicas once per optimizer step (`per_step`) or every micro-batch (`per_microbatch`). |
+| `moe_replica_slots` | `4` | *Primus:* replica slots per rank and expert linear; `moonep` needs at least `num_experts / expert_model_parallel_size`. |
+| `moe_replica_min_rows` | `1024` | *Primus:* `ultraep`: rows a new replica must take. |
+| `moe_replica_min_gain` | `0.1` | *Primus:* `ultraep`: build replicas only if the busiest rank drops by this fraction of the mean load. |
+| `moe_replica_cost` | `0` | *Primus:* `ultraep`: rows a new replica costs its rank. |
+| `moe_replica_scope` | `ep` | *Primus:* place replicas anywhere in the EP group (`ep`) or only inside the owner's node (`node`). |
+| `moe_replica_cross_node_cost` | `null` | *Primus:* `ultraep`: rows a new replica on a rank outside its owner's node costs that rank; `null` is `moe_replica_cost`. |
+| `moe_replica_block` | `1` | *Primus:* `ultraep`: quotas in multiples of this many rows. |
+| `moe_replica_replan_above` | `0.0` | *Primus:* `per_microbatch`: keep the slots while the busiest rank stays within this multiple of the mean load (with `moe_replica_scope: node`, of the busiest node's mean load); `0` plans every micro-batch. |
+| `moe_replica_async_comm` | `true` | *Primus:* push slot weights right after planning and return slot gradients overlapped with the backward. |
+| `moe_replica_log_interval` | `0` | *Primus:* log the busiest rank's load before and after planning, the replicas (and how many are on another node than their owner) and the slot transfer times every N plans; `0` is off. |
 
 
 ### 10.7 Logit softcapping (Primus / Grok-style)
