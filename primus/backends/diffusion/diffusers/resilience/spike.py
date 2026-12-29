@@ -14,6 +14,10 @@ Both actions are bounded: ``rollback`` stops the run after ``max_rollbacks`` rol
 after ``max_consecutive_skips`` skipped steps in a row (an accepted loss resets the count). Skipped losses
 never enter the median, so after a permanent shift of the loss level, or a loss that stays NaN, every later
 step would be skipped and the run would end with no updates.
+
+The window of accepted losses and the counters are part of a checkpoint (``state_dict`` / ``load_state_dict``, the
+state provider of ``register.py``), so a run resumed from it decides as the uninterrupted run would: it does not
+refill the window and wait out ``min_steps`` again before it can see a spike.
 """
 
 from __future__ import annotations
@@ -22,7 +26,7 @@ import logging
 import math
 from collections import deque
 from statistics import median
-from typing import Deque, Optional, Tuple
+from typing import Any, Deque, Dict, Mapping, Optional, Tuple
 
 _LOG = logging.getLogger(__name__)
 
@@ -51,6 +55,8 @@ class LossSpikeGuard:
         self.consecutive_rollbacks = 0
         self.consecutive_skips = 0
         self._rolled_back_from = -1
+        self._in_run = False  #: between ``begin_run`` and ``end_run``: a state load is then a rollback's
+        self._restored = False  #: a state was loaded before the run began: ``begin_run`` keeps it
 
     def is_spike(self, loss: float) -> bool:
         if not math.isfinite(loss):
@@ -104,3 +110,45 @@ class LossSpikeGuard:
         self.consecutive_rollbacks = 0
         self.consecutive_skips = 0
         self._rolled_back_from = -1
+
+    # ------------------------------------------------------------------ run boundaries and checkpoint state
+    def begin_run(self, window: int) -> None:
+        """Train begin. A run that resumed from a checkpoint continues the saved window and counters (the loop
+        loads them before this call); any other run starts empty. ``window`` is the configured size, which may
+        differ from the saved run's (the newest losses are kept)."""
+        if self._restored:
+            self.history = deque(self.history, maxlen=max(1, window))
+        else:
+            self.reset_run_state(window)
+        self._restored = False
+        self._in_run = True
+
+    def end_run(self) -> None:
+        """Train end or abort."""
+        self._restored = False
+        self._in_run = False
+
+    def state_dict(self) -> Dict[str, Any]:
+        """The window and the counters, as plain lists and numbers (a new copy on every call)."""
+        return {
+            "history": [[s, v] for s, v in self.history],
+            "spikes": self.spikes,
+            "consecutive_rollbacks": self.consecutive_rollbacks,
+            "consecutive_skips": self.consecutive_skips,
+            "rolled_back_from": self._rolled_back_from,
+        }
+
+    def load_state_dict(self, state: Mapping[str, Any]) -> None:
+        """Restore a saved state. Before the run begins (a resume) everything comes back. During a run it is a
+        rollback restoring its checkpoint: only the window does, because the counters of the rollbacks since then
+        are what bound the retries (restoring them would let a persistent spike roll back for ever)."""
+        saved = [(int(s), float(v)) for s, v in state["history"]]
+        # not cut to the current size: ``begin_run`` sets the configured one, keeping the newest losses
+        self.history = deque(saved, maxlen=max(self.history.maxlen or 1, len(saved)))
+        if self._in_run:
+            return
+        self.spikes = int(state["spikes"])
+        self.consecutive_rollbacks = int(state["consecutive_rollbacks"])
+        self.consecutive_skips = int(state["consecutive_skips"])
+        self._rolled_back_from = int(state["rolled_back_from"])
+        self._restored = True

@@ -49,7 +49,8 @@ The quantization, samplers and perf packages are added by the changes that imple
 Off by default (`primus_diffusion_resilience.spike_factor: 0`). A loss above `spike_factor` x the running median of the
 accepted losses, or a non-finite loss, is a spike; skipped losses never enter the median. Both actions are bounded
 (unless `max_consecutive_skips` is 0), so a permanent shift of the loss level ends the run with an error instead of
-skipping every later step.
+skipping every later step. The window of accepted losses and the counters are saved in every checkpoint, so a resumed
+run decides as the uninterrupted one would (a checkpoint written before they were saved starts with an empty window).
 
 | Key | Default | Effect |
 |---|---|---|
