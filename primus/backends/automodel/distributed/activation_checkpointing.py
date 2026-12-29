@@ -475,6 +475,9 @@ class _with_config_overrides:
 # ``torch.utils._python_dispatch._disable_current_modes`` and ``_get_current_dispatch_mode_stack``, and SAC's modes
 # ``torch.utils.checkpoint._CachingTorchDispatchMode`` (forward) and ``_CachedTorchDispatchMode`` (recompute). A
 # method missing from the running build is left alone; if none can be wrapped, apply_keeping_self_attention warns.
+#
+# Upstream: https://github.com/pytorch/pytorch/issues/211720. Remove once torch runs this tuning outside the dispatch
+# modes.
 _TUNING_METHODS = ("autotune_to_one_config", "coordinate_descent_tuning", "_combo_sequential_autotune")
 _TUNING_MARKER = "_primus_tuning_outside_checkpoint"
 # Methods replaced by install_tuning_outside_checkpoint, and what they were, for uninstall_tuning_outside_checkpoint.
