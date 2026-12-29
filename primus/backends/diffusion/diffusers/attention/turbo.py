@@ -196,7 +196,13 @@ class AttentionBuildHook:
             )
         set_backend: Optional[Any] = getattr(model, "set_attention_backend", None)
         if set_backend is not None:
-            set_backend("flash")  # the diffusers name whose function install_turbo_attention rebound
+            try:
+                set_backend("flash")  # the diffusers name whose function install_turbo_attention rebound
+            except Exception:
+                # diffusers checks that flash-attn is installed here and raises when it is not, after the FLASH entry
+                # was rebound: put the registry back, so a failed build does not leave Turbo attention half installed
+                db.uninstall_turbo_attention()
+                raise
         _installed = backend
         for reason in db.static_fallback_reasons(model, backend == "fp8"):
             logger.info("[PrimusTurboAttn] backend '%s': %s.", backend, reason)

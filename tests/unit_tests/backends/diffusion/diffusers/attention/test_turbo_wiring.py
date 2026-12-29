@@ -335,6 +335,31 @@ def test_hook_raises_when_install_refused(clean_options, monkeypatch):
         turbo.AttentionBuildHook().apply(object(), None)
 
 
+def test_a_failed_attention_backend_switch_leaves_the_registry_as_it_was(
+    clean_options, fake_turbo, monkeypatch
+):
+    """diffusers' ``set_attention_backend("flash")`` raises when flash-attn is missing, after the hook has rebound the
+    FLASH entry. The failed build must not leave the entry rebound."""
+    import diffusers.models.attention_dispatch as dispatch
+
+    clean_options.declare("primus_diffusion_attention", "backend", "deterministic")
+    clean_options.load({"primus_diffusion_attention": {"backend": "flash"}})
+    monkeypatch.setattr(
+        dispatch, "_CAN_USE_FLASH_ATTN", False
+    )  # the real diffusers check, as without the package
+    registry, flash = dispatch._AttentionBackendRegistry, dispatch.AttentionBackendName.FLASH
+    original = registry._backends[flash]
+    turbo.reset_installed()
+    try:
+        with pytest.raises(RuntimeError, match="flash-attn"):
+            turbo.AttentionBuildHook().apply(tm.tiny_wan(), None)
+        assert registry._backends[flash] is original and not hasattr(original, db.MARKER)
+        assert turbo._installed is None  # the failed build recorded nothing
+    finally:
+        db.uninstall_turbo_attention()
+        turbo.reset_installed()
+
+
 def test_hook_order_convention():
     LORA_ORDER = 250  # engine.engine.LORA_ORDER; the engine is not imported here
     assert turbo.ATTENTION_HOOK_ORDER < 200 < LORA_ORDER < cp.CP_HOOK_ORDER < 300
