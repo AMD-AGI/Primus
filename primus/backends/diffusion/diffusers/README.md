@@ -31,7 +31,7 @@ raises with a did-you-mean hint and the accepted list):
 | `data` | `source`, `path`, `rejected_path` (`preference_pairs` only) |
 | `parallelism` | `dp_replicate` (HSDP groups), `sp_size` (context-parallel degree), `ring_degree` (ring part of `sp_size`, default 1) |
 | `optimizer` | `lr`, `weight_decay`, `betas`, `eps`, `max_grad_norm` (a positive number clips to that norm; `null` turns clipping off; zero or a negative number is refused at setup), `impl` (`torch` default: `torch.optim.AdamW`; `local_shard`: fused AdamW run on each FSDP2 shard's local tensor, a port of native `LocalShardAdamW`, same `state_dict`; `fused`: `AdamW(fused=True)` on plain tensors; `auto`: `local_shard` when every parameter is a Shard/Replicate DTensor, else `fused`, else `torch` with the reason logged; the impl is re-applied after a checkpoint load, so a resume under the other impl runs the configured one) |
-| `lr_scheduler` | `type`, `warmup_steps` |
+| `lr_scheduler` | `type` (`constant` default, or `linear_warmup`), `warmup_steps` (a positive value needs `type: linear_warmup`; with `constant` it is refused at setup) |
 | `checkpoint` | `resume` |
 
 * Context parallelism is configured in one place: `parallelism.sp_size` is the total degree, `parallelism.ring_degree` the ring part
