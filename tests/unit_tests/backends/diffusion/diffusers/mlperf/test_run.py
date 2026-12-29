@@ -29,7 +29,10 @@ from primus.backends.diffusion.diffusers.mlperf.callback import (  # noqa: E402
     MLPerfCallback,
     MLPerfStopGuard,
 )
-from primus.backends.diffusion.diffusers.mlperf.config import SECTION  # noqa: E402
+from primus.backends.diffusion.diffusers.mlperf.config import (  # noqa: E402
+    SECTION,
+    MlperfConfig,
+)
 from primus.backends.diffusion.diffusers.models.flux.model import (  # noqa: E402
     PrimusFluxTransformer,
 )
@@ -651,3 +654,30 @@ def test_on_setup_needs_a_log_path_and_the_mllog_package(tmp_path, fresh_options
     MLPerfCallback(logger_factory=lambda cfg, trainer: None).on_setup(
         _setup_trainer(output_dir=str(tmp_path))
     )
+
+
+def test_a_log_that_already_holds_a_run_is_refused_at_setup_and_where_it_is_opened(tmp_path, fresh_options):
+    """mllog appends: a relaunch from step 0 (no checkpoint to refuse) would write a second header and RUN_START."""
+    log = tmp_path / "mlperf.log"
+    options.load({SECTION: {**MLPERF, "output_file": str(log)}})
+    cb = MLPerfCallback()
+    cb.on_setup(_setup_trainer())  # no file yet
+    log.write_text("")
+    cb.on_setup(_setup_trainer())  # an empty file holds nothing
+    log.write_text(':::MLLOG {"key": "run_start"}\n')
+    with pytest.raises(ValueError, match=r"already holds a log.*primus_diffusion_mlperf\.output_file"):
+        cb.on_setup(_setup_trainer())
+    # the default path under training.output_dir
+    options.load({SECTION: MLPERF})
+    default = tmp_path / "out" / "mlperf_compliance.log"
+    default.parent.mkdir()
+    default.write_text("x\n")
+    with pytest.raises(ValueError, match=r"already holds a log"):
+        cb.on_setup(_setup_trainer(output_dir=str(tmp_path / "out")))
+    # where the log is opened (a loop that did not go through setup), before mllog is configured
+    pytest.importorskip("mlperf_logging")
+    import types
+
+    cfg = MlperfConfig.from_options()
+    with pytest.raises(ValueError, match=r"already holds a log"):
+        MLPerfCallback._open_logger(cfg, types.SimpleNamespace(output_dir=str(tmp_path / "out")))

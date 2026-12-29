@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import logging
 import math
+import os
 import time
 from typing import Any, Callable, Optional
 
@@ -107,13 +108,22 @@ class MLPerfCallback(BaseStepCallback):
 
     @staticmethod
     def _log_path(cfg: MlperfConfig, output_dir: Optional[str]) -> str:
-        """The mllog file, from ``output_file`` or the default under ``training.output_dir``; it must be named. Checked
-        at setup and again where it is opened."""
+        """The mllog file, from ``output_file`` or the default under ``training.output_dir``. It must be named and must
+        not hold a log already: mllog appends, so a relaunch that starts at step 0 would add a second header and
+        ``RUN_START`` to the first run's log, and the checker rejects a log with two. Checked at setup (on every rank,
+        before any rank writes the log) and again where rank 0 opens it."""
         path = cfg.output_file or (f"{output_dir}/mlperf_compliance.log" if output_dir else None)
         if not path:
             raise ValueError(
                 "MLPerf mode needs primus_diffusion_mlperf.output_file (or training.output_dir for the default "
                 "<output_dir>/mlperf_compliance.log)"
+            )
+        if os.path.exists(path) and os.path.getsize(path) > 0:
+            raise ValueError(
+                f"the MLPerf log {path} already holds a log: a second run would append its header and RUN_START to "
+                "it, and the checker rejects a log with two. Remove the file, or set "
+                "primus_diffusion_mlperf.output_file to a new path (the default <output_dir>/mlperf_compliance.log "
+                "follows training.output_dir)"
             )
         return path
 

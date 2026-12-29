@@ -355,7 +355,8 @@ weights, both directions), `init.py` (TorchTitan init: the native rules, drawn i
     `clear_caches` and `config_filename` have no default (the log must state what the launcher did). `mlperf_logging` is
     imported only in this mode. The `primus_diffusion_mlperf` section, the objective name and the ignored objective options
     are also validated at `DiffusersTrainer.setup()` (the callback's `on_setup`), before the model is built. Leave `training.output_dir` unset for a timed run (the loop would save and export after the
-    stop) and give `primus_diffusion_mlperf.output_file`.
+    stop) and give `primus_diffusion_mlperf.output_file`. The log holds one run: setup refuses a log file that is not empty
+    (mllog appends, and the checker rejects two `RUN_START`s), so a relaunch needs a new path.
   * *Refused in this mode*: resuming (`training.resume` / a step > 0 at `on_train_begin`; the timer, the evaluation index and
     the data position would not be those of a fresh run), the loss-spike guard, `spike_factor > 0` with any `spike_action` (a rollback reloads a checkpoint and rewinds the
     timed run, a skip leaves `samples_count` ahead of the updates; refused at setup), a non-bf16 compute dtype or objective dtype (sigma / t and the noise are bf16 as native; there is no `sigma_dtype` option), and, for `submission_division: closed`, an
