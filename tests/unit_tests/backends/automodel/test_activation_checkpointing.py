@@ -650,13 +650,14 @@ class TestCarriedCompileConfig:
     def test_an_on_carry_that_raises_leaves_nothing_set(self):
         """``on_carry`` runs once the recompute context is entered; if it raises (a logging handler, say), the
         recompute's dispatch mode and the overrides must both be gone from the thread."""
+        # First, so that the test skips without torch.
+        compiler_config = _compiler_config()
         from torch.utils._python_dispatch import is_in_torch_dispatch_mode
         from torch.utils.checkpoint import (
             CheckpointPolicy,
             create_selective_checkpoint_contexts,
         )
 
-        compiler_config = _compiler_config()
         overrides = {"torch.compiler.config": {"compile_on_one_rank": True}}
         calls = []
 
