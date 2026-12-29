@@ -23,6 +23,7 @@ from .rmsnorm_g90 import (
     _BWD_PROGS,
     _BWD_WARPS,
     _glue_main_grad,
+    _reduce_dgamma_to_main_grad,
     _rms_dg_reduce_kernel,
     _sb_row,
 )
@@ -192,19 +193,10 @@ class RMSNormResidualG90Fn(torch.autograd.Function):
         wparam, ctx.wparam = ctx.wparam, None
         mg = _glue_main_grad(wparam) if wparam is not None else None
         if mg is not None:
-            from primus_turbo.pytorch.ops.utils import (
-                _get_dummy_wgrad,
-                main_grad_first_write,
-            )
-
-            first = main_grad_first_write(wparam)
-            if first and mg.dtype == g.dtype:
-                _rms_dg_reduce_kernel[(triton.cdiv(H, 64),)](dgp, mg.view(-1), P, H, BH=64, BP=64, num_warps=4)
-            else:
-                dg = torch.empty_like(g)
-                _rms_dg_reduce_kernel[(triton.cdiv(H, 64),)](dgp, dg, P, H, BH=64, BP=64, num_warps=4)
-                mg.view(-1).copy_(dg) if first else mg.view(-1).add_(dg)
-            return dxv, dxv, _get_dummy_wgrad(list(g.shape), g.dtype), None
+            dummy = _reduce_dgamma_to_main_grad(dgp, mg, wparam, g, P, H)
+            return dxv, dxv, dummy, None
+        if wparam is not None and hasattr(wparam, "grad_added_to_main_grad"):
+            wparam.grad_added_to_main_grad = False
         dg = torch.empty_like(g)
         _rms_dg_reduce_kernel[(triton.cdiv(H, 64),)](dgp, dg, P, H, BH=64, BP=64, num_warps=4)
         return dxv, dxv, dg, None

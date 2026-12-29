@@ -1,0 +1,99 @@
+###############################################################################
+# Copyright (c) 2026, Advanced Micro Devices, Inc. All rights reserved.
+#
+# See LICENSE for license information.
+###############################################################################
+"""Guards for PR #1793 review fixes: opt-in defaults, EP predicate, stamp attrs, QK shape checks."""
+
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from primus.backends.megatron.core.fusions.qk_norm_rope_bshd import (
+    qk_norm_rope_bshd_supported,
+)
+from primus.backends.megatron.core.transformer.v4_attention_kernels._triton_common.rmsnorm_g90 import (
+    rmsnorm_g90_enabled,
+)
+from primus.backends.megatron.patches.turbo import (
+    mega_moe_compiled_launch_patches,
+    mega_moe_host_sync_patches,
+    mega_moe_patches,
+)
+from primus.backends.megatron.patches.turbo.mega_moe_host_sync_patches import (
+    MEGA_MOE_TOPK_ATTR,
+)
+from primus.core.patches import PatchContext
+
+
+def test_rmsnorm_g90_defaults_off(monkeypatch):
+    monkeypatch.delenv("PRIMUS_RMSNORM_G90", raising=False)
+    assert rmsnorm_g90_enabled() is False
+    monkeypatch.setenv("PRIMUS_RMSNORM_G90", "1")
+    assert rmsnorm_g90_enabled() is True
+    monkeypatch.setenv("PRIMUS_RMSNORM_G90", "0")
+    assert rmsnorm_g90_enabled() is False
+
+
+def test_mega_moe_host_sync_gates_default_off(monkeypatch):
+    monkeypatch.delenv("PRIMUS_MEGA_MOE_SKIP_RE_TOPK", raising=False)
+    monkeypatch.delenv("PRIMUS_MEGA_MOE_DISPATCH_NO_D2H", raising=False)
+    assert mega_moe_host_sync_patches._skip_re_topk_enabled() is False
+    assert mega_moe_host_sync_patches._dispatch_no_d2h_enabled() is False
+    monkeypatch.setenv("PRIMUS_MEGA_MOE_SKIP_RE_TOPK", "1")
+    assert mega_moe_host_sync_patches._skip_re_topk_enabled() is True
+
+
+def test_compiled_launch_defaults_off(monkeypatch):
+    monkeypatch.delenv("PRIMUS_MEGA_MOE_COMPILED_LAUNCH", raising=False)
+    assert mega_moe_compiled_launch_patches._enabled_launchers() == frozenset()
+    monkeypatch.setenv("PRIMUS_MEGA_MOE_COMPILED_LAUNCH", "1")
+    assert "_compiled_dispatch_prologue" in mega_moe_compiled_launch_patches._enabled_launchers()
+
+
+@pytest.mark.parametrize("ep, expected", [(1, False), (4, True), (8, True), (9, False)])
+def test_mega_moe_ep_predicate(monkeypatch, ep, expected):
+    monkeypatch.setattr(mega_moe_patches, "is_primus_turbo_can_patch", lambda _ctx: True)
+    monkeypatch.setattr(
+        mega_moe_patches,
+        "get_args",
+        lambda _ctx: SimpleNamespace(
+            use_turbo_mega_moe=True, bf16=True, expert_model_parallel_size=ep
+        ),
+    )
+    assert mega_moe_patches._is_turbo_mega_moe_can_patch(None) is expected
+
+
+def test_mega_moe_topk_attr_distinct_from_musespark():
+    # MuseSpark's contract (muse_spark/moe.py) — avoid importing that module here
+    # (it pulls Megatron + aiter JIT and needs a GPU).
+    assert MEGA_MOE_TOPK_ATTR == "_primus_mega_moe_topk"
+    assert MEGA_MOE_TOPK_ATTR != "_primus_dispatch_topk"
+
+
+def test_qk_norm_rope_bshd_supported_accepts_qwen_shape():
+    # S=4, B=2, NG=2, R=2, D=16 -> power-of-two arange extents
+    S, B, NG, R, D = 4, 2, 2, 2, 16
+    qkv = torch.empty(S, B, NG, (R + 2) * D)
+    freqs = torch.empty(S, D)
+    assert qk_norm_rope_bshd_supported(qkv, freqs, (R * D, D, D)) is None
+
+
+def test_qk_norm_rope_bshd_supported_rejects_non_pow2_heads():
+    S, B, NG, R, D = 4, 2, 3, 2, 16  # NG=3 is not a power of two
+    qkv = torch.empty(S, B, NG, (R + 2) * D)
+    freqs = torch.empty(S, D)
+    why = qk_norm_rope_bshd_supported(qkv, freqs, (R * D, D, D))
+    assert why is not None
+    assert "power-of-two" in why
+
+
+def test_host_sync_requires_gfx1250(monkeypatch):
+    monkeypatch.setattr(mega_moe_host_sync_patches, "is_gfx1250", lambda: False)
+    monkeypatch.setattr(
+        mega_moe_host_sync_patches, "_is_turbo_mega_moe_can_patch", lambda _ctx: True
+    )
+    monkeypatch.setenv("PRIMUS_MEGA_MOE_SKIP_RE_TOPK", "1")
+    ctx = PatchContext(backend="megatron", phase="before_train", extra={})
+    assert mega_moe_host_sync_patches._host_sync_patch_enabled(ctx) is False

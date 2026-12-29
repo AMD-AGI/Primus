@@ -8,7 +8,7 @@
 Forward: 2 rows per program. Backward: 256 programs x row blocks (dx + a per-program dgamma partial in
 registers), then a column-parallel deterministic reduction of the partials. MI455X, [4096, H] bf16, fwd+bwd:
 H=4096 53.3 -> 32.5 us, H=1024 44.1 -> 29.3 us, H=512 38.8 -> 25.3 us vs primus_turbo.ops.rmsnorm.
-``PRIMUS_RMSNORM_G90=0`` restores the Turbo op.
+``PRIMUS_RMSNORM_G90=1`` opts into this kernel; unset / ``0`` keeps the Turbo op.
 """
 
 from __future__ import annotations
@@ -25,12 +25,15 @@ _BWD_WARPS = int(os.environ.get("PRIMUS_RMSNORM_G90_BWD_WARPS", "8"))
 
 
 def rmsnorm_g90_enabled() -> bool:
-    return os.environ.get("PRIMUS_RMSNORM_G90", "1") != "0"
+    # Opt-in: do not silently replace Turbo RMSNorm on MI300/MI355/etc.
+    return os.environ.get("PRIMUS_RMSNORM_G90", "0") == "1"
 
 
 def _glue_main_grad(gamma):
     """PRIMUS_GLUE_RMSNORM=1: ``gamma.main_grad`` when dgamma can be written into it directly, else None."""
     if os.environ.get("PRIMUS_GLUE_RMSNORM", "0") != "1":
+        return None
+    if not torch.is_grad_enabled():
         return None
     mg = getattr(gamma, "main_grad", None)
     if (
@@ -45,6 +48,30 @@ def _glue_main_grad(gamma):
     ):
         return mg
     return None
+
+
+def _reduce_dgamma_to_main_grad(dgp, mg, wparam, g, P, H):
+    """Reduce fp32 partials into ``main_grad`` without a bf16 intermediate."""
+    from primus_turbo.pytorch.ops.utils import (
+        _get_dummy_wgrad,
+        main_grad_first_write,
+    )
+
+    first = main_grad_first_write(wparam)
+    if first and mg.dtype == torch.float32:
+        _rms_dg_reduce_kernel[(triton.cdiv(H, 64),)](
+            dgp, mg.view(-1), P, H, BH=64, BP=64, num_warps=4
+        )
+    else:
+        dg_fp32 = torch.empty((H,), dtype=torch.float32, device=dgp.device)
+        _rms_dg_reduce_kernel[(triton.cdiv(H, 64),)](
+            dgp, dg_fp32, P, H, BH=64, BP=64, num_warps=4
+        )
+        if first:
+            mg.view(-1).copy_(dg_fp32.to(dtype=mg.dtype))
+        else:
+            mg.view(-1).add_(dg_fp32.to(dtype=mg.dtype))
+    return _get_dummy_wgrad(list(g.shape), g.dtype)
 
 
 @triton.jit
@@ -251,24 +278,14 @@ class RMSNormG90Fn(torch.autograd.Function):
                 dy2, x2, g, rstd, dx, dgp, M, H, BH=BH, RB=rb, ROWS_PER_PROG=rpp, num_warps=_BWD_WARPS, **sbk
             )
         wparam, ctx.wparam = ctx.wparam, None
+        # Re-check glue in backward so a forward claim under no_grad / eval cannot drop dgamma.
         mg = _glue_main_grad(wparam) if wparam is not None else None
         if mg is not None:
-            from primus_turbo.pytorch.ops.utils import (
-                _get_dummy_wgrad,
-                main_grad_first_write,
-            )
-
-            first = main_grad_first_write(wparam)
-            if first and mg.dtype == g.dtype:
-                # beta 0: the reduce stores into main_grad exactly the bits the DDP hook would have copied
-                _rms_dg_reduce_kernel[(triton.cdiv(H, 64),)](
-                    dgp, mg.view(-1), P, H, BH=64, BP=64, num_warps=4
-                )
-            else:
-                dg = torch.empty_like(g)
-                _rms_dg_reduce_kernel[(triton.cdiv(H, 64),)](dgp, dg, P, H, BH=64, BP=64, num_warps=4)
-                mg.view(-1).copy_(dg) if first else mg.view(-1).add_(dg)
-            return dx.view(ctx.x_shape), _get_dummy_wgrad(list(g.shape), g.dtype), None, None
+            dummy = _reduce_dgamma_to_main_grad(dgp, mg, wparam, g, P, H)
+            return dx.view(ctx.x_shape), dummy, None, None
+        if wparam is not None and hasattr(wparam, "grad_added_to_main_grad"):
+            # Forward claimed main_grad but glue no longer applies; clear so DDP takes returned dg.
+            wparam.grad_added_to_main_grad = False
         dg = torch.empty_like(g)
         _rms_dg_reduce_kernel[(triton.cdiv(H, 64),)](dgp, dg, P, H, BH=64, BP=64, num_warps=4)
         return dx.view(ctx.x_shape), dg, None, None

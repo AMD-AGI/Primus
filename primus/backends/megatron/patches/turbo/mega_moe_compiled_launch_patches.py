@@ -20,9 +20,10 @@ on the autotuner and launches through it, the way flydsl's own autotuner times c
 way Turbo's attention launchers (``flash_attn_utils._run_compiled``) already do. The key includes
 each tensor's shape, so a kernel whose code depends on a shape still gets its own specialization.
 
-Only the launchers named in ``PRIMUS_MEGA_MOE_COMPILED_LAUNCH`` (comma-separated function names,
-default ``_compiled_dispatch_prologue``) take this path; ``PRIMUS_MEGA_MOE_COMPILED_LAUNCH=0`` turns
-it off. Launchers with ``reset_to_zero`` keep the original path.
+Only the launchers named in ``PRIMUS_MEGA_MOE_COMPILED_LAUNCH`` (comma-separated function names)
+take this path. Default is off; ``PRIMUS_MEGA_MOE_COMPILED_LAUNCH=1`` (or
+``_compiled_dispatch_prologue``) enables the dispatch-prologue launcher. Launchers with
+``reset_to_zero`` keep the original path.
 """
 
 import inspect
@@ -32,13 +33,15 @@ from primus.backends.megatron.patches.turbo.mega_moe_patches import (
     _is_turbo_mega_moe_can_patch,
 )
 from primus.core.patches import PatchContext, register_patch
+from primus.core.utils.gpu_arch import is_gfx1250
 from primus.core.utils.module_utils import log_rank_0, warning_rank_0
 
 _DEFAULT_LAUNCHERS = "_compiled_dispatch_prologue"
 
 
 def _enabled_launchers():
-    value = os.environ.get("PRIMUS_MEGA_MOE_COMPILED_LAUNCH", _DEFAULT_LAUNCHERS).strip()
+    # Opt-in: unset / 0 / false leaves MegaMoE launches on Turbo's autotuner path.
+    value = os.environ.get("PRIMUS_MEGA_MOE_COMPILED_LAUNCH", "0").strip()
     if value in ("", "0", "false", "False", "off"):
         return frozenset()
     if value in ("1", "true", "True", "on"):
@@ -47,7 +50,7 @@ def _enabled_launchers():
 
 
 def _is_compiled_launch_enabled(ctx: PatchContext) -> bool:
-    return bool(_enabled_launchers()) and _is_turbo_mega_moe_can_patch(ctx)
+    return is_gfx1250() and bool(_enabled_launchers()) and _is_turbo_mega_moe_can_patch(ctx)
 
 
 @register_patch(

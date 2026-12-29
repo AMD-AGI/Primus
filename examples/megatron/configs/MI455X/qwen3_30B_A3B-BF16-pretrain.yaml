@@ -9,9 +9,11 @@
 # Adapted from examples/megatron/configs/MI355X/qwen3_30B_A3B-BF16-pretrain.yaml
 # following MI455X/gpt_oss_20B-BF16-pretrain.yaml and
 # MI455X/llama3.1_8B-BF16-pretrain.yaml.
-# Full 48-layer model, EP4, seq 4096, no activation recompute. Attention runs
-# on Primus-Turbo FlyDSL kernels (PRIMUS_TURBO_ATTN_BACKEND=flydsl); DeepEP
-# and sync-free MoE are off on gfx1250.
+# Full 48-layer model, EP4 (PRIMUS_EP), seq 4096, no activation recompute.
+# Attention: Primus-Turbo FlyDSL (PRIMUS_TURBO_ATTN_BACKEND=flydsl).
+# MoE: Megatron dispatcher + Turbo grouped GEMM (use_turbo_mega_moe is off;
+# DeepEP and sync-free MoE are off on gfx1250). Opt-in MI455X kernels below
+# (code defaults are off so other arches stay unchanged).
 ###############################################################################
 
 work_group: ${PRIMUS_TEAM:amd}
@@ -21,6 +23,11 @@ workspace: ${PRIMUS_WORKSPACE:./output}
 
 env:
   PYTORCH_CUDA_ALLOC_CONF: "expandable_segments:True"
+  PRIMUS_TURBO_ATTN_BACKEND: flydsl
+  # Faster than FlyDSL QK-norm+RoPE for Qwen head_dim 128 on gfx1250
+  PRIMUS_QK_NORM_ROPE_TRITON: "1"
+  # Triton RMSNorm used by PrimusTurboRMSNorm on this recipe only
+  PRIMUS_RMSNORM_G90: "1"
 
 modules:
   pre_trainer:
@@ -121,6 +128,8 @@ modules:
       use_turbo_fused_qk_rmsnorm_rope: true
       use_turbo_norm_te_linear: true
       use_turbo_rms_norm: true
+      # MegaMoE requires 1 < EP <= 8; this recipe uses stock MoE + Turbo grouped GEMM
+      use_turbo_mega_moe: false
       # DeepEP times out on gfx1250 ("DeepEP error: CPU recv timeout")
       use_turbo_deepep: false
       # sync-free MoE off on MI455X

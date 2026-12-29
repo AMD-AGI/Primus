@@ -553,21 +553,34 @@ class PrimusTurboMegaMoELayer(MegatronModule):
         probs, routing_map = self.router(hidden_states, padding_mask, **router_kwargs)
         probs = probs.reshape(-1, self.config.num_moe_experts)
 
-        # Prefer fused-router indices (PRIMUS_MEGA_MOE_SKIP_RE_TOPK) to avoid a second
+        # Prefer fused-router indices (PRIMUS_MEGA_MOE_SKIP_RE_TOPK=1) to avoid a second
         # bitonicSortKVInPlace on the dense map — the idle bubble after that sort was
         # ~0.4 ms/layer on case 23. Falls back to probs.topk when the map has no stamp.
-        fused = getattr(routing_map, "_primus_dispatch_topk", None) if routing_map is not None else None
-        if (
-            fused is not None
-            and os.environ.get("PRIMUS_MEGA_MOE_SKIP_RE_TOPK", "1").strip().lower()
-            not in ("0", "false", "off", "no")
-        ):
+        # Prefer MegaMoE's own stamp; also accept MuseSpark's 3-tuple on DISPATCH_TOPK_ATTR.
+        fused = None
+        if routing_map is not None:
+            fused = getattr(routing_map, "_primus_mega_moe_topk", None)
+            if fused is None:
+                fused = getattr(routing_map, "_primus_dispatch_topk", None)
+        skip_re_topk = os.environ.get("PRIMUS_MEGA_MOE_SKIP_RE_TOPK", "0").strip().lower() not in (
+            "0",
+            "false",
+            "off",
+            "no",
+            "",
+        )
+        if fused is not None and skip_re_topk:
             if len(fused) == 3:
                 # MuseSpark stamp: (ascending, topk_order, weights)
                 _, topk_idx, topk_weights = fused
-            else:
+            elif len(fused) == 1:
                 (topk_idx,) = fused
-                topk_weights = probs.gather(1, topk_idx.long()).to(torch.float32)
+                if topk_idx.dim() != 2 or topk_idx.shape[-1] != self.router.topk:
+                    topk_weights, topk_idx = probs.topk(self.router.topk, dim=-1)
+                else:
+                    topk_weights = probs.gather(1, topk_idx.long()).to(probs.dtype)
+            else:
+                topk_weights, topk_idx = probs.topk(self.router.topk, dim=-1)
         else:
             topk_weights, topk_idx = probs.topk(self.router.topk, dim=-1)
 

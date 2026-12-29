@@ -4,20 +4,23 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""Cut MegaMoE host-sync / GPU-idle bubbles on gfx1250 image Turbo.
+"""Cut MegaMoE host-sync / GPU-idle bubbles on gfx1250 image Turbo (opt-in).
 
 Two sources from the case-23 gap report (~+3.39 s/iter of non-kernel idle):
 
 1. ``at::native::bitonicSortKVInPlace`` from ``probs.topk`` in ``MegaMoE.forward``.
    Turbo's fused router already computed ``output_topk_indices`` but discarded them.
-   ``PRIMUS_MEGA_MOE_SKIP_RE_TOPK=1`` (default) attaches those indices to the routing
+   ``PRIMUS_MEGA_MOE_SKIP_RE_TOPK=1`` (opt-in) attaches those indices to the routing
    map so MegaMoE can gather weights without a second top-k.
 
 2. ``num_tokens_per_expert_prefix[-1].item()`` in gfx1250
    ``dispatch_prologue_flydsl_kernel`` — a D2H sync every layer that stalls CPU
-   lookahead. ``PRIMUS_MEGA_MOE_DISPATCH_NO_D2H=1`` (default) keeps the worst-case
+   lookahead. ``PRIMUS_MEGA_MOE_DISPATCH_NO_D2H=1`` (opt-in) keeps the worst-case
    pool span (same as the bf16 prologue path) so no host wait is needed; live
    tiles stay bounded on device by ``num_tile_blocks``.
+
+Both gates default off so existing MegaMoE users (e.g. MI355X EP>1) are unchanged.
+Indices are stamped on ``MEGA_MOE_TOPK_ATTR``, not MuseSpark's ``DISPATCH_TOPK_ATTR``.
 """
 
 from __future__ import annotations
@@ -28,42 +31,43 @@ from primus.backends.megatron.patches.turbo.mega_moe_patches import (
     _is_turbo_mega_moe_can_patch,
 )
 from primus.core.patches import PatchContext, register_patch
+from primus.core.utils.gpu_arch import is_gfx1250
 from primus.core.utils.module_utils import log_rank_0, warning_rank_0
 
-# Shared with muse_spark.moe so a map stamped there is also consumed by MegaMoE.
-DISPATCH_TOPK_ATTR = "_primus_dispatch_topk"
+# MegaMoE-only stamp. Do not reuse MuseSpark's DISPATCH_TOPK_ATTR (3-tuple).
+MEGA_MOE_TOPK_ATTR = "_primus_mega_moe_topk"
+
+
+def _env_on(name: str, default: str = "0") -> bool:
+    return os.environ.get(name, default).strip().lower() not in (
+        "0",
+        "false",
+        "off",
+        "no",
+        "",
+    )
 
 
 def _skip_re_topk_enabled() -> bool:
-    return os.environ.get("PRIMUS_MEGA_MOE_SKIP_RE_TOPK", "1").strip().lower() not in (
-        "0",
-        "false",
-        "off",
-        "no",
-    )
+    return _env_on("PRIMUS_MEGA_MOE_SKIP_RE_TOPK", "0")
 
 
 def _dispatch_no_d2h_enabled() -> bool:
-    return os.environ.get("PRIMUS_MEGA_MOE_DISPATCH_NO_D2H", "1").strip().lower() not in (
-        "0",
-        "false",
-        "off",
-        "no",
-    )
+    return _env_on("PRIMUS_MEGA_MOE_DISPATCH_NO_D2H", "0")
 
 
 def _host_sync_patch_enabled(ctx: PatchContext) -> bool:
-    return _is_turbo_mega_moe_can_patch(ctx) and (
-        _skip_re_topk_enabled() or _dispatch_no_d2h_enabled()
+    # gfx1250-only: do not rewrite fused-router / prologue on other arches.
+    return (
+        is_gfx1250()
+        and _is_turbo_mega_moe_can_patch(ctx)
+        and (_skip_re_topk_enabled() or _dispatch_no_d2h_enabled())
     )
 
 
 def _patch_fused_router_attach_indices() -> bool:
-    """Stamp fused-router top-k indices onto the routing map."""
+    """Wrap fused-router forward and stamp MegaMoE top-k indices onto the routing map."""
     try:
-        from primus_turbo.pytorch.kernels.moe.fused_moe_router_impl import (
-            fused_moe_router_fwd,
-        )
         from primus_turbo.pytorch.ops.moe import fused_moe_router as router_mod
     except ImportError as exc:
         warning_rank_0(
@@ -75,53 +79,17 @@ def _patch_fused_router_attach_indices() -> bool:
     if getattr(fn_cls, "_primus_attach_topk_indices", False):
         return True
 
-    import torch
+    # Keep Turbo's forward / backward pair in sync; only attach the stamp.
+    _orig_forward = fn_cls.forward
 
     @staticmethod
-    def forward(
-        ctx,
-        logits,
-        topk: int,
-        groups: int,
-        selected_groups: int,
-        score_function: str = "sigmoid",
-        scaling_factor=1.0,
-    ):
-        s, e = logits.shape
-        if groups is None:
-            groups = 1
-            selected_groups = 1
-        assert (groups & (groups - 1)) == 0
-        assert selected_groups <= groups
-        assert e % groups == 0, "experts must be divisible by groups"
-        if scaling_factor is None:
-            scaling_factor = 1.0
-
-        (
-            output_scores,
-            output_topk_indices,
-            raw_topk_logits,
-            output_probs,
-            output_routing_map,
-        ) = fused_moe_router_fwd(
-            logits, s, e, groups, topk, selected_groups, score_function, scaling_factor
-        )
-
-        ctx.save_for_backward(
-            logits,
-            output_scores,
-            output_topk_indices,
-            output_probs,
-            raw_topk_logits,
-            output_routing_map,
-        )
-        ctx.logit_shape = logits.shape
-        ctx.scaling_factor = scaling_factor
-        ctx.score_function = score_function
-        routing_map = output_routing_map.bool()
-        # MegaMoE / MuseSpark consume (asc, order, weights) or (indices,).
-        setattr(routing_map, DISPATCH_TOPK_ATTR, (output_topk_indices,))
-        return output_scores, output_probs, routing_map
+    def forward(ctx, *args, **kwargs):
+        scores, probs, routing_map = _orig_forward(ctx, *args, **kwargs)
+        saved = getattr(ctx, "saved_tensors", ())
+        # Turbo saves (logits, scores, topk_indices, probs, raw_logits, routing_map).
+        if len(saved) >= 3:
+            setattr(routing_map, MEGA_MOE_TOPK_ATTR, (saved[2],))
+        return scores, probs, routing_map
 
     fn_cls.forward = forward
     fn_cls._primus_attach_topk_indices = True

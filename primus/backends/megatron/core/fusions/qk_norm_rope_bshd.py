@@ -5,21 +5,26 @@
 ###############################################################################
 """QKV split + per-head Q/K RMSNorm + RoPE + sbhd->bshd relayout in one Triton kernel (fwd and bwd).
 
-GPT-OSS (qk_layernorm, head dim 64) on gfx1250, where Turbo's FlyDSL ``fused_qkv_rmsnorm_rope`` is
-gfx950-only. Megatron's path otherwise runs: QKV split + reshape copy, two RMSNorm kernels (the Q-norm
-backward over 2M rows of 64 is ~2.3 ms per layer with Turbo's Triton RMSNorm), two TE RoPE kernels,
-bshd ``.contiguous()`` copies in front of attention and a ``torch.cat`` for the split's backward.
+Used for Qwen3 (head_dim 128) and GPT-OSS (head_dim 64) when ``PRIMUS_QK_NORM_ROPE_TRITON=1``.
+On gfx1250, Turbo's FlyDSL ``fused_qkv_rmsnorm_rope`` may already accept head_dim 128 but can be
+slower than this Triton path; on older Turbo builds FlyDSL is gfx950-only. Megatron's unfused path
+otherwise runs: QKV split + reshape copy, two RMSNorm kernels, two TE RoPE kernels, and bshd
+``.contiguous()`` copies in front of attention.
 
     fwd: n = x * rstd * g  (rstd = 1/sqrt(mean(x^2) + eps), fp32),  y = rope(n)    [q, k];  v copied
     bwd: dn = rope^T(dy);  dx = rstd * (dn*g - xhat * mean(dn*g*xhat)),  dg = sum_rows(dn * xhat)
 
-q / k / v are returned as [s, b, h, d] views of bshd-contiguous storage (like ``qkv_rope_bshd``); the
-backward reads dq / dk / dv with any (s, b, h) strides and writes d(mixed_qkv) plus per-program dgamma
-partials (reduced with one torch.sum). rstd is recomputed in the backward (nothing extra is saved:
-mixed_qkv replaces the two RMSNorm inputs the unfused path keeps).
+q / k / v are returned as [s, b, h, d] views of bshd-contiguous storage; the backward reads dq / dk /
+dv with any (s, b, h) strides and writes d(mixed_qkv) plus per-program dgamma partials.
+
+Constraints (see ``qk_norm_rope_bshd_supported``): full rotary only, ``(S*B) % TOK == 0``, and
+power-of-two Triton arange extents over ``D/2``, ``NG``, and ``NG*R``.
 """
 
+from __future__ import annotations
+
 import os
+from typing import Optional
 
 import torch
 import triton
@@ -228,22 +233,50 @@ _CFG = {"TOK_F": 1, "TOK_B": 2, "warps_f": 1, "warps_b": 1,
         "v2_warps": int(os.environ.get("PRIMUS_QKNR_BWD_V2_WARPS", "2"))}
 
 
+def _is_power_of_two(n: int) -> bool:
+    return n > 0 and (n & (n - 1)) == 0
+
+
+def qk_norm_rope_bshd_supported(qkv, freqs, split_sizes, tok: Optional[int] = None) -> Optional[str]:
+    """Return a rejection reason, or ``None`` if the Triton kernel can run this shape."""
+    if qkv.dim() != 4:
+        return f"qk_norm_rope_bshd expects qkv rank 4, got {tuple(qkv.shape)}"
+    S, B, NG, W = qkv.shape
+    qw, kw, vw = split_sizes
+    D = kw
+    if not (vw == D and qw % D == 0 and qw + kw + vw == W):
+        return f"qk_norm_rope_bshd unsupported split_sizes={split_sizes} for W={W}"
+    R = qw // D
+    if not (_is_power_of_two(D // 2) and _is_power_of_two(NG) and _is_power_of_two(NG * R)):
+        return (
+            f"qk_norm_rope_bshd needs power-of-two D/2, NG, NG*R "
+            f"(got D={D}, NG={NG}, R={R})"
+        )
+    f = freqs.reshape(freqs.shape[0], -1)
+    if f.shape[1] != D:
+        return f"qk_norm_rope_bshd partial rotary not supported ({tuple(freqs.shape)} vs d={D})"
+    tok = _CFG["TOK_F"] if tok is None else tok
+    if (S * B) % tok != 0:
+        return f"qk_norm_rope_bshd needs (S*B) % {tok} == 0 (got S={S}, B={B})"
+    return None
+
+
 class QKNormRoPEBSHD(torch.autograd.Function):
     @staticmethod
     def forward(ctx, qkv, q_gamma, k_gamma, freqs, split_sizes, eps):
         S, B, NG, W = qkv.shape
         qw, kw, vw = split_sizes
         D = kw
-        assert vw == D and qw % D == 0 and qw + kw + vw == W, (split_sizes, qkv.shape)
+        why = qk_norm_rope_bshd_supported(qkv, freqs, split_sizes)
+        if why is not None:
+            raise ValueError(why)
         R = qw // D
         f = freqs.reshape(freqs.shape[0], -1)[:S].float().contiguous()
-        assert f.shape[1] == D, f"partial rotary not supported ({freqs.shape} vs d={D})"
         qkv = qkv.contiguous()
         nq = B * S * NG * R * D
         nk = B * S * NG * D
         buf = torch.empty(nq + 2 * nk, dtype=qkv.dtype, device=qkv.device)
         tok = _CFG["TOK_F"]
-        assert (S * B) % tok == 0
         _fwd_kernel[(S * B // tok,)](qkv, f, q_gamma, k_gamma, buf, S, B, nq, nq + nk, float(eps),
                                      NG=NG, R=R, D=D, TOK=tok, num_warps=_CFG["warps_f"])
         ctx.save_for_backward(qkv, q_gamma, k_gamma, f)
