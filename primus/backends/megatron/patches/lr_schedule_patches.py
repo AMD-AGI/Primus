@@ -94,6 +94,18 @@ def _reference_lr_enabled(ctx: PatchContext) -> bool:
     return args is not None and getattr(args, "reference_lr_warmup", False)
 
 
+# Attribute set on the get_lr this patch installs. ``functools.wraps`` copies it onto a wrapper put
+# around ours, so a name comparison is not needed to recognise the install.
+_REFERENCE_WRAPPER_MARKER = "_primus_reference_lr_warmup"
+
+
+def reference_lr_warmup_installed() -> bool:
+    """Whether ``OptimizerParamScheduler.get_lr`` is the reference warmup this patch installs."""
+    from megatron.core.optimizer_param_scheduler import OptimizerParamScheduler
+
+    return bool(getattr(OptimizerParamScheduler.get_lr, _REFERENCE_WRAPPER_MARKER, False))
+
+
 @register_patch(
     "megatron.lr_schedule.reference_warmup",
     backend="megatron",
@@ -107,7 +119,8 @@ def patch_reference_lr_warmup(ctx: PatchContext):
 
     # Backstop only: patch failures are logged, not raised, so validate_reference_lr_warmup in
     # rocm_arg_validation is what refuses this combination (and ramp-up, and a non-zero
-    # lr_warmup_init) before training starts.
+    # lr_warmup_init) before training starts. It also refuses a run whose get_lr is not the one
+    # installed below, which is how a failure of this patch to install stops the run.
     if getattr(get_args(ctx), "nemo_aligned_lr_warmup", False):
         raise ValueError(
             "reference_lr_warmup and nemo_aligned_lr_warmup are mutually exclusive: they are two "
@@ -127,6 +140,7 @@ def patch_reference_lr_warmup(ctx: PatchContext):
             return self.init_lr + (max_lr - self.init_lr) * factor
         return _original_get_lr(self, param_group)
 
+    setattr(_reference_get_lr, _REFERENCE_WRAPPER_MARKER, True)
     OptimizerParamScheduler.get_lr = _reference_get_lr
     log_rank_0(
         "[Patch:reference_lr_warmup] Patched get_lr warmup: "
