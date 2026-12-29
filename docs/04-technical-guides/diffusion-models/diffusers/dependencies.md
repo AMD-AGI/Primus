@@ -1,8 +1,10 @@
 # Diffusers path: dependencies and ownership
 
 The diffusers path (`model.impl: diffusers`) needs newer `diffusers`, `torchao` (and on v26.8 `peft`) than the
-`rocm/primus` image ships. They are pinned in one file, installed only for this path, and kept apart from the packages the
-Megatron, TorchTitan and native diffusion backends use.
+`rocm/primus` image ships. They are pinned in one file. The prepare hook installs diffusers, transformers and peft from it for
+this path only, but into the running Python environment, so they replace the image's copies for every later run in the same
+container, whatever its backend. The hook never installs torchao: the image must ship it built for ROCm, and the hook stops
+with a message when the installed one is older than the pin.
 
 ## Pins
 
@@ -12,7 +14,7 @@ Source of truth: `primus/backends/diffusion/diffusers/requirements.txt`. Keep th
 |---|---|---|
 | diffusers | 0.43.0 | the model classes Primus subclasses (Wan, Flux, Qwen-Image); 0.43.0 also ships the context-parallel plans (`_cp_plan`) for Flux, Qwen-Image, Wan and FLUX.2 |
 | transformers | >=5.10,<6 | text encoders for the generation path and the pipeline classes; the lower bound is what the `rocm/primus` v26.8 and v26.10 images ship (5.10.0). The suites mostly ran with 5.18.0; the CPU unit directory (1241 tests) also passed with diffusers 0.43.0 + transformers 5.10.0 + tokenizers 0.22.2 + huggingface_hub 1.33.0 on v26.8 (one run; that transformers release is marked yanked on PyPI, and the GPU paths were not run with it). The `<6` bound is a precaution, not a tested limit |
-| torchao | >=0.16.0 | diffusers 0.43.0 needs `torchao.quantization.FqnToConfig` to load a model whenever torchao is installed; on the image's 0.15 dev build, loading a model fails |
+| torchao | >=0.16.0 | diffusers 0.43.0 needs `torchao.quantization.FqnToConfig` to load a model whenever torchao is installed; on the image's 0.15 dev build, loading a model fails. The hook does not install it: the PyPI wheel's compiled extensions need CUDA libraries (`libcudart.so.13`, `libtorch_cuda.so`) that a ROCm torch does not have |
 | peft | >=0.22.0 | LoRA on the diffusers modules; the v26.10 image ships 0.22.0 |
 
 ## What the images contain
@@ -27,21 +29,23 @@ Source of truth: `primus/backends/diffusion/diffusers/requirements.txt`. Keep th
 | diffusers | 0.38.0 | 0.38.0 | replaced by 0.43.0 |
 | transformers | 5.10.0 | 5.10.0 | already satisfies >=5.10,<6 |
 | tokenizers | 0.22.2 | not recorded in the probe | follows transformers |
-| torchao | 0.15.0 (dev build) | 0.15.0 (dev build) | replaced by >=0.16.0 |
+| torchao | 0.15.0 (dev build) | 0.15.0 (dev build) | not installed by the hook; the image must already ship >=0.16.0, so a diffusers run on these images stops at the hook (see below) |
 | peft | 0.21.2 | 0.22.0 | v26.10 already satisfies >=0.22.0 |
 | safetensors | 0.8.0 | 0.8.0 | not touched |
 
-The v26.8 column comes from `pip list` in the image. The v26.10 column comes from `pip list` and a read-only inspection of the image (no GPU run). The CPU unit suite passes on both images in a container without a GPU, with the isolated pin install; a test whose feature needs a newer torch than the image skips and names the torch member it needs. The GPU paths were not validated on v26.10: no model, precision (FP8/MX), parallelism (TP/CP/EP), kept op or convergence result was run there. On either image the pins change diffusers and torchao (and peft on v26.8) and leave
-torch, triton and Primus-Turbo alone; v26.10 additionally has no `primus-mllog` (`mlperf_common` and `mlperf_logging` are
+The v26.8 column comes from `pip list` in the image. The v26.10 column comes from `pip list` and a read-only inspection of the image (no GPU run). The CPU unit suite passes on both images in a container without a GPU, with the isolated pin install; a test whose feature needs a newer torch than the image skips and names the torch member it needs. The GPU paths were not validated on v26.10: no model, precision (FP8/MX), parallelism (TP/CP/EP), kept op or convergence result was run there. On either image the hook changes diffusers (and peft on v26.8) and leaves
+torch, triton, torchao and Primus-Turbo alone; v26.10 additionally has no `primus-mllog` (`mlperf_common` and `mlperf_logging` are
 present) and its Turbo still lacks the `linear_nt` / gated-residual ops, as v26.8 does.
 
 ## How the pins are installed
 
 * Training runs: the diffusion prepare hook (`runner/helpers/hooks/train/pretrain/diffusion/prepare.py`) checks the
-  config structure, installs `requirements.txt` for `model.impl: diffusers` runs only (unless `PRIMUS_SKIP_PIP=1`), then, in
-  a fresh process, checks that the installed packages satisfy `requirements.txt`, that diffusers and transformers import
-  together, and that every `primus_diffusion_*` section and key in the config is one the backend declares.
-  Native runs, including the MLPerf Flux recipe, never reach it. The diffusion hook `00_install_requirements.sh` (the
+  config structure, then for `model.impl: diffusers` runs only (unless `PRIMUS_SKIP_PIP=1`, which skips both steps) stops
+  when the installed torchao is older than its pin, and installs diffusers, transformers and peft with
+  `pip install --no-deps -c requirements.txt`, so torch, triton, torchao and the other packages stay as the image has them.
+  Then, in a fresh process, it checks that the installed packages satisfy `requirements.txt`, that diffusers and transformers
+  import together, and that every `primus_diffusion_*` section and key in the config is one the backend declares.
+  Native runs, including the MLPerf Flux recipe, never reach it; the packages it installs stay in the container afterwards. The diffusion hook `00_install_requirements.sh` (the
   native requirements) runs before it, as for native runs, so a structurally bad config installs nothing in this hook only.
 * CI: the CI image carries the pins. `.github/workflows/docker/Dockerfile` installs diffusers, torchao and peft at the versions
   of `requirements.txt` on top of `BASE_IMAGE` (a temporary block, to be deleted once the base image ships them). So
@@ -50,7 +54,8 @@ present) and its Turbo still lacks the `linear_nt` / gated-residual ops, as v26.
   when an installed package does not satisfy `requirements.txt`; that is what happens on an image without the pins, such as
   the stock `rocm/primus:v26.8` image (the trainer, engine, loop, model, objective, sampler, export, MLPerf, most
   resilience and sync-free tests are skipped there).
-* Locally: `pip install -r primus/backends/diffusion/diffusers/requirements.txt` into a scratch environment or
+* Locally: `pip install --no-deps -c primus/backends/diffusion/diffusers/requirements.txt diffusers transformers peft` into a
+  scratch environment (torchao comes with the environment) or
   `pip install --no-deps --target <dir>` with `PYTHONPATH=<dir> pytest ...`, to keep the image's torch and triton.
 
 ## Other requirements

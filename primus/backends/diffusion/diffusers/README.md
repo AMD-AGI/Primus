@@ -1,13 +1,18 @@
 # Diffusers path (`model.impl: diffusers`)
 
 A diffusers-based training path next to the native diffusion backend. The native path
-(including the MLPerf Flux recipe and its Python environment) is untouched and stays the default.
+(including the MLPerf Flux recipe) is untouched and stays the default: its code never reaches this path's install. Its Python
+environment is not kept apart, though: a `model.impl: diffusers` run installs the pinned diffusers, transformers and peft into the
+running container (see `docs/04-technical-guides/diffusion-models/diffusers/dependencies.md`), and a native run later in the
+same container finds them there.
 
 * Inside this package `import diffusers` is still the external library: only the full path
   `primus.backends.diffusion.diffusers` names this package (`tests/.../test_library_not_shadowed.py` guards it).
   Hazard: do not run Python with the working directory `primus/backends/diffusion/`, where `import diffusers` finds this
   package instead of the library (the guard test pins it). Run from the repository root.
-* Pinned environment: `requirements.txt` (installed by the diffusion prepare hook only for this impl).
+* Pinned environment: `requirements.txt`. The diffusion prepare hook installs diffusers, transformers and peft from it, only for
+  this impl (`pip install --no-deps -c requirements.txt`). It never installs torchao: it stops with a message when the image's
+  torchao is older than the pin, and `PRIMUS_SKIP_PIP=1` skips the install and that check.
 * Everything is imported through registries and protocols, so a package never edits another one.
 
 ## Configuration: what each section does
@@ -663,10 +668,11 @@ Kernels live in Primus-Turbo; Primus-Turbo is imported by `quantization/turbo.py
 
 ## Tests
 
-Install the pinned dependencies once (`diffusers`, `transformers`, `torchao>=0.16`, `peft`):
+Install the pinned dependencies once (`diffusers`, `transformers`, `peft`; `torchao>=0.16` must already be in the
+environment, as in the CI image: the prepare hook installs the same way and never installs torchao):
 
 ```bash
-pip install -r primus/backends/diffusion/diffusers/requirements.txt
+pip install --no-deps -c primus/backends/diffusion/diffusers/requirements.txt diffusers transformers peft
 ```
 
 CPU suite (no GPU needed; the tiny-model tests build small random Wan and Qwen-Image transformers):
