@@ -30,13 +30,15 @@ pip install --cache-dir="${PIP_CACHE_DIR}" "onnx==1.20.0rc1"
 pip install --cache-dir="${PIP_CACHE_DIR}" -U nvidia-modelopt
 pip install --cache-dir="${PIP_CACHE_DIR}" -U nvidia_resiliency_ext
 
-pip install --cache-dir="${PIP_CACHE_DIR}" -U "datasets>=2.14.0,<5.1.0"
+# No -U: keep the image's datasets, which matches its transformers and huggingface-hub.
+pip install --cache-dir="${PIP_CACHE_DIR}" "datasets>=2.14.0,<5.3.0"
 
 pip install --cache-dir="${PIP_CACHE_DIR}" -r "${SCRIPT_DIR}/requirements-megatron-bridge.txt"
 
 # mlperf-logging: use the Primus image / pip install -r requirements.txt (6.1.0-rc2); do not pip here.
 
-# datasets 5.x requires fsspec<=2026.4.0; megatron-bridge deps may upgrade it.
-pip install --cache-dir="${PIP_CACHE_DIR}" 'fsspec>=2023.1.0,<=2026.4.0'
+# datasets 5.0.1 requires fsspec<=2026.6.0; megatron-bridge deps may upgrade it. Do not cap
+# lower: 2026.6.0 fixes CVE-2026-104851 and the image's s3fs needs it.
+pip install --cache-dir="${PIP_CACHE_DIR}" 'fsspec>=2023.1.0,<=2026.6.0'
 
 echo "[OK] Megatron-Bridge dependencies installed"

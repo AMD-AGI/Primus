@@ -40,6 +40,16 @@ def reset_in_kernel_balances(model):
         advance_weight_generation()
 
 
+def reset_moe_replica_schedulers(model):
+    """The warmup micro-batch is not part of a step of the MoE replica schedulers (``moe_replica_planner``): make
+    them forget it, dropping its slot gradients."""
+    for model_chunk in model:
+        for m in model_chunk.modules():
+            replica = getattr(getattr(m, "token_dispatcher", None), "replica", None)
+            if replica is not None:
+                replica.reset()
+
+
 def run_pp_warmup(forward_step_func, model, optimizer, config):
     """Run a single fake forward+backward on every pipeline-parallel rank in parallel.
 
@@ -266,8 +276,10 @@ def run_pp_warmup(forward_step_func, model, optimizer, config):
     torch.cuda.synchronize()
 
     # --- 6. Wipe every trace of the warmup ---------------------------------------
-    # MegaMoE in-kernel balance first, so that the slot gradients it gathers land in the main_grad zeroed next
+    # MegaMoE in-kernel balance and MoE expert replication first, so that the slot gradients they still gather or
+    # return land in the main_grad zeroed next
     reset_in_kernel_balances(model)
+    reset_moe_replica_schedulers(model)
     # (a) main_grad buffers
     for model_chunk in model:
         if hasattr(model_chunk, "zero_grad_buffer"):

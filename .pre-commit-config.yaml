@@ -8,7 +8,9 @@
 # Vendored code is linted upstream; keep hooks focused on Primus-owned paths.
 # The DLRMv4 trainer package is not reformatted: it is kept close to its MLPerf
 # reference (diffable), and its kernel tests compare source text and bits.
-exclude: ^(third_party/|primus/backends/recommendation/dlrm_v4/src/)
+# The transformers 4.57.3 Flax files under transformers_flax_compat are kept
+# diffable against upstream the same way (see its VENDORED.md).
+exclude: ^(third_party/|primus/backends/recommendation/dlrm_v4/src/|primus/backends/maxdiffusion/_shims/transformers_flax_compat/(models/[^/]+/)?modeling_flax_[a-z0-9_]+\.py$)
 
 repos:
   - repo: https://github.com/pre-commit/pre-commit-hooks
