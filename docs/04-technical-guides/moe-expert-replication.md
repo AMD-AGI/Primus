@@ -8,7 +8,7 @@ Design discussion and the alternatives considered: [AMD-AGI/Primus#1502](https:/
 
 ## Prerequisites
 
-- MoE layers on Primus-Turbo: the DeepEP token dispatcher (`use_turbo_deepep: true`) or Megatron's alltoall dispatcher (`moe_token_dispatcher_type: alltoall` with `use_turbo_deepep: false`), and the Turbo grouped GEMM (`use_turbo_grouped_gemm: true`, `moe_grouped_gemm: true`), `turbo_grouped_gemm_backend` `default` or `triton`.
+- MoE layers on Primus-Turbo: the DeepEP token dispatcher (`use_turbo_deepep: true`), the ZeroEP token dispatcher (`use_turbo_zero_ep: true`, one node, pipeline parallel size 1; EP x (E / EP + `moe_replica_slots`) at most 1024; checked on CPU only so far) or Megatron's alltoall dispatcher (`moe_token_dispatcher_type: alltoall` with `use_turbo_deepep: false`), and the Turbo grouped GEMM (`use_turbo_grouped_gemm: true`, `moe_grouped_gemm: true`), `turbo_grouped_gemm_backend` `default` or `triton`.
 - A Primus-Turbo whose `grouped_gemm` takes the weights as a list of segments ([AMD-AGI/Primus-Turbo#675](https://github.com/AMD-AGI/Primus-Turbo/pull/675)). With an older Primus-Turbo, enabling replication raises an error at startup; rebuild Primus-Turbo from a commit that has it (the Primus CI image is built from the commit pinned as `PRIMUS_TURBO_COMMIT` in `.github/workflows/ci.yaml`).
 - BF16 experts, tensor and expert tensor parallel size 1, no token dropping. Pipeline parallelism, also interleaved (virtual stages), and, with the Turbo DeepEP dispatcher, the EP communication overlap (`overlap_moe_expert_parallel_comm`, with Megatron's schedules) work with both placements ([Pipeline parallelism](#pipeline-parallelism)).
 

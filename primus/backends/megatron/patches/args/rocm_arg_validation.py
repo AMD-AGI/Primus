@@ -460,14 +460,16 @@ def _cuda_graphs_enabled(args) -> bool:
 
 # patch_primus_pipeline schedules verified end to end with replication
 _MOE_REPLICA_PRIMUS_PIPELINES = ("1f1b", "1f1b-interleaved", "zero-bubble", "zbv-formatted")
+# experts one ZeroEP dispatch takes (Primus-Turbo kMaxExperts, csrc/include/primus_turbo/zero_ep.h)
+_ZERO_EP_MAX_EXPERTS = 1024
 
 
 def validate_moe_replica(args) -> None:
-    """Dynamic expert replication (``moe_replica_planner``): BF16 Turbo grouped GEMM, TP 1, with the Turbo DeepEP
-    or Megatron's alltoall token dispatcher.
+    """Dynamic expert replication (``moe_replica_planner``): BF16 Turbo grouped GEMM, TP 1, with the Turbo DeepEP,
+    the Turbo ZeroEP or Megatron's alltoall token dispatcher.
 
-    The replicas live in the dispatcher (``PrimusTurboDeepEPTokenDispatcher`` or
-    ``PrimusReplicaAlltoAllTokenDispatcher``) and ``PrimusTurboGroupedLinear``; a combination they do not handle
+    The replicas live in the dispatcher (``PrimusTurboDeepEPTokenDispatcher``, ``PrimusTurboZeroEPTokenDispatcher``
+    or ``PrimusReplicaAlltoAllTokenDispatcher``) and ``PrimusTurboGroupedLinear``; a combination they do not handle
     would silently run without replicas or lose replica gradients, so it is rejected here.
     """
     planner = getattr(args, "moe_replica_planner", None)
@@ -519,6 +521,8 @@ def validate_moe_replica(args) -> None:
     for required in ("enable_primus_turbo", "use_turbo_grouped_gemm", "moe_grouped_gemm"):
         if not getattr(args, required, False):
             raise ValueError(f"{option} requires {required}=True.")
+    if getattr(args, "use_turbo_deepep", False) and getattr(args, "use_turbo_zero_ep", False):
+        raise ValueError(f"{option}: use_turbo_deepep and use_turbo_zero_ep are exclusive, turn one off.")
     dispatcher = replica_dispatcher(args)
     if dispatcher is None:
         raise ValueError(
@@ -542,6 +546,12 @@ def validate_moe_replica(args) -> None:
         raise ValueError(
             f"moe_replica_planner=moonep requires moe_replica_slots >= num_experts / "
             f"expert_model_parallel_size = {num_experts // ep}, got {slots}."
+        )
+    if dispatcher == "turbo_zero_ep" and ep * (num_experts // ep + slots) > _ZERO_EP_MAX_EXPERTS:
+        raise ValueError(
+            f"{option} with use_turbo_zero_ep builds the dispatcher for expert_model_parallel_size * (num_experts / "
+            f"expert_model_parallel_size + moe_replica_slots) = {ep * (num_experts // ep + slots)} physical experts, "
+            f"ZeroEP takes at most {_ZERO_EP_MAX_EXPERTS}; lower moe_replica_slots."
         )
     backend = getattr(args, "turbo_grouped_gemm_backend", "default")
     if _bf16_grouped_gemm_backend(backend) not in ("default", "triton"):

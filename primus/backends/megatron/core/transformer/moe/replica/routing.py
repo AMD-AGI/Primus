@@ -27,13 +27,14 @@ def replica_dispatcher(args) -> Optional[str]:
     (``PrimusReplicaAlltoAllTokenDispatcher``, installed by the megatron.moe.replica_alltoall patch),
     ``"turbo_deepep"`` (``PrimusTurboDeepEPTokenDispatcher``), ``"turbo_zero_ep"``
     (``PrimusTurboZeroEPTokenDispatcher``), or None when none replicates. The argument validation and the
-    alltoall patch both decide with it; a new dispatcher is added here."""
+    alltoall patch both decide with it; a new dispatcher is added here. The ZeroEP patch sets the dispatcher type to
+    flex whatever the model's yaml says, so ZeroEP is picked before alltoall."""
+    if getattr(args, "use_turbo_zero_ep", False) and not getattr(args, "use_turbo_deepep", False):
+        return "turbo_zero_ep"
     if getattr(args, "moe_token_dispatcher_type", None) == "alltoall":
         return "alltoall"
     if getattr(args, "use_turbo_deepep", False):
         return "turbo_deepep"
-    if getattr(args, "use_turbo_zero_ep", False):
-        return "turbo_zero_ep"
     return None
 
 

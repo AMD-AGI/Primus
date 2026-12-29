@@ -106,6 +106,14 @@ def test_phys_routing_map(group):
         ({"moe_token_dispatcher_type": "alltoall"}, "alltoall"),
         ({"moe_token_dispatcher_type": "flex", "use_turbo_deepep": True}, "turbo_deepep"),
         ({"moe_token_dispatcher_type": "flex", "use_turbo_zero_ep": True}, "turbo_zero_ep"),
+        # the ZeroEP patch sets the type to flex, so the model yaml's alltoall does not pick the alltoall dispatcher
+        ({"moe_token_dispatcher_type": "alltoall", "use_turbo_zero_ep": True}, "turbo_zero_ep"),
+        # unchanged for DeepEP; with both on the validation rejects the combination
+        ({"moe_token_dispatcher_type": "alltoall", "use_turbo_deepep": True}, "alltoall"),
+        (
+            {"moe_token_dispatcher_type": "flex", "use_turbo_deepep": True, "use_turbo_zero_ep": True},
+            "turbo_deepep",
+        ),
         ({"moe_token_dispatcher_type": "allgather"}, None),
     ],
 )

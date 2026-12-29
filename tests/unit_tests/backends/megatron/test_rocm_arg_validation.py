@@ -482,6 +482,15 @@ def test_moe_replica_off_is_noop():
         {"use_turbo_deepep": False, "moe_token_dispatcher_type": "alltoall"},
         # Primus-Turbo's ZeroEP dispatcher, built for the physical experts like DeepEP
         {"use_turbo_deepep": False, "use_turbo_zero_ep": True},
+        # the ZeroEP patch sets the dispatcher type to flex, so a model yaml's alltoall gets no alltoall checks
+        {
+            "use_turbo_deepep": False,
+            "use_turbo_zero_ep": True,
+            "moe_token_dispatcher_type": "alltoall",
+            "moe_shared_expert_overlap": True,
+        },
+        # EP 8 x (256 / 8 + 96) = 1024 physical experts, ZeroEP's most
+        {"use_turbo_deepep": False, "use_turbo_zero_ep": True, "moe_replica_slots": 96},
     ],
 )
 def test_moe_replica_accepts_supported(overrides):
@@ -505,6 +514,11 @@ def test_moe_replica_accepts_supported(overrides):
         (
             {"use_turbo_deepep": False, "moe_token_dispatcher_type": "allgather"},
             "requires use_turbo_deepep=True, use_turbo_zero_ep=True or moe_token_dispatcher_type=alltoall",
+        ),
+        ({"use_turbo_zero_ep": True}, "use_turbo_deepep and use_turbo_zero_ep are exclusive"),
+        (
+            {"use_turbo_deepep": False, "use_turbo_zero_ep": True, "moe_replica_slots": 97},
+            "= 1032 physical experts, ZeroEP takes at most 1024",
         ),
         (
             {

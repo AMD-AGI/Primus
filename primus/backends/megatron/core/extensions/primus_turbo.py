@@ -3365,9 +3365,9 @@ class PrimusTurboZeroEPTokenDispatcher(MoETokenDispatcher):
     """
     PrimusTurbo token dispatcher over the SDMA copy engines (gfx1250, gfx950; one node).
 
-    Tokens land expert-major in a fixed receive region, so there is no permute and no host sync;
-    rows past the last expert's are left uninitialized and are not combined. The dispatcher
-    keeps one micro-batch in flight, so pipeline parallelism is not supported.
+    Tokens land expert-major in a staging buffer, so there is no permute and no host sync; the
+    dispatched input is [sum(tokens_per_expert), hidden]. Pipeline parallelism is not verified with
+    it and is rejected.
 
     With --moe-shared-expert-overlap the shared expert runs on the current stream while the copy
     engines move the rows: fc1 and the activation during the dispatch, fc2 during the combine (and
@@ -3402,14 +3402,26 @@ class PrimusTurboZeroEPTokenDispatcher(MoETokenDispatcher):
         # owning a contiguous block of L + B, so the rows arrive in the L + B groups of ReplicaSlots.weight_segments
         self.router = ReplicaRouter.from_args(args, config.num_moe_experts, self.ep_group, self.tp_size)
         self.replica = self.router.scheduler if self.router is not None else None
+        num_experts = self.router.num_physical if self.router is not None else config.num_moe_experts
+        # a dispatch that does not fit the staging buffer delivers nothing: 0 sizes it for the worst case, so
+        # nothing can overflow; a smaller recv_rows raises at the dispatch that overflowed (one host sync each)
+        recv_rows = args.turbo_zero_ep_recv_rows
+        if not recv_rows:
+            recv_rows = primus_turbo_torch.ops.ZeroEPPool.worst_case_rows(
+                self.ep_size, num_experts, config.moe_router_topk, max_tokens
+            )
+            overflow_check_interval = 0
+        else:
+            overflow_check_interval = 1
         self.zero_ep_dispatcher = primus_turbo_torch.modules.ZeroEPTokenDispatcher(
-            num_experts=self.router.num_physical if self.router is not None else config.num_moe_experts,
+            num_experts=num_experts,
             router_topk=config.moe_router_topk,
             ep_group=self.ep_group,
             hidden_size=config.hidden_size,
             max_tokens=max_tokens,
             num_queues=args.turbo_zero_ep_num_queues or None,
-            recv_rows=args.turbo_zero_ep_recv_rows or None,
+            recv_rows=recv_rows,
+            overflow_check_interval=overflow_check_interval,
         )
         # Placeholder: may get referenced in some Megatron code paths.
         self._comm_manager = self.zero_ep_dispatcher
