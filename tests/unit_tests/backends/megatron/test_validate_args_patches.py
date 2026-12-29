@@ -473,6 +473,8 @@ class TestReferenceLrWarmupGuard:
     """
 
     def _validate(self, monkeypatch, **overrides):
+        # a run that has a warmup, unless the test says otherwise
+        overrides = {"lr_warmup_iters": 10, **overrides}
         _install_fake_megatron(monkeypatch)
         _silence_logging(monkeypatch)
 
@@ -498,6 +500,49 @@ class TestReferenceLrWarmupGuard:
         with pytest.raises(ValueError, match="lr_warmup_init"):
             self._validate(monkeypatch, reference_lr_warmup=True, lr_warmup_init=lr_warmup_init)
 
+    @pytest.mark.parametrize(
+        "settings",
+        [
+            {},
+            {"lr_warmup_fraction": None},
+            {"lr_warmup_fraction": 0.0},
+            {"lr_warmup_fraction": 0},
+            {"lr_warmup_iters": 0, "lr_warmup_samples": 0, "lr_warmup_fraction": None},
+            # Megatron does not reject a negative count; the scheduler's warmup is then empty as well
+            {"lr_warmup_iters": -5},
+            {"lr_warmup_samples": -8},
+            {"lr_warmup_fraction": -0.1},
+        ],
+        ids=[
+            "defaults",
+            "null fraction",
+            "zero fraction",
+            "zero int fraction",
+            "all zero",
+            "negative iterations",
+            "negative samples",
+            "negative fraction",
+        ],
+    )
+    def test_refused_when_no_warmup_is_configured(self, monkeypatch, settings):
+        """Nothing for the patch to replace: the scheduler's warmup branch would never run."""
+        with pytest.raises(ValueError, match="needs a warmup"):
+            self._validate(monkeypatch, reference_lr_warmup=True, **{"lr_warmup_iters": 0, **settings})
+
+    @pytest.mark.parametrize(
+        "settings",
+        [
+            {"lr_warmup_iters": 800},
+            {"lr_warmup_iters": 0, "lr_warmup_samples": 8192},
+            {"lr_warmup_iters": 0, "lr_warmup_fraction": 0.05},
+            {"lr_warmup_iters": 0, "lr_warmup_samples": 0, "lr_warmup_fraction": 0.05},
+        ],
+        ids=["iterations", "samples", "fraction", "fraction with zeros"],
+    )
+    def test_accepted_with_any_one_warmup_setting(self, monkeypatch, settings):
+        args = self._validate(monkeypatch, reference_lr_warmup=True, **settings)
+        assert args._validate_args_called is True
+
     def test_accepted_on_its_own(self, monkeypatch):
         args = self._validate(
             monkeypatch,
@@ -514,6 +559,7 @@ class TestReferenceLrWarmupGuard:
             {"nemo_aligned_lr_warmup": True},
             {"rampup_batch_size": ["64", "64", "1000"]},
             {"lr_warmup_init": 0.1},
+            {"lr_warmup_iters": 0},
         ],
     )
     def test_the_other_warmups_are_untouched_when_the_key_is_off(self, monkeypatch, overrides):

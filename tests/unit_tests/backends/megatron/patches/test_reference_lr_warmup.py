@@ -151,3 +151,66 @@ def test_patch_is_off_unless_the_key_is_set():
     assert lsp._reference_lr_enabled(_ctx(reference_lr_warmup=True)) is True
     assert lsp._reference_lr_enabled(_ctx(reference_lr_warmup=False)) is False
     assert lsp._reference_lr_enabled(_ctx()) is False
+
+
+@pytest.mark.parametrize(
+    "mode,iters,samples,fraction",
+    [
+        # Megatron's validate_args allows only the settings of the run's own mode to be non-zero,
+        # and a fraction only with a zero count in that mode
+        ("iterations", 0, 0, None),
+        ("iterations", 10, 0, None),
+        ("iterations", 0, 0, 0.0),
+        ("iterations", 0, 0, 0.05),
+        ("samples", 0, 0, None),
+        ("samples", 0, 8192, None),
+        ("samples", 0, 0, 0.0),
+        ("samples", 0, 0, 0.05),
+        # a negative setting is not rejected by Megatron's validation; it builds a negative
+        # lr_warmup_steps, which the patched branch never takes
+        ("iterations", -5, 0, None),
+        ("iterations", 0, 0, -0.1),
+        ("samples", 0, -8, None),
+        ("samples", 0, 0, -0.1),
+    ],
+)
+def test_the_no_warmup_refusal_matches_the_warmup_megatrons_scheduler_is_built_with(
+    monkeypatch, mode, iters, samples, fraction
+):
+    """The refusal must fire exactly when the scheduler is built with ``lr_warmup_steps == 0``."""
+    import megatron.training.training as mt
+
+    from primus.backends.megatron.patches.args.rocm_arg_validation import (
+        _lr_warmup_configured,
+    )
+
+    args = SimpleNamespace(
+        train_iters=100 if mode == "iterations" else None,
+        train_samples=800 if mode == "samples" else None,
+        global_batch_size=8,
+        lr_decay_iters=None,
+        lr_decay_samples=None,
+        lr_wsd_decay_iters=None,
+        lr_wsd_decay_samples=None,
+        lr_warmup_iters=iters,
+        lr_warmup_samples=samples,
+        lr_warmup_fraction=fraction,
+        lr_warmup_init=0.0,
+        lr=1.0,
+        min_lr=0.0,
+        lr_decay_style="constant",
+        lr_wsd_decay_style="exponential",
+        start_weight_decay=0.1,
+        end_weight_decay=0.1,
+        weight_decay_incr_style="constant",
+        use_checkpoint_opt_param_scheduler=False,
+        override_opt_param_scheduler=False,
+    )
+    built = {}
+    monkeypatch.setattr(mt, "get_args", lambda: args)
+    monkeypatch.setattr(mt, "update_train_iters", lambda a: None)
+    monkeypatch.setattr(mt, "OptimizerParamScheduler", lambda optimizer, **kw: built.update(kw))
+
+    mt.get_optimizer_param_scheduler(None)
+
+    assert _lr_warmup_configured(args) is (built["lr_warmup_steps"] > 0)
