@@ -13,6 +13,9 @@ from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.training import get_args
 
 from primus.backends.megatron.core.extensions.logits_processor import fused_softcap
+from primus.backends.megatron.patches.turbo.mega_moe_host_sync_patches import (
+    MEGA_MOE_TOPK_ATTR,
+)
 
 
 class PrimusTopKRouter(TopKRouter):
@@ -54,14 +57,14 @@ class PrimusTopKRouter(TopKRouter):
 
         # Preserve fused top-k stamps across the bool view / copy.
         # MuseSpark uses _primus_dispatch_topk (3-tuple); MegaMoE host-sync uses
-        # _primus_mega_moe_topk (1-tuple) so the two cannot collide.
+        # MEGA_MOE_TOPK_ATTR (1-tuple) so the two cannot collide.
         _dispatch_topk = getattr(routing_map, "_primus_dispatch_topk", None)
-        _mega_moe_topk = getattr(routing_map, "_primus_mega_moe_topk", None)
+        _mega_moe_topk = getattr(routing_map, MEGA_MOE_TOPK_ATTR, None)
         routing_map = routing_map.bool()
         if _dispatch_topk is not None:
             setattr(routing_map, "_primus_dispatch_topk", _dispatch_topk)
         if _mega_moe_topk is not None:
-            setattr(routing_map, "_primus_mega_moe_topk", _mega_moe_topk)
+            setattr(routing_map, MEGA_MOE_TOPK_ATTR, _mega_moe_topk)
 
         if self._post_softmax_topk():
             # Turbo's kernel takes the softmax over all experts (pre_softmax semantics). Renormalizing
@@ -73,6 +76,8 @@ class PrimusTopKRouter(TopKRouter):
             probs = probs.type_as(logits)
 
         # Apply token dropping to probs and routing_map.
+        # Capacity dropping replaces routing_map; stamped top-k indices are then
+        # invalid, so intentionally leave stamps off and let MegaMoE use probs.topk.
         if self.config.moe_expert_capacity_factor is not None:
             probs, routing_map = apply_router_token_dropping(
                 probs,
@@ -160,6 +165,8 @@ class PrimusTopKRouter(TopKRouter):
         #                  do here).
         force_load_balancing_type = getattr(args, "moe_router_force_load_balancing_type", "uniform")
         if args.moe_router_force_load_balancing and force_load_balancing_type == "even":
+            # Rebuilds routing_map; any fused top-k stamp is intentionally dropped
+            # (indices no longer match the map — consumers must use scores.topk).
             scores, routing_map = self._force_even_routing(scores, routing_map)
 
         return scores, routing_map
@@ -174,6 +181,7 @@ class PrimusTopKRouter(TopKRouter):
         The original top-k probability magnitudes are carried over to the new
         expert positions (per-slot), keeping ``scores`` and ``routing_map``
         mutually consistent so the MoE combine weights stay correct.
+        Does not copy fused top-k stamps onto ``new_routing_map``.
         """
         num_tokens = routing_map.shape[0]
         num_experts = self.config.num_moe_experts

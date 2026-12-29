@@ -26,8 +26,12 @@ routing weight. Both flavours take them; the ops own how each is applied.
 import contextlib
 import functools
 import inspect
-import os
 from typing import Optional, Tuple
+
+from primus.backends.megatron.patches.turbo.mega_moe_host_sync_patches import (
+    MEGA_MOE_TOPK_ATTR,
+    _skip_re_topk_enabled,
+)
 
 import torch
 import torch.nn.functional as F
@@ -554,22 +558,14 @@ class PrimusTurboMegaMoELayer(MegatronModule):
         probs = probs.reshape(-1, self.config.num_moe_experts)
 
         # Prefer fused-router indices (PRIMUS_MEGA_MOE_SKIP_RE_TOPK=1) to avoid a second
-        # bitonicSortKVInPlace on the dense map — the idle bubble after that sort was
-        # ~0.4 ms/layer on case 23. Falls back to probs.topk when the map has no stamp.
-        # Prefer MegaMoE's own stamp; also accept MuseSpark's 3-tuple on DISPATCH_TOPK_ATTR.
+        # bitonicSortKVInPlace on the dense map. Falls back to probs.topk when the map
+        # has no stamp. Prefer MegaMoE's own stamp; also accept MuseSpark's 3-tuple.
         fused = None
         if routing_map is not None:
-            fused = getattr(routing_map, "_primus_mega_moe_topk", None)
+            fused = getattr(routing_map, MEGA_MOE_TOPK_ATTR, None)
             if fused is None:
                 fused = getattr(routing_map, "_primus_dispatch_topk", None)
-        skip_re_topk = os.environ.get("PRIMUS_MEGA_MOE_SKIP_RE_TOPK", "0").strip().lower() not in (
-            "0",
-            "false",
-            "off",
-            "no",
-            "",
-        )
-        if fused is not None and skip_re_topk:
+        if fused is not None and _skip_re_topk_enabled():
             if len(fused) == 3:
                 # MuseSpark stamp: (ascending, topk_order, weights)
                 _, topk_idx, topk_weights = fused

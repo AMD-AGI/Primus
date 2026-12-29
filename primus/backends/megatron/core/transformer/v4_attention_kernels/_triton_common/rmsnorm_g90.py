@@ -1,5 +1,5 @@
 ###############################################################################
-# Copyright (c) 2025, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026, Advanced Micro Devices, Inc. All rights reserved.
 #
 # See LICENSE for license information.
 ###############################################################################
@@ -22,11 +22,20 @@ import triton.language as tl
 
 _BWD_PROGS = int(os.environ.get("PRIMUS_RMSNORM_G90_BWD_PROGS", "256"))
 _BWD_WARPS = int(os.environ.get("PRIMUS_RMSNORM_G90_BWD_WARPS", "8"))
+# Read once: hot-path backward should not re-parse env every call.
+_DYSB_ENABLED = os.environ.get("PRIMUS_RMSNORM_G90_DYSB", "1") != "0"
+_BWD_MODE = os.environ.get("PRIMUS_RMSNORM_G90_BWD", "loop")
 
 
 def rmsnorm_g90_enabled() -> bool:
     # Opt-in: do not silently replace Turbo RMSNorm on MI300/MI355/etc.
+    # Re-read so tests / late env injection still work; callers may cache the result.
     return os.environ.get("PRIMUS_RMSNORM_G90", "0") == "1"
+
+
+def dysb_enabled() -> bool:
+    """Whether the [B,S,H]-view-of-[S,B,H] dy shortcut is allowed (shared with residual g90)."""
+    return _DYSB_ENABLED
 
 
 def _glue_main_grad(gamma):
@@ -239,7 +248,7 @@ class RMSNormG90Fn(torch.autograd.Function):
             dy.dim() == 3
             and not dy.is_contiguous()
             and dy.stride() == (H, dy.shape[0] * H, 1)
-            and os.environ.get("PRIMUS_RMSNORM_G90_DYSB", "1") != "0"
+            and _DYSB_ENABLED
         ):
             # dy is the [B, S, H] view of a contiguous [S, B, H] gradient: read it in place (no transposing copy)
             dy2 = dy.transpose(0, 1)
@@ -250,7 +259,7 @@ class RMSNormG90Fn(torch.autograd.Function):
                 dy2.dim() == 2
                 and dy2.stride(1) == 1
                 and dy2.stride(0) > H
-                and os.environ.get("PRIMUS_RMSNORM_G90_BWD", "loop") != "split"
+                and _BWD_MODE != "split"
             ):
                 sbk = dict(SDY=dy2.stride(0))  # row-strided dy read in place (no compacting copy)
             elif not dy2.is_contiguous():
@@ -258,7 +267,7 @@ class RMSNormG90Fn(torch.autograd.Function):
         BH = triton.next_power_of_2(H)
         rb = 2 if BH <= 8192 else 1
         dx = torch.empty_like(x2)
-        if os.environ.get("PRIMUS_RMSNORM_G90_BWD", "loop") == "split" and not sbk:
+        if _BWD_MODE == "split" and not sbk:
             # dx row-parallel + dgamma column-parallel partials (two passes over x, dy; no serial row loops)
             _rms_dx_kernel[(triton.cdiv(M, rb),)](dy2, x2, g, rstd, dx, M, H, BH=BH, RB=rb, num_warps=4)
             RS = 64

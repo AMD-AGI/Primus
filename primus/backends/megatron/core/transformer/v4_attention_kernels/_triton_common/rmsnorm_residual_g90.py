@@ -3,7 +3,7 @@
 #
 # See LICENSE for license information.
 ###############################################################################
-"""Residual-add + weighted RMSNorm on the g90 kernels (``PRIMUS_FUSED_RESIDUAL_NORM_G90=1``, osslast).
+"""Residual-add + weighted RMSNorm on the g90 kernels (``PRIMUS_FUSED_RESIDUAL_NORM_G90=1``).
 
 Forward: h = bf16(x + r), y = h * rstd(h) * g  -> (y, h); one pass, no separate add kernel.
 Backward: dx = dr = bf16(bf16(rmsnorm_bwd(dy)) + dh) -- the same two roundings as the unfused
@@ -22,6 +22,7 @@ import os as _os
 from .rmsnorm_g90 import (
     _BWD_PROGS,
     _BWD_WARPS,
+    _DYSB_ENABLED,
     _glue_main_grad,
     _reduce_dgamma_to_main_grad,
     _rms_dg_reduce_kernel,
@@ -30,6 +31,8 @@ from .rmsnorm_g90 import (
 
 
 _STRIDED = _os.environ.get("PRIMUS_RRES_STRIDED", "0") == "1"
+# Whole-row-per-program kernels; keep H within a practical Triton tile budget.
+_MAX_H = int(_os.environ.get("PRIMUS_RMSNORM_G90_MAX_H", "16384"))
 
 
 @triton.jit
@@ -111,13 +114,24 @@ def _rres_bwd_kernel(
 class RMSNormResidualG90Fn(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, r, gamma, eps):  # type: ignore[override]
+        if x.shape != r.shape:
+            raise ValueError(
+                f"rmsnorm_residual_g90 expects x and residual same shape, got {tuple(x.shape)} vs {tuple(r.shape)}"
+            )
+        if x.dtype != r.dtype:
+            raise ValueError(
+                f"rmsnorm_residual_g90 expects x and residual same dtype, got {x.dtype} vs {r.dtype}"
+            )
         H = x.shape[-1]
+        if H > _MAX_H:
+            raise ValueError(
+                f"rmsnorm_residual_g90 H={H} exceeds PRIMUS_RMSNORM_G90_MAX_H={_MAX_H}"
+            )
         x2 = x.reshape(-1, H)
         r2 = r.reshape(-1, H)
         strides = {}
         for nm, t in (("SX", x2), ("SR", r2)):
-            # PRIMUS_RRES_STRIDED=1 (ossnext): a row-strided view (e.g. the padded O-proj output [M, 3072][:, :H])
-            # is read in place instead of a .contiguous() copy; same values
+            # PRIMUS_RRES_STRIDED=1: a row-strided view is read in place instead of .contiguous().
             if not t.is_contiguous() and _STRIDED and t.dim() == 2 and t.stride(1) == 1 and t.stride(0) >= H:
                 strides[nm] = t.stride(0)
         if not x2.is_contiguous() and "SX" not in strides:
@@ -125,18 +139,28 @@ class RMSNormResidualG90Fn(torch.autograd.Function):
         if not r2.is_contiguous() and "SR" not in strides:
             r2 = r2.contiguous()
         M = x2.shape[0]
+        g = gamma.contiguous()
+        ctx.x_shape = x.shape
+        ctx.wparam = None
+        ctx.empty = M == 0
+        if M == 0:
+            # Avoid cdiv-by-zero in the backward partition math.
+            rstd = torch.empty((0,), dtype=torch.float32, device=x.device)
+            ctx.save_for_backward(x2, g, rstd)
+            if _glue_main_grad(gamma) is not None:
+                gamma.grad_added_to_main_grad = True
+                gamma._primus_fwd_claim = True
+                ctx.wparam = gamma
+            return x.new_empty(x.shape), x.new_empty(x.shape)
         BH = triton.next_power_of_2(H)
         rb = 2 if BH <= 8192 else 1
         rstd = torch.empty((M,), dtype=torch.float32, device=x.device)
-        g = gamma.contiguous()
         y = torch.empty_like(x2)
         h = torch.empty_like(x2)
         _rres_fwd_kernel[(triton.cdiv(M, rb),)](
             x2, r2, g, y, h, rstd, M, H, float(eps), BH=BH, RB=rb, num_warps=4, **strides
         )
         ctx.save_for_backward(h, g, rstd)
-        ctx.x_shape = x.shape
-        ctx.wparam = None
         if _glue_main_grad(gamma) is not None:
             gamma.grad_added_to_main_grad = True
             gamma._primus_fwd_claim = True
@@ -147,10 +171,23 @@ class RMSNormResidualG90Fn(torch.autograd.Function):
     def backward(ctx, dy, dh):  # type: ignore[override]
         h2, g, rstd = ctx.saved_tensors
         M, H = h2.shape
+        if ctx.empty or M == 0:
+            zeros = torch.zeros(ctx.x_shape, dtype=h2.dtype, device=h2.device)
+            wparam, ctx.wparam = ctx.wparam, None
+            if wparam is not None and hasattr(wparam, "grad_added_to_main_grad"):
+                wparam.grad_added_to_main_grad = False
+            dg = torch.zeros_like(g)
+            return zeros, zeros, dg, None
         if dy is None:
             dy = torch.zeros(ctx.x_shape, dtype=h2.dtype, device=h2.device)
         sbk = {}
-        if dy.dim() == 3 and not dy.is_contiguous() and dy.stride() == (H, dy.shape[0] * H, 1):
+        # Match rmsnorm_g90: DYSB shortcut is gated by PRIMUS_RMSNORM_G90_DYSB.
+        if (
+            dy.dim() == 3
+            and not dy.is_contiguous()
+            and dy.stride() == (H, dy.shape[0] * H, 1)
+            and _DYSB_ENABLED
+        ):
             dy2 = dy.transpose(0, 1)
             sbk = dict(SEQ=dy.shape[1], BAT=dy.shape[0], DYSB=True)
         else:

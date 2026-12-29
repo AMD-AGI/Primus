@@ -12,13 +12,13 @@ Primus-Turbo's EP-safe ``Autotuner``. On a cache hit that autotuner runs the cho
 plain ``@jit`` call, and flydsl (0.5.x) traces the whole launcher in Python on every such call
 before it looks up any compiled artifact. The prologue unrolls ``grid_blocks x 3`` loads per expert
 inside its loops, so one trace costs ~0.35 s of host time. It runs once per MoE layer per
-micro-batch: at 1 GPU, mbs 8, gbs 2048 (Qwen case 23) that is 48 x 256 traces per forward pass and
-the GPU sits at ~1% busy.
+micro-batch: at 1 GPU, mbs 8, gbs 2048 that is 48 x 256 traces per forward pass and the GPU sits
+at ~1% busy.
 
 This patch keeps a ``CompiledFunction`` per (launcher, config, tensor signature, Constexpr values)
 on the autotuner and launches through it, the way flydsl's own autotuner times candidates and the
 way Turbo's attention launchers (``flash_attn_utils._run_compiled``) already do. The key includes
-each tensor's shape, so a kernel whose code depends on a shape still gets its own specialization.
+each tensor's dtype, shape, strides, and contiguity so a differently-strided input is not reused.
 
 Only the launchers named in ``PRIMUS_MEGA_MOE_COMPILED_LAUNCH`` (comma-separated function names)
 take this path. Default is off; ``PRIMUS_MEGA_MOE_COMPILED_LAUNCH=1`` (or
@@ -99,7 +99,16 @@ def patch_mega_moe_compiled_launch(ctx: PatchContext):
         sig = []
         for i, value in enumerate(values):
             if isinstance(value, torch.Tensor):
-                sig.append(("T", value.dtype, tuple(value.shape), value.device))
+                sig.append(
+                    (
+                        "T",
+                        value.dtype,
+                        tuple(value.shape),
+                        tuple(value.stride()),
+                        value.is_contiguous(),
+                        value.device,
+                    )
+                )
             elif i in pos:
                 sig.append(("C", value))
             else:

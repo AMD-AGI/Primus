@@ -6,7 +6,7 @@
 
 """Cut MegaMoE host-sync / GPU-idle bubbles on gfx1250 image Turbo (opt-in).
 
-Two sources from the case-23 gap report (~+3.39 s/iter of non-kernel idle):
+Two sources of non-kernel idle on gfx1250 MegaMoE:
 
 1. ``at::native::bitonicSortKVInPlace`` from ``probs.topk`` in ``MegaMoE.forward``.
    Turbo's fused router already computed ``output_topk_indices`` but discarded them.

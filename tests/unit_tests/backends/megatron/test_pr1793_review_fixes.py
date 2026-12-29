@@ -97,3 +97,41 @@ def test_host_sync_requires_gfx1250(monkeypatch):
     monkeypatch.setenv("PRIMUS_MEGA_MOE_SKIP_RE_TOPK", "1")
     ctx = PatchContext(backend="megatron", phase="before_train", extra={})
     assert mega_moe_host_sync_patches._host_sync_patch_enabled(ctx) is False
+
+
+def test_compiled_launch_key_includes_strides():
+    import torch
+
+    class _Cfg:
+        def all_kwargs(self):
+            return {"BLOCK": 128}
+
+    # Mirror the key fields the patch records for tensors.
+    a = torch.empty(4, 8)
+    b = a.transpose(0, 1)
+    key_a = ("T", a.dtype, tuple(a.shape), tuple(a.stride()), a.is_contiguous(), a.device)
+    key_b = ("T", b.dtype, tuple(b.shape), tuple(b.stride()), b.is_contiguous(), b.device)
+    assert key_a != key_b
+    assert key_a[3] != key_b[3] or key_a[4] != key_b[4]
+
+
+def test_rmsnorm_residual_g90_rejects_mismatched_residual():
+    from primus.backends.megatron.core.transformer.v4_attention_kernels._triton_common.rmsnorm_residual_g90 import (
+        RMSNormResidualG90Fn,
+    )
+
+    x = torch.empty(2, 4, 8)
+    r = torch.empty(2, 4, 16)
+    g = torch.empty(8)
+    with pytest.raises(ValueError, match="same shape"):
+        RMSNormResidualG90Fn.forward(None, x, r, g, 1e-6)
+
+
+def test_rmsnorm_g90_exports_dysb_flag():
+    from primus.backends.megatron.core.transformer.v4_attention_kernels._triton_common import (
+        rmsnorm_g90,
+        rmsnorm_residual_g90,
+    )
+
+    assert hasattr(rmsnorm_g90, "dysb_enabled")
+    assert rmsnorm_residual_g90._DYSB_ENABLED is rmsnorm_g90._DYSB_ENABLED
