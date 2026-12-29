@@ -32,11 +32,12 @@ from megatron.energon import (
 )
 from megatron.energon.errors import FatalSampleError
 
-logger = logging.getLogger(__name__)
+# MLPerf Flux validation evaluates each sample at a fixed timestep drawn from {0/8, ..., 7/8}; the
+# stored integer index is checked against this count. Defined in the import-free eval_timesteps and
+# importable from here as before.
+from primus.backends.megatron.training.eval_timesteps import NUM_VALIDATION_TIMESTEPS
 
-# MLPerf Flux validation evaluates each sample at a fixed timestep drawn from
-# {0/8, ..., 7/8}; forward_step turns the stored integer into sigma = t / 8.
-NUM_VALIDATION_TIMESTEPS = 8
+logger = logging.getLogger(__name__)
 
 
 # ============================================================================

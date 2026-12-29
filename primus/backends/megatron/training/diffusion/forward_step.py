@@ -28,14 +28,20 @@ from primus.backends.megatron.core.models.diffusion.flux.utils import (
     pack_latents,
     unpack_latents,
 )
-from primus.backends.megatron.data.diffusion.task_encoders.image import (
-    NUM_VALIDATION_TIMESTEPS,
-)
 from primus.backends.megatron.training.diffusion.noise_utils import (
     apply_flow_matching_noise,
 )
 from primus.backends.megatron.training.diffusion.timestep_sampling import (
     LogitNormalSampler,
+)
+
+# Defined in the import-free eval_timesteps so the generic evaluation guard and the data layer
+# can read them without importing this module; the names stay importable from here.
+from primus.backends.megatron.training.eval_timesteps import (
+    DATASET_TIMESTEPS,
+    EQUIDISTANT_TIMESTEPS,
+    EVAL_TIMESTEP_SOURCES,
+    NUM_VALIDATION_TIMESTEPS,
 )
 
 logger = logging.getLogger(__name__)
@@ -66,15 +72,11 @@ def per_step_cuda_seed(seed: int, dp_rank: int, step_count: int, eval_step_index
     return (EVAL_RNG_OFFSET + per_rank_seed * 10000 + eval_step_index) % (2**63)
 
 
-# Where validation timesteps come from. See the block above the resolve call in
-# flux_forward_step_func for why inferring this from a missing data field is not
-# good enough.
-DATASET_TIMESTEPS = "dataset"
-EQUIDISTANT_TIMESTEPS = "equidistant"
-EVAL_TIMESTEP_SOURCES = (DATASET_TIMESTEPS, EQUIDISTANT_TIMESTEPS)
-
-# MLPerf evaluates at t in {0/8, ..., 7/8}: NUM_VALIDATION_TIMESTEPS (8) is defined once, by the
-# data layer, which validates each stored integer index against it when samples are batched.
+# MLPerf evaluates at t in {0/8, ..., 7/8}: NUM_VALIDATION_TIMESTEPS (8) is defined once, in
+# eval_timesteps, and the data layer validates each stored integer index against it when samples
+# are batched. For why the timestep source (DATASET_TIMESTEPS, EQUIDISTANT_TIMESTEPS) is explicit
+# rather than inferred from a missing data field, see the block above the resolve call in
+# flux_forward_step_func.
 
 # Warn once per process rather than once per microbatch.
 _warned_uncovered_equidistant = False
