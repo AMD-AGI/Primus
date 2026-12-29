@@ -48,10 +48,11 @@ modules:
 
       # hyper parameters
       # mbs 8 / gbs 32 OOMs on 4× MI455X with MegaMoE off (~384 GiB used before
-      # the next alloc). Keep a runnable default; raise MBS only with MegaMoE /
-      # tuned kernels or more headroom.
+      # the next alloc). mbs 2 fits (~OK) and hits the Triton packed-QKV path;
+      # mbs 1 trains but did not emit First fused packed-QKV dispatch in smoke.
+      # Raise MBS further only with MegaMoE / tuned kernels or more headroom.
       train_iters: 10
-      micro_batch_size: 1
+      micro_batch_size: 2
       global_batch_size: 16
       seq_length: ${PRIMUS_SEQ_LENGTH:4096}
       max_position_embeddings: ${PRIMUS_MAX_POSITION_EMBEDDINGS:4096}
