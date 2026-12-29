@@ -21,9 +21,11 @@ step (empty and ``0`` when there is none), for launchers that take a resume path
 
 The chain ends when the command exits 0, or after ``--max-restarts`` *consecutive* relaunches that did not
 reach a newer checkpoint (a relaunch that does resets the count). Run one wrapper around the whole job launcher
-(the command that starts all nodes), not one per node. SIGTERM/SIGINT sent to the wrapper are forwarded to the
-child, and the wrapper then exits with 128 + signal without relaunching. Exit status: 0 on success, otherwise the
-last failing status (a child killed by signal N counts as 128 + N).
+(the command that starts all nodes), not one per node. The command runs in its own process group. SIGTERM/SIGINT
+sent to the wrapper are forwarded to that group, so a shell-script launcher, the torchrun it starts and the ranks
+all get them, and the wrapper then exits with 128 + signal without relaunching (also when the signal arrives
+between two launches). Exit status: 0 on success, otherwise the last failing status (a child killed by signal N
+counts as 128 + N).
 """
 
 from __future__ import annotations
@@ -111,13 +113,17 @@ def run_with_restarts(
     relaunch that reaches a newer checkpoint resets the count, so a long job may be restarted many times, while a
     crash loop stops after ``max_restarts`` tries. ``target_step``: stop as soon as a valid checkpoint at or
     beyond it exists, even after a failed launch (a job killed after its final save has finished its work).
-    ``interrupted()`` returns the signal number once the wrapper itself was asked to stop (SIGTERM/SIGINT); the
-    chain then ends with status 128 + signal, without a relaunch."""
+    ``interrupted()`` returns the signal number once the wrapper itself was asked to stop (SIGTERM/SIGINT), checked
+    before every launch and after it; the chain then ends with status 128 + signal, without a relaunch."""
     first = True
     no_progress = 0
     last_step = -1
     rc = 1
     while True:
+        sig = interrupted()
+        if sig is not None:  # a signal between two launches: nothing is running to forward it to
+            _LOG.warning("interrupted by signal %d: not relaunching", sig)
+            return 128 + sig
         quarantine_partial(output_dir)
         latest = latest_valid_checkpoint(output_dir)
         step, path = latest if latest else (0, None)
@@ -146,21 +152,33 @@ def run_with_restarts(
 
 
 class _Launcher:
-    """Runs the command as a child and forwards SIGTERM/SIGINT to it (scheduler preemption, Ctrl-C)."""
+    """Runs the command as a child in its own process group and forwards SIGTERM/SIGINT to the whole group
+    (scheduler preemption, Ctrl-C): a launcher script and every process it started get the signal, not only the
+    script's shell."""
 
     def __init__(self, cmd: Sequence[str]):
         self.cmd = cmd
         self.signal: Optional[int] = None
         self.child: Optional[subprocess.Popen] = None
 
+    def _signal_group(self, signum: int) -> None:
+        if self.child is not None and self.child.poll() is None:
+            try:
+                os.killpg(self.child.pid, signum)  # the child leads its group (start_new_session)
+            except ProcessLookupError:
+                pass
+
     def _forward(self, signum, frame) -> None:
         self.signal = signum
-        if self.child is not None and self.child.poll() is None:
-            self.child.send_signal(signum)
+        self._signal_group(signum)
 
     def __call__(self, path: Optional[str], step: int) -> int:
         argv = [a.replace("{latest}", path or "").replace("{step}", str(step)) for a in self.cmd]
-        self.child = subprocess.Popen(argv)
+        self.child = subprocess.Popen(argv, start_new_session=True)
+        if (
+            self.signal is not None
+        ):  # it arrived while the child was starting, before there was a group to signal
+            self._signal_group(self.signal)
         return self.child.wait()
 
 

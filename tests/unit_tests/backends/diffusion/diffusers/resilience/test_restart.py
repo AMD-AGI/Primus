@@ -146,6 +146,74 @@ def test_wrapper_signal_is_forwarded_and_not_relaunched(tmp_path):
     assert count.read_text() == "x"
 
 
+def _alive(pid):
+    """Running, as opposed to gone or a zombie that nobody has reaped yet."""
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            return f.read().rsplit(")", 1)[1].split()[0] != "Z"
+    except OSError:
+        return False
+
+
+def test_wrapper_signal_reaches_what_a_shell_launcher_started(tmp_path):
+    """A launcher script that runs torchrun is a shell around it: the signal has to reach the process the script
+    started, not only the shell (which dies and leaves it running)."""
+    import signal
+    import subprocess
+    import time
+
+    (tmp_path / "grand.py").write_text(
+        f"import os,time\nopen({str(tmp_path / 'grand.pid')!r},'w').write(str(os.getpid()))\ntime.sleep(60)\n"
+    )
+    launcher = tmp_path / "launch.sh"
+    launcher.write_text(f"#!/bin/bash\n{sys.executable} {tmp_path / 'grand.py'}\necho launcher finished\n")
+    launcher.chmod(0o755)
+    out = tmp_path / "ckpt"
+    out.mkdir()
+    p = subprocess.Popen(
+        [sys.executable, "-m", "primus.backends.diffusion.diffusers.resilience.restart", "--output-dir", str(out),
+         "--max-restarts", "5", "--", str(launcher)],
+    )  # fmt: skip
+    pid = None
+    try:
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline and not (tmp_path / "grand.pid").exists():
+            time.sleep(0.05)
+        time.sleep(0.2)  # the pid is written before the file is closed: let it land
+        pid = int((tmp_path / "grand.pid").read_text())
+        p.send_signal(signal.SIGTERM)
+        assert p.wait(timeout=30) == 128 + signal.SIGTERM
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline and _alive(pid):
+            time.sleep(0.05)
+        assert not _alive(pid), "the process the launcher script started is still running"
+    finally:
+        if p.poll() is None:
+            p.kill()
+        if pid is not None and _alive(pid):
+            os.kill(pid, signal.SIGKILL)
+
+
+def test_a_signal_between_two_launches_ends_the_chain(tmp_path):
+    calls = []
+    answers = iter([None, 15])  # nothing after the first launch returned; SIGTERM arrives before the second
+
+    def launch(path, step):
+        calls.append(step)
+        return 1
+
+    rc = restart.run_with_restarts(launch, str(tmp_path), max_restarts=5, interrupted=lambda: next(answers))
+    assert rc == 128 + 15 and calls == [0]  # no relaunch
+
+
+def test_a_signal_that_arrived_while_the_child_started_is_still_delivered(tmp_path):
+    import signal
+
+    launcher = restart._Launcher([sys.executable, "-c", "import time; time.sleep(60)"])
+    launcher.signal = signal.SIGTERM  # recorded by the handler before the child existed
+    assert restart.normalize_exit_code(launcher(None, 0)) == 128 + signal.SIGTERM
+
+
 def test_target_step_reached_means_done(tmp_path):
     _make(tmp_path, 50)
     assert (
