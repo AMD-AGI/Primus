@@ -758,6 +758,11 @@ def _install_patch() -> None:
             if _bf16_writeback_enabled()
             else "."
         )
+        + (
+            "; MCore's FP32 master shards are kept under the precision-aware optimizer."
+            if _mcore_master_enabled()
+            else ""
+        )
         + ("; BF16 DDP gradient shards are consumed directly by Adam." if _bf16_grad_enabled() else "")
         + ("; expert gradient scaling is applied inside Adam." if _expert_grad_scale_enabled() else "")
         + (

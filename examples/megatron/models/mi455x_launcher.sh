@@ -58,8 +58,10 @@ mi455x_init() {
 
 # mi455x_hipblaslt_tuning <file>: HIPBLASLT_TUNING_OVERRIDE_FILE defaults to <file>, the hipBLASLt
 # kernels tuned for the example's GEMMs (README.md); empty: hipBLASLt's own choice. hipBLASLt uses a
-# row only while its solution index still names the kernel it was tuned with. No default with
-# PRIMUS_HIPBLASLT_TUNING=1: its stage 3 would take this file instead of the stage-2 result.
+# row only while its solution index still names the kernel it was tuned with, so on another
+# hipBLASLt build Primus takes that build's file next to <file>, if there is one
+# (hipblaslt_tuning_match_build). No default with PRIMUS_HIPBLASLT_TUNING=1: its stage 3 would
+# take this file instead of the stage-2 result.
 mi455x_hipblaslt_tuning() {
     if [[ "${PRIMUS_HIPBLASLT_TUNING:-0}" == 1 ]]; then
         export HIPBLASLT_TUNING_OVERRIDE_FILE=${HIPBLASLT_TUNING_OVERRIDE_FILE-}
@@ -97,7 +99,9 @@ _mi455x_matches() {
 #   PRIMUS_LAUNCHER=container  re-runs SCRIPT, with the forwarded variables that are exported and
 #                              PRIMUS_LAUNCHER=direct, in a new container of DOCKER_IMAGE; no return.
 #                              The repository is mounted, and what a forwarded TURBO_DIR and
-#                              HIPBLASLT_TUNING_OVERRIDE_FILE name (absolute paths only).
+#                              HIPBLASLT_TUNING_OVERRIDE_FILE name (absolute paths only). A
+#                              tuning file outside the repository is mounted alone, without the
+#                              files of other hipBLASLt builds next to it.
 mi455x_launch() {
     local name=$1 forward=() env_args docker_args v
     shift
