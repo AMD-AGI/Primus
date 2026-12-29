@@ -775,8 +775,17 @@ class DiffusersEngine:
         """:meth:`sample` with an explicit sampler (validation sampling during training builds its own and leaves
         ``self.sampler`` alone) and optionally a wrapper of the policy's ``predict`` (``predict(x, t, conditioning)``,
         e.g. to pass an embedded guidance). Every rank of a sharded model must call it: the forward is a collective.
+
+        The noise, the conditioning and a ``negative_conditioning`` keyword are moved to the engine's device together:
+        the sampler concatenates the negative branch with the positive one, which needs both on the same device.
         """
-        batch = _to_device({"noise": noise, "conditioning": conditioning}, self.config.device, None)
+        moved = {"noise": noise, "conditioning": conditioning}
+        negative = kwargs.get("negative_conditioning")
+        if negative is not None:
+            moved["negative_conditioning"] = negative
+        batch = _to_device(moved, self.config.device, None)
+        if negative is not None:
+            kwargs = {**kwargs, "negative_conditioning": batch["negative_conditioning"]}
         with self.eval_mode(), torch.no_grad(), self._autocast():
             fn = self.module.predict if predict is None else predict
             return sampler.sample(fn, batch["noise"], batch["conditioning"], **kwargs)
