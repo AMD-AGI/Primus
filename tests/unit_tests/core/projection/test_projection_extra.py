@@ -315,6 +315,13 @@ def test_selective_recompute_frees_only_core_attention_state(moe, flash):
     assert act[None] - act["selective"] == freed
 
 
+def test_selective_recompute_outside_megatron_drops_the_whole_attention():
+    cfg = _config(recompute_granularity="selective")
+    cfg.framework = "torchtitan"
+    attn = AttentionProfiler(cfg)
+    assert attn.selective_recompute_freed_memory(2, 128) == attn.estimated_activation_memory(2, 128)
+
+
 def test_layer_profiler_specs_expose_expected_sub_profilers():
     dense = get_dense_transformer_layer_profiler_spec(_config())
     assert dense.profiler is DenseTransformerLayerProfiler

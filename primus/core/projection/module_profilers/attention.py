@@ -233,13 +233,17 @@ class AttentionProfiler(BaseModuleProfiler):
         return tokens_per_rank * (activation_width + ln_width) * bytes_per_value
 
     def selective_recompute_freed_memory(self, batch_size: int, seq_len: int) -> int:
-        """Activation bytes that selective recompute (``core_attn``) does not keep.
+        """Activation bytes that selective recompute does not keep.
 
-        Megatron checkpoints only the core-attention call: Q, K and V stay saved as
-        its inputs and the context as the input of ``linear_proj``. What is dropped
-        is the core attention's own saved state, the fp32 softmax statistics with
-        flash/fused attention or the ``[b, h, s, s]`` softmax probabilities without.
+        Megatron (``core_attn``) checkpoints only the core-attention call: Q, K and
+        V stay saved as its inputs and the context as the input of ``linear_proj``.
+        What is dropped is the core attention's own saved state, the fp32 softmax
+        statistics with flash/fused attention or the ``[b, h, s, s]`` softmax
+        probabilities without.
         """
+        if self.config.framework != "megatron":
+            # TorchTitan and MaxText selective policies recompute more than core attention.
+            return self.estimated_activation_memory(batch_size, seq_len)
         args = self.config.model_config
         mp = self.config.model_parallel_config
         tp_size = max(1, mp.tensor_model_parallel_size)
