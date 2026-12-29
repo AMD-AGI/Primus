@@ -322,6 +322,14 @@ def test_selective_recompute_outside_megatron_drops_the_whole_attention():
     assert attn.selective_recompute_freed_memory(2, 128) == attn.estimated_activation_memory(2, 128)
 
 
+def test_selective_recompute_on_deepseek_v4_frees_only_softmax_stats():
+    """V4 always runs a flash kernel, so there are no softmax probabilities to drop."""
+    cfg = _config(recompute_granularity="selective")
+    cfg.model_config.use_flash_attn = False
+    cfg.model_config.use_v4_triton_attention = True
+    assert AttentionProfiler(cfg).selective_recompute_freed_memory(2, 128) == 2 * 8 * 128 * 4
+
+
 def test_layer_profiler_specs_expose_expected_sub_profilers():
     dense = get_dense_transformer_layer_profiler_spec(_config())
     assert dense.profiler is DenseTransformerLayerProfiler

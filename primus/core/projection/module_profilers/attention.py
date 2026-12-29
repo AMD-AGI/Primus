@@ -250,7 +250,8 @@ class AttentionProfiler(BaseModuleProfiler):
         cp_size = max(1, mp.context_model_parallel_size)
         heads_per_partition = max(1, args.num_attention_heads // tp_size)
         seqlen_per_cp = max(1, (seq_len + cp_size - 1) // cp_size)
-        if getattr(args, "use_flash_attn", False):
+        # DeepSeek-V4 attention always runs a flash kernel (see _built_in_activation_memory).
+        if args.use_flash_attn or args.use_v4_triton_attention or args.compress_ratios is not None:
             return batch_size * heads_per_partition * seqlen_per_cp * 4
         tokens_per_rank = batch_size * seq_len // tp_size // cp_size
         return tokens_per_rank * heads_per_partition * seqlen_per_cp * 2
