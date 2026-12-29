@@ -34,17 +34,24 @@ Torch-free, so the choices are validated (and a typo fails) before Primus-Turbo 
 
 Capabilities a mode needs: ``fp8`` -> ``fp8``; ``mxfp8`` and ``mxfp4`` -> ``mx``.
 
+A key that no linear of the recipe reads is accepted and has no effect: the ``mxfp4_*`` keys without an MXFP4 linear, the
+band keys with ``mxfp4_sensitive_layers`` off, ``mxfp4_gradient_sr`` unless ``mxfp4_backward`` is ``mxfp4``, and
+``fp8_format`` without an FP8 or MXFP8 linear. Setting one to a non-default value logs one warning naming the keys.
+
 Which linears are eligible is the model's call (``quant_filters()``); the alignment each GEMM needs is
 checked on top of that (:meth:`Precision.feature_multiple`).
 """
 
 from __future__ import annotations
 
+import logging
 import re
 from dataclasses import dataclass
 from typing import Dict, Optional, Tuple
 
 from primus.backends.diffusion.diffusers import options
+
+logger = logging.getLogger(__name__)
 
 SECTION = "primus_diffusion_precision"
 options.declare(
@@ -85,6 +92,23 @@ MXFP8_ALIGN = 32
 #: MXFP4 packs two values per byte: HIPBLASLT needs 128, AITER needs the contraction dim a multiple of 256.
 FP4_ALIGN = 128
 AITER_K_MULTIPLE = 256
+
+#: option key -> ``Precision`` field, for the keys whose name differs from the field's
+_KEY_FIELD = {
+    "mxfp4_sensitive_layers": "band",
+    "mxfp4_sensitive_start": "band_start",
+    "mxfp4_sensitive_end": "band_end",
+    "mxfp4_sensitive_precision": "band_precision",
+}
+_BAND_KEYS = ("mxfp4_sensitive_start", "mxfp4_sensitive_end", "mxfp4_sensitive_precision")
+_MXFP4_KEYS = (
+    "mxfp4_backward",
+    "mxfp4_gradient_sr",
+    "mxfp4_preshuffle",
+    "mxfp4_sensitive_layers",
+) + _BAND_KEYS
+#: the inert keys already warned about in this process (``from_options`` runs at setup, in the hooks and at every save)
+_warned_inert: set = set()
 
 # ``blocks.N.`` and prefixed forms such as ``transformer_blocks.N.``
 _BLOCK_RE = re.compile(r"(?:^|\.)((?:\w+_)*blocks)\.(\d+)(?:\.|$)")
@@ -163,6 +187,7 @@ class Precision:
             eval_precision=_choice("eval_precision", "same", EVAL_PRECISIONS),
         )
         p.validate_recipe()
+        p.warn_inert_settings()
         return p
 
     def validate_recipe(self) -> None:
@@ -189,6 +214,42 @@ class Precision:
                 f"{self.mxfp4_backward}: switching only the forward of an MXFP4 linear (keeping an MXFP4 "
                 "backward) needs a Turbo op with per-pass precision, which does not exist yet. Today's "
                 "ops switch forward and backward together: set mxfp4_backward to the same value."
+            )
+
+    def inert_settings(self) -> Tuple[Tuple[str, str], ...]:
+        """``(key, why)`` for every key set to a non-default value that no linear of this recipe reads."""
+        modes = self.modes_in_use()
+        if not modes:
+            return ()  # no low-precision linear at all: the recipe is off, its keys may be kept for a switch back on
+        mx4 = "mxfp4" in modes
+        inert = []
+        if not mx4:
+            inert += [(key, "no linear runs mxfp4") for key in _MXFP4_KEYS]
+        else:
+            if self.mxfp4_backward != "mxfp4":
+                inert.append(("mxfp4_gradient_sr", f"mxfp4_backward is {self.mxfp4_backward}, not mxfp4"))
+            if not self.band:
+                inert += [(key, "mxfp4_sensitive_layers is off") for key in _BAND_KEYS]
+        if not {"fp8", "mxfp8"} & set(modes):
+            inert.append(("fp8_format", "no linear runs fp8 or mxfp8"))
+        defaults = type(self).__dataclass_fields__
+        return tuple(
+            (key, why)
+            for key, why in inert
+            if options.explicit(f"{SECTION}.{key}")
+            and getattr(self, _KEY_FIELD.get(key, key)) != defaults[_KEY_FIELD.get(key, key)].default
+        )
+
+    def warn_inert_settings(self) -> None:
+        """Log once per process which set keys have no effect (see :meth:`inert_settings`)."""
+        inert = self.inert_settings()
+        names = tuple(key for key, _ in inert)
+        if names and names not in _warned_inert:
+            _warned_inert.add(names)
+            logger.warning(
+                "%s: set, but no linear of this recipe reads it, so it has no effect: %s",
+                SECTION,
+                "; ".join(f"{key} ({why})" for key, why in inert),
             )
 
     @property
