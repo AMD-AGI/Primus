@@ -174,13 +174,10 @@ def train_loss_report(loss: Tensor) -> Tensor:
     """
     Report a micro-batch's training loss as a ``(sum, count)`` pair for logging.
 
-    Megatron's ``train_step`` sums two-element values over micro-batches,
-    all-reduces them over the data-parallel group (with context parallel) and
-    divides; a one-element value is only averaged over the local micro-batches
-    and logged from the last rank. ``loss`` is already a per-micro-batch mean
-    and every micro-batch weighs the same in the gradient, so each one counts
-    once. Stacking copies the value, so Megatron's in-place rescale of the
-    backward tensor does not reach it.
+    Megatron's ``train_step`` averages such pairs over micro-batches and
+    data-parallel ranks; a one-element value stays local to each rank. ``loss``
+    is already a per-micro-batch mean, so each one counts once. Stacking copies
+    it, out of reach of Megatron's in-place rescale of the backward tensor.
     """
     loss = loss.detach()
     return torch.stack([loss, torch.ones_like(loss)])
