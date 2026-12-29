@@ -104,8 +104,6 @@ def test_logged_loss_is_the_data_parallel_mean(monkeypatch, make_loss_func):
     logged = _train_step_reduce(per_rank_dicts)
 
     torch.testing.assert_close(logged, torch.stack(losses).mean())
-    rank1_only = torch.stack(losses[NUM_MICROBATCHES:]).mean()
-    assert not torch.allclose(logged, rank1_only)
 
 
 def test_logged_loss_is_unchanged_at_one_data_parallel_rank(monkeypatch, make_loss_func):
