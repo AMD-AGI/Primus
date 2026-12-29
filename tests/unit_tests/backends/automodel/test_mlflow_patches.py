@@ -212,12 +212,12 @@ class TestConfigSections:
         """Only the `*_mlflow` module configs extend mlflow.yaml.
 
         Two of twelve, so on the other ten this is the whole story rather than
-        a subset. `primus_mlflow.enable: true` used to warn and return
-        None, which is the worst of both: the run log prints "Applied:
-        automodel.mlflow" and the experiment stays empty, so the failure is
-        invisible until someone goes looking for a run that was never recorded.
-        The patch `condition` is the gate for "I don't want tracking"; reaching
-        here with no block to track with is a configuration error.
+        a subset. Warning and returning None would be the worst of both: the
+        run log prints "Applied: automodel.mlflow" and the experiment stays
+        empty, so the failure is invisible until someone goes looking for a run
+        that was never recorded. The patch `condition` is the gate for "I don't
+        want tracking"; reaching here with no block to track with is a
+        configuration error.
         """
         recipe = SimpleNamespace(cfg=SimpleNamespace(mlflow=None))
         with pytest.raises(RuntimeError, match="no `mlflow:` block"):
@@ -426,10 +426,10 @@ class TestTagsGoThroughTheGateToo:
     def test_a_credential_shaped_tag_value_is_not_published(self):
         """The gate's behaviour on a tag-shaped dict.
 
-        This used to build a fake mlflow, never call _start_run, never read
-        what was tagged, and then assert on _publishable directly -- so it
-        duplicated the test below and would have passed with set_tags reverted
-        to bypass the gate. The wiring is pinned separately, above.
+        Asserts on _publishable directly, which is the narrow claim; the
+        wiring that routes set_tags through it is pinned separately, above. A
+        version of this test that builds a fake mlflow but never reads what
+        was tagged proves neither, and passes with set_tags bypassing the gate.
         """
         hex32 = "a3f8c15e" + "27b94d6a" + "f0132e8b" + "c45790d6"
         poisoned = {"precision": "fp8", "precision_detail": f"fp8/{hex32}"}
@@ -1083,12 +1083,13 @@ class TestLogRotation:
     def test_a_file_that_shrank_is_read_from_the_start_not_from_eof(self, tmp_path):
         """A stale offset is DISCARDED, not clamped to the file's size.
 
-        This test previously asserted the clamp -- offset == len("short\\n"),
-        i.e. EOF -- which is the failure _offset_for exists to prevent: seek
-        there and nothing is read, so the run publishes an empty perf/*
-        summary silently. The test encoded the bug, so the bug survived every
-        sweep. The live case is a file that shrinks while keeping its inode:
-        logrotate with copytruncate, or `: > info.log` mid-run.
+        Clamping to the size -- offset == len("short\\n"), i.e. EOF -- is the
+        failure _offset_for exists to prevent: seek there and nothing is read,
+        so the run publishes an empty perf/* summary silently. A test asserting
+        the clamp encodes that bug and keeps it alive through every sweep,
+        which is why this one asserts the discard. The live case is a file that
+        shrinks while keeping its inode: logrotate with copytruncate, or
+        `: > info.log` mid-run.
         """
         d = self._run_dir(tmp_path)
         info = d / "info.log"
@@ -2322,9 +2323,10 @@ class TestEveryRealValueThisFeaturePublishes:
     # Not the common case, measured against a real tracked run: the shipped
     # recipes name models by repo id (black-forest-labs/FLUX.1-schnell), which
     # has no 20-character opaque run, and that run's argv published intact.
-    # The KEEP table above holds that case; these are the ones that lose. Rewriting was tried for two commits to save it
-    # and was bypassed twice, so this is the accepted loss; the drop is logged
-    # at WARNING rather than debug.
+    # The KEEP table above holds that case; these are the ones that lose.
+    # Rewriting the offending segment is what would save them, and the module
+    # does not rewrite -- see secret_filter. So this is the accepted loss, and
+    # the drop is logged at WARNING rather than debug.
     LOCAL_CKPT = "/shared/checkpoints/wan22ti2v5bdiffusers0417"
     ARGV_LOST = [
         f"train pretrain model.pretrained_model_name_or_path={HF_PATH}",

@@ -26,48 +26,45 @@ publishes the rest, and rewriting its neighbours costs the benign content the
 rewrite existed to keep. A per-value verdict is the part an auditor can
 confirm by reading it.
 
-Four tests, cheapest first, any of which drops the value:
+Three tests, cheapest first, any of which drops the value:
 
 1. **The name** advertises a credential.
-2. **A known token shape** appears anywhere in the value. Credentials usually
-   arrive embedded rather than alone: a Databricks PAT inside a tracking URI,
-   a JWT carrying its own dots.
-3. **An embedded flag names a credential** -- ``--api-key=x``, ``PASSWORD=y``.
-   Test 1 sees only the param's name, which for a command line is
-   ``run__argv`` and says nothing.
-4. **Segment entropy.** The value is cut into runs of alphanumerics and each
-   run of ``ENTROPY_MIN_LEN`` or more is judged on its own. Splitting is what
-   makes entropy usable: whole-value scores do not separate the populations,
-   since a configuration path scores 3.90 bits/char and a config stem 4.28
-   against a real Databricks token's 4.13.
+2. **A known token shape** appears anywhere in the value -- credentials arrive
+   embedded more often than alone, a PAT inside a tracking URI or a JWT
+   carrying its own dots.
+3. **Segment entropy**, per alphanumeric run of ``ENTROPY_MIN_LEN`` or more.
 
-Tests 2 and 4 are independent: 4 is shape-agnostic, so a format nobody
-anticipated is caught by its randomness, and 2 covers the formats whose
-entropy is ordinary.
+2 and 3 are independent: 3 catches a format nobody anticipated, 2 catches the
+formats whose entropy is ordinary.
 
-**What this costs.** Any unbroken alphanumeric run of ``ENTROPY_MIN_LEN`` or
-more drops the whole value, and ordinary identifiers reach that length --
+**Each test is a SHAPE, which is the design rule.** None of them needs a list
+of *values* that are not secrets, and none is added. The one exemption list,
+``NAME_FALSE_FRIENDS``, is over NAMES -- enumerable, and ours -- which is why
+it can be kept to the cases that have bitten.
+
+Free text is not scanned for ``NAME=VALUE`` pairs. An allow/deny list of values
+cannot be completed, so scanning free-form command lines for credentials is
+**not a supported feature** -- see what this misses, below.
+
+**What this costs.** Any alphanumeric run of ``ENTROPY_MIN_LEN`` or more
+drops the whole value, and ordinary identifiers reach it --
 ``FluxTransformer2DModel`` is 22 characters at 3.97 bits/char. The cost falls
-mostly on ``run__argv``: a recipe naming its model by Hugging Face repo id
-publishes its command line intact, one pointed at an HF cache path does not.
-No shipped recipe passes a class name on the command line, and the 126
-gate-screened params of a live run are published whole.
+mostly on ``run__argv``: a recipe naming its model by repo id publishes its
+command line intact, one pointed at an HF cache path does not. No shipped
+recipe passes a class name on a command line.
 
-**What this misses.** Entropy cannot see a short value: the maximum for a
-string of length n is log2(n), so nothing under 12 characters can reach the
-floor, and test 4 does not look below 20. A credential whose every
-alphanumeric run is shorter than that is caught only if test 2 knows its shape
-or test 3 sees it labelled. These pass:
+**What this misses is a line, not a list.** Entropy cannot see a short value:
+the maximum for length n is log2(n), so nothing under 12 characters reaches the
+floor and test 3 does not look below 20. A credential is missed when every
+alphanumeric run is shorter than that AND no known shape matches AND the name
+does not advertise it. So these pass: a UUID-format secret (longest run 12; the
+same value unhyphenated is caught), a basic-auth pair ``user:p4ssw0rd-h3re``,
+an Azure-style connection string whose key is a 12-character field, and
+``--api-key=hunter2`` inside ``run__argv``.
 
-* a UUID-format secret -- ``8f14e45f-ceea-167a-5a36-dedd4bea2543``, longest
-  run 12. The same value without the hyphens is caught.
-* a basic-auth pair -- ``user:p4ssw0rd-h3re``
-* any short secret assigned to a name that does not advertise itself
-
-No pattern is added for bare UUIDs: a bare UUID is as often a device, job or
-run identifier as a secret, and a ``KNOWN_TOKEN`` entry drops the WHOLE value,
-so it would discard ordinary provenance under any allow-listed name carrying
-one. The same reasoning bars a general "short mixed run" rule.
+No pattern is added for bare UUIDs: one is as often a device or run id as a
+secret, and a ``KNOWN_TOKEN`` entry drops the WHOLE value. The same reasoning
+bars a general "short mixed run" rule.
 
 The allow-list, not this, is the control: these misses only bite for a
 credential sitting in an allow-listed ``PRIMUS_*`` or ``SUITE_*`` name.
@@ -78,6 +75,7 @@ import re
 
 __all__ = [
     "looks_like_secret",
+    "names_a_credential",
     "shannon_entropy",
     "SECRETISH_NAME",
     "NAME_FALSE_FRIENDS",
@@ -97,33 +95,25 @@ __all__ = [
 # is visible wherever it was going, a published credential is not.
 SECRETISH_NAME = re.compile(r"(TOKEN|SECRET|KEY|PASSWORD|PASSWD|CREDENTIAL|AUTH)", re.IGNORECASE)
 
-# Words that merely CONTAIN one of the above and never name a credential. Erased
-# from the name before it is matched, so PRIMUS_TOKENIZER_PATH is judged on the
-# rest of its name rather than on "TOKEN".
+# Words that merely CONTAIN one of the above and never name a credential,
+# erased before the match so PRIMUS_TOKENIZER_PATH is judged on the rest.
 #
-# The stem, not one word: TOKENIZER_PATH, TOKENIZED_DATA_PATH and
-# TOKENIZATION_MODE are all tokeniser vocabulary, and the middle one names the
-# training corpus in 83 recipes -- primary provenance to lose over a substring.
-#
-# Kept to cases that have actually bitten, because every entry is a hole. The
-# erasure is narrow enough to stay safe: TOKENIZER_SECRET loses only the stem,
-# leaving ER_SECRET, which SECRETISH_NAME still matches.
+# The stem, not one word: TOKENIZED_DATA_PATH names the training corpus in 83
+# recipes, primary provenance to lose over a substring. Every entry is a hole,
+# so this stays at cases that have bitten -- and the erasure is narrow:
+# TOKENIZER_SECRET loses only the stem, leaving ER_SECRET, still a match.
 NAME_FALSE_FRIENDS = re.compile(r"TOKENIZ", re.IGNORECASE)
 
-# Credential formats with a recognisable prefix, matched ANYWHERE in the value
-# rather than against the whole of it: these arrive embedded far more often than
-# alone -- a Databricks PAT inside a tracking URI, a JWT inside a header blob.
+# Credential formats with a recognisable prefix, matched ANYWHERE in the value:
+# these arrive embedded far more often than alone.
 #
-# Every prefixed form carries a length requirement so it cannot fire on ordinary
-# text: a bare "hf_" would match the path /data/hf_home, and "AKIA" without its
-# 16 trailing characters is just a word. Lengths are the issuers' documented
-# ones. The one entry that is not a prefix is the embedded-credential URL, which
-# is matched on structure instead -- "://user:something@" -- and needs no length
-# bound because that shape does not occur by accident.
+# Every prefixed form carries the issuer's documented length, so it cannot fire
+# on ordinary text -- a bare "hf_" would match /data/hf_home. The one entry that
+# is not a prefix is the embedded-credential URL, matched on structure instead,
+# which needs no length bound because that shape does not occur by accident.
 #
-# A deny-list, and it fails open on every format not listed -- which is why it
-# is step 2 of four and not the whole filter. Segment entropy below is what
-# catches the shapes nobody enumerated.
+# A deny-list: it fails open on every format not listed, which is why segment
+# entropy below is what catches the shapes nobody enumerated.
 KNOWN_TOKEN = re.compile(
     r"""(
           dapi[0-9a-f]{32}              # Databricks personal access token
@@ -137,46 +127,22 @@ KNOWN_TOKEN = re.compile(
     re.VERBOSE,
 )
 
-# Flags that name a credential and carry it in the same breath -- --api-key=x,
-# PASSWORD=y. The tests above see only the PARAM's name, which for a command
-# line is "run__argv" and says nothing, and entropy cannot reach a short value.
+# Entropy is judged per segment, because whole-value scores do not separate the
+# two populations: the config stem flux_1_schnell_sq256_synthetic-FP8 scores
+# 4.28 bits/char against a real Databricks PAT's 4.13 -- the provenance scores
+# HIGHER than the credential, so no threshold separates them. Shape does: an
+# identifier is words joined by _ or -, a credential is one unbroken run. So
+# "_" and "-" are separators here, not token characters, which leaves "flux",
+# "schnell", "synthetic" under the floor and skipped while a token stays whole.
 #
-# The name half reuses SECRETISH_NAME and NAME_FALSE_FRIENDS, so whatever makes
-# a param name credential-ish makes an embedded flag name credential-ish, and
-# TOKENIZER_PATH is exempt in both places.
-#
-# A purely numeric assignment is never a credential, which is what keeps this
-# off max_tokens=4096 and key_frames=8. Anything else assigned to a
-# credential-shaped name drops the value, so --max_tokens=unlimited costs the
-# whole command line -- the same direction every rule here leans, because a
-# missing param is visible wherever it was going and a published credential is
-# not.
-_ASSIGNMENT = re.compile(r"([A-Za-z0-9_.\-]+)\s*=\s*([^\s]+)")
-
-# Entropy is judged per segment, not over the whole value. Measured, whole-value
-# scores do not separate the two populations: /opt/rocm/lib/libamdhip64.so is
-# 3.90 bits/char against a real Databricks PAT's 4.13, and the config stem below
-# beats the token outright. A threshold placed anywhere in that range either
-# passes credentials or drops provenance. Splitting on the characters that carry
-# the structure leaves each piece judgeable on its own.
-#
-# "_" and "-" are separators, not token characters, and that is load-bearing.
-# The config stem flux_1_schnell_sq256_synthetic-FP8 scores 4.28 bits/char
-# against a real Databricks PAT's 4.13 -- the provenance scores HIGHER than the
-# credential, so no threshold separates them while both are single segments.
-# Shape does: an identifier is words joined by _ or -, a credential is one
-# unbroken run. Splitting leaves "flux", "schnell", "synthetic" under the floor
-# and skipped, while a token stays whole.
-#
-# A segment is defined by what it CONTAINS -- a run of alphanumerics -- so any
-# character that is not [A-Za-z0-9] ends one, including the quotes a shell puts
-# around a token. A list of terminators would have to enumerate quotes, ";",
-# "[]", "|", "%" and "~" to say the same thing, and omitting one leaves a token
-# glued to its punctuation and never examined.
+# A segment is defined by what it CONTAINS, so any character that is not
+# [A-Za-z0-9] ends one, including the quotes a shell puts around a token. A
+# list of terminators would have to enumerate quotes, ";", "[]", "|", "%" and
+# "~" to say the same, and omitting one leaves a token glued to its
+# punctuation and never examined.
 #
 # The residue: a url-safe base64 secret whose "-"/"_" break every run below the
-# floor passes. KNOWN_TOKEN covers the issuers that mint those, and the
-# allow-list covers the rest.
+# floor passes. KNOWN_TOKEN covers the issuers that mint those.
 _SEGMENT_CHARS = "A-Za-z0-9"
 _SEGMENT = re.compile(r"[%s]+" % _SEGMENT_CHARS)
 
@@ -186,17 +152,15 @@ _SEGMENT = re.compile(r"[%s]+" % _SEGMENT_CHARS)
 # runs by construction, so this length is the whole admission rule.
 ENTROPY_MIN_LEN = 20
 
-# Digests are provenance worth keeping and score above the floor (a SHA-1 is
-# ~3.7, a SHA-256 ~4.0), so without an exemption every commit hash is dropped.
-# But hex-shaped ALONE cannot be that exemption: a session token or HMAC is
-# lowercase hex just as often, and a 32-char one scores ~3.8, so a value-only
-# rule publishes exactly those. The NAME has to agree the field holds a digest.
-# Losing a commit SHA from published params is a small and visible loss;
-# publishing a token is neither, so the ambiguous case drops.
-# Bounds and case follow DIGEST_NAME, which vouches for SHA384 and SHA512 --
-# 96 and 128 hex characters. Case-insensitive because git writes lowercase
-# while sha256sum output from elsewhere and several Windows tools are
-# uppercase. Both only ever widen an exemption the name has already granted.
+# Digests are provenance worth keeping and score above the floor (SHA-1 ~3.7,
+# SHA-256 ~4.0), so without an exemption every commit hash drops. Hex-shaped
+# ALONE cannot be that exemption -- a session token or HMAC is lowercase hex
+# just as often -- so the NAME has to agree the field holds a digest, and the
+# ambiguous case drops.
+#
+# Bounds and case follow DIGEST_NAME, which vouches for SHA384 and SHA512 (96
+# and 128 hex characters), and for uppercase because only git guarantees
+# lowercase. Both only widen an exemption the name has already granted.
 DIGEST = re.compile(r"^[0-9a-fA-F]{7,128}$")
 # Entries that are not the word "digest" but name fields which legitimately
 # hold one: PINS (a submodule pin IS a commit -- SUITE_SUBMODULE_PINS carries
@@ -207,30 +171,22 @@ DIGEST = re.compile(r"^[0-9a-fA-F]{7,128}$")
 # checkpoint it used; a credential-bearing mirror URL is still caught by
 # KNOWN_TOKEN's "://user:pass@").
 #
-# ANCHORING. Each entry carries the anchor it needs rather than one rule
-# applied to all, because the two failure directions are both live:
+# ANCHORING, per entry rather than one rule for all, because both failure
+# directions are live. Too loose publishes a token: unanchored, PINS? fires on
+# MAPPING and SHIPPING, SHA on SHARED/SHARD/SHAPE, VARIANT on INVARIANT -- and
+# PRIMUS_/SUITE_ are allow-listed, so each would let a hex session token under
+# an ordinary name vouch for itself. Too narrow drops provenance: SHA anchored
+# to SHA(1|224|256|384|512)? loses SHA256SUM, SHA3_256 and FILE_HASHES, the
+# names a benchmark record uses. Hence the enumerated suffixes.
 #
-#   Too loose publishes a token. Unanchored, PINS? fires on MAPPING and
-#   SHIPPING, SHA on SHARED/SHARD/SHAPE, VARIANT on INVARIANT and COVARIANT.
-#   PRIMUS_ and SUITE_ are allow-listed prefixes, so each of those let a hex
-#   session token under an ordinary name vouch for itself.
+# PINS and REV are END-anchored: a word anchor would match PIN_MEMORY (a
+# dataloader setting) and REV_COUNT (a counter), while a field that really
+# holds one names it last (SUBMODULE_PINS, IMAGE_REV). The leading (^|_) lets
+# a bare "pins" or "rev" vouch like a bare "variant" does.
 #
-#   Too narrow drops provenance. Anchoring SHA to SHA(1|224|256|384|512)?
-#   lost SHA256SUM, SHA3_256 and FILE_HASHES -- exactly the names a benchmark
-#   record uses. Hence the enumerated suffixes, plurals included.
-#
-#   PINS and REV are END-anchored, not word-anchored. A word anchor matches
-#   them anywhere in the name, and PIN_MEMORY is a PyTorch dataloader setting
-#   while REV_COUNT is an ordinary counter -- (^|_)PINS?(?=$|_) made both
-#   vouch for hex. A field that really holds a pin or a revision names it
-#   last (SUBMODULE_PINS, IMAGE_REV), so the end anchor costs nothing. The
-#   leading (^|_) is there so a bare "pins" or "rev" vouches like a bare
-#   "variant" does; without it the two branches disagreed about bare names.
-#
-#   The SHA digit alternatives are ordered longest-first. Left to right with
-#   1|2|3 ahead of 224|256|512, the engine matches the single digit, fails the
-#   lookahead on the remainder and relies on backtracking to recover -- which
-#   it does here, but only by accident of this particular pattern.
+# The SHA digit alternatives are longest-first on purpose: with 1|2|3 ahead of
+# 224|256|512 the engine takes the single digit, fails the lookahead and
+# recovers only by backtracking.
 DIGEST_NAME = re.compile(
     r"""(
         (^|_)(
@@ -263,51 +219,41 @@ def shannon_entropy(value: str) -> float:
     return -sum((n / length) * math.log2(n / length) for n in counts.values())
 
 
-def _names_a_credential(name: str) -> bool:
-    """Whether a name advertises a credential, false friends already removed.
+def names_a_credential(name: str) -> bool:
+    """Whether a NAME advertises a credential -- ``HF_TOKEN``, ``--api-key``.
 
-    One place, because it is asked twice: of the param's own name, and of each
-    flag name embedded in a value.
+    The name half of the verdict, public so a publisher needing only that does
+    not re-derive ``SECRETISH_NAME`` over ``NAME_FALSE_FRIENDS``.
+
+    Judges the NAME only: a false answer is not a statement that the value is
+    safe. ``looks_like_secret`` is the verdict for a pair.
+
+    Over-matches on purpose -- ``AUTHOR`` and ``MONKEY`` both answer true --
+    which is why it is asked of names, bounded and ours, rather than of text
+    found inside a value.
     """
     return bool(SECRETISH_NAME.search(NAME_FALSE_FRIENDS.sub("", name)))
-
-
-def _assigns_a_credential(value: str) -> bool:
-    """Whether the value contains a ``name=secret`` assignment.
-
-    A numeric assignment is never a credential; anything else under a
-    credential-shaped name is treated as one. See ``_ASSIGNMENT``.
-    """
-    return any(
-        _names_a_credential(assigned_name) and not assigned.isdigit()
-        for assigned_name, assigned in _ASSIGNMENT.findall(value)
-    )
 
 
 def looks_like_secret(name: str, value: str) -> bool:
     """Whether to drop an otherwise-allowed variable.
 
-    Four independent reasons, any one of which drops the WHOLE value: the name
-    reads like a credential, a known token shape appears anywhere in the value,
-    the value assigns something to a credential-shaped flag name, or some
-    segment of the value is an opaque high-entropy run that is not a digest.
-    See the module docstring for why the value is split before judging, and for
-    why the verdict is all-or-nothing.
+    Three independent reasons, any one of which drops the WHOLE value: the name
+    reads like a credential, a known token shape appears anywhere in it, or some
+    segment is an opaque high-entropy run that is not a digest. The module
+    docstring has the why.
 
-    The digest exemption needs the NAME to agree, not just the segment: hex
-    alone describes a session token as well as it describes a commit hash. It is
-    applied per segment so that a commit SHA inside a longer value -- a tag, a
-    path with a build id -- is exempt on the same terms as a bare one.
+    The digest exemption needs the NAME to agree, not just the segment -- hex
+    describes a session token as well as a commit hash -- and is applied per
+    segment, so a SHA inside a longer value is exempt on the same terms as a
+    bare one.
 
-    Both arguments must be ``str``. Callers coercing from another type should do
-    so before calling, so a bad value is dropped rather than raising on the
-    publish path.
+    Both arguments must be ``str``; coerce before calling, so a bad value drops
+    rather than raising on the publish path.
     """
-    if _names_a_credential(name):
+    if names_a_credential(name):
         return True
     if KNOWN_TOKEN.search(value):
-        return True
-    if _assigns_a_credential(value):
         return True
 
     name_vouches_for_digests = bool(DIGEST_NAME.search(name))

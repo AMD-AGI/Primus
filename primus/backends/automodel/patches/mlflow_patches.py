@@ -1137,12 +1137,12 @@ def _publishable(params: Mapping[str, Any]) -> Dict[str, str]:
     allow-list plus backstop is what it promises any caller. Screening twice is
     idempotent; this gate only guarantees nothing is screened zero times.
 
-    Tags go through here too, for a reason worth recording: they were once
-    exempted as "derived constants", and two of the three are not --
-    ``precision_detail`` embeds the TE recipe name verbatim, and ``precision``
-    is ``compute_dtype`` passed through unmapped for any dtype the map does
-    not name. An exemption argued from a property the values do not have is
-    how a single-exit invariant stops being one.
+    Tags go through here too, and are not derived constants, whatever they
+    look like: ``precision_detail`` embeds the TE recipe name verbatim, and
+    ``precision`` is ``compute_dtype`` passed through unmapped for any dtype
+    the map does not name. Both carry a config value straight to the server.
+    An exemption argued from a property the values do not have is how a
+    single-exit invariant stops being one.
 
     Not covered, so the guarantee is not overread: the resolved config, which
     AutoModel logs itself rather than through this dict (``redact_sensitive``

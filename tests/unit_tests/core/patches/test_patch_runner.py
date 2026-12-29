@@ -254,10 +254,10 @@ class TestPatchResults:
         assert got["applied"] == ["flaky"], "the second pass's success was not recorded"
 
     def test_a_failure_is_recorded_even_when_it_propagates(self, monkeypatch):
-        """Under stop_on_error both except branches re-raise. The write used to
-        sit after the loop, so the one outcome most worth recording -- the patch
-        that aborted the sweep -- was the one never written, leaving a stale
-        earlier record looking current."""
+        """Under stop_on_error both except branches re-raise, so a write after
+        the loop never runs for the one outcome most worth recording -- the
+        patch that aborted the sweep -- and a stale record from an earlier call
+        reads as current. Hence the finally."""
         monkeypatch.setattr("primus.core.patches.patch_runner.log_rank_0", lambda *a, **k: None)
         monkeypatch.setattr("primus.core.patches.patch_runner.error_rank_0", lambda *a, **k: None)
 

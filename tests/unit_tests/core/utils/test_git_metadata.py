@@ -24,13 +24,14 @@ DAPI = "dapi" + "0123456789abcdef" + "0123456789abcdef"
 
 
 class TestTheEnvironmentScreenIsTheSharedOne:
-    """It used to be a local names-only pattern: (TOKEN|SECRET|KEY).
+    """The screen is `looks_like_secret`, the same one every publisher uses.
 
-    Two consequences, both live. It did not know PASSWORD, PASSWD, CREDENTIAL
-    or AUTH, so those published under their own names. And it never looked at a
-    VALUE, so a tracking URI with a PAT embedded in it published verbatim under
-    any innocuous name. The same values were dropped on the AutoModel path, so
-    one environment got two answers depending on which backend was running.
+    A names-only pattern cannot cover this path. One matching (TOKEN|SECRET|KEY)
+    does not know PASSWORD, PASSWD, CREDENTIAL or AUTH, so those publish under
+    their own names, and it never inspects a VALUE, so a tracking URI with a
+    PAT embedded in it publishes verbatim under any innocuous name. Two screens
+    over one environment also give two answers depending on which backend is
+    running.
     """
 
     @pytest.mark.parametrize(

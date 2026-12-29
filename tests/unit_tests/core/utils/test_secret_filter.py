@@ -24,6 +24,7 @@ from primus.core.utils.secret_filter import (
     KNOWN_TOKEN,
     SECRETISH_NAME,
     looks_like_secret,
+    names_a_credential,
     shannon_entropy,
 )
 
@@ -269,6 +270,7 @@ class TestItOnlyEverDrops:
         assert not hasattr(module, "REDACTED")
         assert set(module.__all__) == {
             "looks_like_secret",
+            "names_a_credential",
             "shannon_entropy",
             "SECRETISH_NAME",
             "NAME_FALSE_FRIENDS",
@@ -360,10 +362,10 @@ class TestDigestNamesAreAnchoredBothWays:
 class TestKnownBlindSpots:
     """Pinned so the limits are known ones, not surprises.
 
-    Step 4 only examines unbroken alphanumeric runs of ENTROPY_MIN_LEN or
+    Step 3 only examines unbroken alphanumeric runs of ENTROPY_MIN_LEN or
     more, so a credential whose every run is shorter is never looked at unless
-    something else catches it. These are real formats, and the allow-list --
-    not this -- is what stops them: each only bites under an allow-listed
+    test 2 knows its shape. These are real formats, and the allow-list -- not
+    this -- is what stops them: each only bites under an allow-listed
     PRIMUS_*/SUITE_* name.
     """
 
@@ -377,20 +379,19 @@ class TestKnownBlindSpots:
     def test_a_sub_floor_credential_passes(self, value):
         assert looks_like_secret("PRIMUS_THING", value) is False
 
-    def test_a_sub_floor_credential_that_labels_itself_is_caught(self):
-        """An Azure-style connection string used to be in the list above: its
-        secret is a 12-character field, under every floor. What catches it is
-        not length but the label -- it assigns to a name containing KEY, which
-        is step 3. The same value with an unlabelled field still passes.
+    def test_an_azure_style_connection_string_passes(self):
+        """Its key is a 12-character field, under every floor here.
+
+        Catching it needs a rule that reads NAME=VALUE out of free text, and
+        that rule needs a list of values which are not secrets to stay off
+        ordinary configuration. The list cannot be completed, so the rule is
+        not here -- see the module docstring.
 
         The "=" is chr(61) so the source never shows a key adjacent to a value:
         gitleaks matches that adjacency whatever the value actually is.
         """
-        labelled = "Account" + "Key" + chr(61) + "abc123def456;EndpointSuffix=x"
-        assert looks_like_secret("PRIMUS_THING", labelled) is True
-
-        unlabelled = "Account" + "Ref" + chr(61) + "abc123def456;EndpointSuffix=x"
-        assert looks_like_secret("PRIMUS_THING", unlabelled) is False
+        value = "Account" + "Key" + chr(61) + "abc123def456;EndpointSuffix=x"
+        assert looks_like_secret("PRIMUS_THING", value) is False
 
     def test_the_same_uuid_without_separators_is_caught(self):
         """Which is the whole point: the floor is about run length, not about
@@ -408,11 +409,12 @@ class TestKnownBlindSpots:
 class TestPunctuationDoesNotHideAToken:
     """Everything non-alphanumeric ends a segment, including quotes.
 
-    The separator list used to be enumerated -- /:.@?&=_-+, and whitespace --
-    which omits quotes, ";", "[]", "|", "%" and "~". A token stayed glued to
-    the punctuation around it, the glued run failed the alphanumeric shape
-    test, and entropy was never consulted. Shell quoting is the ordinary way a
-    credential reaches a command line, so this was the common case.
+    An enumerated separator list cannot say that. One naming /:.@?&=_-+ and
+    whitespace omits quotes, ";", "[]", "|", "%" and "~", leaving a token glued
+    to the punctuation around it -- the glued run then fails the alphanumeric
+    shape test and entropy is never consulted. Shell quoting is the ordinary
+    way a credential reaches a command line, so that is the common case, not
+    the corner.
     """
 
     # Assembled, like every fixture here -- see the module header.
@@ -486,53 +488,6 @@ class TestDigestBoundsFollowTheNames:
         assert looks_like_secret("env__PRIMUS_THING", self.SHA256.upper()) is True
 
 
-class TestALabelledSecretIsCaught:
-    """Step 3: a flag that names a credential and carries it in one breath.
-
-    The name test is given the PARAM's name -- "run__argv" -- which says
-    nothing, and a short secret clears neither the length floor nor the entropy
-    floor. argv is allow-listed whole, so this is the realistic leak.
-    """
-
-    @pytest.mark.parametrize(
-        "argv",
-        [
-            "--api-key" + chr(61) + "hunter2",
-            "--hf-token" + chr(61) + "shortish",
-            "PASSWORD" + chr(61) + "letmein",
-            "train --foo=1 --auth_token" + chr(61) + "abcdef --bar=2",
-        ],
-    )
-    def test_a_labelled_credential_drops_the_value(self, argv):
-        assert looks_like_secret("run__argv", argv) is True
-
-    @pytest.mark.parametrize(
-        "argv",
-        [
-            # Numeric assignments are never credentials, and these names are
-            # ordinary configuration that would otherwise cost the whole value.
-            "--max_tokens" + chr(61) + "4096",
-            "--key_frames" + chr(61) + "8",
-            # TOKENIZ is a false friend in embedded names too, not just param
-            # names -- the two rules share one implementation.
-            "--tokenizer_path" + chr(61) + "/data/vocab",
-            "--tokenized_data_path" + chr(61) + "/data/corpus",
-            # A real command line from a shipped recipe.
-            "train pretrain --config examples/automodel/configs/MI355X/diffusion/"
-            "flux_1_schnell_sq256_synthetic-FP8-pretrain-mlflow.yaml "
-            "mlflow.experiment_name=prA-e2e step_scheduler.max_steps=6",
-        ],
-    )
-    def test_ordinary_configuration_still_survives(self, argv):
-        assert looks_like_secret("run__argv", argv) is False, argv
-
-    def test_only_a_numeric_assignment_is_exempt(self):
-        """The one guard: a number is never a credential. Everything else under
-        a credential-shaped name drops the value, however short."""
-        assert looks_like_secret("run__argv", "--key" + chr(61) + "8") is False
-        assert looks_like_secret("run__argv", "--key" + chr(61) + "ab") is True
-
-
 class TestEmbeddedCredentialUrls:
     def test_an_empty_user_is_still_a_credential(self):
         """https://:token@host is the shape a tool emits when the token is the
@@ -558,3 +513,74 @@ class TestIssuerPrefixes:
     @pytest.mark.parametrize("prefix", ["AKIA", "ASIA"])
     def test_aws_long_term_and_session_keys_are_both_known(self, prefix):
         assert KNOWN_TOKEN.search(prefix + "ABCDEFGHIJKLMNOP") is not None
+
+
+class TestTheNameTestIsPublic:
+    """`names_a_credential` is the shared name rule, not a private helper.
+
+    Public so a second publisher asks it the same way rather than re-deriving
+    SECRETISH_NAME over NAME_FALSE_FRIENDS -- the same reach-for-a-private-name
+    smell as reaching for `options._sections` instead of a public accessor.
+    """
+
+    def test_it_is_exported(self):
+        assert "names_a_credential" in secret_filter_module.__all__
+        assert not hasattr(secret_filter_module, "_names_a_credential")
+
+    @pytest.mark.parametrize("name", ["HF_TOKEN", "--api-key", "AWS_SECRET_ACCESS_KEY", "PASSWORD"])
+    def test_a_credential_name_reads_as_one(self, name):
+        assert names_a_credential(name) is True
+
+    @pytest.mark.parametrize("name", ["PRIMUS_AUTHOR", "MONKEY_PATCH_ENABLED", "MAX_TOKENS"])
+    def test_the_over_match_is_part_of_the_contract(self, name):
+        """Documented and deliberate. Pinned so a tidy-up to word boundaries
+        has to argue with this test rather than quietly widen what publishes."""
+        assert names_a_credential(name) is True
+
+    def test_the_tokeniser_false_friend_is_exempt(self):
+        assert names_a_credential("PRIMUS_TOKENIZER_PATH") is False
+        assert names_a_credential("TOKENIZER_SECRET") is True
+
+    def test_it_judges_the_name_only(self):
+        """A false answer is not a statement that the value is safe."""
+        token = "dapi" + "0123456789abcdef" * 2
+        assert names_a_credential("env__PRIMUS_HARMLESS") is False
+        assert looks_like_secret("env__PRIMUS_HARMLESS", token) is True
+
+
+class TestFreeTextAssignmentsAreNotScanned:
+    """Scanning free text for NAME=VALUE is deliberately not a feature.
+
+    It needs a list of values that are not secrets to stay off ordinary
+    configuration, and that list cannot be completed. Pinned so reintroducing
+    it is a decision rather than a drive-by.
+    """
+
+    @pytest.mark.parametrize(
+        "argv",
+        [
+            # The reason it was removed: ordinary flags, dropped whole.
+            "train pretrain --config flux.yaml --use_auth=false --max_text_tokens=-1",
+            "--max_tokens=4096",
+            "--key_frames=8",
+        ],
+    )
+    def test_ordinary_configuration_publishes(self, argv):
+        assert looks_like_secret("run__argv", argv) is False
+
+    def test_a_short_labelled_secret_publishes_and_that_is_known(self):
+        """The accepted cost. A credential typed on a command line is not
+        covered; the allow-list that put run__argv in scope is the control."""
+        assert looks_like_secret("run__argv", "--api-key" + chr(61) + "hunter2") is False
+
+    @pytest.mark.parametrize(
+        "argv",
+        [
+            "--token" + chr(61) + "dapi" + "0123456789abcdef" * 2,
+            "--hf-token" + chr(61) + "hf_" + "A1b2C3d4E5f6G7h8",
+            "--uri" + chr(61) + "https://user:dapi" + "0123456789abcdef" * 2 + "@host",
+        ],
+    )
+    def test_a_credential_with_a_known_shape_is_still_caught(self, argv):
+        """Removing the assignment rule costs nothing a shape rule covers."""
+        assert looks_like_secret("run__argv", argv) is True
