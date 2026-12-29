@@ -68,7 +68,12 @@ measurement recipe) inherits it.
 torch SDPA. The Flux and all Wan 2.1 diffusers example presets set `flash` (Primus-Turbo bf16 flash attention, rebinding
 diffusers' FLASH backend). `flash` requires Primus-Turbo: if it does not import, or another attention override owns the
 diffusers backends, model build fails with an error (there is no silent fallback to SDPA; individual calls Turbo cannot
-serve do fall back). To run a preset on SDPA, set `backend: sdpa` in the config.
+serve do fall back). To run a preset on SDPA, set `backend: sdpa` in the config. Both `flash` and `fp8` select
+diffusers' FLASH backend through `set_attention_backend("flash")`, and diffusers refuses that unless the `flash-attn`
+package is installed (the kernel that runs is Turbo's); model build then fails, and the hook puts the diffusers
+backends back as they were. With `fp8`, a call whose key length is not a multiple of 64 runs the bf16 Primus-Turbo
+kernel (the FP8 kernel cannot take it; a Wan 2.1 self-attention at 480x832x81 has 32760 keys), and a causal call whose query
+length is not a multiple of 64 runs on torch SDPA; each logs a one-time warning.
 
 | Profile | What it does |
 |---|---|
