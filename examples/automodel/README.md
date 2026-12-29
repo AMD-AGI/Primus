@@ -166,9 +166,7 @@ off by default, and the module that implements it documents its remaining keys.
 
 ### Numerics of the FLUX speed options
 
-Each speed option below carries one label: bit-identical by test (a short deterministic run matched its control bit for bit), not bit-identical, or not checked (no test has compared it).
-
-<!-- T4FB-NUMERICS-PLACEHOLDER -->
+Each speed option below carries one of two labels. "Not bit-identical" means the option changes the arithmetic by design. "Not checked" means no test has compared the option with its control: two identical deterministic runs of the example config already differ in the last digits of the loss from the second step, so comparing runs cannot classify an option.
 
 | Option | Label |
 | --- | --- |
