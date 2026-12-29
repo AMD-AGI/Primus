@@ -151,12 +151,14 @@ models:
 | `lr_warmup_iters` | `0` (`40` in `pre_trainer.yaml`) | Linear warmup steps. |
 | `lr_warmup_samples` | `0` | Warmup in samples. |
 | `lr_warmup_init` | `0.0` | LR at the start of warmup. |
+| `reference_lr_warmup` | `false` | *Primus:* use the MLPerf Flux reference's warmup, `lr = peak * (step + 1) / lr_warmup_iters` for the 0-indexed step below `lr_warmup_iters` (the reference's torchtitan `LambdaLR`), instead of Megatron's `num_steps / lr_warmup_steps`, which runs the first step at LR 0 and lags the reference by one step. Refused at startup together with `nemo_aligned_lr_warmup`, which is a different formula, `(step + 1) / (warmup + 1)`, with `rampup_batch_size` (the factor assumes a fixed batch size), with `lr_warmup_init` other than `0.0`, and when no warmup is configured (`lr_warmup_iters` 0, `lr_warmup_samples` 0 and `lr_warmup_fraction` null or 0), because the patch only replaces the warmup branch of the scheduler's `get_lr`, which such a run never enters. |
 | `min_lr` | `2.5e-5` (`0.0` in `pre_trainer.yaml`) | Minimum LR after decay. |
 | `lr_wsd_decay_style` | `exponential` | Weight-decay schedule style for WSD when used. |
 | `lr_wsd_decay_samples` | `null` | WSD decay window in samples. |
 | `lr_wsd_decay_iters` | `null` | WSD decay window in iterations. |
 | `head_lr_mult` | `1.0` | LR multiplier for attention/head modules when supported. |
 | `weight_decay` | `0.01` (`0.0` in `pre_trainer.yaml`) | AdamW / L2-style weight decay. |
+| `reference_weight_decay` | `false` | *Primus:* apply weight decay to every parameter, as the MLPerf Flux reference's single AdamW group does. Megatron's standard optimizer overrides set `wd_mult = 0` for biases and 1-D parameters (for Flux: the linear, AdaLN-modulation and embedder biases and the QK-norm weights); this drops that skip and keeps every other override, such as `decoupled_lr`. `false` keeps Megatron's skip. No effect with the FSDP2 custom optimizers (`use_fsdp2_fp32_param_optimizer`, `use_fsdp2_bf16_master_weight_optimizer`): they do not read these overrides and, without a no-decay condition, already decay every parameter. |
 | `start_weight_decay` | `null` | Starting weight decay for schedules. |
 | `end_weight_decay` | `null` | Ending weight decay for schedules. |
 | `weight_decay_incr_style` | `constant` | How weight decay changes between start/end. |
@@ -544,6 +546,7 @@ models:
 | `init_method_std` | `0.02` | Standard deviation for weight init. |
 | `apply_query_key_layer_scaling` | `false` | Scale Q/K by layer index (deprecated GPT-3 trick). |
 | `attention_softmax_in_fp32` | `false` | Force softmax in FP32. |
+| `single_block_reference_init` | `false` | *Primus (Flux, `flux_base.yaml`):* initialize the single blocks' split linears (QKV, `fc1` and attention projection, `fc2`) from the Xavier bound of the reference's fused `linear1` / `linear2`; Megatron's per-piece Xavier bound is 1.10x to 1.73x wider. The draw is made in fp32 and copied into the weights (a draw straight into a bf16 tensor is biased). The redraw consumes the default RNG stream, so later draws from it differ from a run without the key (`per_step_rng_reseed` keeps the training noise independent of it). Refused at startup with `tensor_model_parallel_size` above 1, or `pipeline_model_parallel_size` above 1 (Flux does not support pipeline parallelism). |
 
 ### 10.4 Kernel fusion flags
 
@@ -610,7 +613,20 @@ models:
 | `use_deprecated_20241209_moe_layer` | `false` | *Primus:* legacy MoE layer implementation. |
 | `moe_router_force_load_balancing_type` | `even` | *Primus:* Control the force load balancing type for the MoE router. Choices: even, uniform. |
 | `moe_router_triton_gemm` | `false` | *Primus:* run an FP32 router's gating GEMM and its backward on Triton kernels, as accurate as Megatron's FP32 GEMMs (BF16 input and weight, no bias, 16-256 experts, hidden a multiple of 256; other calls keep Megatron's path). Not together with `moe_router_bwd_bf16`. |
+| `moe_skip_idle_dtoh_sync` | `false` | *Primus:* the all-to-all dispatcher skips its device-to-host event wait in a dispatch that copied nothing to the host (EP = TP = 1, dropless routing, `moe_permute_fusion`, and `use_turbo_grouped_gemm` keeping `tokens_per_expert` on the device); any host copy keeps the wait. Removes one host block per MoE layer; no numerical change. |
 | `moe_router_fwd_flydsl` | *(removed)* | Removed with its gfx1250 FlyDSL kernel; an FP32 router's logits GEMM is Megatron's again unless `moe_router_triton_gemm` is set. Primus no longer reads this key. |
+| `moe_replica_planner` | `null` | *Primus:* dynamic expert replication: copy hot experts into replica slots on lightly loaded EP ranks (`ultraep` or `moonep`; `null` is off). Turbo DeepEP or Megatron's alltoall dispatcher, BF16 Turbo grouped GEMM only. See [MoE expert replication](../04-technical-guides/moe-expert-replication.md). |
+| `moe_replica_placement` | `per_step` | *Primus:* plan replicas once per optimizer step (`per_step`) or every micro-batch (`per_microbatch`). |
+| `moe_replica_slots` | `4` | *Primus:* replica slots per rank and expert linear; `moonep` needs at least `num_experts / expert_model_parallel_size`. |
+| `moe_replica_min_rows` | `1024` | *Primus:* `ultraep`: rows a new replica must take. |
+| `moe_replica_min_gain` | `0.1` | *Primus:* `ultraep`: build replicas only if the busiest rank drops by this fraction of the mean load. |
+| `moe_replica_cost` | `0` | *Primus:* `ultraep`: rows a new replica costs its rank. |
+| `moe_replica_scope` | `ep` | *Primus:* place replicas anywhere in the EP group (`ep`) or only inside the owner's node (`node`). |
+| `moe_replica_cross_node_cost` | `null` | *Primus:* `ultraep`: rows a new replica on a rank outside its owner's node costs that rank; `null` is `moe_replica_cost`. |
+| `moe_replica_block` | `1` | *Primus:* `ultraep`: quotas in multiples of this many rows. |
+| `moe_replica_replan_above` | `0.0` | *Primus:* `per_microbatch`: keep the slots while the busiest rank stays within this multiple of the mean load (with `moe_replica_scope: node`, of the busiest node's mean load); `0` plans every micro-batch. |
+| `moe_replica_async_comm` | `true` | *Primus:* push slot weights right after planning and return slot gradients overlapped with the backward. |
+| `moe_replica_log_interval` | `0` | *Primus:* log the busiest rank's load before and after planning, the replicas (and how many are on another node than their owner) and the slot transfer times every N plans; `0` is off. |
 
 
 ### 10.7 Logit softcapping (Primus / Grok-style)
@@ -698,13 +714,14 @@ models:
 | `pp_cost_b` | `null` | `zero-bubble-heuristic` only: backward cost per stage (scalar or list; `null` = default 1000). |
 | `pp_cost_w` | `null` | `zero-bubble-heuristic` only: weight-grad cost per stage (scalar or list; `null` = default 1000). |
 
-`pp_warmup`, `light_log_sync`, `light_log_sync_events` and `dump_pp_data` are *Primus* helpers defined in `primus_megatron_module.yaml` (not `primus_pipeline.yaml`):
+`pp_warmup`, `light_log_sync`, `light_log_sync_events`, `nccl_lazy_init` and `dump_pp_data` are *Primus* helpers defined in `primus_megatron_module.yaml` (not `primus_pipeline.yaml`):
 
 | Parameter | Default | Description |
 |-----------|---------|-------------|
 | `pp_warmup` | `false` | *Primus:* warm-up PP stages to reduce first-iteration latency. |
 | `light_log_sync` | `false` | *Primus:* per-step logging off the NCCL queue: the `interval-time` timer's barrier and the single-node log forwarding use a gloo group, that timer syncs the compute stream only, and `training_log`'s zero accumulators need no host copy. Other timers are untouched; logged loss, lr and grad norm are unchanged. Requires `enable_gloo_process_groups`. |
-| `light_log_sync_events` | `false` | *Primus:* requires `light_log_sync`. `training_log` is written one step late from asynchronous device-to-host copies; the interval time is the GPU time between CUDA events (rank-local). The logging itself adds no host sync, but Megatron's learning-rate reduction over the model-parallel group (`all_reduce` then `.item()`; skipped when TP=PP=1) and `train()`'s per-step `optimizer.get_loss_scale().item()` still do. Refused with MoE, MTP, the DSA indexer loss and RL steps. |
+| `light_log_sync_events` | `false` | *Primus:* requires `light_log_sync`. `training_log` is written one step late from asynchronous device-to-host copies; the interval time is the GPU time between CUDA events (rank-local). The logging itself adds no host sync, but Megatron's learning-rate reduction over the model-parallel group (`all_reduce` then `.item()`; skipped when TP=PP=1) and `train()`'s per-step `optimizer.get_loss_scale().item()` still do. Refused with MTP, the DSA indexer loss, RL steps, and an MoE model that records a metric in the MoE metrics tracker: a load-balancing auxiliary loss, the z-loss (`moe_z_loss_coeff` set, also to 0), the DeepSeek-V4 or MiniMax-M3 indexer loss. MoE without them (a `moe_router_load_balancing_type` without `aux_loss`, such as `none` or `sinkhorn`, and no `moe_z_loss_coeff`) is supported; a metric that shows up in the tracker anyway stops the run at the next `training_log`. |
+| `nccl_lazy_init` | `null` | *Primus:* the NCCL process groups Megatron creates through `parallel_state.create_group` get `pg_options.lazy_init`, so a group's communicator is created at its first collective instead of at group creation (PyTorch >= 2.17 creates it at creation; one RCCL communicator holds about 2.1 GiB of device memory on gfx1250). `null`: on for a single gfx1250 GPU only (world size 1); `true`: on for every GPU and world size; `false`: off. No effect on a PyTorch without `lazy_init`. Validated on one GPU only. |
 | `dump_pp_data` | `false` | *Primus:* dump PP tensors for debugging. |
 
 ### 11.5 Muse Spark (`models/megatron/muse_spark/muse_spark_base.yaml`)
@@ -749,6 +766,11 @@ The post-training hook `runner/helpers/hooks/train/posttrain/megatron/01_convert
 - Node 0 writes `<checkpoint>.started` (this launch's id) when it takes the lock. A node that starts waiting after node 0 already failed and removed its lock (for example in the convert-phase patches, before the converter runs) reads it and stops within 60 s instead of 1800 s. Any failure inside the converter's `convert()` writes `<checkpoint>.failed`.
 - The audio tower is not ported: its tensors (`model.audio_tower.*`) are logged with their count and not converted. Without `muse_spark_vision` the vision tensors (`model.vision_tower.*`, `model.vision_adapter.*`, `model.vision_projection.*`) are set aside the same way, and the checkpoint's `vision_config` is not read; with it they are converted (a cut tower converts its first `muse_spark_vision_num_layers` layers and sets the others aside). Any other HF tensor the converter does not map fails the conversion.
 
+### 11.7 hipBLASLt tuning file per build (`primus_megatron_module.yaml`)
+
+| Parameter | Default | Description |
+|-----------|---------|-------------|
+| `hipblaslt_tuning_match_build` | `true` | *Primus:* gfx1250 tuning files only. A hipBLASLt tuning file names kernels by their solution index in one hipBLASLt build, and another build drops the rows whose index no longer names the same kernel, without a message. The gfx1250 files are named `<name>-gfx1250-hipblaslt_<build>-rocm_<version>.txt`, with `<build>` spelled as `HIPBLASLT_VERSION_TWEAK` in `$ROCM_PATH/include/hipblaslt/hipblaslt-version.h` (the commit; a `-dirty` suffix does not count). When `HIPBLASLT_TUNING_OVERRIDE_FILE` names such a file of another build than the installed one, whether a launch script, the shell or a recipe's `env:` set it, the run uses the installed build's file in the same directory (the last in name order if there are several) and logs the switch. If the directory has none, or the header gives no commit, the run keeps the file and the log says why. Any other value of the variable is left as it is, without a log line. The header has to be the one of the hipBLASLt library the run loads. `false`: off, the variable is used as set. |
 
 ---
 

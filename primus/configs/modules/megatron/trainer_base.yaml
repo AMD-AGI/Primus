@@ -79,12 +79,26 @@ lr_warmup_fraction: null
 lr_warmup_iters: 0
 lr_warmup_samples: 0
 lr_warmup_init: 0.0
+# MLPerf Flux reference warmup (Primus patch; it applies to any Megatron model that sets it):
+# lr = peak * (step + 1) / lr_warmup_iters for the 0-indexed step below lr_warmup_iters, as the
+# reference's torchtitan LambdaLR. Megatron's stock warmup runs the first step at lr 0 and lags
+# the reference by one step; nemo_aligned_lr_warmup is (step + 1) / (warmup + 1). Refused with
+# nemo_aligned_lr_warmup, with rampup_batch_size, with lr_warmup_init other than 0, and with no
+# warmup configured (lr_warmup_iters 0, lr_warmup_samples 0 and lr_warmup_fraction null or 0: the
+# patched warmup branch would never run). False keeps Megatron's warmup.
+reference_lr_warmup: false
 min_lr: 2.5e-5
 lr_wsd_decay_style: exponential
 lr_wsd_decay_samples: null
 lr_wsd_decay_iters: null
 head_lr_mult: 1.0
 weight_decay: 0.01
+# MLPerf Flux reference weight decay (Primus patch): decay every parameter, as the reference's
+# single AdamW group does. Megatron's standard overrides skip biases and 1-D parameters (for
+# Flux: the linear, AdaLN-modulation and embedder biases and the QK-norm weights); this drops
+# that skip and keeps every other override (e.g. decoupled_lr). False keeps Megatron's skip.
+# No effect with the FSDP2 custom optimizers, which do not read those overrides.
+reference_weight_decay: false
 start_weight_decay: null
 end_weight_decay: null
 weight_decay_incr_style: constant
