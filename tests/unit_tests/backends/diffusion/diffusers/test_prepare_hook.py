@@ -8,6 +8,7 @@
 
 import importlib.util
 import json
+from importlib import metadata
 from pathlib import Path
 
 import pytest
@@ -43,16 +44,78 @@ def test_skip_pip_installs_nothing(prepare, monkeypatch):
     assert not called
 
 
-def test_install_runs_pip_with_requirements(prepare, monkeypatch):
+class _Ok:
+    returncode = 0
+
+
+def _fake_pip(monkeypatch, prepare, calls):
+    monkeypatch.setattr(prepare.subprocess, "run", lambda cmd, **k: calls.append(cmd) or _Ok())
+
+
+def _installed_torchao(monkeypatch, version):
+    """Pretend the environment has torchao ``version`` (``None``: not installed); other packages are as they are."""
+    real = metadata.version
+
+    def fake(name):
+        if name != "torchao":
+            return real(name)
+        if version is None:
+            raise metadata.PackageNotFoundError(name)
+        return version
+
+    monkeypatch.setattr(metadata, "version", fake)
+
+
+def test_install_is_no_deps_against_the_pins_as_constraints(prepare, monkeypatch):
+    """Only the packages the image can take are named; versions come from requirements.txt as constraints and no
+    dependency is resolved, so the install cannot move torch, triton or any other package."""
     monkeypatch.delenv("PRIMUS_SKIP_PIP", raising=False)
+    _installed_torchao(monkeypatch, "0.18.0")
     calls = []
-
-    class _R:
-        returncode = 0
-
-    monkeypatch.setattr(prepare.subprocess, "run", lambda cmd, **k: calls.append(cmd) or _R())
+    _fake_pip(monkeypatch, prepare, calls)
     prepare._install_hf_requirements()
-    assert calls and calls[0][-2:] == ["-r", str(prepare.HF_REQUIREMENTS)]
+    (cmd,) = calls
+    assert cmd[1:4] == ["-m", "pip", "install"]
+    assert "--no-deps" in cmd
+    assert cmd[cmd.index("-c") + 1] == str(prepare.HF_REQUIREMENTS)
+    assert "-r" not in cmd
+    assert cmd[cmd.index(str(prepare.HF_REQUIREMENTS)) + 1 :] == ["diffusers", "transformers", "peft"]
+
+
+@pytest.mark.parametrize("installed", ["0.15.0", "0.15.0.dev20260301+rocm", "0.9.0"])
+def test_old_torchao_is_refused_before_any_pip_call(prepare, monkeypatch, capsys, installed):
+    """A torchao below the pin is never replaced from PyPI (that wheel does not load on ROCm): the hook stops and
+    names the image to use."""
+    monkeypatch.delenv("PRIMUS_SKIP_PIP", raising=False)
+    _installed_torchao(monkeypatch, installed)
+    calls = []
+    _fake_pip(monkeypatch, prepare, calls)
+    with pytest.raises(SystemExit):
+        prepare._install_hf_requirements()
+    err = capsys.readouterr().err
+    assert not calls
+    assert f"torchao {installed} is installed" in err and "torchao>=0.16.0" in err
+    assert ".github/workflows/docker/Dockerfile" in err and "does not load on ROCm" in err
+
+
+def test_torchao_is_never_named_to_pip(prepare, monkeypatch):
+    """Neither a missing nor a satisfying torchao is fetched or reinstalled."""
+    monkeypatch.delenv("PRIMUS_SKIP_PIP", raising=False)
+    for installed in (None, "0.18.0", "0.16.0"):
+        _installed_torchao(monkeypatch, installed)
+        calls = []
+        _fake_pip(monkeypatch, prepare, calls)
+        prepare._install_hf_requirements()
+        assert len(calls) == 1 and "torchao" not in calls[0]
+
+
+def test_skip_pip_also_skips_the_torchao_refusal(prepare, monkeypatch):
+    monkeypatch.setenv("PRIMUS_SKIP_PIP", "1")
+    _installed_torchao(monkeypatch, "0.15.0")
+    calls = []
+    _fake_pip(monkeypatch, prepare, calls)
+    prepare._install_hf_requirements()
+    assert not calls
 
 
 def test_diffusers_impl_valid_config_passes(prepare, monkeypatch, capsys):
