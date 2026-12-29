@@ -1,0 +1,109 @@
+###############################################################################
+# Copyright (c) 2026, Advanced Micro Devices, Inc.
+#
+# See LICENSE for license information.
+###############################################################################
+
+"""Parallelism options that the chosen layout does not read are said to be ignored, not accepted silently: the
+FSDP-only options under ``sharding: ddp`` / ``zero1`` (the DDP hook never reads them), and
+``activation_checkpointing_skip_last_blocks`` without ``activation_checkpointing`` (the hook that reads it is the one
+that does not run) (CPU)."""
+
+import logging
+
+import pytest
+
+torch = pytest.importorskip("torch")
+# requires-diffusers: collected only when diffusers imports (see conftest.py)
+
+from primus.backends.diffusion.diffusers import components  # noqa: E402
+from primus.backends.diffusion.diffusers.args import DiffusersArgBuilder  # noqa: E402
+from primus.backends.diffusion.diffusers.distributed import fsdp  # noqa: E402
+from primus.backends.diffusion.diffusers.trainer import DiffusersTrainer  # noqa: E402
+
+TRAINER_LOGGER = "primus.backends.diffusion.diffusers.trainer.trainer"
+
+
+def _validated(fresh_options, **parallel):
+    """``_validate_run_options`` over a minimal run that sets ``primus_diffusion_parallel`` to ``parallel``."""
+    components.load_all()
+    params = {
+        "model": {"name": "wan", "impl": "diffusers", "config": {}},
+        "training": {"steps": 1, "output_dir": "unused"},
+        "data": {"source": "latents", "path": "unused"},
+    }
+    if parallel:
+        params["primus_diffusion_parallel"] = parallel
+    builder = DiffusersArgBuilder()
+    builder.update(params)
+    DiffusersTrainer._validate_run_options(builder.finalize())  # finalize loads the options sections
+
+
+def _warned(caplog, text):
+    return [r.getMessage() for r in caplog.records if text in r.getMessage()]
+
+
+def test_skip_last_blocks_without_checkpointing_warns(fresh_options, caplog):
+    with caplog.at_level(logging.WARNING, logger=TRAINER_LOGGER):
+        _validated(fresh_options, activation_checkpointing_skip_last_blocks=2)
+    assert _warned(
+        caplog, "activation_checkpointing_skip_last_blocks is set without activation_checkpointing"
+    )
+
+
+@pytest.mark.parametrize(
+    "parallel",
+    [
+        {},
+        {"activation_checkpointing_skip_last_blocks": 0},
+        {"activation_checkpointing": True, "activation_checkpointing_skip_last_blocks": 2},
+        {"activation_checkpointing": False},
+    ],
+)
+def test_skip_last_blocks_that_apply_or_are_unset_do_not_warn(fresh_options, caplog, parallel):
+    with caplog.at_level(logging.WARNING, logger=TRAINER_LOGGER):
+        _validated(fresh_options, **parallel)
+    assert not _warned(caplog, "activation_checkpointing_skip_last_blocks")
+
+
+@pytest.mark.parametrize("sharding", ["ddp", "zero1"])
+def test_fsdp_only_options_warn_under_a_layout_without_fsdp(fresh_options, caplog, sharding):
+    components.load_all()
+    fresh_options.load(
+        {
+            "primus_diffusion_parallel": {
+                "sharding": sharding,
+                "reduce_dtype": "bfloat16",
+                "no_reshard_units": [0],
+                "bf16_all_gather": "blocks",
+            }
+        }
+    )
+    fresh_options.validate()
+    with caplog.at_level(logging.WARNING, logger=fsdp.__name__):
+        assert not fsdp.FsdpBuildHook().applies(None, None)
+    messages = _warned(caplog, "ignored")
+    assert len(messages) == 1
+    assert "reduce_dtype, no_reshard_units, bf16_all_gather ignored" in messages[0]
+    assert f"sharding: {sharding}" in messages[0]
+
+
+@pytest.mark.parametrize("sharding", ["ddp", "zero1"])
+def test_a_layout_without_fsdp_says_nothing_when_no_fsdp_option_is_set(fresh_options, caplog, sharding):
+    components.load_all()
+    fresh_options.load({"primus_diffusion_parallel": {"sharding": sharding}})
+    fresh_options.validate()
+    with caplog.at_level(logging.WARNING, logger=fsdp.__name__):
+        assert not fsdp.FsdpBuildHook().applies(None, None)
+    assert not caplog.records
+
+
+def test_a_value_the_policy_injects_does_not_warn_under_a_layout_without_fsdp(fresh_options, caplog):
+    """Only what the user set is reported: the performance policy's own defaults must not warn."""
+    components.load_all()
+    fresh_options.load({"primus_diffusion_parallel": {"sharding": "ddp"}})
+    fresh_options.inject("primus_diffusion_parallel.reduce_dtype", "bfloat16")
+    fresh_options.inject("primus_diffusion_parallel.bf16_all_gather", "blocks")
+    with caplog.at_level(logging.WARNING, logger=fsdp.__name__):
+        assert not fsdp.FsdpBuildHook().applies(None, None)
+    assert not caplog.records

@@ -373,6 +373,19 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
                 if loaded.get(section) and not (sampling and section == "primus_diffusion_sampler"):
                     log_rank_0(f"[diffusers] warning: {section} has no consumer in this run: {why}")
                     _LOG.warning("%s has no consumer in this run: %s", section, why)
+            from primus.backends.diffusion.diffusers.distributed.fsdp import (
+                SKIP_LAST_KEY,
+            )
+
+            skip_last = options.integer(SKIP_LAST_KEY, 0) or 0
+            if skip_last > 0 and not options.flag(
+                "primus_diffusion_parallel.activation_checkpointing", False
+            ):
+                log_rank_0(
+                    f"[diffusers] warning: {SKIP_LAST_KEY} is {skip_last} but activation checkpointing is off, so "
+                    "it has no effect; set primus_diffusion_parallel.activation_checkpointing: true or remove it"
+                )
+                _LOG.warning("%s is set without activation_checkpointing: no effect", SKIP_LAST_KEY)
         lora_on = (options.integer("primus_diffusion_lora.rank", 0) or 0) > 0
         parallelism = args.sections["parallelism"]
         ring = parallelism.get("ring_degree", 1)
