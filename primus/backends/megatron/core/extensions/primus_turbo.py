@@ -466,6 +466,48 @@ def _get_dummy_wgrad(shape: list, dtype: torch.dtype, zero=False) -> torch.Tenso
     return _dummy_wgrads[key].detach()
 
 
+class _WeightGradBridge(torch.autograd.Function):
+
+    @staticmethod
+    def forward(ctx, x, weight, quantized_weight, fuse_wgrad_accum):
+        ctx.save_for_backward(weight)
+        ctx.fuse_wgrad_accum = fuse_wgrad_accum
+        ctx.set_materialize_grads(False)
+        return x, quantized_weight
+
+    @staticmethod
+    def backward(ctx, grad_x, grad_quantized_weight):
+        (weight,) = ctx.saved_tensors
+        assert hasattr(weight, "main_grad"), "weight.main_grad should be set before backward pass."
+        assert hasattr(
+            weight, "grad_added_to_main_grad"
+        ), "weight.grad_added_to_main_grad don't have grad_added_to_main_grad attribute."
+
+        if ctx.fuse_wgrad_accum:
+            # The gemm accumulated into main_grad already; grad_quantized_weight is
+            # the dummy it returns in that case and must not be added on top.
+            weight.grad_added_to_main_grad = True
+        else:
+            # Unconditional: this backward runs once per microbatch, while
+            # grad_added_to_main_grad is a per-iteration flag that DDP resets in
+            # zero_grad_buffer() before the microbatch loop. The flag means "main_grad
+            # already owns this gradient, so the AccumulateGrad hook must not add
+            # param.grad on top" -- not "an add already happened". Gating the add on it
+            # lands only the first microbatch and silently drops every later one, and
+            # the dummy wgrad returned below means they are not recoverable from
+            # param.grad either. The fused path above is immune because its beta=1
+            # epilogue accumulates on every microbatch regardless of the flag.
+            if grad_quantized_weight is None:
+                pass
+            elif _is_gfx1250():
+                inplace_add_triton_(weight.main_grad, grad_quantized_weight)
+            else:
+                weight.main_grad.add_(grad_quantized_weight)
+            weight.grad_added_to_main_grad = True
+
+        return grad_x, _get_dummy_wgrad(list(weight.shape), weight.dtype), None, None
+
+
 def _bridge_weight_grad(
     x: torch.Tensor,
     weight: torch.nn.Parameter,
@@ -490,56 +532,13 @@ def _bridge_weight_grad(
     by reading ``grad_added_to_main_grad``.
     """
 
-    class _WeightGradBridge(torch.autograd.Function):
-
-        @staticmethod
-        def forward(ctx, x, weight, quantized_weight, quantized_weight_trans):
-            ctx.save_for_backward(weight)
-            # the transposed copy only feeds the forward GEMM: never a gradient, and autograd would otherwise
-            # allocate and zero a weight-sized one for every backward
-            ctx.set_materialize_grads(False)
-            return x, quantized_weight, quantized_weight_trans
-
-        @staticmethod
-        def backward(ctx, grad_x, grad_quantized_weight, grad_quantized_weight_trans):
-            (weight,) = ctx.saved_tensors
-            assert hasattr(weight, "main_grad"), "weight.main_grad should be set before backward pass."
-            assert hasattr(
-                weight, "grad_added_to_main_grad"
-            ), "weight.grad_added_to_main_grad don't have grad_added_to_main_grad attribute."
-
-            if fuse_wgrad_accum:
-                # The gemm accumulated into main_grad already; grad_quantized_weight is
-                # the dummy it returns in that case and must not be added on top.
-                weight.grad_added_to_main_grad = True
-            else:
-                # Unconditional: this backward runs once per microbatch, while
-                # grad_added_to_main_grad is a per-iteration flag that DDP resets in
-                # zero_grad_buffer() before the microbatch loop. The flag means "main_grad
-                # already owns this gradient, so the AccumulateGrad hook must not add
-                # param.grad on top" -- not "an add already happened". Gating the add on it
-                # lands only the first microbatch and silently drops every later one, and
-                # the dummy wgrad returned below means they are not recoverable from
-                # param.grad either. The fused path above is immune because its beta=1
-                # epilogue accumulates on every microbatch regardless of the flag.
-                if grad_quantized_weight is None:
-                    pass
-                elif _is_gfx1250():
-                    inplace_add_triton_(weight.main_grad, grad_quantized_weight)
-                else:
-                    weight.main_grad.add_(grad_quantized_weight)
-                weight.grad_added_to_main_grad = True
-
-            return grad_x, _get_dummy_wgrad(list(weight.shape), weight.dtype), None, None
-
     assert isinstance(
         weight_buffer, PrimusTurboQuantizedTensorPair
     ), "weight_buffer must be a PrimusTurboQuantizedTensorPair"
     assert weight_buffer.data is not None, "weight_buffer.data must not be None"
 
-    x, quantized_weight, quantized_weight_trans = _WeightGradBridge.apply(
-        x, weight, weight_buffer.data, weight_buffer.data_t
-    )
+    # The transposed copy only feeds the forward GEMM and never takes a gradient, so it stays out of the Function.
+    x, quantized_weight = _WeightGradBridge.apply(x, weight, weight_buffer.data, fuse_wgrad_accum)
 
     if fuse_wgrad_accum:
         # Give the gemm its accumulation target: it resolves main_grad off the pair's
@@ -553,8 +552,7 @@ def _bridge_weight_grad(
         quantized_weight.main_grad = weight.main_grad
         quantized_weight.grad_added_to_main_grad = weight.grad_added_to_main_grad
 
-    # wrapper quantized_weight and quantized_weight_trans into PrimusTurboQuantizedTensorPair
-    return x, PrimusTurboQuantizedTensorPair(data=quantized_weight, data_t=quantized_weight_trans)
+    return x, PrimusTurboQuantizedTensorPair(data=quantized_weight, data_t=weight_buffer.data_t)
 
 
 def _fuse_wgrad_accum_pattern(config, weight: torch.Tensor, grouped: bool = False) -> Optional[str]:
