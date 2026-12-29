@@ -20,6 +20,7 @@ stand-ins here.
 import math
 import os
 import sys
+import time
 import types
 from pathlib import Path
 from types import SimpleNamespace
@@ -589,7 +590,9 @@ class TestLoggedModelCarriesTheRunsRealPrecision:
     def test_a_matching_entity_is_reused_rather_than_duplicated(self, monkeypatch):
         """Same name and same precision: one entity, not one per run."""
         options.load(SimpleNamespace(primus_mlflow={"logged_model_name": None}))
-        fp8_entity = SimpleNamespace(model_id="old-fp8", name="Flux", params={"precision": "fp8"})
+        fp8_entity = SimpleNamespace(
+            model_id="old-fp8", name="Flux", params={"precision": "fp8", "variant": "/models/FLUX.1-schnell"}
+        )
         calls = self._fake_mlflow(monkeypatch, existing=[fp8_entity])
 
         mlflow_patches._link_logged_model(self._recipe(), self._run(), "fp8")
@@ -616,7 +619,9 @@ class TestLoggedModelCarriesTheRunsRealPrecision:
             SimpleNamespace(model_id=f"other-{i}", name="Other", params={"precision": "bf16"})
             for i in range(5)
         ]
-        wanted = SimpleNamespace(model_id="old-fp8", name="Flux", params={"precision": "fp8"})
+        wanted = SimpleNamespace(
+            model_id="old-fp8", name="Flux", params={"precision": "fp8", "variant": "/models/FLUX.1-schnell"}
+        )
         calls = self._fake_mlflow(monkeypatch, existing=[*filler, wanted], page_size=2)
 
         mlflow_patches._link_logged_model(self._recipe(), self._run(), "fp8")
@@ -651,7 +656,11 @@ class TestLoggedModelCarriesTheRunsRealPrecision:
         turbo_entity = SimpleNamespace(
             model_id="old-turbo",
             name="Flux",
-            params={"precision": "mxfp4", "precision_detail": "mxfp4/turbo"},
+            params={
+                "precision": "mxfp4",
+                "precision_detail": "mxfp4/turbo",
+                "variant": "/models/FLUX.1-schnell",
+            },
         )
         calls = self._fake_mlflow(monkeypatch, existing=[turbo_entity])
 
@@ -668,7 +677,11 @@ class TestLoggedModelCarriesTheRunsRealPrecision:
         turbo_entity = SimpleNamespace(
             model_id="old-turbo",
             name="Flux",
-            params={"precision": "mxfp4", "precision_detail": "mxfp4/turbo"},
+            params={
+                "precision": "mxfp4",
+                "precision_detail": "mxfp4/turbo",
+                "variant": "/models/FLUX.1-schnell",
+            },
         )
         calls = self._fake_mlflow(monkeypatch, existing=[turbo_entity])
 
@@ -790,7 +803,13 @@ class _FakeRecipeModule(SimpleNamespace):
 
 @pytest.fixture
 def fake_recipe_class(monkeypatch):
-    """Stand in for nemo_automodel's TrainDiffusionRecipe, which needs a GPU."""
+    """Stand in for nemo_automodel's TrainDiffusionRecipe, which needs a GPU.
+
+    Turns the gate ON, because that is the only way the wrapper these tests
+    exercise ever gets installed: ``_enabled`` is the patch condition, so
+    install() does not run with tracking off. The wrapper re-reads the gate on
+    every call, so a test about the OFF case loads its own options after this.
+    """
 
     class TrainDiffusionRecipe:
         calls = []
@@ -799,6 +818,7 @@ def fake_recipe_class(monkeypatch):
             TrainDiffusionRecipe.calls.append("ran")
             return "done"
 
+    options.load(SimpleNamespace(primus_mlflow={"enable": True}))
     module = _FakeRecipeModule(TrainDiffusionRecipe=TrainDiffusionRecipe)
     monkeypatch.setitem(sys.modules, "nemo_automodel", SimpleNamespace())
     monkeypatch.setitem(sys.modules, "nemo_automodel.recipes", SimpleNamespace())
@@ -825,7 +845,12 @@ class TestInstall:
         monkeypatch.setenv("RANK", "0")
         directory = mlflow_patches._peer_failure_dir(str(tmp_path))
         os.makedirs(directory, exist_ok=True)
-        (Path(directory) / "rank_5").write_text("RuntimeError: a previous job")
+        stale = Path(directory) / "rank_5"
+        stale.write_text("RuntimeError: a previous job")
+        # Dated before this job began, which is what makes it a PREVIOUS run's
+        # marker rather than a peer of this one that crashed early.
+        old = mlflow_patches._job_boundary - 3600
+        os.utime(stale, (old, old))
 
         mlflow_patches.install(exp_root=str(tmp_path))
 
@@ -850,7 +875,10 @@ class TestInstall:
         directory = Path(mlflow_patches._peer_failure_dir(str(tmp_path)))
         directory.mkdir(parents=True, exist_ok=True)
         (directory / "rank_7").write_text("a peer that died in job 1")
-        monkeypatch.setattr(mlflow_patches, "_job_in_progress", False)  # job 1 ends
+        # Job 1 ends. patched_loop's finally moves both of these together: the
+        # flag says no job is running, the boundary says when that happened.
+        monkeypatch.setattr(mlflow_patches, "_job_in_progress", False)
+        monkeypatch.setattr(mlflow_patches, "_job_boundary", time.time())
 
         mlflow_patches.install(exp_root=str(tmp_path))  # job 2, same exp_root
         assert mlflow_patches._peer_failures(str(tmp_path)) == []
@@ -1962,16 +1990,27 @@ class TestTheHandlerFinishesInsideTheGracePeriod:
             seen["timeout"] = os.environ.get("MLFLOW_HTTP_REQUEST_TIMEOUT")
             seen["retries"] = os.environ.get("MLFLOW_HTTP_REQUEST_MAX_RETRIES")
 
+        chained = {}
+
+        def previous_handler(signum, frame):
+            """The handler we chain to. It may talk to MLflow as well, which is
+            the whole reason the restore sits BELOW _terminate rather than
+            above it -- with the site's 120s and retries back in place, this
+            frame could outlast what is left of a ~30s grace period."""
+            chained["timeout"] = os.environ.get("MLFLOW_HTTP_REQUEST_TIMEOUT")
+            chained["retries"] = os.environ.get("MLFLOW_HTTP_REQUEST_MAX_RETRIES")
+
         self._automodel(monkeypatch, end_run)
         monkeypatch.setattr(mlflow_patches, "_tag_terminated_by", lambda *a, **k: None)
         installed = {}
-        monkeypatch.setattr(signal, "getsignal", lambda s: lambda signum, frame: None)  # chains, returns
+        monkeypatch.setattr(signal, "getsignal", lambda s: previous_handler)  # chains, returns
         monkeypatch.setattr(signal, "signal", lambda s, h: installed.__setitem__(s, h))
 
         mlflow_patches._install_killed_handler()
         installed[signal.SIGTERM](signal.SIGTERM, None)
 
         assert seen == {"timeout": "5", "retries": "0"}, "the clamp was not in force during the handler"
+        assert chained == {"timeout": "5", "retries": "0"}, "the chained handler ran unclamped"
         assert os.environ["MLFLOW_HTTP_REQUEST_TIMEOUT"] == "120", "the site's value was not restored"
         assert "MLFLOW_HTTP_REQUEST_MAX_RETRIES" not in os.environ, "a variable nobody set was left behind"
 
@@ -2071,21 +2110,54 @@ class TestEverythingPublishedPassesOneGate:
         }
         assert mlflow_patches._publishable(kept) == kept
 
-    def test_start_run_routes_every_source_through_the_gate(self):
-        """The structural property: no source reaches log_params directly.
+    @pytest.mark.parametrize(
+        "source",
+        ["collect_env_params", "_provenance_params", "_primus_section_params", "_patch_result_params"],
+    )
+    def test_no_source_reaches_the_server_ungated(self, source, monkeypatch):
+        """Plant a credential in one source and watch what log_params receives.
 
-        Asserted on the source so it survives a refactor that adds a source --
-        which is the case the per-source approach kept failing.
+        Asserted on BEHAVIOUR, not on the text of _start_run. A source-reading
+        version passed whenever a bypass was written in an unexpected shape and
+        failed whenever a variable was renamed -- wrong in both directions.
         """
-        import inspect
+        token = "dapi" + "0123456789abcdef" * 2
 
-        src = inspect.getsource(mlflow_patches._start_run)
-        assert "_publishable(params)" in src
-        gate = src.index("_publishable(params)")
-        publish = src.index("mlflow.log_params(params)")
-        assert gate < publish, "the gate must precede publication"
-        # Nothing may be added to params between the gate and the publish call.
-        assert "params.update" not in src[gate:publish], "a source bypasses the gate"
+        logged = {}
+        fake = types.ModuleType("mlflow")
+        fake.log_params = lambda params: logged.update(params)
+        fake.set_tags = lambda tags: None
+        fake.set_tag = lambda key, value: None
+        monkeypatch.setitem(sys.modules, "mlflow", fake)
+        monkeypatch.setattr(mlflow_patches, "_install_killed_handler", lambda: None)
+        monkeypatch.setattr(mlflow_patches, "_link_logged_model", lambda *a, **k: None)
+        options.load(SimpleNamespace(primus_mlflow={"enable": True}))
+
+        # Every source empty, except the one carrying the credential.
+        for name in ("_provenance_params", "_primus_section_params", "_patch_result_params"):
+            monkeypatch.setattr(mlflow_patches, name, dict)
+        monkeypatch.setattr(mlflow_patches, "collect_env_params", lambda **kw: {})
+        planted = {"env__PRIMUS_INNOCENT": token}
+        if source == "collect_env_params":
+            monkeypatch.setattr(mlflow_patches, source, lambda **kw: dict(planted))
+        else:
+            monkeypatch.setattr(mlflow_patches, source, lambda: dict(planted))
+
+        recipe = SimpleNamespace(
+            cfg=SimpleNamespace(
+                mlflow=SimpleNamespace(
+                    resume=False,
+                    build=lambda **kw: SimpleNamespace(info=SimpleNamespace(run_id="r1")),
+                ),
+                get=lambda key, default=None: default,
+            )
+        )
+        mlflow_patches._start_run(recipe)
+
+        assert logged, f"{source} never reached log_params at all -- the test proves nothing"
+        assert not any(
+            token in str(value) for value in logged.values()
+        ), f"{source} bypassed the gate: {logged}"
 
 
 class TestMultiRankWarningIsAboutRanks:
@@ -2299,3 +2371,556 @@ class TestEveryRealValueThisFeaturePublishes:
             "Ideogram4Transformer2DModel",
         ):
             assert mlflow_patches._publishable({"model_type": cls_name}) == {}
+
+
+class TestPatchResultParams:
+    """What _patch_result_params publishes, both branches of it.
+
+    Neither had a test. The scope filter and the "none" fallback could both be
+    reverted with the suite still green, and the one existing `patches__` hit
+    in this file is a literal string fed to the secret filter -- it never calls
+    the function that produces one.
+    """
+
+    @pytest.fixture(autouse=True)
+    def _isolated_results(self):
+        """The record is process-wide and accumulates, so a test reading it has
+        to own it for the duration."""
+        from primus.core.patches import patch_runner
+
+        saved = dict(patch_runner._RESULTS)
+        patch_runner._RESULTS.clear()
+        yield patch_runner._RESULTS
+        patch_runner._RESULTS.clear()
+        patch_runner._RESULTS.update(saved)
+
+    def test_another_backends_patches_are_not_attributed_to_this_run(self, _isolated_results):
+        """patch_results() is process-wide. A process that ran a Megatron
+        module before this one still holds its entries, and publishing those
+        would credit another job's patches to this run."""
+        _isolated_results["automodel/before_train"] = {"applied": ["automodel.mlflow"], "failed": []}
+        _isolated_results["megatron/before_train"] = {"applied": ["megatron.fused"], "failed": []}
+
+        got = mlflow_patches._patch_result_params()
+
+        assert got["patches__automodel__before_train__applied"] == "automodel.mlflow"
+        assert not any("megatron" in key for key in got), got
+        assert not any("megatron.fused" in value for value in got.values()), got
+
+    def test_an_empty_list_publishes_none_rather_than_vanishing(self, _isolated_results):
+        """An absent param reads as "not recorded". For failures that is the
+        opposite of what an empty list means, and the difference is the whole
+        point of recording failures."""
+        _isolated_results["automodel/before_train"] = {"applied": ["automodel.mlflow"], "failed": []}
+
+        got = mlflow_patches._patch_result_params()
+
+        assert "patches__automodel__before_train__failed" in got, "an empty failed list vanished"
+        assert got["patches__automodel__before_train__failed"] == "none"
+
+    def test_failures_are_published_by_id(self, _isolated_results):
+        _isolated_results["automodel/before_train"] = {
+            "applied": ["automodel.mlflow"],
+            "failed": ["automodel.deferred_host_sync"],
+        }
+
+        got = mlflow_patches._patch_result_params()
+
+        assert got["patches__automodel__before_train__failed"] == "automodel.deferred_host_sync"
+
+    def test_several_ids_join_on_commas(self, _isolated_results):
+        _isolated_results["automodel/before_train"] = {
+            "applied": ["automodel.mlflow", "automodel.quantization.fp8_linear"],
+            "failed": [],
+        }
+
+        got = mlflow_patches._patch_result_params()
+
+        assert (
+            got["patches__automodel__before_train__applied"]
+            == "automodel.mlflow,automodel.quantization.fp8_linear"
+        )
+
+    def test_nothing_recorded_publishes_nothing(self, _isolated_results):
+        """Distinct from "recorded, and empty": if run_patches never ran for
+        this backend there is no claim to make."""
+        assert mlflow_patches._patch_result_params() == {}
+
+
+class TestTheGateIsRereadPerJob:
+    """install() wraps the CLASS, and nothing ever unwraps it.
+
+    The wrapper therefore outlives the job that asked for it, and the flag
+    guarding install() is never cleared either -- so a later job in the same
+    process never reinstalls, but still runs through the wrapper. Without a
+    re-read it is tracked anyway, or, if its config has no `mlflow:` block,
+    dies in _start_run with an error whose message says "enable is true".
+
+    torch_profiler's wrapper re-reads its own gate for the same reason.
+    """
+
+    def test_a_later_job_with_tracking_off_runs_untracked(self, fake_recipe_class, monkeypatch, tmp_path):
+        monkeypatch.setenv("TORCHELASTIC_RUN_ID", "none")
+        monkeypatch.setenv("RANK", "0")
+        monkeypatch.setattr(mlflow_patches, "_job_in_progress", False)
+
+        options.load(SimpleNamespace(primus_mlflow={"enable": True}))
+        mlflow_patches.install(exp_root=str(tmp_path))  # job 1 installs the wrapper
+        monkeypatch.setattr(mlflow_patches, "_job_in_progress", False)  # job 1 ends
+
+        # Job 2: tracking off, and a config with no `mlflow:` block -- the
+        # ordinary shape of an untracked recipe.
+        options.load(SimpleNamespace(primus_mlflow={"enable": False}))
+        fake_recipe_class.calls.clear()
+        recipe = SimpleNamespace(cfg=SimpleNamespace(mlflow=None))
+
+        assert fake_recipe_class.run_train_validation_loop(recipe) == "done"
+        assert fake_recipe_class.calls == ["ran"], "the training loop did not run"
+
+    def test_the_same_job_with_tracking_on_still_reaches_start_run(
+        self, fake_recipe_class, monkeypatch, tmp_path
+    ):
+        """The other direction, so the test above cannot pass by the wrapper
+        having become a no-op for everyone."""
+        monkeypatch.setenv("TORCHELASTIC_RUN_ID", "none")
+        monkeypatch.setenv("RANK", "0")
+        monkeypatch.setattr(mlflow_patches, "_job_in_progress", False)
+
+        options.load(SimpleNamespace(primus_mlflow={"enable": True}))
+        mlflow_patches.install(exp_root=str(tmp_path))
+
+        recipe = SimpleNamespace(cfg=SimpleNamespace(mlflow=None))
+        with pytest.raises(mlflow_patches.MLflowConfigError):
+            fake_recipe_class.run_train_validation_loop(recipe)
+
+    def test_the_wrapper_does_not_touch_another_jobs_exp_root(self, fake_recipe_class, monkeypatch, tmp_path):
+        """_exp_root still holds the INSTALLING job's path, so the untracked
+        return has to come before the log snapshot, not after it."""
+        monkeypatch.setenv("TORCHELASTIC_RUN_ID", "none")
+        monkeypatch.setenv("RANK", "0")
+        monkeypatch.setattr(mlflow_patches, "_job_in_progress", False)
+
+        options.load(SimpleNamespace(primus_mlflow={"enable": True}))
+        mlflow_patches.install(exp_root=str(tmp_path))
+        monkeypatch.setattr(mlflow_patches, "_job_in_progress", False)
+
+        snapshots = []
+        monkeypatch.setattr(mlflow_patches, "_snapshot_log_offsets", lambda root: snapshots.append(root))
+
+        options.load(SimpleNamespace(primus_mlflow={"enable": False}))
+        fake_recipe_class.run_train_validation_loop(SimpleNamespace(cfg=SimpleNamespace(mlflow=None)))
+
+        assert snapshots == [], "an untracked job read the installing job's logs"
+
+
+class TestTheKilledHandlerCoversTheSetupWindow:
+    def test_the_handler_is_installed_before_the_slow_setup(self, monkeypatch):
+        """config.build() creates the run on the server, and what follows is
+        seconds of work -- git provenance, log_params, the paged logged-model
+        search. Installed after all that, a SIGTERM in the window hit SIG_DFL:
+        no handler, no atexit, and the run left RUNNING on the server for good.
+        """
+        order = []
+        monkeypatch.setattr(mlflow_patches, "_install_killed_handler", lambda: order.append("handler"))
+        monkeypatch.setitem(sys.modules, "mlflow", SimpleNamespace())
+        monkeypatch.setattr(mlflow_patches, "collect_env_params", lambda **kw: order.append("collect") or {})
+
+        recipe = SimpleNamespace(
+            cfg=SimpleNamespace(
+                mlflow=SimpleNamespace(
+                    build=lambda **kw: order.append("build")
+                    or SimpleNamespace(info=SimpleNamespace(run_id="r1"))
+                ),
+                get=lambda key, default=None: default,
+            )
+        )
+
+        # The rest of _start_run needs a real mlflow; it is allowed to fail
+        # after the point this test is about.
+        try:
+            mlflow_patches._start_run(recipe)
+        except Exception:
+            pass
+
+        assert order[:3] == ["build", "handler", "collect"], order
+
+    def test_no_handler_is_installed_when_there_is_no_run(self, monkeypatch):
+        """build() returns None on every non-rank-0 process. There is no run to
+        mark, and installing a handler on those ranks would be noise."""
+        installed = []
+        monkeypatch.setattr(mlflow_patches, "_install_killed_handler", lambda: installed.append("yes"))
+
+        recipe = SimpleNamespace(
+            cfg=SimpleNamespace(
+                mlflow=SimpleNamespace(build=lambda **kw: None),
+                get=lambda key, default=None: default,
+            )
+        )
+
+        assert mlflow_patches._start_run(recipe) is None
+        assert installed == []
+
+
+class TestOneBadParamSourceDoesNotFailTheRun:
+    """A run exists by the time params are collected.
+
+    An exception here propagates to patched_loop, which reads it as "setup
+    failed", ends the run FAILED and lets training continue UNTRACKED -- so the
+    experiment holds a run reporting a failure that did not happen, while the
+    training it was meant to describe succeeds somewhere else.
+    """
+
+    def _recipe(self):
+        return SimpleNamespace(
+            cfg=SimpleNamespace(
+                mlflow=SimpleNamespace(build=lambda **kw: SimpleNamespace(info=SimpleNamespace(run_id="r1"))),
+                get=lambda key, default=None: default,
+            )
+        )
+
+    def test_a_scalar_env_allowlist_extra_does_not_propagate(self, monkeypatch):
+        """The cheapest way to reach it: `env_allowlist_extra: 5` makes
+        list(extra_names) raise TypeError inside collect_env_params."""
+        monkeypatch.setattr(mlflow_patches, "_install_killed_handler", lambda: None)
+        monkeypatch.setitem(sys.modules, "mlflow", SimpleNamespace())
+        options.load(SimpleNamespace(primus_mlflow={"enable": True, "env_allowlist_extra": 5}))
+
+        collected = {}
+        monkeypatch.setattr(mlflow_patches, "_provenance_params", lambda: {"git__primus_commit": "abc"})
+        monkeypatch.setattr(mlflow_patches, "_primus_section_params", dict)
+        monkeypatch.setattr(mlflow_patches, "_patch_result_params", dict)
+        monkeypatch.setattr(mlflow_patches, "_publishable", lambda p: collected.update(p) or {})
+
+        try:
+            mlflow_patches._start_run(self._recipe())
+        except Exception as exc:  # pragma: no cover - fails the assert below
+            raise AssertionError(f"a bad param source propagated: {exc!r}")
+
+        assert "git__primus_commit" in collected, "one bad source cost the other sources too"
+
+    def test_a_failing_source_costs_only_its_own_params(self, monkeypatch):
+        monkeypatch.setattr(mlflow_patches, "_install_killed_handler", lambda: None)
+        monkeypatch.setitem(sys.modules, "mlflow", SimpleNamespace())
+        options.load(SimpleNamespace(primus_mlflow={"enable": True}))
+
+        collected = {}
+        monkeypatch.setattr(mlflow_patches, "collect_env_params", lambda **kw: {"env__A": "1"})
+        monkeypatch.setattr(
+            mlflow_patches,
+            "_provenance_params",
+            lambda: (_ for _ in ()).throw(RuntimeError("git is broken")),
+        )
+        monkeypatch.setattr(mlflow_patches, "_primus_section_params", lambda: {"primus__x": "y"})
+        monkeypatch.setattr(mlflow_patches, "_patch_result_params", dict)
+        monkeypatch.setattr(mlflow_patches, "_publishable", lambda p: collected.update(p) or {})
+
+        try:
+            mlflow_patches._start_run(self._recipe())
+        except Exception:
+            pass
+
+        assert collected.get("env__A") == "1", "a source before the failure was lost"
+        assert collected.get("primus__x") == "y", "a source after the failure was lost"
+        assert not any(k.startswith("git__") for k in collected)
+
+
+class TestTheInstallClearSparesThisJobsMarkers:
+    """Ranks do not start in lockstep.
+
+    A fast peer can crash and write its marker before rank 0 reaches
+    install(). An unconditional clear there erases it, and rank 0 then reports
+    killed_because = external for what was a peer failure -- the one
+    distinction these markers exist to draw.
+    """
+
+    def test_a_marker_from_this_job_survives(self, fake_recipe_class, monkeypatch, tmp_path):
+        monkeypatch.setenv("TORCHELASTIC_RUN_ID", "none")
+        monkeypatch.setenv("RANK", "0")
+        monkeypatch.setattr(mlflow_patches, "_job_in_progress", False)
+
+        directory = Path(mlflow_patches._peer_failure_dir(str(tmp_path)))
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / "rank_3").write_text("RuntimeError: a peer in THIS job")
+
+        mlflow_patches.install(exp_root=str(tmp_path))
+
+        assert mlflow_patches._peer_failures(str(tmp_path)) == ["3"], "this job's peer marker was erased"
+
+    def test_a_marker_from_a_previous_job_is_still_dropped(self, fake_recipe_class, monkeypatch, tmp_path):
+        """The reason the clear exists at all: the directory is keyed on
+        TORCHELASTIC_RUN_ID, which primus-cli leaves as "none", so every run in
+        a workspace shares it."""
+        monkeypatch.setenv("TORCHELASTIC_RUN_ID", "none")
+        monkeypatch.setenv("RANK", "0")
+        monkeypatch.setattr(mlflow_patches, "_job_in_progress", False)
+
+        directory = Path(mlflow_patches._peer_failure_dir(str(tmp_path)))
+        directory.mkdir(parents=True, exist_ok=True)
+        stale = directory / "rank_5"
+        stale.write_text("RuntimeError: a previous job")
+        old = mlflow_patches._job_boundary - 3600
+        os.utime(stale, (old, old))
+
+        mlflow_patches.install(exp_root=str(tmp_path))
+
+        assert mlflow_patches._peer_failures(str(tmp_path)) == [], "a previous job's marker survived"
+
+    def test_finalize_still_clears_everything(self, monkeypatch, tmp_path):
+        """The end-of-run clear is unconditional: by then the run is over and
+        anything left would be read by the NEXT one."""
+        monkeypatch.setenv("TORCHELASTIC_RUN_ID", "none")
+        monkeypatch.setenv("RANK", "0")
+        directory = Path(mlflow_patches._peer_failure_dir(str(tmp_path)))
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / "rank_1").write_text("fresh")
+
+        mlflow_patches._clear_peer_failure_markers(str(tmp_path))
+
+        assert not directory.exists()
+
+
+class TestTheLoggedModelKeyIncludesTheCheckpoint:
+    """The entity carries `variant`, so the reuse key has to as well.
+
+    Without it a run from checkpoint B adopts checkpoint A's entity, and the
+    Models page then reports the wrong checkpoint for both.
+    """
+
+    def _recipe(self, variant):
+        values = {
+            "model.pipeline_spec.transformer_cls": "FluxTransformer2DModel",
+            "model.pretrained_model_name_or_path": variant,
+            "model.compute_dtype": "bfloat16",
+        }
+        return SimpleNamespace(cfg=SimpleNamespace(get=lambda key, default=None: values.get(key, default)))
+
+    def test_a_different_checkpoint_does_not_adopt_the_entity(self, monkeypatch):
+        other = SimpleNamespace(
+            model_id="old-a",
+            name="Flux",
+            params={"precision": "bf16", "variant": "/models/FLUX.1-dev"},
+        )
+        calls = TestLoggedModelCarriesTheRunsRealPrecision._fake_mlflow(monkeypatch, existing=[other])
+
+        mlflow_patches._link_logged_model(
+            self._recipe("/models/FLUX.1-schnell"),
+            TestLoggedModelCarriesTheRunsRealPrecision._run(),
+            "bf16",
+        )
+
+        assert calls["created"], "a run from another checkpoint adopted this entity"
+        assert calls["created"][0]["params"]["variant"] == "/models/FLUX.1-schnell"
+
+    def test_the_same_checkpoint_still_reuses(self, monkeypatch):
+        same = SimpleNamespace(
+            model_id="old-a",
+            name="Flux",
+            params={"precision": "bf16", "variant": "/models/FLUX.1-schnell"},
+        )
+        calls = TestLoggedModelCarriesTheRunsRealPrecision._fake_mlflow(monkeypatch, existing=[same])
+
+        mlflow_patches._link_logged_model(
+            self._recipe("/models/FLUX.1-schnell"),
+            TestLoggedModelCarriesTheRunsRealPrecision._run(),
+            "bf16",
+        )
+
+        assert not calls["created"], "an identical entity was duplicated"
+        assert calls["linked"] == [("run-1", ["old-a"])]
+
+    def test_the_key_compares_screened_values(self, monkeypatch):
+        """The stored params went through _publishable. Comparing the RAW
+        values guaranteed a miss whenever the gate changed one, minting a
+        duplicate entity every run."""
+        screened = SimpleNamespace(
+            model_id="old-a",
+            name="Flux",
+            params={"precision": "bf16", "variant": "/models/FLUX.1-schnell"},
+        )
+        calls = TestLoggedModelCarriesTheRunsRealPrecision._fake_mlflow(monkeypatch, existing=[screened])
+        monkeypatch.setattr(
+            mlflow_patches,
+            "_publishable",
+            lambda raw: {k: v for k, v in raw.items() if k != "precision_attention"},
+        )
+
+        mlflow_patches._link_logged_model(
+            self._recipe("/models/FLUX.1-schnell"),
+            TestLoggedModelCarriesTheRunsRealPrecision._run(),
+            "bf16",
+            attention="dropped_by_the_gate",
+        )
+
+        assert not calls["created"], "a gate-dropped param made the lookup miss its own entity"
+
+
+class TestAResumedRunKeepsItsProvenance:
+    """MLflow params are write-once and log_params is one batch.
+
+    On a resume the launch-specific values always differ -- MASTER_PORT,
+    SLURM_JOB_ID, run__argv, the patch lists -- so one rejected key would fail
+    the whole call and the resumed launch would record no provenance at all.
+    """
+
+    @staticmethod
+    def _run():
+        return SimpleNamespace(info=SimpleNamespace(run_id="run-1"))
+
+    def test_a_fresh_run_sends_everything_without_asking(self, monkeypatch):
+        """No round trip on the startup path when nothing can clash."""
+        asked = []
+        monkeypatch.setitem(
+            sys.modules,
+            "mlflow.tracking",
+            SimpleNamespace(MlflowClient=lambda: asked.append("asked")),
+        )
+        params = {"a": "1", "b": "2"}
+
+        got = mlflow_patches._loggable_params(params, self._run(), SimpleNamespace(resume=False))
+
+        assert got == params
+        assert asked == [], "a fresh run paid for a lookup it cannot need"
+
+    def test_a_resumed_run_drops_what_is_already_there(self, monkeypatch):
+        existing = {"run__argv": "old", "env__MASTER_PORT": "1111"}
+        client = SimpleNamespace(
+            get_run=lambda run_id: SimpleNamespace(data=SimpleNamespace(params=existing))
+        )
+        monkeypatch.setitem(sys.modules, "mlflow.tracking", SimpleNamespace(MlflowClient=lambda: client))
+
+        params = {"run__argv": "new", "env__MASTER_PORT": "2222", "git__primus_commit": "abc"}
+        got = mlflow_patches._loggable_params(params, self._run(), SimpleNamespace(resume=True))
+
+        assert got == {"git__primus_commit": "abc"}, "a write-once key would have failed the batch"
+
+    def test_a_failed_lookup_sends_everything(self, monkeypatch):
+        """A rejected batch loses provenance; refusing to send loses the same
+        provenance and the diagnosis with it."""
+
+        def _boom():
+            raise RuntimeError("server down")
+
+        monkeypatch.setitem(sys.modules, "mlflow.tracking", SimpleNamespace(MlflowClient=_boom))
+        params = {"a": "1"}
+
+        got = mlflow_patches._loggable_params(params, self._run(), SimpleNamespace(resume=True))
+
+        assert got == params
+
+
+class TestTheHandlerComesDownWithTheRun:
+    """It exists only to mark THIS run KILLED, so it must not outlive it.
+
+    The setup-failure path is the one that matters: _tracked_loop ends the run
+    FAILED and then trains UNTRACKED, never reaching _finalize. A handler left
+    installed there would, on a later SIGTERM, clamp MLflow's HTTP timeouts,
+    read the dead run's exp_root, and clear the peer-failure markers of a run
+    that is still going.
+    """
+
+    @staticmethod
+    def _install(monkeypatch):
+        """Put a recognisable handler in place, as _install_killed_handler does."""
+        import signal
+
+        original = signal.getsignal(signal.SIGTERM)
+
+        def _fake(signum, frame):  # pragma: no cover - never raised in the test
+            pass
+
+        _fake._primus_mlflow_killed_handler = True
+        signal.signal(signal.SIGTERM, _fake)
+        monkeypatch.setattr(mlflow_patches, "_previous_sigterm", original)
+        return original
+
+    def test_ending_a_run_failed_takes_the_handler_down(self, monkeypatch):
+        import signal
+
+        original = self._install(monkeypatch)
+        monkeypatch.setitem(
+            sys.modules, "mlflow", SimpleNamespace(active_run=lambda: None, end_run=lambda status: None)
+        )
+
+        mlflow_patches._finish_run("FAILED")
+
+        assert signal.getsignal(signal.SIGTERM) is original, "the handler outlived the run"
+
+    def test_it_comes_down_even_when_mlflow_is_absent(self, monkeypatch):
+        """The early returns in _finish_run must not skip the uninstall."""
+        import signal
+
+        original = self._install(monkeypatch)
+        monkeypatch.setitem(sys.modules, "mlflow", None)  # import raises
+
+        mlflow_patches._finish_run("FAILED")
+
+        assert signal.getsignal(signal.SIGTERM) is original
+
+    def test_a_handler_that_is_not_ours_is_left_alone(self, monkeypatch):
+        """Anything installed over the top belongs to whoever put it there."""
+        import signal
+
+        def _theirs(signum, frame):  # pragma: no cover - never raised
+            pass
+
+        monkeypatch.setattr(mlflow_patches, "_previous_sigterm", signal.SIG_DFL)
+        signal.signal(signal.SIGTERM, _theirs)
+        try:
+            monkeypatch.setitem(
+                sys.modules, "mlflow", SimpleNamespace(active_run=lambda: None, end_run=lambda s: None)
+            )
+            mlflow_patches._finish_run("FINISHED")
+            assert signal.getsignal(signal.SIGTERM) is _theirs
+        finally:
+            signal.signal(signal.SIGTERM, signal.SIG_DFL)
+
+
+class TestResetJobState:
+    """The hook for a harness that runs several jobs in one process.
+
+    install() does its per-job setup once and patched_loop's finally clears the
+    flag, so a job that dies in recipe.setup() -- before the loop -- leaves it
+    set, and the next job would skip the perf-offset snapshot and the marker
+    clear.
+    """
+
+    def test_a_job_that_died_before_the_loop_blocks_the_next_one(
+        self, fake_recipe_class, monkeypatch, tmp_path
+    ):
+        """Without the reset, this is the stuck state."""
+        monkeypatch.setenv("TORCHELASTIC_RUN_ID", "none")
+        monkeypatch.setenv("RANK", "0")
+        monkeypatch.setattr(mlflow_patches, "_job_in_progress", False)
+
+        mlflow_patches.install(exp_root=str(tmp_path))  # job 1, then dies in setup()
+        assert mlflow_patches._job_in_progress is True
+
+        directory = Path(mlflow_patches._peer_failure_dir(str(tmp_path)))
+        directory.mkdir(parents=True, exist_ok=True)
+        stale = directory / "rank_4"
+        stale.write_text("a peer from job 1")
+        old = mlflow_patches._job_boundary - 3600
+        os.utime(stale, (old, old))
+
+        mlflow_patches.install(exp_root=str(tmp_path))  # job 2 skips the clear
+        assert mlflow_patches._peer_failures(str(tmp_path)) == ["4"]
+
+    def test_the_reset_lets_the_next_job_redo_its_setup(self, fake_recipe_class, monkeypatch, tmp_path):
+        monkeypatch.setenv("TORCHELASTIC_RUN_ID", "none")
+        monkeypatch.setenv("RANK", "0")
+        monkeypatch.setattr(mlflow_patches, "_job_in_progress", False)
+
+        mlflow_patches.install(exp_root=str(tmp_path))  # job 1, dies in setup()
+
+        directory = Path(mlflow_patches._peer_failure_dir(str(tmp_path)))
+        directory.mkdir(parents=True, exist_ok=True)
+        stale = directory / "rank_4"
+        stale.write_text("a peer from job 1")
+        old = mlflow_patches._job_boundary - 3600
+        os.utime(stale, (old, old))
+
+        mlflow_patches.reset_job_state()
+        assert mlflow_patches._job_in_progress is False
+
+        mlflow_patches.install(exp_root=str(tmp_path))  # job 2 redoes the clear
+        assert mlflow_patches._peer_failures(str(tmp_path)) == []

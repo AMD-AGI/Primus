@@ -15,13 +15,13 @@ Every credential below is obviously fake.
 
 import pytest
 
+from primus.core.utils import secret_filter as secret_filter_module
 from primus.core.utils.secret_filter import (
     DIGEST,
     DIGEST_NAME,
     ENTROPY_MIN_BITS,
     ENTROPY_MIN_LEN,
     KNOWN_TOKEN,
-    OPAQUE_TOKEN,
     SECRETISH_NAME,
     looks_like_secret,
     shannon_entropy,
@@ -89,18 +89,16 @@ class TestTheKnobsAreRealControls:
     """A constant that names a threshold has to set it."""
 
     def test_the_length_floor_binds(self):
-        """ENTROPY_MIN_LEN must not be shadowed by the token pattern.
+        """ENTROPY_MIN_LEN has to decide what gets inspected.
 
-        With the length spelled twice -- once as the constant, once as {20,} in
-        the pattern -- the regex silently wins and the constant stops
-        controlling anything. Lowering it would change nothing, which reads as a
-        knob but is not one.
+        Asserted through the verdict rather than against a pattern, so the
+        constant is pinned to behaviour: a segment at the floor is judged, one
+        character shorter is not looked at.
         """
-        assert OPAQUE_TOKEN.pattern.endswith("{%d,}$" % ENTROPY_MIN_LEN)
         at_floor = "aZ3kQ9mP2xR7vL4nB8tY"
         assert len(at_floor) == ENTROPY_MIN_LEN
-        assert OPAQUE_TOKEN.match(at_floor)
-        assert not OPAQUE_TOKEN.match(at_floor[:-1])  # one short is not inspected
+        assert looks_like_secret("PRIMUS_THING", at_floor) is True
+        assert looks_like_secret("PRIMUS_THING", at_floor[:-1]) is False
 
     def test_the_name_check_matches_substrings_on_purpose(self):
         """Over-matching is the intended failure direction.
@@ -265,7 +263,7 @@ class TestItOnlyEverDrops:
         which a reintroduced rewriting API would leave green. The contract is
         that there is no such API: screening answers yes or no, and the caller
         publishes the value it already had."""
-        import primus.core.utils.secret_filter as module
+        module = secret_filter_module
 
         assert not hasattr(module, "screen")
         assert not hasattr(module, "REDACTED")
@@ -275,7 +273,6 @@ class TestItOnlyEverDrops:
             "SECRETISH_NAME",
             "NAME_FALSE_FRIENDS",
             "KNOWN_TOKEN",
-            "OPAQUE_TOKEN",
             "DIGEST",
             "DIGEST_NAME",
             "ENTROPY_MIN_LEN",
@@ -363,25 +360,37 @@ class TestDigestNamesAreAnchoredBothWays:
 class TestKnownBlindSpots:
     """Pinned so the limits are known ones, not surprises.
 
-    Step 3 only examines unbroken alphanumeric runs of ENTROPY_MIN_LEN or
-    more, so a credential whose every run is shorter is never looked at. These
-    are real formats, and the allow-list -- not this -- is what stops them:
-    each only bites under an allow-listed PRIMUS_*/SUITE_* name.
+    Step 4 only examines unbroken alphanumeric runs of ENTROPY_MIN_LEN or
+    more, so a credential whose every run is shorter is never looked at unless
+    something else catches it. These are real formats, and the allow-list --
+    not this -- is what stops them: each only bites under an allow-listed
+    PRIMUS_*/SUITE_* name.
     """
 
     @pytest.mark.parametrize(
         "value",
         [
             "8f14e45f-ceea-167a-5a36-dedd4bea2543",  # UUID v4, longest run 12
-            # Azure-style connection string. The "=" is chr(61) so the
-            # source never shows a key assigned to a value: gitleaks
-            # matches that adjacency, whatever the value actually is.
-            "Account" + "Key" + chr(61) + "abc123def456;EndpointSuffix=x",
-            "user:p4ssw0rd-h3re",  # basic-auth pair
+            "user:p4ssw0rd-h3re",  # basic-auth pair: labelled by nothing
         ],
     )
     def test_a_sub_floor_credential_passes(self, value):
         assert looks_like_secret("PRIMUS_THING", value) is False
+
+    def test_a_sub_floor_credential_that_labels_itself_is_caught(self):
+        """An Azure-style connection string used to be in the list above: its
+        secret is a 12-character field, under every floor. What catches it is
+        not length but the label -- it assigns to a name containing KEY, which
+        is step 3. The same value with an unlabelled field still passes.
+
+        The "=" is chr(61) so the source never shows a key adjacent to a value:
+        gitleaks matches that adjacency whatever the value actually is.
+        """
+        labelled = "Account" + "Key" + chr(61) + "abc123def456;EndpointSuffix=x"
+        assert looks_like_secret("PRIMUS_THING", labelled) is True
+
+        unlabelled = "Account" + "Ref" + chr(61) + "abc123def456;EndpointSuffix=x"
+        assert looks_like_secret("PRIMUS_THING", unlabelled) is False
 
     def test_the_same_uuid_without_separators_is_caught(self):
         """Which is the whole point: the floor is about run length, not about
@@ -438,3 +447,114 @@ class TestPunctuationDoesNotHideAToken:
             "git@github.com:AMD-AGI/Primus.git",
         ):
             assert looks_like_secret("env__THING", value) is False, value
+
+
+class TestDigestBoundsFollowTheNames:
+    """DIGEST and DIGEST_NAME have to agree about what a digest looks like.
+
+    DIGEST_NAME vouches for SHA384 and SHA512, whose hex forms are 96 and 128
+    characters. DIGEST capped the run at 64 and accepted lowercase only, so a
+    name that said "keep this" was overruled by a value rule that had never
+    heard of those lengths -- and provenance was dropped under exactly the
+    names a build record uses.
+    """
+
+    SHA256 = (
+        "a3f1c08b" + "92d47e65" + "1b0c9fa2" + "7e348d10" + "5c62be94" + "11223344" + "556677aa" + "bbccddee"
+    )
+
+    def test_a_sha512_under_a_sha512_name_survives(self):
+        sha512 = self.SHA256 * 2
+        assert len(sha512) == 128
+        assert looks_like_secret("env__COMMIT_SHA512", sha512) is False
+
+    def test_a_sha384_under_a_digest_name_survives(self):
+        sha384 = self.SHA256 + self.SHA256[:32]
+        assert len(sha384) == 96
+        assert looks_like_secret("env__PRIMUS_IMAGE_DIGEST", sha384) is False
+
+    def test_an_uppercase_digest_survives_like_its_lowercase_twin(self):
+        """git writes lowercase; sha256sum output pasted from elsewhere and
+        several Windows tools do not. A digest is a digest either way."""
+        assert looks_like_secret("env__PRIMUS_IMAGE_DIGEST", self.SHA256) is False
+        assert looks_like_secret("env__PRIMUS_IMAGE_DIGEST", self.SHA256.upper()) is False
+
+    def test_the_name_still_has_to_vouch(self):
+        """Widening the bounds must not turn DIGEST into a value-only rule: a
+        session token is hex just as often as a commit is."""
+        assert looks_like_secret("env__PRIMUS_THING", self.SHA256) is True
+        assert looks_like_secret("env__PRIMUS_THING", self.SHA256.upper()) is True
+
+
+class TestALabelledSecretIsCaught:
+    """Step 3: a flag that names a credential and carries it in one breath.
+
+    The name test is given the PARAM's name -- "run__argv" -- which says
+    nothing, and a short secret clears neither the length floor nor the entropy
+    floor. argv is allow-listed whole, so this is the realistic leak.
+    """
+
+    @pytest.mark.parametrize(
+        "argv",
+        [
+            "--api-key" + chr(61) + "hunter2",
+            "--hf-token" + chr(61) + "shortish",
+            "PASSWORD" + chr(61) + "letmein",
+            "train --foo=1 --auth_token" + chr(61) + "abcdef --bar=2",
+        ],
+    )
+    def test_a_labelled_credential_drops_the_value(self, argv):
+        assert looks_like_secret("run__argv", argv) is True
+
+    @pytest.mark.parametrize(
+        "argv",
+        [
+            # Numeric assignments are never credentials, and these names are
+            # ordinary configuration that would otherwise cost the whole value.
+            "--max_tokens" + chr(61) + "4096",
+            "--key_frames" + chr(61) + "8",
+            # TOKENIZ is a false friend in embedded names too, not just param
+            # names -- the two rules share one implementation.
+            "--tokenizer_path" + chr(61) + "/data/vocab",
+            "--tokenized_data_path" + chr(61) + "/data/corpus",
+            # A real command line from a shipped recipe.
+            "train pretrain --config examples/automodel/configs/MI355X/diffusion/"
+            "flux_1_schnell_sq256_synthetic-FP8-pretrain-mlflow.yaml "
+            "mlflow.experiment_name=prA-e2e step_scheduler.max_steps=6",
+        ],
+    )
+    def test_ordinary_configuration_still_survives(self, argv):
+        assert looks_like_secret("run__argv", argv) is False, argv
+
+    def test_only_a_numeric_assignment_is_exempt(self):
+        """The one guard: a number is never a credential. Everything else under
+        a credential-shaped name drops the value, however short."""
+        assert looks_like_secret("run__argv", "--key" + chr(61) + "8") is False
+        assert looks_like_secret("run__argv", "--key" + chr(61) + "ab") is True
+
+
+class TestEmbeddedCredentialUrls:
+    def test_an_empty_user_is_still_a_credential(self):
+        """https://:token@host is the shape a tool emits when the token is the
+        whole credential. Requiring a non-empty user let it through."""
+        assert looks_like_secret("env__THING", "https://:s3cr3tvalue@host") is True
+
+    def test_a_user_and_password_is_caught(self):
+        assert looks_like_secret("env__THING", "https://user:s3cr3tvalue@host") is True
+
+    def test_an_ordinary_url_is_not(self):
+        for value in ("https://host:8080/path", "file:///tmp/x", "s3://bucket/key@v1"):
+            assert looks_like_secret("env__THING", value) is False, value
+
+
+class TestIssuerPrefixes:
+    """Entropy catches most real tokens anyway; these make it deterministic
+    rather than dependent on a particular token's character mix."""
+
+    @pytest.mark.parametrize("prefix", ["ghp_", "gho_", "ghu_", "ghs_"])
+    def test_every_github_token_kind_is_known(self, prefix):
+        assert KNOWN_TOKEN.search(prefix + "A" * 20) is not None
+
+    @pytest.mark.parametrize("prefix", ["AKIA", "ASIA"])
+    def test_aws_long_term_and_session_keys_are_both_known(self, prefix):
+        assert KNOWN_TOKEN.search(prefix + "ABCDEFGHIJKLMNOP") is not None

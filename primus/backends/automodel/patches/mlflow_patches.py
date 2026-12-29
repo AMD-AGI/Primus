@@ -54,16 +54,21 @@ policy, the environment allow-list) and is stripped before AutoModel sees it.
 
 from __future__ import annotations
 
+import glob
 import logging
 import math
 import os
+import shutil
+import signal
 import sys
 import time
+from importlib import metadata
 from typing import Any, Dict, Iterable, Mapping, Optional, Sequence
 
 from primus.backends.automodel import options
 from primus.backends.automodel.profiling.torch_profiler import LOOP_WRAPPED_FLAG
-from primus.core.patches import PatchContext, register_patch
+from primus.core.patches import PatchContext, patch_results, register_patch
+from primus.core.utils.git_metadata import collect_git_metadata
 from primus.core.utils.secret_filter import looks_like_secret
 from primus.tools.metrics.automodel_log import (
     compute_averages,
@@ -121,6 +126,17 @@ _exp_root: Optional[str] = None
 # before the loop; patched_loop clears this on the way out, whatever the
 # outcome. So "not in progress" means a job that has not set up yet.
 _job_in_progress: bool = False
+# The SIGTERM handler this patch displaced, restored when the run ends.
+_previous_sigterm: Any = None
+# Where the previous job ended, or process start before any job has. Used to
+# tell a marker written by a peer in THIS job from one left by an earlier job
+# or an earlier process -- see _clear_peer_failure_markers.
+#
+# Process start is the right FIRST value and the wrong only value: two jobs in
+# one process share a process start, so anchoring on it alone would let job
+# 1's markers survive into job 2, which is the case the clear exists for.
+# patched_loop's finally moves it as each job ends.
+_job_boundary: float = time.time()
 
 options.declare(
     _SECTION,
@@ -396,10 +412,10 @@ def _patch_result_params() -> Dict[str, str]:
     """
     params: Dict[str, str] = {}
     try:
-        from primus.core.patches import patch_results
-
-        # This backend's phases only. patch_results() is process-wide and never
-        # reset, so a process that ran a Megatron module before this one still
+        # This backend's phases only. patch_results() is process-wide and is
+        # not reset between jobs by anything on this path -- a harness that
+        # runs several can call reset_patch_results(), but nothing here does --
+        # so a process that ran a Megatron module before this one still
         # holds its entries -- and publishing those would attribute another
         # job's patches to this run, the precise confusion these params exist
         # to prevent.
@@ -430,17 +446,24 @@ def _provenance_params() -> Dict[str, str]:
     params: Dict[str, str] = {}
 
     def _record(key: str, fn: Any) -> None:
+        """Run one probe and keep its answer, if it has one.
+
+        A probe that RAISES is logged, because an absent param otherwise means
+        two different things -- the field does not apply here, or the probe is
+        broken -- and only one of them is worth anyone's time. Debug rather
+        than warning: on an image without a given toolchain these are expected
+        and routine.
+        """
         try:
             value = fn()
-        except Exception:  # pragma: no cover - probe failures are not interesting
+        except Exception as exc:
+            logger.debug("[PrimusMLflow] probe for %s failed: %s", key, exc)
             return
         if not value:
             return
         params[key] = str(value)
 
     def _version(pkg: str) -> Any:
-        from importlib import metadata
-
         return metadata.version(pkg)
 
     _record("pkg__nemo_automodel", lambda: _version("nemo_automodel"))
@@ -482,8 +505,8 @@ def _provenance_params() -> Dict[str, str]:
         # checking only the path reports nothing on exactly the images we run.
         try:
             return _version("rocm")
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("[PrimusMLflow] no rocm wheel, falling back to /opt/rocm: %s", exc)
         for path in ("/opt/rocm/.info/version", "/opt/rocm/.info/version-dev"):
             try:
                 with open(path, encoding="utf-8") as handle:
@@ -524,8 +547,6 @@ def _provenance_params() -> Dict[str, str]:
     # since an https remote cloned with a token embeds it, so these values must
     # not be published without passing the gate.
     try:
-        from primus.core.utils.git_metadata import collect_git_metadata
-
         for key, value in collect_git_metadata().items():
             if not value:
                 continue
@@ -537,10 +558,16 @@ def _provenance_params() -> Dict[str, str]:
 
 
 def _cfg_get(recipe: Any, key: str) -> Any:
-    """One resolved config value, or None when the recipe cannot answer."""
+    """One resolved config value, or None when the recipe cannot answer.
+
+    A raise is logged rather than swallowed: None otherwise reads as "the
+    config does not set this", which is what callers act on, and a recipe whose
+    cfg is broken would look identical to one that simply left the key out.
+    """
     try:
         return recipe.cfg.get(key, None)
-    except Exception:
+    except Exception as exc:
+        logger.debug("[PrimusMLflow] could not read %s from the recipe config: %s", key, exc)
         return None
 
 
@@ -562,6 +589,12 @@ def _logged_model_name(recipe: Any) -> Optional[str]:
             return str(cls_name)[: -len(suffix)] or None
     return str(cls_name)
 
+
+# Params that identify a logged-model entity. A run adopts an existing entity
+# only when all of these agree, so each one is something the Models page would
+# otherwise report wrongly: the precision triplet describes what the run
+# actually computed in, and variant says which checkpoint it started from.
+_LOGGED_MODEL_KEY = ("precision", "precision_detail", "precision_attention", "variant")
 
 # How many pages of logged models the lookup will walk before giving up and
 # creating a new entity. Each page is a round trip on the startup path, with
@@ -657,14 +690,24 @@ def _link_logged_model(
             filter_string = f"name = '{name}'" if quoteless else None
 
             def _matches(model: Any) -> bool:
+                """Same name, and every keyed param identical.
+
+                Compared against `params` -- what this run would PUBLISH --
+                because the stored params went through the same gate. A value
+                the gate drops or truncates is not equal to its raw form, so
+                comparing raw would miss the entity and mint a duplicate.
+
+                `variant` is in the key because the entity carries it: without
+                it a run from checkpoint B adopts checkpoint A's entity and the
+                Models page reports the wrong checkpoint.
+
+                `.get` on both sides, so a param absent here and absent there
+                match -- which is how a bf16 entity, carrying no
+                precision_detail, keeps matching.
+                """
                 params_ = model.params or {}
-                return (
-                    model.name == name
-                    and params_.get("precision") == precision
-                    and params_.get("precision_attention") == attention
-                    # None when detail adds nothing over precision, which is
-                    # how the bf16 and plain-fp8 entities keep matching.
-                    and params_.get("precision_detail") == (detail if detail != precision else None)
+                return model.name == name and all(
+                    params_.get(key) == params.get(key) for key in _LOGGED_MODEL_KEY
                 )
 
             # PAGED. search_logged_models returns a PagedList, which is a list
@@ -764,7 +807,17 @@ def _record_own_failure(exc: BaseException) -> None:
 
     Best-effort -- a failure to record a failure must not replace the exception
     on its way out.
+
+    A cancellation is not a rank failure, so KeyboardInterrupt and SystemExit
+    write nothing. Ctrl-C on an interactive torchrun raises KeyboardInterrupt
+    on EVERY rank, and a marker from each has rank 0 report killed_because =
+    peer_rank_failure naming ranks that were cancelled alongside it -- the one
+    distinction these markers exist to draw, inverted.
+    The run is still recorded FAILED by the caller; only the peer-facing note
+    is withheld.
     """
+    if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+        return
     directory = _peer_failure_dir(_exp_root)
     if directory is None:
         return
@@ -782,8 +835,6 @@ def _peer_failures(exp_root: Optional[str]) -> list:
     directory = _peer_failure_dir(exp_root)
     if directory is None:
         return []
-    import glob as _glob
-
     mine = os.environ.get("RANK", "")
     found = []
     # escape() the directory, like _find_files does, and for a worse failure.
@@ -792,18 +843,35 @@ def _peer_failures(exp_root: Optional[str]) -> list:
     # peer's marker sits on disk unread and rank 0 reports killed_because =
     # external. That is a peer crash reported as a cancellation: the single
     # distinction this whole mechanism exists to draw, inverted by a bracket.
-    for path in sorted(_glob.glob(os.path.join(_glob.escape(directory), "rank_*"))):
+    for path in sorted(glob.glob(os.path.join(glob.escape(directory), "rank_*"))):
         rank = os.path.basename(path)[len("rank_") :]
         if rank != mine:
             found.append(rank)
     return found
 
 
-def _clear_peer_failure_markers(exp_root: Optional[str]) -> None:
+def _clear_peer_failure_markers(exp_root: Optional[str], stale_only: bool = False) -> None:
     """Remove this run's marker directory. Safe to call when there is none.
 
-    No disarm flag is needed WITHIN a process: ``_record_own_failure`` runs on
-    the way INTO ``_finalize`` and into the signal handler, never after either.
+    ``stale_only`` keeps markers written since this process started, and is
+    what ``install()`` passes. Ranks do not start in lockstep: a fast peer can
+    crash and write its marker before rank 0 has reached ``install()`` at all,
+    and an unconditional clear there erases it, leaving rank 0 to report
+    ``killed_because = external`` for what was a peer failure. Comparing
+    against ``_job_boundary`` keeps that marker while still dropping anything
+    a PREVIOUS job left in the same directory, which is what the clear is for
+    -- the directory is keyed on ``TORCHELASTIC_RUN_ID``, which primus-cli
+    leaves as the literal string "none", so every run in a workspace shares it.
+
+    This is a local clock comparison against local files, not a cross-host one:
+    without shared storage each node reads only its own markers anyway, and
+    with it the surviving window is the few seconds between a peer's crash and
+    rank 0's install.
+
+    No disarm flag is needed WITHIN a process: this rank writes its marker in
+    ``_tracked_loop``, on the way INTO ``_finalize``, and never after it. The
+    signal handler clears markers but never writes one -- a cancelled run has
+    no failure of its own to record.
 
     Across ranks it is a race, and saying otherwise would overstate it. Rank 0
     clears here while a slower peer may still be in ``_record_own_failure``,
@@ -818,9 +886,16 @@ def _clear_peer_failure_markers(exp_root: Optional[str]) -> None:
     directory = _peer_failure_dir(exp_root)
     if not directory or not os.path.isdir(directory):
         return
-    import shutil
+    if not stale_only:
+        shutil.rmtree(directory, ignore_errors=True)
+        return
 
-    shutil.rmtree(directory, ignore_errors=True)
+    for path in glob.glob(os.path.join(glob.escape(directory), "rank_*")):
+        try:
+            if os.path.getmtime(path) < _job_boundary:
+                os.remove(path)
+        except OSError as exc:  # pragma: no cover - raced with its writer
+            logger.debug("[PrimusMLflow] could not drop stale marker %s: %s", path, exc)
 
 
 def _tag_terminated_by(signum: int, deadline: Optional[float] = None) -> None:
@@ -842,7 +917,6 @@ def _tag_terminated_by(signum: int, deadline: Optional[float] = None) -> None:
     costs a detail, whereas overrunning the caller's budget costs the status
     itself.
     """
-    import signal as _signal
 
     def _out_of_time() -> bool:
         return deadline is not None and time.monotonic() >= deadline
@@ -861,7 +935,7 @@ def _tag_terminated_by(signum: int, deadline: Optional[float] = None) -> None:
         if mlflow.active_run() is None:
             return
 
-        mlflow.set_tag("primus/terminated_by", _signal.Signals(signum).name)
+        mlflow.set_tag("primus/terminated_by", signal.Signals(signum).name)
         peers = _peer_failures(_exp_root)
         if _out_of_time():
             logger.warning("[PrimusMLflow] out of time to tag why the run was terminated")
@@ -889,8 +963,11 @@ def _tag_terminated_by(signum: int, deadline: Optional[float] = None) -> None:
 # How long the SIGTERM handler may spend talking to the tracking server, and
 # how long any single request within that may take. Sized against the shortest
 # grace period this runs under -- SLURM's default ~30s between SIGTERM and
-# SIGKILL -- with room left for the handler being chained. Worst case is the
-# budget plus one in-flight request, so ~15s of the ~30s.
+# SIGKILL -- with room left for the handler being chained.
+#
+# Worst case is the budget, plus one in-flight tag request, plus the status
+# call that is attempted unconditionally after the deadline check: 10 + 5 + 5,
+# so ~20s of the ~30s.
 #
 # These bound a FAILURE, not normal operation: a reachable server answers these
 # calls in milliseconds and never approaches either number.
@@ -919,8 +996,6 @@ def _install_killed_handler() -> None:
     bad config -- because ``_start_run`` is called from ``patched_loop``. There
     is no run to mark, and no run appears in the experiment.
     """
-    import signal
-
     try:
         from nemo_automodel.components.loggers.mlflow_utils import (
             end_mlflow_active_run_as_killed,
@@ -929,9 +1004,12 @@ def _install_killed_handler() -> None:
         logger.warning("[PrimusMLflow] no end_mlflow_active_run_as_killed; SIGTERM will report FINISHED")
         return
 
+    global _previous_sigterm
+
     previous = signal.getsignal(signal.SIGTERM)
     if getattr(previous, "_primus_mlflow_killed_handler", False):
         return
+    _previous_sigterm = previous
 
     def _terminate(signum: int, frame: Any) -> None:
         """Hand the signal on, so the process actually dies."""
@@ -996,11 +1074,6 @@ def _install_killed_handler() -> None:
         except Exception as exc:
             logger.warning("[PrimusMLflow] could not record KILLED: %s", exc)
         finally:
-            for name, value in previous_http.items():
-                if value is None:
-                    os.environ.pop(name, None)
-                else:
-                    os.environ[name] = value
             # This path never reaches _finalize, which is where the markers are
             # normally removed, so clean them here or every cancelled run
             # leaves a directory behind. Deliberately AFTER the tag that reads
@@ -1016,7 +1089,23 @@ def _install_killed_handler() -> None:
             # failure this handler exists to prevent. A cancelled run therefore
             # has its [TRAIN] lines only in its log.
             _clear_peer_failure_markers(_exp_root)
-            _terminate(signum, frame)
+            # Chain FIRST, restore AFTER. The clamp has to cover the handler
+            # being chained: that handler may talk to MLflow too, and with the
+            # site values back in place it would do so at 120s with retries,
+            # against what is left of a ~30s grace period. Restoring afterwards
+            # still covers the case this restore exists for -- a previous
+            # handler that returns, leaving the process running with MLflow
+            # clamped to a 5s no-retry client for the rest of the job. When
+            # _terminate does not return, the process is dying and the
+            # environment no longer matters.
+            try:
+                _terminate(signum, frame)
+            finally:
+                for name, value in previous_http.items():
+                    if value is None:
+                        os.environ.pop(name, None)
+                    else:
+                        os.environ[name] = value
 
     _handler._primus_mlflow_killed_handler = True  # type: ignore[attr-defined]
     try:
@@ -1122,6 +1211,44 @@ def _serialise_config(cfg: Any) -> Optional[Dict[str, Any]]:
     return cfg.to_dict() if hasattr(cfg, "to_dict") else None
 
 
+def _loggable_params(params: Dict[str, str], run: Any, config: Any) -> Dict[str, str]:
+    """Drop params the run already carries. Only matters on a resumed run.
+
+    MLflow params are write-once and ``log_params`` is ONE batch: a single
+    rejected key fails the whole call, so on a resume the launch-specific
+    values that always differ -- MASTER_PORT, SLURM_JOB_ID, run__argv, the
+    patch lists -- would cost every other param too. The run would resume with
+    no provenance for the launch that resumed it, reported as one warning.
+
+    Not asked on a fresh run: the run was just created, so nothing can clash,
+    and this would be a network round trip on the startup path that rank 0 pays
+    while every other rank waits at the first collective.
+
+    If the lookup fails, send everything. A rejected batch loses provenance;
+    refusing to send anything loses the same provenance and the diagnosis.
+    """
+    if not getattr(config, "resume", False):
+        return params
+    try:
+        from mlflow.tracking import MlflowClient
+
+        existing = MlflowClient().get_run(run.info.run_id).data.params or {}
+    except Exception as exc:
+        logger.warning("[PrimusMLflow] could not read the resumed run's params: %s", exc)
+        return params
+
+    fresh = {key: value for key, value in params.items() if key not in existing}
+    dropped = len(params) - len(fresh)
+    if dropped:
+        logger.info(
+            "[PrimusMLflow] resumed run: %d param(s) already recorded by an earlier launch, "
+            "logging the remaining %d",
+            dropped,
+            len(fresh),
+        )
+    return fresh
+
+
 def _start_run(recipe: Any) -> Any:
     """Start or resume the MLflow run and log the inputs. Returns the run, or None.
 
@@ -1156,6 +1283,17 @@ def _start_run(recipe: Any) -> Any:
     if run is None:
         return None
 
+    # Before anything slow, not after it. config.build() has just created the
+    # run on the server, and everything below -- provenance (over a second of
+    # git), log_params, and _link_logged_model's paged search plus its create
+    # and link calls -- happens with the run open. A SIGTERM in that window
+    # (scancel, docker stop, a peer dying) would otherwise hit SIG_DFL: no
+    # handler, no atexit, and the run is left RUNNING on the server for good.
+    #
+    # The handler only needs the run to exist, which it now does, so there is
+    # nothing to gain by installing it later.
+    _install_killed_handler()
+
     import mlflow
 
     # Timed separately from the upload below. Collection is not free --
@@ -1166,11 +1304,28 @@ def _start_run(recipe: Any) -> Any:
     _t3 = time.perf_counter()
     # Every source accumulates first; _publishable is the only way out. Adding
     # a source here needs no screening of its own -- that is the point.
+    #
+    # Each source is guarded separately, for the reason the precision block
+    # below states: a run exists by now, so an exception here propagates to
+    # patched_loop, which reads it as "setup failed", ends the run FAILED and
+    # lets training carry on UNTRACKED -- a run reporting a failure that did
+    # not happen, while the training it was meant to describe succeeds
+    # elsewhere. One bad source should cost its own params and nothing else.
+    # `env_allowlist_extra: 5` is the cheapest way to see it: list(5) raises.
     params: Dict[str, Any] = {}
-    params.update(collect_env_params(extra_names=options.get(f"{_SECTION}.env_allowlist_extra", []) or []))
-    params.update(_provenance_params())
-    params.update(_primus_section_params())
-    params.update(_patch_result_params())
+    for source_name, collect in (
+        (
+            "env",
+            lambda: collect_env_params(extra_names=options.get(f"{_SECTION}.env_allowlist_extra", []) or []),
+        ),
+        ("provenance", _provenance_params),
+        ("primus sections", _primus_section_params),
+        ("patch results", _patch_result_params),
+    ):
+        try:
+            params.update(collect())
+        except Exception as exc:
+            logger.warning("[PrimusMLflow] %s params unavailable: %s", source_name, exc)
 
     # Precision as a TAG as well as a param: tags are what the MLflow UI
     # filters and columns on, e.g. `tags.precision = 'fp8'`
@@ -1187,9 +1342,7 @@ def _start_run(recipe: Any) -> Any:
         precision = {}
     params.update({f"primus__{k}": v for k, v in precision.items()})
 
-    # Last, so nothing added above can bypass it. Previously the cap sat in the
-    # middle of this sequence and the precision params, added after it, were
-    # never bounded.
+    # Last, so every param added above is screened and bounded.
     params = _publishable(params)
     _t_collect = time.perf_counter() - _t3
 
@@ -1199,14 +1352,13 @@ def _start_run(recipe: Any) -> Any:
             # constants: precision_detail embeds transformer_engine_fp8_recipe
             # verbatim, and `precision` is compute_dtype passed straight
             # through whenever the dtype map has no entry for it, so a config
-            # value reaches the server either way. Tags were exempted on the
-            # strength of a rationale that was not true of two of the three.
+            # value reaches the server either way.
             mlflow.set_tags(_publishable(precision))
     except Exception as exc:
         logger.warning("[PrimusMLflow] could not set precision tags: %s", exc)
     _t2 = time.perf_counter()
     try:
-        mlflow.log_params(params)
+        mlflow.log_params(_loggable_params(params, run, config))
     except Exception as exc:
         # Losing provenance is bad; losing the run because provenance failed to
         # upload is worse.
@@ -1225,7 +1377,6 @@ def _start_run(recipe: Any) -> Any:
         precision.get("precision_detail"),
     )
     _t_link = time.perf_counter() - _t1
-    _install_killed_handler()
     # Startup is paid on rank 0 while the others wait at the first collective, so it
     # lands in the warmup step time. Logged so the split is visible, not inferred.
     logger.info(
@@ -1247,30 +1398,37 @@ def _finish_run(status: str) -> None:
     indistinguishable from one that did not unless the status is set here. That
     distinction is the whole point of tracking: evidence that says a crashed run
     succeeded is worse than no evidence.
+
+    The SIGTERM handler comes down with the run, on every path, which is why
+    that happens here rather than in ``_finalize``. ``_tracked_loop``'s
+    setup-failure branch ends the run FAILED and then trains UNTRACKED, never
+    reaching ``_finalize`` -- and a handler left installed there would, on a
+    later SIGTERM, clamp MLflow's HTTP timeouts, read the dead run's exp_root
+    and clear the peer-failure markers of a run that is still going.
     """
     try:
-        import mlflow
-    except ImportError:  # pragma: no cover
-        return
-
-    if mlflow.active_run() is None:
-        return
-    try:
-        mlflow.end_run(status=status)
-    except Exception as exc:  # pragma: no cover
-        logger.warning("[PrimusMLflow] failed to end run as %s: %s", status, exc)
+        try:
+            import mlflow
+        except ImportError:  # pragma: no cover
+            return
+        if mlflow.active_run() is None:
+            return
+        try:
+            mlflow.end_run(status=status)
+        except Exception as exc:  # pragma: no cover
+            logger.warning("[PrimusMLflow] failed to end run as %s: %s", status, exc)
+    finally:
+        _uninstall_killed_handler()
 
 
 def _find_files(root: Optional[str], patterns: Sequence[str]) -> list:
     """Files under ``root`` matching any glob pattern, de-duplicated and sorted."""
-    import glob as globmod
-
     if not root or not os.path.isdir(root):
         return []
     found = []
-    escaped = globmod.escape(root)
+    escaped = glob.escape(root)
     for pattern in patterns:
-        found.extend(globmod.glob(os.path.join(escaped, "**", pattern), recursive=True))
+        found.extend(glob.glob(os.path.join(escaped, "**", pattern), recursive=True))
     return sorted(set(found))
 
 
@@ -1578,24 +1736,27 @@ def install(exp_root: Optional[str] = None) -> bool:
     to it at teardown. Idempotent: a second call with the wrapper already in
     place is a no-op, so two jobs in one process do not nest wrappers.
 
+    The wrapper outlives the job that installed it -- it is on the CLASS, and
+    nothing unwraps it -- so being installed does not mean the NEXT job wanted
+    tracking. ``patched_loop`` re-reads the gate for that; see the comment
+    there. install() itself only runs with tracking on, because ``_enabled`` is
+    the patch condition.
+
     Has two side effects besides wrapping, and both are per JOB rather than
     per process: it records the log offsets the ``perf/*`` summary reads from,
     and on rank 0 it empties the peer-failure marker directory so this run
     cannot inherit an earlier one's verdict.
 
-    Keyed on ``_job_in_progress``, after two keys that were wrong:
+    Keyed on ``_job_in_progress``, which is set here and cleared in
+    ``patched_loop``'s ``finally``. The boundary is the loop, so both of a
+    job's two ``before_train`` dispatches land inside one job.
 
-    * The **wrapper flag** is per PROCESS. It is set once and never cleared,
-      so a second job found it set and skipped both.
-    * **exp_root** is backwards for the marker clear. The directory is
-      ``exp_root/logs/.primus_mlflow_failed/<run id>``, so two jobs share it
-      exactly when they share an exp_root -- which is when an exp_root key
-      says "already done". Measured: it fired only when the directories were
-      already disjoint and the clear was not needed.
-
-    ``_job_in_progress`` is set here and cleared in ``patched_loop``'s
-    ``finally``, so the boundary is the loop rather than anything about the
-    path, and both dispatches of one job land inside it.
+    Neither the wrapper flag nor ``exp_root`` can stand in for it. The wrapper
+    flag is per PROCESS and never cleared, so a second job reads it as "already
+    done". ``exp_root`` is backwards for the marker clear: the directory is
+    ``exp_root/logs/.primus_mlflow_failed/<run id>``, so two jobs share it
+    exactly when they share an exp_root -- the case where a key on exp_root
+    says to skip.
 
     **Residual: a job that dies before the loop never clears the flag.** The
     order is install() -> ``recipe.setup()`` -> the loop, and setup builds the
@@ -1625,7 +1786,9 @@ def install(exp_root: Optional[str] = None) -> bool:
         _job_in_progress = True
         _snapshot_perf_offsets(_exp_root)
         if os.environ.get("RANK", "0") == "0":
-            _clear_peer_failure_markers(_exp_root)
+            # stale_only: a peer that crashed before rank 0 got here has
+            # already written its marker, and this run needs to read it.
+            _clear_peer_failure_markers(_exp_root, stale_only=True)
 
     if getattr(TrainDiffusionRecipe, _INSTALLED_FLAG, False):
         return True
@@ -1651,7 +1814,26 @@ def install(exp_root: Optional[str] = None) -> bool:
     original = TrainDiffusionRecipe.run_train_validation_loop
 
     def patched_loop(self: Any) -> Any:
-        global _job_in_progress
+        global _job_in_progress, _job_boundary
+
+        # Re-read the gate, do not trust the one that installed this wrapper.
+        #
+        # The wrapper is installed on the CLASS and never removed, and the flag
+        # guarding install() is never cleared, so it outlives the job that asked
+        # for it. A second job in the same process with enable:false therefore
+        # arrives here with tracking off, and without this it would be tracked
+        # anyway -- or, if its config carries no `mlflow:` block, die in
+        # _start_run with a MLflowConfigError whose message says "enable is
+        # true". Both break the off-by-default contract, the second loudly.
+        #
+        # Returning original(self) before _snapshot_log_offsets is deliberate:
+        # _exp_root still holds the INSTALLING job's path, so touching it here
+        # would read another job's logs. Nothing else in this wrapper is safe to
+        # run for a job that did not ask for it.
+        #
+        # torch_profiler's wrapper does the same thing for the same reason.
+        if not _tracking_on():
+            return original(self)
 
         # At loop entry, which is NOT an empty log: this run has already written
         # its startup, including the [PERF] line, and an earlier run in the same
@@ -1668,7 +1850,11 @@ def install(exp_root: Optional[str] = None) -> bool:
             # clear, which a second job sharing this exp_root depends on. In a
             # finally because every exit matters: FINISHED, FAILED, the
             # untracked path, and the config error that propagates.
+            #
+            # The boundary moves with it: markers this job's peers wrote are
+            # now history, and the next job's install() must drop them.
             _job_in_progress = False
+            _job_boundary = time.time()
 
     def _tracked_loop(self: Any, original: Any) -> Any:
         run = None
@@ -1727,6 +1913,47 @@ def install(exp_root: Optional[str] = None) -> bool:
     return True
 
 
+def reset_job_state() -> None:
+    """Forget that a job is in progress.
+
+    ``install()`` does its per-job setup once and ``patched_loop``'s ``finally``
+    clears the flag, so a job that dies in ``recipe.setup()`` -- before the loop
+    -- never clears it, and the next job in the same process would skip the
+    perf-offset snapshot and the marker clear.
+
+    Not reachable under primus-cli, where ``primus/cli/main.py`` raises
+    ``SystemExit(1)`` and the process ends. A harness that swallows a setup
+    failure and starts another job in-process should call this between jobs.
+    """
+    global _job_in_progress
+
+    _job_in_progress = False
+
+
+def _uninstall_killed_handler() -> None:
+    """Put the previous SIGTERM handler back. Safe to call when none was ours.
+
+    The handler is per RUN, not per process: once the run has ended there is
+    nothing for it to mark, and leaving it installed means a SIGTERM during
+    teardown -- or in a later job in the same process -- still goes through a
+    frame that clamps MLflow's HTTP timeouts and reads this run's exp_root.
+    """
+    global _previous_sigterm
+
+    if _previous_sigterm is None:
+        return
+    try:
+        current = signal.getsignal(signal.SIGTERM)
+        # Only ours comes back out. Anything installed over the top belongs to
+        # whoever put it there.
+        if getattr(current, "_primus_mlflow_killed_handler", False):
+            signal.signal(signal.SIGTERM, _previous_sigterm)
+    except (ValueError, TypeError) as exc:  # pragma: no cover - off the main thread
+        logger.debug("[PrimusMLflow] could not restore the previous SIGTERM handler: %s", exc)
+    finally:
+        _previous_sigterm = None
+
+
 def _finalize(exp_root: Optional[str], status: str) -> None:
     """Log the run summary, then end the run with ``status``.
 
@@ -1739,6 +1966,26 @@ def _finalize(exp_root: Optional[str], status: str) -> None:
         logger.warning("[PrimusMLflow] run summary failed: %s", exc)
     _clear_peer_failure_markers(exp_root)
     _finish_run(status)
+
+
+def _tracking_on() -> bool:
+    """Whether tracking is on RIGHT NOW. Never raises, however bad the value is.
+
+    Read at two different times and both matter: once as the patch condition,
+    deciding whether to install, and again inside the installed wrapper, where
+    it decides whether this job is tracked. The second read exists because the
+    wrapper outlives the job that installed it -- see ``patched_loop``.
+
+    Takes no context so the wrapper can call it. ``_enabled`` is the
+    condition-shaped adapter and the only reason the two are separate.
+    """
+    try:
+        return options.flag(f"{_SECTION}.enable", False)
+    except Exception as exc:
+        logger.warning(
+            "[PrimusMLflow] %s.enable is not a boolean (%s); tracking is OFF for this run", _SECTION, exc
+        )
+        return False
 
 
 def _enabled(ctx: PatchContext) -> bool:
@@ -1754,14 +2001,11 @@ def _enabled(ctx: PatchContext) -> bool:
     Failing loudly on a bad value is right; failing loudly over there is not.
     So the value is reported here and read as off, which is the safe reading
     for a feature that is off by default and contacts a server when on.
+
+    The reading itself is ``_tracking_on``, shared with the wrapper so the two
+    cannot drift into disagreeing about what "enabled" means.
     """
-    try:
-        return options.flag(f"{_SECTION}.enable", False)
-    except Exception as exc:
-        logger.warning(
-            "[PrimusMLflow] %s.enable is not a boolean (%s); tracking is OFF for this run", _SECTION, exc
-        )
-        return False
+    return _tracking_on()
 
 
 @register_patch(
@@ -1783,8 +2027,7 @@ def apply(ctx: PatchContext) -> None:
 
     This dispatch runs before ``recipe.setup()``, so a check here would fail
     minutes of model and dataloader construction earlier than ``_start_run``
-    does -- which is where the reviewer's suggestion came from, and the timing
-    claim is right. What makes it unworkable is the patch-runner contract:
+    does. What makes that unworkable is the patch-runner contract:
     ``run_patches`` catches ``Exception`` from ``apply`` and re-raises only
     under ``stop_on_error``, which ``AutoModelPretrainTrainer`` does not pass.
     A raise here is therefore logged as a failed patch and the launch carries

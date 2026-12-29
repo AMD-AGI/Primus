@@ -72,8 +72,8 @@ mlflow:
 # Primus-side knobs, stripped before the config reaches AutoModel. Rationale for
 # each default is in mlflow_patches.py; this is what they do.
 primus_mlflow:
-  # Adding this file must not make Primus runs talk to a tracking server. Our
-  # runs turn it on through the shared launch settings, not by changing this.
+  # Adding this file must not make Primus runs talk to a tracking server. A
+  # `*_mlflow` module config turns this on; this file never does.
   enable: false
   # Extra env var names to log, on top of the allow-list in mlflow_patches.py.
   # Names only; values are still entropy-checked.

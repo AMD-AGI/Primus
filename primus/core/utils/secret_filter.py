@@ -8,80 +8,69 @@
 A publish-time control, and a different layer from the repository's gitleaks
 configuration: gitleaks scans source at commit time, this screens values a
 running job is about to send somewhere -- an MLflow tracking server, a results
-database, a report. The two share intent and nothing else.
+database, a report.
 
-Shared rather than kept beside its first caller so that the next publisher does
-not reimplement it, and so an auditor asking "what stops a token reaching an
-external service" finds one answer. Standard library only, no Primus imports:
-anything that publishes should be able to use it without dragging a backend in.
+Shared so the next publisher does not reimplement it, and so an auditor asking
+"what stops a token reaching an external service" finds one answer. Standard
+library only, no Primus imports: anything that publishes should be able to use
+it without dragging a backend in.
 
 **This is a BACKSTOP, not the control.** The control is the allow-list the
 caller applies to names before anything gets here; this catches the residual
 case of an allowed name carrying a credential-shaped value.
 
 **The verdict is all-or-nothing: a value is published exactly as given, or not
-at all.** It is never rewritten.
+at all.** It is never rewritten. A credential split on ``-`` or ``_`` is
+several segments of one secret, so rewriting the offending segment alone
+publishes the rest, and rewriting its neighbours costs the benign content the
+rewrite existed to keep. A per-value verdict is the part an auditor can
+confirm by reading it.
 
-Rewriting only the offending segment is the obvious alternative, and it does
-not hold. A credential split on ``-`` or ``_`` is several segments of ONE
-secret and only the longest trips the floor, so replacing that one publishes
-the rest; replacing its neighbours too costs the benign content the rewrite
-existed to keep, and any rule for which neighbours is defeated by a shape it
-did not anticipate. A per-value verdict is the part an auditor can confirm by
-reading it.
-
-The cost is a value dropped whole for one opaque component. It falls mostly on
-``run__argv``, and not on every run: a recipe naming its model by Hugging Face
-repo id publishes its command line intact; one pointed at an HF cache path or
-a hash-named directory does not.
-
-Three tests, cheapest first, any of which drops the value:
+Four tests, cheapest first, any of which drops the value:
 
 1. **The name** advertises a credential.
-2. **A known token shape** appears anywhere in the value. Credentials are
-   usually embedded, not alone: a Databricks PAT arrives inside a tracking URI,
-   a JWT carries its own dots. A value-wide shape match sees those.
-3. **Segment entropy.** The value is cut into runs of alphanumerics -- every
-   other character ends one, including the ``_`` and ``-`` inside an
-   identifier and the quotes a shell puts around a token -- and each run is
-   judged on its own. Splitting first is what makes entropy usable at all:
-   measured, a configuration path scores 3.90 bits/char and a config stem
-   4.28, against a real Databricks token's 4.13. The populations overlap, so
-   judging the value as one string either passes credentials or drops
-   provenance, whatever the threshold.
+2. **A known token shape** appears anywhere in the value. Credentials usually
+   arrive embedded rather than alone: a Databricks PAT inside a tracking URI,
+   a JWT carrying its own dots.
+3. **An embedded flag names a credential** -- ``--api-key=x``, ``PASSWORD=y``.
+   Test 1 sees only the param's name, which for a command line is
+   ``run__argv`` and says nothing.
+4. **Segment entropy.** The value is cut into runs of alphanumerics and each
+   run of ``ENTROPY_MIN_LEN`` or more is judged on its own. Splitting is what
+   makes entropy usable: whole-value scores do not separate the populations,
+   since a configuration path scores 3.90 bits/char and a config stem 4.28
+   against a real Databricks token's 4.13.
 
-   Defined as the RUN rather than as a list of terminators, deliberately: an
-   enumerated list omits something -- quotes, ``;``, ``[]``, ``|``, ``%``,
-   ``~`` are the ones that matter, since a shell-quoted token stays glued to
-   its punctuation and is then never examined. The complement cannot be
-   under-specified that way. See ``_SEGMENT``.
+Tests 2 and 4 are independent: 4 is shape-agnostic, so a format nobody
+anticipated is caught by its randomness, and 2 covers the formats whose
+entropy is ordinary.
 
-Step 3 is shape-agnostic, so a credential format nobody anticipated is still
-caught by its randomness; step 2 covers the formats whose entropy is ordinary.
-Neither subsumes the other.
+**What this costs.** Any unbroken alphanumeric run of ``ENTROPY_MIN_LEN`` or
+more drops the whole value, and ordinary identifiers reach that length --
+``FluxTransformer2DModel`` is 22 characters at 3.97 bits/char. The cost falls
+mostly on ``run__argv``: a recipe naming its model by Hugging Face repo id
+publishes its command line intact, one pointed at an HF cache path does not.
+No shipped recipe passes a class name on the command line, and the 126
+gate-screened params of a live run are published whole.
 
-**What this misses, specifically.** Step 3 only ever examines an unbroken
-alphanumeric run of ``ENTROPY_MIN_LEN`` characters or more, so a credential
-whose every run is shorter is never looked at. These pass, measured:
+**What this misses.** Entropy cannot see a short value: the maximum for a
+string of length n is log2(n), so nothing under 12 characters can reach the
+floor, and test 4 does not look below 20. A credential whose every
+alphanumeric run is shorter than that is caught only if test 2 knows its shape
+or test 3 sees it labelled. These pass:
 
 * a UUID-format secret -- ``8f14e45f-ceea-167a-5a36-dedd4bea2543``, longest
-  run 12. The same value with the hyphens removed is caught.
-* an Azure-style connection string, whose secret sits in a 12-character
-  ``...Key=`` field between semicolons -- not written out here, because a
-  scanner matches it on shape and would block the commit
+  run 12. The same value without the hyphens is caught.
 * a basic-auth pair -- ``user:p4ssw0rd-h3re``
+* any short secret assigned to a name that does not advertise itself
 
-No pattern is added for bare UUIDs, though one would close most of the first
-case: a bare UUID is as often a device, job or run identifier as a secret, and
-a KNOWN_TOKEN entry drops the WHOLE value, so it would silently discard
-ordinary provenance under any allow-listed name that carries one. The same
-reasoning bars a general "short mixed run" rule.
+No pattern is added for bare UUIDs: a bare UUID is as often a device, job or
+run identifier as a secret, and a ``KNOWN_TOKEN`` entry drops the WHOLE value,
+so it would discard ordinary provenance under any allow-listed name carrying
+one. The same reasoning bars a general "short mixed run" rule.
 
-A low-entropy secret of an unrecognised shape -- a short passphrase, a
-predictable key -- passes for the same reason. Nothing about such a value
-distinguishes it from provenance, which is why the allow-list, not this, is
-the control: these only bite for a credential sitting in an allow-listed
-``PRIMUS_*`` or ``SUITE_*`` name.
+The allow-list, not this, is the control: these misses only bite for a
+credential sitting in an allow-listed ``PRIMUS_*`` or ``SUITE_*`` name.
 """
 
 import math
@@ -93,7 +82,6 @@ __all__ = [
     "SECRETISH_NAME",
     "NAME_FALSE_FRIENDS",
     "KNOWN_TOKEN",
-    "OPAQUE_TOKEN",
     "DIGEST",
     "DIGEST_NAME",
     "ENTROPY_MIN_LEN",
@@ -134,20 +122,36 @@ NAME_FALSE_FRIENDS = re.compile(r"TOKENIZ", re.IGNORECASE)
 # bound because that shape does not occur by accident.
 #
 # A deny-list, and it fails open on every format not listed -- which is why it
-# is step 2 of three and not the whole filter. Segment entropy below is what
+# is step 2 of four and not the whole filter. Segment entropy below is what
 # catches the shapes nobody enumerated.
 KNOWN_TOKEN = re.compile(
     r"""(
           dapi[0-9a-f]{32}              # Databricks personal access token
         | eyJ[\w-]{8,}\.[\w-]{8,}\.     # JWT: header.payload.signature
-        | ://[^/@\s:]+:[^/@\s]+@        # credentials embedded in a URL
-        | ghp_[A-Za-z0-9]{20,}          # GitHub personal access token
+        | ://[^/@\s:]*:[^/@\s]+@        # credentials embedded in a URL
+        | gh[pous]_[A-Za-z0-9]{20,}     # GitHub personal/oauth/user/server token
         | github_pat_[A-Za-z0-9_]{20,}  # GitHub fine-grained token
         | hf_[A-Za-z0-9]{16,}           # Hugging Face token
-        | AKIA[0-9A-Z]{16}              # AWS access key id
+        | (AKIA|ASIA)[0-9A-Z]{16}       # AWS access key id / STS session key
     )""",
     re.VERBOSE,
 )
+
+# Flags that name a credential and carry it in the same breath -- --api-key=x,
+# PASSWORD=y. The tests above see only the PARAM's name, which for a command
+# line is "run__argv" and says nothing, and entropy cannot reach a short value.
+#
+# The name half reuses SECRETISH_NAME and NAME_FALSE_FRIENDS, so whatever makes
+# a param name credential-ish makes an embedded flag name credential-ish, and
+# TOKENIZER_PATH is exempt in both places.
+#
+# A purely numeric assignment is never a credential, which is what keeps this
+# off max_tokens=4096 and key_frames=8. Anything else assigned to a
+# credential-shaped name drops the value, so --max_tokens=unlimited costs the
+# whole command line -- the same direction every rule here leans, because a
+# missing param is visible wherever it was going and a published credential is
+# not.
+_ASSIGNMENT = re.compile(r"([A-Za-z0-9_.\-]+)\s*=\s*([^\s]+)")
 
 # Entropy is judged per segment, not over the whole value. Measured, whole-value
 # scores do not separate the two populations: /opt/rocm/lib/libamdhip64.so is
@@ -156,47 +160,31 @@ KNOWN_TOKEN = re.compile(
 # passes credentials or drops provenance. Splitting on the characters that carry
 # the structure leaves each piece judgeable on its own.
 #
-# "_" and "-" are separators here, not token characters, and that is load-
-# bearing rather than tidy. Measured: the config stem
-# flux_1_schnell_sq256_synthetic-FP8 scores 4.28 bits/char against a real
-# Databricks PAT's 4.13 -- the provenance scores HIGHER than the credential, so
-# no threshold can separate them while both are single segments. What does
-# separate them is shape: an identifier is words joined by _ or -, a credential
-# is one unbroken run. Splitting on them leaves "flux", "schnell", "synthetic"
-# (all under the length floor, all skipped) while a token stays whole.
+# "_" and "-" are separators, not token characters, and that is load-bearing.
+# The config stem flux_1_schnell_sq256_synthetic-FP8 scores 4.28 bits/char
+# against a real Databricks PAT's 4.13 -- the provenance scores HIGHER than the
+# credential, so no threshold separates them while both are single segments.
+# Shape does: an identifier is words joined by _ or -, a credential is one
+# unbroken run. Splitting leaves "flux", "schnell", "synthetic" under the floor
+# and skipped, while a token stays whole.
 #
-# The residue: a url-safe base64 secret whose "-"/"_" happen to break every run
-# below the floor passes the entropy test. KNOWN_TOKEN covers the issuers that
-# mint those, and the allow-list covers the rest. Accepting that beats the
-# alternative, which silently drops real provenance on every run.
+# A segment is defined by what it CONTAINS -- a run of alphanumerics -- so any
+# character that is not [A-Za-z0-9] ends one, including the quotes a shell puts
+# around a token. A list of terminators would have to enumerate quotes, ";",
+# "[]", "|", "%" and "~" to say the same thing, and omitting one leaves a token
+# glued to its punctuation and never examined.
 #
-# A segment is a run of alphanumerics, and EVERYTHING else is a separator.
-#
-# Defined by what a segment contains rather than by a list of the characters
-# that end one, because the list was the bug. It named /:.@?&=_-+, and
-# whitespace, which omits quotes, ";", "[]", "|", "%" and "~" -- so a token
-# stayed glued to the punctuation around it, the glued run failed the
-# alphanumeric shape test below, and entropy was never consulted at all.
-# Measured: --token=TOKEN published verbatim with the quotes on, and dropped
-# without them. Shell quoting is the ordinary way a credential reaches a
-# command line, so that was the common case, not the corner.
-#
-# The complement cannot be under-specified the way the list was: any character
-# that is not [A-Za-z0-9] ends a segment, whatever it is.
+# The residue: a url-safe base64 secret whose "-"/"_" break every run below the
+# floor passes. KNOWN_TOKEN covers the issuers that mint those, and the
+# allow-list covers the rest.
 _SEGMENT_CHARS = "A-Za-z0-9"
 _SEGMENT = re.compile(r"[%s]+" % _SEGMENT_CHARS)
 
-# Below this length there is not enough signal to judge. The token pattern
-# below is BUILT from this, not given the same number again: with the length
-# spelled twice the regex silently wins and this stops being a control.
+# Below this length there is not enough signal to judge, and entropy could not
+# reach the floor anyway: the maximum for a string of length n is log2(n), so
+# nothing under 12 characters can score 3.5. Segments are already alphanumeric
+# runs by construction, so this length is the whole admission rule.
 ENTROPY_MIN_LEN = 20
-
-# What a segment must look like before entropy is consulted: one unbroken run of
-# alphanumerics, at least ENTROPY_MIN_LEN of them. Built from the same character
-# class as _SEGMENT, so the two state one rule: a segment IS the run, and this
-# is how long it has to be. Previously they were independent, and a segment the
-# splitter produced could fail this shape test and be skipped silently.
-OPAQUE_TOKEN = re.compile(r"^[%s]{%d,}$" % (_SEGMENT_CHARS, ENTROPY_MIN_LEN))
 
 # Digests are provenance worth keeping and score above the floor (a SHA-1 is
 # ~3.7, a SHA-256 ~4.0), so without an exemption every commit hash is dropped.
@@ -205,7 +193,11 @@ OPAQUE_TOKEN = re.compile(r"^[%s]{%d,}$" % (_SEGMENT_CHARS, ENTROPY_MIN_LEN))
 # rule publishes exactly those. The NAME has to agree the field holds a digest.
 # Losing a commit SHA from published params is a small and visible loss;
 # publishing a token is neither, so the ambiguous case drops.
-DIGEST = re.compile(r"^[0-9a-f]{7,64}$")
+# Bounds and case follow DIGEST_NAME, which vouches for SHA384 and SHA512 --
+# 96 and 128 hex characters. Case-insensitive because git writes lowercase
+# while sha256sum output from elsewhere and several Windows tools are
+# uppercase. Both only ever widen an exemption the name has already granted.
+DIGEST = re.compile(r"^[0-9a-fA-F]{7,128}$")
 # Entries that are not the word "digest" but name fields which legitimately
 # hold one: PINS (a submodule pin IS a commit -- SUITE_SUBMODULE_PINS carries
 # bare 40-char SHAs, and without it a benchmark run records the Primus commit
@@ -271,14 +263,36 @@ def shannon_entropy(value: str) -> float:
     return -sum((n / length) * math.log2(n / length) for n in counts.values())
 
 
+def _names_a_credential(name: str) -> bool:
+    """Whether a name advertises a credential, false friends already removed.
+
+    One place, because it is asked twice: of the param's own name, and of each
+    flag name embedded in a value.
+    """
+    return bool(SECRETISH_NAME.search(NAME_FALSE_FRIENDS.sub("", name)))
+
+
+def _assigns_a_credential(value: str) -> bool:
+    """Whether the value contains a ``name=secret`` assignment.
+
+    A numeric assignment is never a credential; anything else under a
+    credential-shaped name is treated as one. See ``_ASSIGNMENT``.
+    """
+    return any(
+        _names_a_credential(assigned_name) and not assigned.isdigit()
+        for assigned_name, assigned in _ASSIGNMENT.findall(value)
+    )
+
+
 def looks_like_secret(name: str, value: str) -> bool:
     """Whether to drop an otherwise-allowed variable.
 
-    Three independent reasons, any one of which drops the WHOLE value: the name
+    Four independent reasons, any one of which drops the WHOLE value: the name
     reads like a credential, a known token shape appears anywhere in the value,
-    or some segment of the value is an opaque high-entropy run that is not a
-    digest. See the module docstring for why the value is split before judging,
-    and for why the verdict is all-or-nothing.
+    the value assigns something to a credential-shaped flag name, or some
+    segment of the value is an opaque high-entropy run that is not a digest.
+    See the module docstring for why the value is split before judging, and for
+    why the verdict is all-or-nothing.
 
     The digest exemption needs the NAME to agree, not just the segment: hex
     alone describes a session token as well as it describes a commit hash. It is
@@ -289,16 +303,18 @@ def looks_like_secret(name: str, value: str) -> bool:
     so before calling, so a bad value is dropped rather than raising on the
     publish path.
     """
-    if SECRETISH_NAME.search(NAME_FALSE_FRIENDS.sub("", name)):
+    if _names_a_credential(name):
         return True
     if KNOWN_TOKEN.search(value):
+        return True
+    if _assigns_a_credential(value):
         return True
 
     name_vouches_for_digests = bool(DIGEST_NAME.search(name))
     for segment in _SEGMENT.findall(value):
-        # Short or structured pieces carry no usable signal; skipping them is
-        # what keeps hostnames, flags and version numbers out of the check.
-        if len(segment) < ENTROPY_MIN_LEN or not OPAQUE_TOKEN.match(segment):
+        # Segments shorter than ENTROPY_MIN_LEN carry no usable signal, which
+        # is what keeps hostnames, flags and version numbers out of the check.
+        if len(segment) < ENTROPY_MIN_LEN:
             continue
         if name_vouches_for_digests and DIGEST.match(segment):
             continue

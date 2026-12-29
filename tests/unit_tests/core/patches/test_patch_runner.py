@@ -12,6 +12,8 @@ from primus.core.patches.context import PatchContext
 from primus.core.patches.patch_registry import PatchRegistry, register_patch
 from primus.core.patches.patch_runner import (
     _parse_enabled_patches_from_env,
+    patch_results,
+    reset_patch_results,
     run_patches,
 )
 
@@ -19,6 +21,10 @@ from primus.core.patches.patch_runner import (
 class TestPatchRunner:
     def setup_method(self):
         PatchRegistry.clear()
+        # The results record is process-wide and accumulates across calls for a
+        # key, so without this a test reading "x/y" sees every earlier test that
+        # used the same backend and phase.
+        reset_patch_results()
 
     def test_env_parsing(self, monkeypatch):
         monkeypatch.delenv("PRIMUS_PATCHES", raising=False)
@@ -177,6 +183,10 @@ class TestPatchRunner:
 
 
 class TestPatchResults:
+    def setup_method(self):
+        PatchRegistry.clear()
+        reset_patch_results()
+
     """What actually installed, which is not the same as what was configured."""
 
     def test_applied_and_failed_are_both_recorded(self, monkeypatch):
@@ -218,3 +228,59 @@ class TestPatchResults:
         _RESULTS.pop("dry/y", None)
         run_patches(backend="dry", phase="y", dry_run=True)
         assert "dry/y" not in patch_results(), "a dry run was recorded as applied"
+
+    def test_a_failure_survives_a_later_pass_that_succeeds(self, monkeypatch):
+        """AutoModel dispatches before_train twice per job, and most patches are
+        idempotent -- they return early on the second pass and report applied.
+        Overwriting the record meant the first pass's FAILURE disappeared, which
+        is the false "it was on" reading these results exist to prevent."""
+        monkeypatch.setattr("primus.core.patches.patch_runner.log_rank_0", lambda *a, **k: None)
+        monkeypatch.setattr("primus.core.patches.patch_runner.error_rank_0", lambda *a, **k: None)
+
+        calls = []
+
+        @register_patch("flaky")
+        def flaky(ctx):
+            calls.append(1)
+            if len(calls) == 1:
+                raise ValueError("boom")
+
+        run_patches(backend="automodel", phase="before_train")
+        assert patch_results()["automodel/before_train"]["failed"] == ["flaky"]
+
+        run_patches(backend="automodel", phase="before_train")
+        got = patch_results()["automodel/before_train"]
+        assert got["failed"] == ["flaky"], "the first pass's failure was erased by the second"
+        assert got["applied"] == ["flaky"], "the second pass's success was not recorded"
+
+    def test_a_failure_is_recorded_even_when_it_propagates(self, monkeypatch):
+        """Under stop_on_error both except branches re-raise. The write used to
+        sit after the loop, so the one outcome most worth recording -- the patch
+        that aborted the sweep -- was the one never written, leaving a stale
+        earlier record looking current."""
+        monkeypatch.setattr("primus.core.patches.patch_runner.log_rank_0", lambda *a, **k: None)
+        monkeypatch.setattr("primus.core.patches.patch_runner.error_rank_0", lambda *a, **k: None)
+
+        @register_patch("explodes")
+        def explodes(ctx):
+            raise ValueError("boom")
+
+        with pytest.raises(ValueError):
+            run_patches(backend="x", phase="y", stop_on_error=True)
+
+        assert patch_results()["x/y"]["failed"] == ["explodes"]
+
+    def test_reset_forgets_everything(self, monkeypatch):
+        """A harness running several jobs in one process needs this; without it
+        a later job publishes an earlier one's patches as its own."""
+        monkeypatch.setattr("primus.core.patches.patch_runner.log_rank_0", lambda *a, **k: None)
+
+        @register_patch("p1")
+        def p1(ctx):
+            pass
+
+        run_patches(backend="x", phase="y")
+        assert patch_results()
+
+        reset_patch_results()
+        assert patch_results() == {}

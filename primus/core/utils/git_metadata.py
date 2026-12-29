@@ -1,14 +1,14 @@
 from __future__ import annotations
 
 import os
-import re
 import subprocess
 import warnings
 from pathlib import Path
 from typing import Dict, MutableMapping, Optional, Union
 
+from primus.core.utils.secret_filter import looks_like_secret
+
 PathLike = Union[str, Path]
-_SECRET_PATTERN = re.compile(r"(TOKEN|SECRET|KEY)", re.IGNORECASE)
 
 # Git submodule status markers (prefix characters in `git submodule status` output):
 #   - : submodule not initialized
@@ -24,15 +24,21 @@ _MAX_GIT_ROOT_SEARCH_DEPTH = 10
 
 
 def get_env_variables():
+    """Every environment variable that does not look like a credential.
+
+    Note what this is NOT: an allow-list. It returns the whole environment
+    minus what the screen drops, so a credential the screen misses is
+    published by every caller. The AutoModel publisher's ``collect_env_params``
+    (``primus/backends/automodel/patches/mlflow_patches.py``) is allow-listed
+    instead, and is the better model for a new publisher.
+
+    Screening is ``looks_like_secret``, the shared backstop, so one policy
+    covers every publisher: a value dropped on the AutoModel path is dropped
+    here too, from the same environment. It judges names AND values, which a
+    name pattern cannot -- a tracking URI with a PAT embedded in it carries
+    nothing in its name to go on.
     """
-    Filter environment variables for secrets and return as dict.
-    """
-    env_vars = {}
-    for k, v in os.environ.items():
-        # Skip anything that looks secret-ish
-        if _SECRET_PATTERN.search(k) is None:
-            env_vars[k] = v
-    return env_vars
+    return {k: v for k, v in os.environ.items() if not looks_like_secret(k, str(v))}
 
 
 def format_env_variables() -> str:
