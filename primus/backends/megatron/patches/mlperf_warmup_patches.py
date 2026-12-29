@@ -289,6 +289,20 @@ _CALIBRATION_ATTRIBUTES = (
 )
 
 
+def _is_megatron_ddp(chunk) -> bool:
+    """Whether ``chunk`` is Megatron's ``DistributedDataParallel``, the only wrapper with bucket groups.
+
+    Megatron's own training code tells its wrappers apart the same way. Megatron-FSDP
+    (``FullyShardedDataParallel``) and torch FSDP2 (``TorchFullyShardedDataParallel``, and Primus's
+    ``PrimusTorchFullyShardedDataParallel`` that FSDP2 runs use instead) derive from
+    ``_BaseDataParallel`` and do not subclass it. The import is not guarded: a Megatron that moved
+    the class should fail here, not read as "no DDP".
+    """
+    from megatron.core.distributed import DistributedDataParallel
+
+    return isinstance(chunk, DistributedDataParallel)
+
+
 def _reset_ddp_grad_ready_calibration(models):
     """Put each DDP bucket group back into the uncalibrated state a run without warmup starts in.
 
@@ -305,16 +319,28 @@ def _reset_ddp_grad_ready_calibration(models):
     bucket that is busy for reasons it cannot see. The drain also clears ``param_gather_dispatched``
     as ``finish_grad_sync`` does.
 
-    A bucket group that lacks the calibration attributes raises: a Megatron change that renamed
-    them would otherwise turn this reset into a silent no-op, and the first real step would run
-    on the warmup's counts again. Model chunks without bucket groups (not DDP-wrapped, e.g.
-    FSDP2) have nothing to reset and are left alone.
+    Two Megatron changes would otherwise turn this reset into a silent no-op, with the first real
+    step running on the warmup's counts again, so both raise. A bucket group that lacks the
+    calibration attributes raises. So does a chunk that is Megatron's ``DistributedDataParallel``
+    with a trainable parameter but yields no bucket groups, dense and expert-parallel together,
+    which is what a rename of the containers looks like from here. Other chunks have no bucket
+    groups by design and are left alone: Megatron-FSDP, torch FSDP2, an unwrapped model, and a DDP
+    chunk whose parameters are all frozen (its constructor skips them, so it builds no buffers).
 
     Returns the number of bucket groups reset.
     """
     drained = groups_reset = 0
     for m in models:
         groups = list(getattr(m, "bucket_groups", [])) + list(getattr(m, "expert_parallel_bucket_groups", []))
+        if not groups and _is_megatron_ddp(m) and any(p.requires_grad for p in m.parameters()):
+            raise RuntimeError(
+                f"{type(m).__name__} is Megatron's DistributedDataParallel with trainable parameters "
+                "but has no bucket groups "
+                "(bucket_groups and expert_parallel_bucket_groups are both missing or empty): the "
+                "DDP grad-ready calibration the warmup consumed cannot be reset, and the first real "
+                "step would run on the warmup's counts. The Megatron version changed these "
+                "attributes; update _reset_ddp_grad_ready_calibration."
+            )
         for group in groups:
             missing = [name for name in _CALIBRATION_ATTRIBUTES if not hasattr(group, name)]
             if missing:

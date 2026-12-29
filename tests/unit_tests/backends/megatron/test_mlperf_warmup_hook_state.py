@@ -10,7 +10,8 @@ The warmup runs the full ``train_step`` on synthetic data and then undoes it. Th
 the installed hook with a fake ``train_step`` that behaves like Megatron's where it matters
 here (the optimizer step reads the learning rate in the param groups, then the scheduler
 advances; every step is a batch for the DDP bucket groups) and check the state the first
-real step starts from. Everything runs on the CPU against fakes: no Megatron import, no GPU.
+real step starts from. Everything runs on the CPU, without a GPU. The tests fake Megatron, except the
+ones that import its real DDP and FSDP wrapper classes to pin how they relate.
 """
 
 import sys
@@ -27,8 +28,39 @@ WARMUP_ITERS = 4
 PEAK_LR = 1.0
 
 
+class _FakeDdp(torch.nn.Module):
+    """Stands in for ``megatron.core.distributed.DistributedDataParallel``, the chunk class with bucket groups."""
+
+
+class _FsdpStyleChunk(torch.nn.Module):
+    """A Megatron-FSDP / torch-FSDP2 chunk: a wrapper that is not a DDP and has no bucket groups."""
+
+    def __init__(self):
+        super().__init__()
+        self.module = torch.nn.Linear(2, 2)
+
+    def start_grad_sync(self, *unused):
+        pass
+
+
+def _install_fake_ddp_class(monkeypatch):
+    """Fake ``megatron.core.distributed`` exposing ``_FakeDdp`` as the DDP class the reset checks against."""
+    core = types.ModuleType("megatron.core")
+    distributed = types.ModuleType("megatron.core.distributed")
+    distributed.DistributedDataParallel = _FakeDdp
+    core.distributed = distributed
+    monkeypatch.setitem(sys.modules, "megatron.core", core)
+    monkeypatch.setitem(sys.modules, "megatron.core.distributed", distributed)
+
+
+@pytest.fixture
+def fake_ddp_class(monkeypatch):
+    _install_fake_ddp_class(monkeypatch)
+
+
 def _install_fake_megatron(monkeypatch, train_step):
     """Fake ``megatron.training`` with the ``train_step`` the hook wraps and a ``get_args``."""
+    _install_fake_ddp_class(monkeypatch)
     megatron_mod = types.ModuleType("megatron")
     training_pkg = types.ModuleType("megatron.training")
     training_mod = types.ModuleType("megatron.training.training")
@@ -97,7 +129,7 @@ class _BucketGroup:
         self.waited += 1
 
 
-class _Model(torch.nn.Module):
+class _Model(_FakeDdp):
     def __init__(self, groups):
         super().__init__()
         self.linear = torch.nn.Linear(2, 2)
@@ -109,10 +141,14 @@ LOG = []
 
 
 def _run_hook(monkeypatch, groups=(), model=None):
-    """Run the hook through its warmup and the first real step; return what each step saw."""
+    """Run the hook through its warmup and the first real step; return what each step saw.
+
+    Without ``groups`` or ``model`` the chunk is FSDP-style: a DDP chunk without bucket groups is an error.
+    """
     optimizer = _Optimizer()
     scheduler = _LinearWarmupScheduler(optimizer.optimizer)
-    model = _Model(list(groups)) if model is None else model
+    if model is None:
+        model = _Model(list(groups)) if groups else _FsdpStyleChunk()
     seen = []
 
     def inner_train_step(forward_step_func, data_iterator, model, optimizer, sched, config, fwdbwd, **kw):
@@ -257,6 +293,19 @@ def test_the_hook_resets_the_calibration_once_after_the_warmup_and_tolerates_mod
     assert len(calls) == 1 and len(calls[0]) == 1 and isinstance(calls[0][0], torch.nn.Linear)
 
 
+def test_the_hook_refuses_a_ddp_chunk_whose_bucket_groups_it_cannot_find(monkeypatch):
+    """A renamed container must stop the run, not leave the warmup's calibration behind."""
+    chunk = _Model([])
+    del chunk.bucket_groups, chunk.expert_parallel_bucket_groups
+    with pytest.raises(RuntimeError, match="trainable parameters but has no bucket groups"):
+        _run_hook(monkeypatch, model=chunk)
+
+
+def test_the_hook_runs_with_an_fsdp_style_chunk_that_has_no_bucket_groups(monkeypatch):
+    result, seen, _, _, _ = _run_hook(monkeypatch, model=_FsdpStyleChunk())
+    assert result == "result" and [s["data"] for s in seen] == ["synthetic", "synthetic", "real"]
+
+
 class TestResetDdpGradReadyCalibration:
     def test_resets_dense_and_expert_groups_and_counts_them(self):
         dense, expert = _BucketGroup(), _BucketGroup()
@@ -278,6 +327,7 @@ class TestResetDdpGradReadyCalibration:
         wp._reset_ddp_grad_ready_calibration([_Model([group])])
         assert group.waited == 1 and group.grad_reduce_handle is None
 
+    @pytest.mark.usefixtures("fake_ddp_class")
     def test_models_that_are_not_ddp_wrapped_are_left_alone(self):
         assert wp._reset_ddp_grad_ready_calibration([torch.nn.Linear(2, 2)]) == 0
 
@@ -293,6 +343,87 @@ class TestResetDdpGradReadyCalibration:
         setattr(model, attribute, [group])
         with pytest.raises(RuntimeError, match=missing):
             wp._reset_ddp_grad_ready_calibration([model])
+
+    @pytest.mark.usefixtures("fake_ddp_class")
+    @pytest.mark.parametrize("renamed", [True, False], ids=["containers missing", "containers empty"])
+    def test_a_ddp_chunk_without_any_bucket_groups_is_an_error_not_a_skip(self, renamed):
+        """If Megatron renamed the containers, ``getattr`` finds nothing and the reset would do nothing."""
+        chunk = _Model([])
+        if renamed:
+            del chunk.bucket_groups, chunk.expert_parallel_bucket_groups
+        with pytest.raises(RuntimeError, match="trainable parameters but has no bucket groups") as err:
+            wp._reset_ddp_grad_ready_calibration([chunk])
+        assert "_Model" in str(err.value) and "calibration" in str(err.value)
+
+    @pytest.mark.usefixtures("fake_ddp_class")
+    @pytest.mark.parametrize("renamed", [True, False], ids=["containers missing", "containers empty"])
+    def test_a_ddp_chunk_with_only_frozen_parameters_has_nothing_to_reset(self, renamed):
+        """Megatron's DDP builds no buffers for parameters without requires_grad, so no groups is expected."""
+        chunk = _Model([]).requires_grad_(False)
+        if renamed:
+            del chunk.bucket_groups, chunk.expert_parallel_bucket_groups
+        assert wp._reset_ddp_grad_ready_calibration([chunk]) == 0
+
+    @pytest.mark.usefixtures("fake_ddp_class")
+    def test_a_ddp_chunk_with_one_trainable_parameter_among_frozen_ones_is_still_an_error(self):
+        chunk = _Model([])
+        chunk.linear.weight.requires_grad_(False)  # the bias still trains
+        with pytest.raises(RuntimeError, match="trainable parameters but has no bucket groups"):
+            wp._reset_ddp_grad_ready_calibration([chunk])
+
+    @pytest.mark.usefixtures("fake_ddp_class")
+    def test_a_ddp_chunk_among_chunks_with_groups_is_still_an_error(self):
+        with pytest.raises(RuntimeError, match="no bucket groups"):
+            wp._reset_ddp_grad_ready_calibration([_Model([_BucketGroup()]), _Model([])])
+
+    @pytest.mark.usefixtures("fake_ddp_class")
+    def test_a_ddp_chunk_with_only_one_kind_of_group_is_fine(self):
+        """Dense and expert-parallel groups count together: either one is enough."""
+        dense_only = _Model([_BucketGroup()])
+        del dense_only.expert_parallel_bucket_groups
+        expert_only = _Model([])
+        expert_only.expert_parallel_bucket_groups = [_BucketGroup()]
+        assert wp._reset_ddp_grad_ready_calibration([dense_only, expert_only]) == 2
+
+    @pytest.mark.usefixtures("fake_ddp_class")
+    def test_an_fsdp_style_chunk_without_bucket_groups_is_left_alone(self):
+        group = _BucketGroup()
+        assert wp._reset_ddp_grad_ready_calibration([_FsdpStyleChunk(), _Model([group])]) == 1
+        assert wp._reset_ddp_grad_ready_calibration([_FsdpStyleChunk()]) == 0
+
+    def test_megatron_fsdp_wrappers_are_not_ddp_subclasses(self):
+        """The reason the class check tells them apart: neither FSDP wrapper derives from the DDP class."""
+        from megatron.core.distributed import (
+            DistributedDataParallel,
+            FullyShardedDataParallel,
+            TorchFullyShardedDataParallel,
+        )
+
+        from primus.backends.megatron.core.distributed.torch_fully_sharded_data_parallel import (
+            PrimusTorchFullyShardedDataParallel,
+        )
+
+        assert not issubclass(FullyShardedDataParallel, DistributedDataParallel)
+        assert not issubclass(TorchFullyShardedDataParallel, DistributedDataParallel)
+        # the class a Primus FSDP2 run hands the hook (torch_fsdp2_patches installs it as torch_FSDP)
+        assert not issubclass(PrimusTorchFullyShardedDataParallel, DistributedDataParallel)
+        assert wp._is_megatron_ddp(object.__new__(DistributedDataParallel)) is True
+
+    def test_a_real_ddp_chunk_with_only_frozen_parameters_builds_no_groups_and_is_left_alone(self):
+        """The pinned DDP skips parameters without requires_grad, so such a chunk has empty containers."""
+        from megatron.core.distributed import DistributedDataParallel
+        from megatron.core.distributed.param_and_grad_buffer import partition_buckets
+
+        chunk = object.__new__(DistributedDataParallel)  # the constructor needs process groups
+        torch.nn.Module.__init__(chunk)
+        chunk.module = torch.nn.Linear(2, 2).requires_grad_(False)
+        chunk.bucket_groups = partition_buckets([])  # what its constructor builds for no buffers
+        chunk.expert_parallel_bucket_groups = partition_buckets([])
+        assert wp._reset_ddp_grad_ready_calibration([chunk]) == 0
+
+        chunk.module.requires_grad_(True)
+        with pytest.raises(RuntimeError, match="trainable parameters but has no bucket groups"):
+            wp._reset_ddp_grad_ready_calibration([chunk])
 
     def test_the_drain_also_clears_param_gather_dispatched(self):
         """As finish_grad_sync does when it waits the handle."""
