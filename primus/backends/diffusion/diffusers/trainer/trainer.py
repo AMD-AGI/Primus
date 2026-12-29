@@ -155,6 +155,7 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
     # ------------------------------------------------------------------ lifecycle
     def setup(self):
         from primus.backends.diffusion.diffusers import components, models
+        from primus.backends.diffusion.diffusers.engine import EngineConfig
 
         models.load_all()
         components.load_all()  # attention, quantization, ... register their hooks
@@ -166,6 +167,10 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
             args
         )  # before the option checks: it injects the compile default
         self._validate_run_options(args)
+        # the engine options (optimizer.max_grad_norm / impl, lr_scheduler.type / warmup_steps) are checked when the
+        # engine config is built; init() builds it only after the model weights are loaded, so build it here as well:
+        # a bad value then fails before the load, not after it
+        EngineConfig.from_sections(args.sections)
         self._validate_sharding(args)
         self._validate_context_parallel(args)
         extension_points.validate_setup(self)  # callbacks refuse their bad options here (MLPerf mode)
