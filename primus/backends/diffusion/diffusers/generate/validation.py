@@ -12,8 +12,10 @@ rank that holds the model outputs writes files. The noise of sample ``i`` is the
 (``seed + i``), so successive validations are comparable. The conditioning comes from ``conditioning_path`` (a
 ``torch.save`` of a list of conditioning dicts, or a dict ``{"conditioning": [...], "negative_conditioning": {...}}``,
 holding plain tensors, dicts, lists, tuples, strings and numbers only: it is read with ``weights_only=True``)
-or, when it is unset, from the first samples of the latest training batch (each data-parallel rank takes its own slice, so
-the ranks sample different prompts; rank 0's are written). The latent shape is that batch's. Files:
+or, when it is unset, from the latest training batch: sample ``i`` takes the prompt ``i`` of the batch, starting again at
+the first when ``num_samples`` is larger than the batch (each data-parallel rank takes its own slice, so the ranks sample
+different prompts; rank 0's are written; every rank samples ``num_samples`` times whatever its batch size). The latent
+shape is that batch's. Files:
 ``<output_dir>/validation/step_<N>/sample_<i>_latents.pt`` always, and PNGs (frames for video) when ``decode`` names a
 model family and ``pipeline_path`` a stock pipeline with a VAE; the VAE is loaded on the writing rank only.
 
@@ -195,9 +197,10 @@ class ValidationSampler(BaseStepCallback):
         if self._fixed is not None:
             conds, neg = self._fixed
             return shape, [conds[i % len(conds)] for i in range(self.cfg.num_samples)], neg
+        # The count comes from the config, not from this rank's batch: a sharded forward is a collective, so every rank must
+        # run the same number of them, and with drop_last: false the ranks' batches can differ in size.
         size = int(latents.shape[0])
-        n = min(self.cfg.num_samples, size)
-        return shape, [_one(batch["conditioning"], i, size) for i in range(n)], None
+        return shape, [_one(batch["conditioning"], i % size, size) for i in range(self.cfg.num_samples)], None
 
     def validate(self, trainer: Any, step: int) -> List[torch.Tensor]:
         from primus.backends.diffusion.diffusers.generate.core import _with_guidance
