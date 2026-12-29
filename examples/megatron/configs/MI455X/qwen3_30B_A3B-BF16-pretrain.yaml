@@ -47,9 +47,12 @@ modules:
       moe_router_force_load_balancing: true
 
       # hyper parameters
+      # mbs 8 / gbs 32 OOMs on 4× MI455X with MegaMoE off (~384 GiB used before
+      # the next alloc). Keep a runnable default; raise MBS only with MegaMoE /
+      # tuned kernels or more headroom.
       train_iters: 10
-      micro_batch_size: 8
-      global_batch_size: 32
+      micro_batch_size: 1
+      global_batch_size: 16
       seq_length: ${PRIMUS_SEQ_LENGTH:4096}
       max_position_embeddings: ${PRIMUS_MAX_POSITION_EMBEDDINGS:4096}
       lr: 1.0e-5

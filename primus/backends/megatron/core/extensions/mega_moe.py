@@ -28,11 +28,6 @@ import functools
 import inspect
 from typing import Optional, Tuple
 
-from primus.backends.megatron.patches.turbo.mega_moe_host_sync_patches import (
-    MEGA_MOE_TOPK_ATTR,
-    _skip_re_topk_enabled,
-)
-
 import torch
 import torch.nn.functional as F
 from megatron.core import parallel_state
@@ -61,6 +56,10 @@ from primus_turbo.pytorch.ops.moe.fused_mega_moe_fp8 import (
     fused_mega_moe_fp8_stage2,
 )
 
+from primus.backends.megatron.patches.turbo.mega_moe_host_sync_patches import (
+    MEGA_MOE_TOPK_ATTR,
+    _skip_re_topk_enabled,
+)
 from primus.core.utils.gpu_arch import is_gfx1250
 from primus.core.utils.module_utils import log_rank_0
 
