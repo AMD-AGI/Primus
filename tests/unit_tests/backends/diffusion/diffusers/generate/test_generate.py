@@ -8,6 +8,7 @@
 export loading, LoRA adapter loading, options and the CLI entry point."""
 
 import os
+from types import SimpleNamespace
 
 import pytest
 
@@ -57,6 +58,29 @@ class _Vae(torch.nn.Module):
 
     def decode(self, x, return_dict=False):
         return (torch.tanh(x[:, :3].float()),)
+
+
+class _WeightsElsewhereVae(torch.nn.Module):
+    """A VAE whose weights are not where the latents are (the GPU pipeline of validation sampling, which keeps its
+    samples on the host). ``decode`` refuses an input on another device or dtype, as a real VAE does. The weights are on
+    the meta device, so the test needs no GPU."""
+
+    def __init__(self):
+        super().__init__()
+        self.w = torch.nn.Parameter(torch.empty(1, device="meta", dtype=torch.bfloat16), requires_grad=False)
+
+    def decode(self, x, return_dict=False):
+        if x.device != self.w.device or x.dtype != self.w.dtype:
+            raise RuntimeError(
+                f"decode got {x.device} {x.dtype}, the weights are on {self.w.device} {self.w.dtype}"
+            )
+        return (x[:, :3],)
+
+
+def _keep_the_decoded_tensor():
+    return SimpleNamespace(
+        postprocess=lambda image, output_type: [image], postprocess_video=lambda video, output_type: [[video]]
+    )
 
 
 def _embeds(prompt, shape):
@@ -142,6 +166,18 @@ def test_flux_generation_is_deterministic_and_seeded(tmp_path):
     assert torch.equal(a.latents, b.latents) and not torch.allclose(a.latents, c.latents)
     assert a.latents.shape == (1, 4, 16) and a.latents.isfinite().all()
     assert len(a.images) == 1 and a.images[0].size == (4, 4)  # the fake VAE keeps the 4x4 latent grid
+
+
+def test_decode_moves_host_latents_to_the_vae_device_and_dtype():
+    """The latents of a validation sample are on the host; the pipeline's VAE is on the GPU."""
+    processor = _keep_the_decoded_tensor()
+    flux_pipe = SimpleNamespace(vae=_WeightsElsewhereVae(), image_processor=processor)
+    latents, _, cond = tm.flux_batch(batch_size=1)
+    (image,) = core.decode_flux(_flux(), flux_pipe, latents, cond)
+    assert image.device.type == "meta" and image.dtype == torch.bfloat16
+    wan_pipe = SimpleNamespace(vae=_WeightsElsewhereVae(), video_processor=processor)
+    (video,) = core.decode_wan(_wan(), wan_pipe, torch.randn(1, 16, 2, 4, 4))
+    assert video.device.type == "meta" and video.dtype == torch.bfloat16
 
 
 def test_flux_one_step_is_the_euler_step_by_hand(tmp_path):
