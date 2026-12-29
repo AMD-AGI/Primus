@@ -40,8 +40,9 @@ present) and its Turbo still lacks the `linear_nt` / gated-residual ops, as v26.
 ## How the pins are installed
 
 * Training runs: the diffusion prepare hook (`runner/helpers/hooks/train/pretrain/diffusion/prepare.py`) checks the
-  config structure, then for `model.impl: diffusers` runs only (unless `PRIMUS_SKIP_PIP=1`, which skips both steps) stops
-  when the installed torchao is older than its pin, and installs diffusers, transformers and peft with
+  config structure, then for `model.impl: diffusers` runs only (unless `PRIMUS_SKIP_PIP=1`, which skips both steps, but not
+  the check in a fresh process below) stops when the installed torchao is older than its pin, and installs diffusers,
+  transformers and peft with
   `pip install --no-deps -c requirements.txt`, so torch, triton, torchao and the other packages stay as the image has them.
   Then, in a fresh process, it checks that the installed packages satisfy `requirements.txt`, that diffusers and transformers
   import together, and that every `primus_diffusion_*` section and key in the config is one the backend declares.

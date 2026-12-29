@@ -12,7 +12,8 @@ same container finds them there.
   package instead of the library (the guard test pins it). Run from the repository root.
 * Pinned environment: `requirements.txt`. The diffusion prepare hook installs diffusers, transformers and peft from it, only for
   this impl (`pip install --no-deps -c requirements.txt`). It never installs torchao: it stops with a message when the image's
-  torchao is older than the pin, and `PRIMUS_SKIP_PIP=1` skips the install and that check.
+  torchao is older than the pin. `PRIMUS_SKIP_PIP=1` skips the install and that check, but not the check in a fresh process
+  that follows: an installed package that misses its pin (an old torchao, say) still stops the run.
 * Everything is imported through registries and protocols, so a package never edits another one.
 
 ## Configuration: what each section does
