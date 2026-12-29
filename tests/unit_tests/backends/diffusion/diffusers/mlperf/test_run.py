@@ -681,3 +681,17 @@ def test_a_log_that_already_holds_a_run_is_refused_at_setup_and_where_it_is_open
     cfg = MlperfConfig.from_options()
     with pytest.raises(ValueError, match=r"already holds a log"):
         MLPerfCallback._open_logger(cfg, types.SimpleNamespace(output_dir=str(tmp_path / "out")))
+
+
+@pytest.mark.parametrize(
+    "schedule, declared", [(("linear_warmup", 3), 3), (("constant", 3), 0), (("constant", 0), 0)]
+)
+def test_the_header_declares_the_warmup_the_schedule_applies(
+    train_ds, val_ds, fresh_options, schedule, declared
+):
+    loop, cb, logger, *_ = build(train_ds, val_ds, schedule=schedule)
+    cb.on_train_begin(loop)
+    lrs = [loop.engine.lr_scheduler_step() for _ in range(4)]
+    event = next(e for e in logger.events if e["key"] == "opt_learning_rate_warmup_steps")
+    assert event["value"] == declared
+    assert (lrs[0] < lrs[-1]) == (declared > 0)  # a declared warm-up ramps the rate up; none: it is constant

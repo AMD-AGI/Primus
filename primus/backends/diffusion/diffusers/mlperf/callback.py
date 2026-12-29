@@ -318,7 +318,7 @@ class MLPerfCallback(BaseStepCallback):
         ev(c.GLOBAL_BATCH_SIZE, self._gbs())
         ev(c.GRADIENT_ACCUMULATION_STEPS, self.grad_accum)
         ev(c.OPT_NAME, c.ADAMW)
-        ev(c.OPT_LR_WARMUP_STEPS, int(engine.config.warmup_steps))
+        ev(c.OPT_LR_WARMUP_STEPS, self._applied_warmup_steps(engine))
         ev(c.OPT_ADAMW_BETA_1, group["betas"][0])
         ev(c.OPT_ADAMW_BETA_2, group["betas"][1])
         ev(c.OPT_ADAMW_EPSILON, group["eps"])
@@ -329,6 +329,14 @@ class MLPerfCallback(BaseStepCallback):
         for key, value in self.disclosure.items():
             ev(key, value)
         log.start(c.INIT_START)
+
+    @staticmethod
+    def _applied_warmup_steps(engine: Any) -> int:
+        """The warm-up the learning-rate schedule applies, which is what the header declares: ``warmup_steps`` counts
+        only with the ``linear_warmup`` schedule; the constant schedule applies none, whatever the key holds.
+        """
+        config = engine.config
+        return int(config.warmup_steps) if config.lr_scheduler == "linear_warmup" else 0
 
     def _block_start(self, step: int) -> None:
         if self.log is None or self._block_open:
