@@ -166,6 +166,7 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
         )  # before the option checks: it injects the compile default
         self._validate_run_options(args)
         self._validate_sharding(args)
+        self._validate_context_parallel(args)
         extension_points.validate_setup(self)  # callbacks refuse their bad options here (MLPerf mode)
         self.registration = registry.get_by_name(args.model["name"])
         self.profile = self._resolve_profile()
@@ -347,6 +348,20 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
             int(parallelism.get("sp_size", 1) or 1),
             resilience_config.ResilienceConfig.from_options().async_checkpoint,
         )
+
+    @staticmethod
+    def _validate_context_parallel(args) -> None:
+        """``parallelism.sp_size > 1`` needs the ``context_parallel`` build hook, which splits the sequence. Without
+        it every rank of a context-parallel group runs the whole sequence, and FSDP (which divides by the data-parallel
+        size only, because the gradients are meant to be partial sums) adds their identical gradients: ``sp_size`` times
+        too large, with a loss that looks normal."""
+        sp_size = int(args.sections["parallelism"].get("sp_size", 1) or 1)
+        if sp_size > 1 and not any(h.name == "context_parallel" for h in extension_points.model_build_hooks):
+            raise ValueError(
+                f"parallelism.sp_size is {sp_size}, but this build has no context-parallel component (the "
+                "'context_parallel' model build hook): the ranks of a context-parallel group would each run the whole "
+                f"sequence and the gradients would come out {sp_size} times too large. Set parallelism.sp_size: 1"
+            )
 
     @staticmethod
     def _validate_run_options(args) -> None:
