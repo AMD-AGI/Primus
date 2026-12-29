@@ -11,10 +11,9 @@
 # Speed settings for one node of 8 MI355X GPUs. Fused QKV projections feed the fused q/k
 # RMSNorm + RoPE op, which also adds the QKV bias and takes BF16 rotary tables (primus_perf.flux_*).
 # Attention runs the AITER backend with its non-deterministic backward, so two runs differ in the last
-# digits. The optimizer is Primus's Triton AdamW, with the gradient clip folded into its step
-# (primus_train.clip_in_adam), and the Inductor coordinate-descent tuning is turned on. The per-step host
-# reads are off: no termination-signal poll, and the loss is logged to the remote loggers every 20 steps.
-# Fused GELU
+# digits. The optimizer is Primus's Triton AdamW, and the Inductor coordinate-descent tuning is turned on.
+# The per-step host reads are off: no termination-signal poll, and the loss is logged to the remote
+# loggers every 20 steps. Fused GELU
 # and the single-stream adaLN need stock BF16 linears, which the converted layers are not, so they stay off.
 #
 # The `env:` block fixes the settings that never change for this recipe. A value in the block wins over
@@ -95,7 +94,6 @@ modules:
       primus_train:
         defer_host_sync: true
         fast_grad_clip: true
-        clip_in_adam: true
       # Off: the fused GELU computes from stock BF16 linears, and the single-stream adaLN fusion needs the
       # fused GELU. The fused q/k norm with RoPE is on: it reads the fused QKV projections.
       primus_perf:
