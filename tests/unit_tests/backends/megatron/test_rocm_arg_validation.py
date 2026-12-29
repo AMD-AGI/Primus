@@ -480,6 +480,8 @@ def test_moe_replica_off_is_noop():
         {"overlap_moe_expert_parallel_comm": True},
         # Megatron's alltoall dispatcher, built for the physical experts (megatron.moe.replica_alltoall)
         {"use_turbo_deepep": False, "moe_token_dispatcher_type": "alltoall"},
+        # Primus-Turbo's ZeroEP dispatcher, built for the physical experts like DeepEP
+        {"use_turbo_deepep": False, "use_turbo_zero_ep": True},
     ],
 )
 def test_moe_replica_accepts_supported(overrides):
@@ -496,10 +498,13 @@ def test_moe_replica_accepts_supported(overrides):
         ({"moe_replica_block": 0}, "moe_replica_block must be >= 1"),
         ({"moe_replica_placement": "per_microbatch", "moe_replica_replan_above": 0.5}, "0 or >= 1"),
         ({"moe_replica_replan_above": 1.08}, "requires moe_replica_placement=per_microbatch"),
-        ({"use_turbo_deepep": False}, "requires use_turbo_deepep=True or moe_token_dispatcher_type=alltoall"),
+        (
+            {"use_turbo_deepep": False},
+            "requires use_turbo_deepep=True, use_turbo_zero_ep=True or moe_token_dispatcher_type=alltoall",
+        ),
         (
             {"use_turbo_deepep": False, "moe_token_dispatcher_type": "allgather"},
-            "requires use_turbo_deepep=True or moe_token_dispatcher_type=alltoall",
+            "requires use_turbo_deepep=True, use_turbo_zero_ep=True or moe_token_dispatcher_type=alltoall",
         ),
         (
             {

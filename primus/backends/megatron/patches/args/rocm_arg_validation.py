@@ -521,7 +521,9 @@ def validate_moe_replica(args) -> None:
             raise ValueError(f"{option} requires {required}=True.")
     dispatcher = replica_dispatcher(args)
     if dispatcher is None:
-        raise ValueError(f"{option} requires use_turbo_deepep=True or moe_token_dispatcher_type=alltoall.")
+        raise ValueError(
+            f"{option} requires use_turbo_deepep=True, use_turbo_zero_ep=True or moe_token_dispatcher_type=alltoall."
+        )
     if dispatcher == "alltoall":
         for name, why in (
             ("overlap_moe_expert_parallel_comm", "verified with the Turbo DeepEP dispatcher only"),

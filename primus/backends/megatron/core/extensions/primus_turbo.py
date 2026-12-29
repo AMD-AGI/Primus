@@ -3363,7 +3363,7 @@ class PrimusTurboDeepEPTokenDispatcher(MoETokenDispatcher):
 
 class PrimusTurboZeroEPTokenDispatcher(MoETokenDispatcher):
     """
-    PrimusTurbo token dispatcher over the SDMA copy engines (gfx1250).
+    PrimusTurbo token dispatcher over the SDMA copy engines (gfx1250, gfx950; one node).
 
     Tokens land expert-major in a fixed receive region, so there is no permute and no host sync;
     rows past the last expert's are left uninitialized and are not combined. The dispatcher
@@ -3398,13 +3398,17 @@ class PrimusTurboZeroEPTokenDispatcher(MoETokenDispatcher):
         ), "ZeroEP token dispatcher does not pad expert inputs for quantization"
 
         max_tokens = args.seq_length // args.context_parallel_size * args.micro_batch_size
+        # dynamic expert replication, as for the DeepEP dispatcher: ZeroEP sees R * (L + B) physical experts, rank r
+        # owning a contiguous block of L + B, so the rows arrive in the L + B groups of ReplicaSlots.weight_segments
+        self.router = ReplicaRouter.from_args(args, config.num_moe_experts, self.ep_group, self.tp_size)
+        self.replica = self.router.scheduler if self.router is not None else None
         self.zero_ep_dispatcher = primus_turbo_torch.modules.ZeroEPTokenDispatcher(
-            num_experts=config.num_moe_experts,
+            num_experts=self.router.num_physical if self.router is not None else config.num_moe_experts,
             router_topk=config.moe_router_topk,
             ep_group=self.ep_group,
             hidden_size=config.hidden_size,
             max_tokens=max_tokens,
-            num_queues=args.turbo_zero_ep_num_queues,
+            num_queues=args.turbo_zero_ep_num_queues or None,
             recv_rows=args.turbo_zero_ep_recv_rows or None,
         )
         # Placeholder: may get referenced in some Megatron code paths.
@@ -3437,6 +3441,10 @@ class PrimusTurboZeroEPTokenDispatcher(MoETokenDispatcher):
                     num_tokens, self.config.moe_router_topk
                 )
                 % self.config.num_moe_experts
+            )
+        if self.router is not None:
+            hidden_states, routing_map, probs, token_indices = self.router.routes(
+                hidden_states, routing_map, probs, token_indices, self.config.moe_router_topk
             )
 
         return self.zero_ep_dispatcher._pre_dispatch(hidden_states, probs, routing_map, token_indices)
