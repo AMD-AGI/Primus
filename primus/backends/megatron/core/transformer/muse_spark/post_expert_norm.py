@@ -41,6 +41,10 @@ import torch
 try:  # Triton ships with the ROCm / CUDA torch builds; the CPU path does not need it
     import triton
     import triton.language as tl
+
+    from primus.backends.megatron.core.extensions._triton.direct_launch import (
+        direct_launch,
+    )
 except ImportError:  # pragma: no cover - CPU-only installs
     triton = None
     tl = None
@@ -82,6 +86,7 @@ def fused_rms_norm_available(y) -> bool:
 
 if triton is not None:
 
+    @direct_launch
     @triton.jit
     def _fwd_kernel(
         Y, W, P, OUT, RSTD, H, stride_y, stride_o, eps, BLOCK_H: tl.constexpr, HAS_P: tl.constexpr
@@ -105,6 +110,7 @@ if triton is not None:
         tl.store(OUT + row * stride_o + cols, n.to(OUT.dtype.element_ty), mask=mask)
         tl.store(RSTD + row, r)
 
+    @direct_launch
     @triton.jit
     def _bwd_kernel(
         Y,
@@ -178,6 +184,7 @@ if triton is not None:
         if HAS_DW:
             tl.store(DWP + pid.to(tl.int64) * H + cols, acc, mask=cmask)
 
+    @direct_launch
     @triton.jit
     def _dw_accum_kernel(DWP, MAIN, n_prog, H, W_TY: tl.constexpr, BLOCK: tl.constexpr, ROWS: tl.constexpr):
         # main_grad += round(sum of the backward programs' dw partials), ROWS partials per step in a

@@ -37,6 +37,8 @@ import torch
 import triton
 import triton.language as tl
 
+from primus.backends.megatron.core.extensions._triton.direct_launch import direct_launch
+
 __all__ = ["takes", "takes_o_norm_gate", "centered_norm_fwd", "gated_residual_fwd", "o_norm_gate"]
 
 _MAX_WIDTH = 16384
@@ -93,6 +95,7 @@ def _centered_gain(W, GAIN, cols, pid):
     return gain
 
 
+@direct_launch
 @triton.jit
 def _centered_fwd_kernel(X, W, GAIN, Y, n_rows, eps, H: tl.constexpr):
     cols = tl.arange(0, H)
@@ -119,6 +122,7 @@ def _gated_residual_row(
     return (alpha * res.to(tl.float32) + beta * post).to(OUT)
 
 
+@direct_launch
 @triton.jit
 def _gated_residual_fwd_kernel(
     B,
@@ -135,7 +139,7 @@ def _gated_residual_fwd_kernel(
     STAGES: tl.constexpr,
 ):
     cols = tl.arange(0, H)
-    w = tl.load(GATE + cols) / temperature
+    w = tl.load(GATE + cols).to(tl.float32) / temperature
     beta = tl.sigmoid(w)
     alpha = tl.sqrt(tl.maximum(tl.sigmoid(-w) * (1.0 + beta), 1e-3))
     pid, nprog = tl.program_id(0), tl.num_programs(0)
@@ -199,8 +203,8 @@ def gated_residual_fwd(branch, residual, gate, post_weight, temperature: float, 
     has_post = post_weight is not None
     per_cu, warps, stages = _GATED_CFG.get((h, has_post), (2, 16 if h >= 8192 else 8, 0))
     y = torch.empty_like(r2)
-    gate32 = gate.float().contiguous()
-    pw = post_weight.contiguous() if has_post else gate32
+    gate = gate.contiguous()
+    pw = post_weight.contiguous() if has_post else gate
     post_gain = (
         torch.empty(post_weight.shape, dtype=torch.float32, device=branch.device) if has_post else None
     )
@@ -208,9 +212,9 @@ def gated_residual_fwd(branch, residual, gate, post_weight, temperature: float, 
     _gated_residual_fwd_kernel[grid](
         b2,
         r2,
-        gate32,
+        gate,
         pw,
-        post_gain if has_post else gate32,
+        post_gain if has_post else gate,
         y,
         n,
         float(temperature),
@@ -232,6 +236,7 @@ def _gate_offsets(rows, nh, npg, s_tok, s_grp, HD: tl.constexpr):
     return base[:, None] + tl.arange(0, HD)[None, :]
 
 
+@direct_launch
 @triton.jit
 def _o_norm_gate_fwd_kernel(X, G, Y, eps, nh, npg, s_tok, s_grp, HD: tl.constexpr, HEADS: tl.constexpr):
     rows = tl.program_id(0) * HEADS + tl.arange(0, HEADS)
@@ -243,6 +248,7 @@ def _o_norm_gate_fwd_kernel(X, G, Y, eps, nh, npg, s_tok, s_grp, HD: tl.constexp
     tl.store(Y + off, (y * s).to(Y.dtype.element_ty))
 
 
+@direct_launch
 @triton.jit
 def _o_norm_gate_bwd_kernel(
     X, G, GO, DX, DG, eps, nh, npg, s_tok, s_grp, HD: tl.constexpr, HEADS: tl.constexpr
