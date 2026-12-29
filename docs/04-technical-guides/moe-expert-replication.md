@@ -8,7 +8,7 @@ Design discussion and the alternatives considered: [AMD-AGI/Primus#1502](https:/
 
 ## Prerequisites
 
-- MoE layers on Primus-Turbo: the DeepEP token dispatcher (`use_turbo_deepep: true`), the ZeroEP token dispatcher (`use_turbo_zero_ep: true`, one node, pipeline parallel size 1; EP x (E / EP + `moe_replica_slots`) at most 1024; checked on CPU only so far) or Megatron's alltoall dispatcher (`moe_token_dispatcher_type: alltoall` with `use_turbo_deepep: false`), and the Turbo grouped GEMM (`use_turbo_grouped_gemm: true`, `moe_grouped_gemm: true`), `turbo_grouped_gemm_backend` `default` or `triton`.
+- MoE layers on Primus-Turbo: the DeepEP token dispatcher (`use_turbo_deepep: true`), the ZeroEP token dispatcher (`use_turbo_zero_ep: true`, one node, pipeline parallel size 1; EP x (E / EP + `moe_replica_slots`) at most 1024; checked on CPU only so far. With `turbo_zero_ep_recv_rows: 0` its two staging buffers are sized for the worst case, EP x tokens x min(top-k, E / EP + slots) rows each: 524,288 rows, 7 GiB each at EP 8, 8192 tokens, top-8, hidden 7168 in BF16; a smaller `turbo_zero_ep_recv_rows` saves memory at the cost of one host sync per dispatch, and a dispatch that does not fit raises an error) or Megatron's alltoall dispatcher (`moe_token_dispatcher_type: alltoall` with `use_turbo_deepep: false`), and the Turbo grouped GEMM (`use_turbo_grouped_gemm: true`, `moe_grouped_gemm: true`), `turbo_grouped_gemm_backend` `default` or `triton`.
 - A Primus-Turbo whose `grouped_gemm` takes the weights as a list of segments ([AMD-AGI/Primus-Turbo#675](https://github.com/AMD-AGI/Primus-Turbo/pull/675)). With an older Primus-Turbo, enabling replication raises an error at startup; rebuild Primus-Turbo from a commit that has it (the Primus CI image is built from the commit pinned as `PRIMUS_TURBO_COMMIT` in `.github/workflows/ci.yaml`).
 - BF16 experts, tensor and expert tensor parallel size 1, no token dropping. Pipeline parallelism, also interleaved (virtual stages), and, with the Turbo DeepEP dispatcher, the EP communication overlap (`overlap_moe_expert_parallel_comm`, with Megatron's schedules) work with both placements ([Pipeline parallelism](#pipeline-parallelism)).
 
@@ -29,7 +29,7 @@ ReplicaScheduler (one per MoE layer, held by the token dispatcher's ReplicaRoute
 remap: logical expert e -> physical expert p; each rank owns L = E / R experts followed by B slots
   |
   v
-dispatch over R * (L + B) physical experts (Turbo DeepEP or Megatron alltoall; destination rank p // (L + B), unchanged)
+dispatch over R * (L + B) physical experts (Turbo DeepEP, Turbo ZeroEP or Megatron alltoall; destination rank p // (L + B), unchanged)
   |
   v
 expert GEMMs: one segmented grouped_gemm over [own experts (L), slots (B)]
@@ -46,7 +46,7 @@ The split of an expert's routes among its owner and replicas is deterministic: r
 
 ### Adding a dispatcher
 
-A token dispatcher takes part in replication through one class, `ReplicaRouter` (`replica/routing.py`); the planners, the transfers and the slots do not depend on the dispatcher. The Turbo DeepEP dispatcher (`PrimusTurboDeepEPTokenDispatcher` in `primus_turbo.py`) and the alltoall one (`replica/alltoall.py`) are the two examples. Another dispatcher needs four changes:
+A token dispatcher takes part in replication through one class, `ReplicaRouter` (`replica/routing.py`); the planners, the transfers and the slots do not depend on the dispatcher. The Turbo DeepEP dispatcher (`PrimusTurboDeepEPTokenDispatcher` in `primus_turbo.py`), the Turbo ZeroEP one (`PrimusTurboZeroEPTokenDispatcher`, same file) and the alltoall one (`replica/alltoall.py`) are the examples. Another dispatcher needs four changes:
 
 1. In its constructor, `self.router = ReplicaRouter.from_args(args, num_experts, ep_group, tp_size)`, which is `None` when replication is off.
 2. It builds its communication for `self.router.num_physical` = `R * (L + B)` experts. The numbering is fixed: each rank has `L + B` consecutive physical experts, its `L` own experts first and then its `B` slots, so rank `r` holds `r * (L + B)` to `(r + 1) * (L + B) - 1`. The router, the aux loss and the expert modules keep the `E` logical experts (the alltoall dispatcher changes `num_moe_experts` in its own copy of the config only).

@@ -3365,8 +3365,8 @@ class PrimusTurboZeroEPTokenDispatcher(MoETokenDispatcher):
     """
     PrimusTurbo token dispatcher over the SDMA copy engines (gfx1250, gfx950; one node).
 
-    Tokens land expert-major in a staging buffer, so there is no permute and no host sync; the
-    dispatched input is [sum(tokens_per_expert), hidden]. Pipeline parallelism is not verified with
+    Tokens land expert-major in a staging buffer, so there is no permute; the dispatched input is
+    [sum(tokens_per_expert), hidden]. Pipeline parallelism is not verified with
     it and is rejected.
 
     With --moe-shared-expert-overlap the shared expert runs on the current stream while the copy
