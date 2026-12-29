@@ -165,11 +165,20 @@ def test_rollback_skips_the_bad_window_so_a_deterministic_spike_does_not_recur(t
 
 def test_rollback_reseeds_the_noise(tmp_path, make_ext):
     loop = build_loop(8, out=tmp_path, save_steps=4, ext=make_ext("rollback"), make=_spiky(6, 1))
+    after_rollback = []
+    rollback = loop._rollback
+
+    def spy(bad_step):
+        it = rollback(bad_step)
+        after_rollback.append(loop.generator.get_state().clone())  # before any step draws from it again
+        return it
+
+    loop._rollback = spy
     loop.run(resume=False)
-    assert loop.rollbacks == 1
-    # the generator was reseeded with an offset of the rollback count, not restored to the checkpoint state
+    assert loop.rollbacks == 1 and len(after_rollback) == 1
+    # the generator was reseeded with an offset of the rollback count, not left at the checkpoint's state
     ref = torch.Generator().manual_seed(loop._seed + 1_000_003)
-    assert loop.generator.get_state().shape == ref.get_state().shape
+    assert torch.equal(after_rollback[0], ref.get_state())
 
 
 def test_rollback_drops_the_guards_view_of_rolled_back_steps(tmp_path, make_ext):
