@@ -54,6 +54,24 @@ def test_null_warmup_steps_means_no_warmup():
     assert EngineConfig.from_sections({}).lr_scheduler == "constant"
 
 
+@pytest.mark.parametrize("sched", ["constant", None])
+def test_warmup_steps_with_a_scheduler_that_ignores_them_is_refused(sched):
+    """``lr_scheduler: {warmup_steps: 1600}`` with the default ``constant`` type trained at the full learning rate
+    from step 1, without a word: the warmup was accepted and dropped."""
+    section = {"warmup_steps": 1600} if sched is None else {"type": sched, "warmup_steps": 1600}
+    with pytest.raises(ValueError, match=r"warmup_steps is 1600.*linear_warmup"):
+        EngineConfig.from_sections({"lr_scheduler": section})
+    with pytest.raises(ValueError, match=r"warmup_steps is 1600.*linear_warmup"):
+        EngineConfig(lr_scheduler="constant", warmup_steps=1600)
+
+
+def test_warmup_steps_are_accepted_where_they_are_used():
+    cfg = EngineConfig.from_sections({"lr_scheduler": {"type": "linear_warmup", "warmup_steps": 1600}})
+    assert (cfg.lr_scheduler, cfg.warmup_steps) == ("linear_warmup", 1600)
+    for section in ({}, {"type": "constant"}, {"type": "constant", "warmup_steps": 0}):
+        assert EngineConfig.from_sections({"lr_scheduler": section}).warmup_steps == 0
+
+
 # ---------------------------------------------------------------- optimizer.max_grad_norm
 @pytest.mark.parametrize("bad", [0.0, 0, -1.0, float("nan")])
 def test_a_max_grad_norm_that_is_not_positive_is_refused(bad):

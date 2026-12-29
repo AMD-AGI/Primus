@@ -126,6 +126,12 @@ class EngineConfig:
                 f"optimizer.max_grad_norm must be > 0, or null to turn gradient clipping off, got {self.max_grad_norm!r} "
                 "(0 does not mean 'no clipping' on this path: it would scale every gradient by 0)"
             )
+        if self.warmup_steps > 0 and self.lr_scheduler != "linear_warmup":
+            raise ValueError(
+                f"lr_scheduler.warmup_steps is {self.warmup_steps}, but lr_scheduler.type {self.lr_scheduler!r} has no "
+                "warmup and would train at the full learning rate from step 1; set lr_scheduler.type: linear_warmup "
+                "(or warmup_steps: 0)"
+            )
 
     @classmethod
     def from_sections(cls, sections: Mapping[str, Mapping[str, Any]], device: str = "cpu") -> "EngineConfig":
