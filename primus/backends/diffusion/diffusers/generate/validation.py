@@ -19,7 +19,8 @@ model family and ``pipeline_path`` a stock pipeline with a VAE; the VAE is loade
 
 The sigma schedule is ``primus_diffusion_sampler`` (``shift``, ``sigma_schedule``); unlike the generation CLI there is
 no pipeline scheduler to read, so Flux wants ``sigma_schedule: linspace`` and a ``shift`` there. Not supported with
-context parallelism (refused).
+context parallelism, nor with a timestep-expert model (Wan 2.2 A14B: one expert per noise range, which would denoise
+the whole schedule alone): both are refused.
 """
 
 from __future__ import annotations
@@ -102,6 +103,13 @@ class ValidationConfig:
         )
 
 
+def _sigma_window(engine: Any) -> Optional[tuple]:
+    """The noise range the model is trained on, ``None`` for a model that covers the whole ``[0, 1]``."""
+    base = engine._base_model() if hasattr(engine, "_base_model") else getattr(engine, "module", None)
+    window = getattr(base, "sigma_window", None)
+    return window() if callable(window) else None
+
+
 def _rank() -> int:
     if torch.distributed.is_available() and torch.distributed.is_initialized():
         return torch.distributed.get_rank()
@@ -158,6 +166,12 @@ class ValidationSampler(BaseStepCallback):
         pm = trainer.engine._pmesh()
         if pm is not None and pm.dims.cp > 1:
             raise ValueError(f"{SECTION} is not supported with context parallelism (cp={pm.dims.cp})")
+        if _sigma_window(trainer.engine) is not None:
+            raise ValueError(
+                f"{SECTION} is not supported with a timestep-expert model (Wan 2.2 A14B: one expert per noise range): "
+                "the sampler would run this one expert over the whole noise schedule, where the other expert's range "
+                f"is not its own. Set {SECTION}.every_n_steps: 0"
+            )
         self._fixed = load_conditioning(self.cfg.conditioning_path) if self.cfg.conditioning_path else None
 
     # ------------------------------------------------------------------------------------------ sampling
