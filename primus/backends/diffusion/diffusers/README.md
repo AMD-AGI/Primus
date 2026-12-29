@@ -321,6 +321,13 @@ GPU (no run with AC off has been made); it costs some step time.
 weights, both directions), `init.py` (TorchTitan init: the native rules, drawn in the native order on the native fused shapes; the unit tests check the rules, not equality with the native model), preset
 `primus/configs/models/diffusion/flux.1_schnell_diffusers.yaml`.
 
+* **What trains.** The Flux model trains with `primus_diffusion_objective.name: flux_mlperf` on Flux-layout data
+  (`data.source: flux_precomputed`, or `synthetic_latents` with `pooled_dim`). Other combinations stop at the first batch
+  with an error: `flow_matching` refuses that data (its `latents` are posterior means), `dpo` has no Flux data source (the
+  Flux adapter reads `t5_encodings`, `clip_encodings` and `mean`, so DPO on a latents batch ends in a `KeyError`), and
+  `variant: dev` needs a `guidance` value that no data source or objective supplies. The preset is the schnell variant.
+  To start from a stock diffusers checkpoint instead of the TorchTitan init, use a copy of the preset without `init`,
+  `variant` and `qk_norm_eps`: the loader refuses a key that is present, even as null, and an override cannot delete a key.
 * **MLPerf mode** (`primus_diffusion_mlperf.enable: true`, package `diffusers/mlperf/`): the `flux_mlperf` objective, validation,
   the MLPerf log and stop at the target. Not validated on a GPU yet (CPU tests only).
   * *Objective* (`primus_diffusion_objective.name: flux_mlperf`, `models/flux/objective.py`): samples the posterior itself
