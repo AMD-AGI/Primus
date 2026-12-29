@@ -48,8 +48,8 @@ modules:
 
       # hyper parameters
       # mbs 8 / gbs 32 OOMs on 4× MI455X with MegaMoE off (~384 GiB used before
-      # the next alloc). mbs 2 fits (~OK) and hits the Triton packed-QKV path;
-      # mbs 1 trains but did not emit First fused packed-QKV dispatch in smoke.
+      # the next alloc). Default mbs 2 / gbs 16 fits. mbs 1 also works with
+      # PRIMUS_QK_NORM_ROPE_TRITON=1 (FlyDSL rejects B=1 row-tile; Triton runs).
       # Raise MBS further only with MegaMoE / tuned kernels or more headroom.
       train_iters: 10
       micro_batch_size: 2
