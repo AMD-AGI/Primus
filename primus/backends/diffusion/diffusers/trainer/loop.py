@@ -592,6 +592,9 @@ class TrainerLoop:
                         dev_metrics.update(out["metrics"])
                     else:
                         loss_sum += out["loss"] / self.grad_accum
+                        # the objective's other metrics (``sigma_mean``, the DPO keys) are this rank's value of the last
+                        # micro-batch here; the sync-free loop logs their data-parallel mean (``LaggedMetrics``). Only
+                        # ``loss`` is the same in both loops: the mean over the micro-batches and the data-parallel ranks
                         metrics.update(out["metrics"])
                 if (
                     exhausted
