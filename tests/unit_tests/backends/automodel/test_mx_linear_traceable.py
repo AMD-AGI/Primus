@@ -3,9 +3,9 @@
 #
 # See LICENSE for license information.
 ###############################################################################
-"""TraceableMXLinear (``fp8_linear_impl: traceable`` with mx_blockwise): the settings checks on CPU; on an MXFP8 GPU,
-bytes against Primus-Turbo's Float8Linear MX path, one compiled graph, the MXFP4 backward, and one quantize call past
-2^30 elements."""
+"""TraceableMXLinear (``fp8_linear_impl: traceable`` with mx_blockwise): the settings and input-width checks on CPU;
+on an MXFP8 GPU, bytes against Primus-Turbo's Float8Linear MX path, one compiled graph, the MXFP4 backward, and one
+quantize call past 2^30 elements."""
 import pytest
 import torch
 
@@ -17,6 +17,18 @@ def test_settings_validated():
         mx.TraceableMXLinear(64, 64, fp8_format=None, gemm_backend=0, backward="mxfp2")
     with pytest.raises(ValueError, match="divisible by 32"):
         mx.TraceableMXLinear(64, 48, fp8_format=None, gemm_backend=0)
+
+
+@pytest.mark.parametrize("backward", mx.BACKWARD_FORMATS)
+def test_an_input_of_the_wrong_width_is_rejected(backward):
+    """Both operands are padded to 128 along K, so the GEMM would take a 32-wide input to a 64-feature linear; the
+    linear rejects it before quantizing anything, so this runs on CPU."""
+    low_precision = pytest.importorskip("primus_turbo.pytorch.core.low_precision")
+    lin = mx.TraceableMXLinear(
+        64, 64, fp8_format=low_precision.Format.E4M3, gemm_backend=0, backward=backward
+    )
+    with pytest.raises(ValueError, match=r"last dimension 64, got shape \(4, 32\)"):
+        lin(torch.randn(4, 32))
 
 
 def _mx_gpu():

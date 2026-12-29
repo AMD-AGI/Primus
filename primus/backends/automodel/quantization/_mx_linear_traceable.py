@@ -298,6 +298,11 @@ class TraceableMXLinear(torch.nn.Linear):
         self.backward_format = backward
 
     def forward_no_bias(self, x):
+        # The quantize pads both operands to TILE along K, so the GEMM cannot catch an input of the wrong width.
+        if x.shape[-1] != self.in_features:
+            raise ValueError(
+                f"MX linear expects inputs with last dimension {self.in_features}, got shape {tuple(x.shape)}"
+            )
         if self.backward_format == "mxfp4":
             return _MX8Fwd4Bwd.apply(x, self.weight, self._fwd_dtype, self._backend)
         return _MXLinear.apply(x, self.weight, self._fwd_dtype, self._bwd_dtype, self._backend)[0]
