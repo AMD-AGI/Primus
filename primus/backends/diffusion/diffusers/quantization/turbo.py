@@ -211,7 +211,9 @@ class Float8Linear(nn.Linear):
 
 
 def fp8_config(p: Precision):
-    """The ``Float8QuantConfig`` of ``linear: fp8`` (granularity, format) or ``linear: mxfp8``."""
+    """The ``Float8QuantConfig`` of ``linear: fp8`` (granularity, format) or ``linear: mxfp8``. Turbo takes the format of
+    the output gradient in its backward from the same field: ``E4M3`` quantizes it as E4M3, ``E5M2`` and ``HYBRID`` as E5M2.
+    """
     from primus_turbo.pytorch.core.low_precision import (
         MXFP8_BLOCK_SIZE,
         Float8QuantConfig,

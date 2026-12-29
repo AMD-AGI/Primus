@@ -11,7 +11,11 @@ Torch-free, so the choices are validated (and a typo fails) before Primus-Turbo 
 ``linear``            ``bf16`` (default, no swap) | ``fp8`` | ``mxfp8`` | ``mxfp4``
 ``fp8_granularity``   ``tensorwise`` (the only one supported; rowwise and blockwise are refused)
 ``fp8_format``        ``e4m3`` (default) | ``e5m2`` | ``hybrid``: the format of ``fp8`` and ``mxfp8`` linears; MXFP8
-                      takes ``e4m3`` only (another value is refused: the MXFP8 GEMM was not checked with the others)
+                      takes ``e4m3`` only (another value is refused: the MXFP8 GEMM was not checked with the others).
+                      Turbo's ``gemm_fp8`` uses the same format for the backward: ``e4m3`` quantizes the output gradient
+                      as E4M3 too, ``e5m2`` runs the forward in E5M2, and ``hybrid`` is E4M3 forward with E5M2 gradients,
+                      the recipe of ``mxfp4_backward: fp8`` and of the sensitive band. The effect of the default
+                      ``e4m3`` gradients on training has not been measured
 ``mxfp4_backward``    ``mxfp4`` (default) | ``fp8`` | ``bf16``: precision of both backward GEMMs. ``fp8`` is tensorwise
                       with the output gradient in E5M2 and the weight and the activation in E4M3, the recipe of
                       ``fp8_format: hybrid`` in Turbo's FP8 backward, so it is the same before and after
