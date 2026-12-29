@@ -280,11 +280,37 @@ def test_fp8_guards(monkeypatch):
     bf = lambda s: torch.zeros(1, s, 2, 8, dtype=torch.bfloat16)  # noqa: E731
     assert db._unsupported_fp8(bf(128), bf(128), bf(128), False) is None
     assert db._unsupported_fp8(bf(100), bf(128), bf(128), False) is None  # unaligned queries are padded
-    assert "key length" in db._unsupported_fp8(bf(128), bf(100), bf(100), False)  # unaligned keys fall back
+    assert db._unsupported_fp8(bf(128), bf(100), bf(100), False) is None  # unaligned keys run the bf16 kernel
     assert "causal" in db._unsupported_fp8(bf(100), bf(128), bf(128), True)
     half = lambda s: torch.zeros(1, s, 2, 8, dtype=torch.float16)  # noqa: E731
     assert db._unsupported_fp8(half(128), half(128), half(128), False) is not None  # fp8 backward needs bf16
     assert db._unsupported_shape(half(128), half(128), half(128), False) is None  # plain flash takes fp16
+
+
+def test_fp8_attention_with_unaligned_keys_runs_the_bf16_kernel_not_torch_sdpa(fake_turbo, monkeypatch):
+    """A Wan 2.1 self-attention at 480x832x81 has 21 * 30 * 52 = 32760 keys, not a multiple of 64: the FP8 kernel cannot
+    take them. The call has to reach the bf16 Primus-Turbo kernel, not torch SDPA."""
+    from diffusers.models.attention_dispatch import AttentionBackendName
+    from diffusers.models.attention_dispatch import _AttentionBackendRegistry as reg
+
+    ran = []
+    bf16_kernel, fp8_kernel = fake_turbo.flash_attn_func, fake_turbo.flash_attn_fp8_func
+    fake_turbo.flash_attn_func = lambda *a, **kw: ran.append("bf16") or bf16_kernel(*a, **kw)
+    fake_turbo.flash_attn_fp8_func = lambda *a, **kw: ran.append("fp8") or fp8_kernel(*a, **kw)
+    monkeypatch.setattr(db, "_native_sdpa", lambda *a, **kw: ran.append("sdpa") or "sdpa")
+    monkeypatch.setattr(db, "_on_gpu", lambda t: True)  # CPU tensors stand in for device tensors
+    monkeypatch.setattr(db, "_warned", set())
+    assert db.install_turbo_attention("fp8", configured_backend="flash")
+    try:
+        call = reg._backends[AttentionBackendName.FLASH]
+        bf = lambda s: torch.zeros(1, s, 2, 8, dtype=torch.bfloat16)  # noqa: E731
+        call(query=bf(128), key=bf(128), value=bf(128))
+        assert ran == ["fp8"]  # aligned keys: the FP8 kernel
+        del ran[:]
+        out = call(query=bf(100), key=bf(100), value=bf(100))
+        assert ran == ["bf16"] and out.shape == (1, 100, 2, 8)  # unaligned keys: the bf16 kernel
+    finally:
+        db.uninstall_turbo_attention()
 
 
 def test_pad_to_block():

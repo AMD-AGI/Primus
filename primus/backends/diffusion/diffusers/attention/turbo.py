@@ -17,7 +17,8 @@ How Primus-Turbo attention reaches a model:
   returns without a name.
 
 Calls Turbo cannot serve (masks, dropout, grouped-query heads, an unsupported dtype) fall back to torch SDPA, so every
-model runs on ``sdpa`` and on Turbo without edits.
+model runs on ``sdpa`` and on Turbo without edits. With ``fp8``, a call whose key length is not a multiple of 64 runs
+the bf16 Turbo kernel instead (the FP8 kernel cannot take it).
 
 Options (``primus_diffusion_attention``): ``backend`` (``sdpa`` | ``flash`` | ``fp8``, default ``sdpa``),
 ``deterministic`` (default false).

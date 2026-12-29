@@ -18,7 +18,8 @@ arguments and its constraints stay as they are. A stock diffusers pipeline can t
 Calls the kernel cannot serve (additive mask, dropout, grouped-query heads, an unsupported dtype, tensors that are not
 on a GPU, and Ulysses context parallelism without ``flash_attn_usp_func``) fall back, with a one-time warning, to torch
 SDPA: diffusers' native backend, which takes such calls. They do not go to the original FLASH function, which raises
-on any mask.
+on any mask. The FP8 mode has one more case: a key length that is not a multiple of 64 runs the bf16 Primus-Turbo
+kernel (the FP8 kernel cannot take it), not torch SDPA.
 Calls SDPA cannot express keep the original kernel: ``return_lse``, a sliding window, and a ring context-parallel
 call (diffusers' native ring path asks for the log-sum-exp). The calls whose answer now comes from a different
 kernel are the ones that ran on flash_attn (diffusers' FLASH backend) and now run on SDPA: a context-parallel call
@@ -486,12 +487,27 @@ def pad_to_block(t, mult: int = ATTN_BLOCK):
 
 def _fp8_kernel(deterministic: bool) -> Callable:
     """FP8 flash attention. Queries are zero-padded to a multiple of 64 (exact without a causal mask:
-    rows are independent); keys are never padded (a zero key adds exp(0) to the softmax denominator), so
-    calls with unaligned keys fall back to torch SDPA (:func:`_unsupported_fp8`)."""
+    rows are independent); keys are never padded (a zero key adds exp(0) to the softmax denominator), and the FP8
+    kernel cannot take a key length that is not a multiple of 64. A call with such keys (a Wan 2.1 self-attention at
+    480x832x81 has 32760 of them) runs the bf16 Primus-Turbo kernel, with a one-time warning, instead of torch SDPA.
+    """
 
     def kernel(q, k, v, softmax_scale=None, causal: bool = False):
         from primus_turbo.pytorch.ops import flash_attn_fp8_func
 
+        if k.shape[1] % ATTN_BLOCK:
+            from primus_turbo.pytorch.ops import flash_attn_func
+
+            _warn_once(
+                f"fp8-keys:{k.shape[1]}",
+                "[PrimusTurboAttn] FP8 attention runs the bf16 Primus-Turbo kernel for a call whose key length "
+                "%d is not a multiple of %d.",
+                k.shape[1],
+                ATTN_BLOCK,
+            )
+            return flash_attn_func(
+                q, k, v, softmax_scale=softmax_scale, causal=causal, deterministic=deterministic
+            )
         if softmax_scale is None:
             softmax_scale = q.shape[-1] ** -0.5
         q_pad, sq = pad_to_block(q)
@@ -587,11 +603,12 @@ def _unsupported_shape(q, k, v, is_causal, fp8: bool = False) -> Optional[str]:
 
 
 def _unsupported_fp8(q, k, v, is_causal) -> Optional[str]:
+    """Calls the FP8 kernel does not serve exactly; they fall back to torch SDPA. A key length that is not a multiple of
+    :data:`ATTN_BLOCK` is not one of them: the FP8 kernel runs the bf16 Turbo kernel for it (see :func:`_fp8_kernel`).
+    """
     reason = _unsupported_shape(q, k, v, is_causal, fp8=True)
     if reason is not None:
         return reason
-    if k.shape[1] % ATTN_BLOCK:
-        return f"the key length {k.shape[1]} is not a multiple of {ATTN_BLOCK}"
     if is_causal and q.shape[1] % ATTN_BLOCK:
         return (
             f"the call is causal and the query length {q.shape[1]} is not a multiple of {ATTN_BLOCK}, "
