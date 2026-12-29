@@ -126,7 +126,9 @@ moments and the Adam `step` untouched; the LR schedule **advances** (the sync lo
 **Lagged metrics** (`sync_free/pipeline.py`). Each step's device values go into a ring; every
 `primus_diffusion_metrics.log_interval` steps (default 1, by step number so all ranks agree) the window is packed into one
 fp64 matrix, gathered with a single all-reduce (loss and objective metrics averaged over the data-parallel ranks, the norm,
-the finite flag, and the memory peaks as a max: **the memory metric no longer has a collective of its own**), copied to
+the finite flag, and the memory peaks as a max: **the memory metric no longer has a collective of its own**; the sync loop
+(`sync_free: false`) averages only `loss` over the ranks, and logs each other objective metric as the value of the last
+micro-batch on that rank), copied to
 pinned host memory and read when its CUDA event reports `query() == True`. Nothing blocks mid-run; a window is read at
 least one step after it was enqueued. Blocking reads happen only at a checkpoint, an evaluation, the train end and (for a
 loss guard, below). `history`, the log line, MLflow and `run_summary.json` get the numbers in
