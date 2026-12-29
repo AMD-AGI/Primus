@@ -22,6 +22,7 @@ from primus.backends.diffusion.diffusers.data import (  # noqa: F401  (declares 
 )
 from primus.backends.diffusion.diffusers.interface import (
     FLAG_REQUESTS,
+    PrimusDiffusionModel,
     as_degree,
     as_flag,
 )
@@ -207,7 +208,9 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
             cp=int(args.sections["parallelism"].get("sp_size", 1) or 1),
             quantized=precision != "bf16"
             or options.string("primus_diffusion_attention.backend", "sdpa") == "fp8",
-            has_wrap_units=hasattr(registration.primus_cls, "fsdp_wrap_units"),
+            # every model subclasses PrimusDiffusionModel, whose fsdp_wrap_units raises: it is implemented if overridden
+            has_wrap_units=registration.primus_cls.fsdp_wrap_units
+            is not PrimusDiffusionModel.fsdp_wrap_units,
             spike_skip=(lambda c: c.spike_factor > 0 and c.spike_action == "skip")(
                 resilience_config.ResilienceConfig.from_options()
             ),
