@@ -9,6 +9,9 @@ Forward: 2 rows per program. Backward: 256 programs x row blocks (dx + a per-pro
 registers), then a column-parallel deterministic reduction of the partials. MI455X, [4096, H] bf16, fwd+bwd:
 H=4096 53.3 -> 32.5 us, H=1024 44.1 -> 29.3 us, H=512 38.8 -> 25.3 us vs primus_turbo.ops.rmsnorm.
 ``PRIMUS_RMSNORM_G90=1`` opts into this kernel; unset / ``0`` keeps the Turbo op.
+
+Also owns the shared looped backward kernel used by ``rmsnorm_residual_g90`` (optional ``DH`` /
+``HAS_DH`` so residual-add grads fold in without a second Triton module).
 """
 
 from __future__ import annotations
@@ -83,6 +86,83 @@ def _reduce_dgamma_to_main_grad(dgp, mg, wparam, g, P, H):
     return _get_dummy_wgrad(list(g.shape), g.dtype)
 
 
+def _prepare_dy_for_bwd(dy: torch.Tensor, H: int, *, allow_strided_dy: bool = True):
+    """Normalize ``dy`` layout for the looped bwd kernel; return ``(dy2, sbk_kwargs)``."""
+    sbk: dict = {}
+    if (
+        dy.dim() == 3
+        and not dy.is_contiguous()
+        and dy.stride() == (H, dy.shape[0] * H, 1)
+        and _DYSB_ENABLED
+    ):
+        # dy is the [B, S, H] view of a contiguous [S, B, H] gradient
+        dy2 = dy.transpose(0, 1)
+        sbk = dict(SEQ=dy.shape[1], BAT=dy.shape[0], DYSB=True)
+    else:
+        dy2 = dy.reshape(-1, H) if dy.dim() != 2 else dy
+        if (
+            allow_strided_dy
+            and dy2.dim() == 2
+            and dy2.stride(1) == 1
+            and dy2.stride(0) > H
+        ):
+            sbk = dict(SDY=dy2.stride(0))
+        elif not dy2.is_contiguous():
+            dy2 = dy2.contiguous()
+    return dy2, sbk
+
+
+def _launch_looped_bwd(
+    dy2: torch.Tensor,
+    x2: torch.Tensor,
+    g: torch.Tensor,
+    rstd: torch.Tensor,
+    dx: torch.Tensor,
+    M: int,
+    H: int,
+    sbk: dict,
+    dh2: torch.Tensor | None = None,
+):
+    """Run shared ``_rms_bwd_kernel``; return ``(dgp, P)``."""
+    BH = triton.next_power_of_2(H)
+    rb = 2 if BH <= 8192 else 1
+    P = min(_BWD_PROGS, triton.cdiv(M, rb))
+    rpp = triton.cdiv(triton.cdiv(M, P), rb) * rb
+    P = triton.cdiv(M, rpp)
+    dgp = torch.empty((P, H), dtype=torch.float32, device=x2.device)
+    has_dh = dh2 is not None
+    _rms_bwd_kernel[(P,)](
+        dy2,
+        x2,
+        g,
+        rstd,
+        dx,
+        dgp,
+        dh2 if has_dh else x2,  # unused when HAS_DH=False
+        M,
+        H,
+        BH=BH,
+        RB=rb,
+        ROWS_PER_PROG=rpp,
+        HAS_DH=has_dh,
+        num_warps=_BWD_WARPS,
+        **sbk,
+    )
+    return dgp, P
+
+
+def _finish_dgamma(dgp, g, wparam, P, H):
+    """Reduce partials to ``main_grad`` or a returned ``dg``; clear a stale forward claim if needed."""
+    mg = _glue_main_grad(wparam) if wparam is not None else None
+    if mg is not None:
+        return _reduce_dgamma_to_main_grad(dgp, mg, wparam, g, P, H)
+    if wparam is not None and hasattr(wparam, "grad_added_to_main_grad"):
+        wparam.grad_added_to_main_grad = False
+    dg = torch.empty_like(g)
+    _rms_dg_reduce_kernel[(triton.cdiv(H, 64),)](dgp, dg, P, H, BH=64, BP=64, num_warps=4)
+    return dg
+
+
 @triton.jit
 def _sb_row(rows, SEQ, BAT):
     """row t = b * SEQ + s of a [B, S, H] tensor stored as [S, B, H]: its storage row s * BAT + b."""
@@ -116,6 +196,7 @@ def _rms_bwd_kernel(
     RSTD,
     DX,
     DGP,
+    DH,
     M,
     H: tl.constexpr,
     BH: tl.constexpr,
@@ -125,7 +206,9 @@ def _rms_bwd_kernel(
     BAT=1,
     DYSB: tl.constexpr = False,
     SDY=0,
+    HAS_DH: tl.constexpr = False,
 ):
+    """Looped RMSNorm backward; optional ``DH`` folds residual-add grads (``HAS_DH``)."""
     pid = tl.program_id(0)
     cols = tl.arange(0, BH)
     cm = cols < H
@@ -150,7 +233,11 @@ def _rms_bwd_kernel(
         xh = x * rstd[:, None]
         dxh = dy * g[None, :]
         mm = tl.sum(dxh * xh, axis=1) / H
-        tl.store(DX + off, ((dxh - xh * mm[:, None]) * rstd[:, None]).to(DX.dtype.element_ty), mask=m2)
+        dxn = ((dxh - xh * mm[:, None]) * rstd[:, None]).to(DX.dtype.element_ty)
+        if HAS_DH:
+            dh = tl.load(DH + off, mask=m2, other=0.0).to(tl.float32)
+            dxn = (dxn.to(tl.float32) + dh).to(DX.dtype.element_ty)
+        tl.store(DX + off, dxn, mask=m2)
         dg += dy * xh
     tl.store(DGP + pid * H + cols, tl.sum(dg, axis=0), mask=cm)
 
@@ -243,27 +330,7 @@ class RMSNormG90Fn(torch.autograd.Function):
     def backward(ctx, dy):  # type: ignore[override]
         x2, g, rstd = ctx.saved_tensors
         M, H = x2.shape
-        sbk = {}
-        if (
-            dy.dim() == 3
-            and not dy.is_contiguous()
-            and dy.stride() == (H, dy.shape[0] * H, 1)
-            and _DYSB_ENABLED
-        ):
-            # dy is the [B, S, H] view of a contiguous [S, B, H] gradient: read it in place (no transposing copy)
-            dy2 = dy.transpose(0, 1)
-            sbk = dict(SEQ=dy.shape[1], BAT=dy.shape[0], DYSB=True)
-        else:
-            dy2 = dy.reshape(-1, H) if dy.dim() != 2 else dy
-            if (
-                dy2.dim() == 2
-                and dy2.stride(1) == 1
-                and dy2.stride(0) > H
-                and _BWD_MODE != "split"
-            ):
-                sbk = dict(SDY=dy2.stride(0))  # row-strided dy read in place (no compacting copy)
-            elif not dy2.is_contiguous():
-                dy2 = dy2.contiguous()
+        dy2, sbk = _prepare_dy_for_bwd(dy, H, allow_strided_dy=_BWD_MODE != "split")
         BH = triton.next_power_of_2(H)
         rb = 2 if BH <= 8192 else 1
         dx = torch.empty_like(x2)
@@ -277,26 +344,9 @@ class RMSNormG90Fn(torch.autograd.Function):
                 dy2, x2, rstd, dgp, M, H, BC=128, RS=RS, num_warps=4
             )
         else:
-            # PRIMUS_RMSNORM_G90_BWD_PROGS / _WARPS: programs / warps of the looped bwd (MI455X [32768, 2880]:
-            # 256 / 8 92 us, 512 / 16 59 us)
-            P = min(_BWD_PROGS, triton.cdiv(M, rb))
-            rpp = triton.cdiv(triton.cdiv(M, P), rb) * rb
-            P = triton.cdiv(M, rpp)
-            dgp = torch.empty((P, H), dtype=torch.float32, device=x2.device)
-            _rms_bwd_kernel[(P,)](
-                dy2, x2, g, rstd, dx, dgp, M, H, BH=BH, RB=rb, ROWS_PER_PROG=rpp, num_warps=_BWD_WARPS, **sbk
-            )
+            dgp, P = _launch_looped_bwd(dy2, x2, g, rstd, dx, M, H, sbk)
         wparam, ctx.wparam = ctx.wparam, None
-        # Re-check glue in backward so a forward claim under no_grad / eval cannot drop dgamma.
-        mg = _glue_main_grad(wparam) if wparam is not None else None
-        if mg is not None:
-            dummy = _reduce_dgamma_to_main_grad(dgp, mg, wparam, g, P, H)
-            return dx.view(ctx.x_shape), dummy, None, None
-        if wparam is not None and hasattr(wparam, "grad_added_to_main_grad"):
-            # Forward claimed main_grad but glue no longer applies; clear so DDP takes returned dg.
-            wparam.grad_added_to_main_grad = False
-        dg = torch.empty_like(g)
-        _rms_dg_reduce_kernel[(triton.cdiv(H, 64),)](dgp, dg, P, H, BH=64, BP=64, num_warps=4)
+        dg = _finish_dgamma(dgp, g, wparam, P, H)
         return dx.view(ctx.x_shape), dg, None, None
 
 

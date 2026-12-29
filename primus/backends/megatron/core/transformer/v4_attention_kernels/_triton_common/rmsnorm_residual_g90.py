@@ -9,24 +9,23 @@ Forward: h = bf16(x + r), y = h * rstd(h) * g  -> (y, h); one pass, no separate 
 Backward: dx = dr = bf16(bf16(rmsnorm_bwd(dy)) + dh) -- the same two roundings as the unfused
 ``add -> RMSNormG90Fn`` graph plus autograd's grad accumulation into h, so it is bit-identical to it.
 Replaces the Turbo ``rmsnorm_residual`` op of the V1/V2 fused-residual path (slower than g90 on MI455X).
+
+Backward reuses ``rmsnorm_g90._rms_bwd_kernel`` with ``HAS_DH`` so RMSNorm math lives in one place.
 """
 
 from __future__ import annotations
+
+import os as _os
 
 import torch
 import triton
 import triton.language as tl
 
-import os as _os
-
 from .rmsnorm_g90 import (
-    _BWD_PROGS,
-    _BWD_WARPS,
-    _DYSB_ENABLED,
+    _finish_dgamma,
     _glue_main_grad,
-    _reduce_dgamma_to_main_grad,
-    _rms_dg_reduce_kernel,
-    _sb_row,
+    _launch_looped_bwd,
+    _prepare_dy_for_bwd,
 )
 
 
@@ -56,59 +55,6 @@ def _rres_fwd_kernel(X, R, G, Y, HO, RSTD, M, H: tl.constexpr, eps, BH: tl.const
     g = tl.load(G + cols, mask=cm, other=0.0).to(tl.float32)
     tl.store(Y + off, (h * rstd[:, None] * g[None, :]).to(Y.dtype.element_ty), mask=m2)
     tl.store(RSTD + rows, rstd, mask=rm)
-
-
-@triton.jit
-def _rres_bwd_kernel(
-    DY,
-    DH,
-    X,
-    G,
-    RSTD,
-    DX,
-    DGP,
-    M,
-    H: tl.constexpr,
-    BH: tl.constexpr,
-    RB: tl.constexpr,
-    ROWS_PER_PROG,
-    SEQ=1,
-    BAT=1,
-    DYSB: tl.constexpr = False,
-    SDY=0,
-    HAS_DH: tl.constexpr = True,
-):
-    pid = tl.program_id(0)
-    cols = tl.arange(0, BH)
-    cm = cols < H
-    g = tl.load(G + cols, mask=cm, other=0.0).to(tl.float32)
-    dg = tl.zeros((RB, BH), dtype=tl.float32)
-    r_lo = pid * ROWS_PER_PROG
-    for r0 in range(r_lo, r_lo + ROWS_PER_PROG, RB):
-        rows = r0 + tl.arange(0, RB)
-        rm = rows < M
-        m2 = rm[:, None] & cm[None, :]
-        off = rows[:, None].to(tl.int64) * H + cols[None, :]
-        x = tl.load(X + off, mask=m2, other=0.0).to(tl.float32)
-        if DYSB:
-            dy = tl.load(
-                DY + _sb_row(rows, SEQ, BAT)[:, None].to(tl.int64) * H + cols[None, :], mask=m2, other=0.0
-            ).to(tl.float32)
-        elif SDY > 0:
-            dy = tl.load(DY + rows[:, None].to(tl.int64) * SDY + cols[None, :], mask=m2, other=0.0).to(tl.float32)
-        else:
-            dy = tl.load(DY + off, mask=m2, other=0.0).to(tl.float32)
-        rstd = tl.load(RSTD + rows, mask=rm, other=0.0)
-        xh = x * rstd[:, None]
-        dxh = dy * g[None, :]
-        mm = tl.sum(dxh * xh, axis=1) / H
-        dxn = ((dxh - xh * mm[:, None]) * rstd[:, None]).to(DX.dtype.element_ty)
-        if HAS_DH:
-            dh = tl.load(DH + off, mask=m2, other=0.0).to(tl.float32)
-            dxn = (dxn.to(tl.float32) + dh).to(DX.dtype.element_ty)
-        tl.store(DX + off, dxn, mask=m2)
-        dg += dy * xh
-    tl.store(DGP + pid * H + cols, tl.sum(dg, axis=0), mask=cm)
 
 
 class RMSNormResidualG90Fn(torch.autograd.Function):
@@ -180,62 +126,18 @@ class RMSNormResidualG90Fn(torch.autograd.Function):
             return zeros, zeros, dg, None
         if dy is None:
             dy = torch.zeros(ctx.x_shape, dtype=h2.dtype, device=h2.device)
-        sbk = {}
-        # Match rmsnorm_g90: DYSB shortcut is gated by PRIMUS_RMSNORM_G90_DYSB.
-        if (
-            dy.dim() == 3
-            and not dy.is_contiguous()
-            and dy.stride() == (H, dy.shape[0] * H, 1)
-            and _DYSB_ENABLED
-        ):
-            dy2 = dy.transpose(0, 1)
-            sbk = dict(SEQ=dy.shape[1], BAT=dy.shape[0], DYSB=True)
-        else:
-            dy2 = dy.reshape(-1, H) if dy.dim() != 2 else dy
-            if dy2.dim() == 2 and dy2.stride(1) == 1 and dy2.stride(0) > H:
-                sbk = dict(SDY=dy2.stride(0))
-            elif not dy2.is_contiguous():
-                dy2 = dy2.contiguous()
+        dy2, sbk = _prepare_dy_for_bwd(dy, H, allow_strided_dy=True)
         if dh is not None:
             dh2 = dh.reshape(-1, H)
             if not dh2.is_contiguous():
                 dh2 = dh2.contiguous()
         else:
-            dh2 = h2  # unused (HAS_DH=False)
-        BH = triton.next_power_of_2(H)
-        rb = 2 if BH <= 8192 else 1
+            dh2 = None
         dx = torch.empty_like(h2)
-        P = min(_BWD_PROGS, triton.cdiv(M, rb))
-        rpp = triton.cdiv(triton.cdiv(M, P), rb) * rb
-        P = triton.cdiv(M, rpp)
-        dgp = torch.empty((P, H), dtype=torch.float32, device=h2.device)
-        _rres_bwd_kernel[(P,)](
-            dy2,
-            dh2,
-            h2,
-            g,
-            rstd,
-            dx,
-            dgp,
-            M,
-            H,
-            BH=BH,
-            RB=rb,
-            ROWS_PER_PROG=rpp,
-            HAS_DH=dh is not None,
-            num_warps=_BWD_WARPS,
-            **sbk,
-        )
+        dgp, P = _launch_looped_bwd(dy2, h2, g, rstd, dx, M, H, sbk, dh2=dh2)
         dxv = dx.view(ctx.x_shape)
         wparam, ctx.wparam = ctx.wparam, None
-        mg = _glue_main_grad(wparam) if wparam is not None else None
-        if mg is not None:
-            dummy = _reduce_dgamma_to_main_grad(dgp, mg, wparam, g, P, H)
-            return dxv, dxv, dummy, None
-        if wparam is not None and hasattr(wparam, "grad_added_to_main_grad"):
-            wparam.grad_added_to_main_grad = False
-        dg = torch.empty_like(g)
-        _rms_dg_reduce_kernel[(triton.cdiv(H, 64),)](dgp, dg, P, H, BH=64, BP=64, num_warps=4)
+        dg = _finish_dgamma(dgp, g, wparam, P, H)
         return dxv, dxv, dg, None
 
 

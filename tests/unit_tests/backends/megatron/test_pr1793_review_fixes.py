@@ -134,4 +134,10 @@ def test_rmsnorm_g90_exports_dysb_flag():
     )
 
     assert hasattr(rmsnorm_g90, "dysb_enabled")
-    assert rmsnorm_residual_g90._DYSB_ENABLED is rmsnorm_g90._DYSB_ENABLED
+    # Residual reuses the shared looped bwd (no private _rres_bwd_kernel copy).
+    assert hasattr(rmsnorm_g90, "_rms_bwd_kernel")
+    assert hasattr(rmsnorm_g90, "_launch_looped_bwd")
+    assert not hasattr(rmsnorm_residual_g90, "_rres_bwd_kernel")
+    assert rmsnorm_residual_g90._launch_looped_bwd is rmsnorm_g90._launch_looped_bwd
+    assert rmsnorm_residual_g90._prepare_dy_for_bwd is rmsnorm_g90._prepare_dy_for_bwd
+    assert rmsnorm_residual_g90._finish_dgamma is rmsnorm_g90._finish_dgamma
