@@ -33,6 +33,8 @@ def test_load_all_registers_resilience_and_metrics_once():
     guards = [type(g).__name__ for g in extension_points.step_guards]
     # other components (the MLPerf stop guard) register their own guards
     assert guards.count("_SpikeGuardAdapter") == 1 and guards.count("MLPerfStopGuard") <= 1
+    # the guard's window and counters travel in every checkpoint through the state-provider hook
+    assert "spike_guard" in extension_points.state_providers
 
 
 def test_everything_is_off_by_default_and_metrics_are_added(tmp_path, fresh_options):
