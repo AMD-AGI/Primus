@@ -56,7 +56,7 @@ run decides as the uninterrupted one would (a checkpoint written before they wer
 |---|---|---|
 | `spike_factor` | 0 (off) | spike threshold, must be > 1 |
 | `spike_action` | `skip` | `skip` drops the step (no optimizer or LR step); `rollback` restores the last complete checkpoint and skips the data since it |
-| `spike_window` | 50 | accepted losses in the running median, at least 1 |
+| `spike_window` | 50 | accepted losses in the running median, at least 1 and not below `spike_min_steps` (with the guard on, a smaller window is refused: the median would never be taken) |
 | `spike_min_steps` | 10 | no decision before this many accepted losses (0 = no warm-up); a non-finite loss is a spike even during warm-up |
 | `max_rollbacks` | 3 | consecutive rollbacks without getting past the spike before the run stops with an error; 0 = stop at the first spike |
 | `max_consecutive_skips` | 20 | consecutive skipped spikes before the run stops with an error; an accepted loss resets the count; 0 = no cap |
