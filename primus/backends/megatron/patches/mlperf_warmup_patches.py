@@ -228,6 +228,30 @@ def _restore_optimizer(optimizer, saved):
     _log("Restored optimizer parameters")
 
 
+def _restore_lr_scheduler(opt_param_scheduler, num_steps):
+    """Put the LR scheduler back at ``num_steps`` and rewrite the optimizer's lr and weight decay.
+
+    Each warmup ``train_step`` advances the scheduler, which writes that step's lr and weight
+    decay into every ``param_group``. ``_restore_optimizer`` puts the weight decay back but
+    does not touch ``lr``, and restoring ``num_steps`` alone leaves the warmup's lr in place, so
+    the first real step would run at the lr of the last warmup step. ``step(0)`` recomputes both
+    from the restored count without advancing it.
+    """
+    opt_param_scheduler.num_steps = num_steps
+    opt_param_scheduler.step(0)
+
+
+def _param_group_lrs(optimizer):
+    """The distinct lr values in the optimizer's param groups, in group order.
+
+    A decoupled lr gives some groups their own value, so the list can have more than one entry.
+    """
+    # ``param_groups`` is defined on a Megatron optimizer, aggregated over a ChainedOptimizer's
+    # members and present on a bare torch optimizer; ``.optimizer`` is not (a ChainedOptimizer
+    # with more than one member asserts on it).
+    return list(dict.fromkeys(group.get("lr") for group in optimizer.param_groups))
+
+
 def _reset_optimizer_state(optimizer):
     """Zero per-parameter step counters so Adam acts as if no steps occurred.
 
@@ -255,6 +279,91 @@ def _reset_optimizer_state(optimizer):
     else:
         _reset_single(optimizer)
     _log("Reset optimizer step counters")
+
+
+# The per-bucket-group state Megatron's overlapped grad reduce calibrates on its first batch.
+_CALIBRATION_ATTRIBUTES = (
+    "is_first_batch",
+    "golden_per_param_grad_ready_counts",
+    "per_param_grad_ready_counts",
+)
+
+
+def _is_megatron_ddp(chunk) -> bool:
+    """Whether ``chunk`` is Megatron's ``DistributedDataParallel``, the only wrapper with bucket groups.
+
+    Megatron's own training code tells its wrappers apart the same way. Megatron-FSDP
+    (``FullyShardedDataParallel``) and torch FSDP2 (``TorchFullyShardedDataParallel``, and Primus's
+    ``PrimusTorchFullyShardedDataParallel`` that FSDP2 runs use instead) derive from
+    ``_BaseDataParallel`` and do not subclass it. The import is not guarded: a Megatron that moved
+    the class should fail here, not read as "no DDP".
+    """
+    from megatron.core.distributed import DistributedDataParallel
+
+    return isinstance(chunk, DistributedDataParallel)
+
+
+def _reset_ddp_grad_ready_calibration(models):
+    """Put each DDP bucket group back into the uncalibrated state a run without warmup starts in.
+
+    Megatron's gradient buffers learn, on their first batch, how many times each parameter
+    registers a ready gradient; from the second batch on they issue a bucket's reduce-scatter
+    only when that golden count is reached again. Warmup steps are batches like any other, so
+    they consume the calibration, and the golden counts end up describing a synthetic step
+    rather than the first real one. If the real step then registers a different number of
+    times, the bucket either fires early (the next registration finds a collective already in
+    flight) or never reaches the golden count and its reduce-scatter is never issued.
+
+    Any outstanding collective is drained first: its handle belongs to a synthetic step whose
+    gradients have been discarded, and leaving it in flight would hand the first real step a
+    bucket that is busy for reasons it cannot see. The drain also clears ``param_gather_dispatched``
+    as ``finish_grad_sync`` does.
+
+    Two Megatron changes would otherwise turn this reset into a silent no-op, with the first real
+    step running on the warmup's counts again, so both raise. A bucket group that lacks the
+    calibration attributes raises. So does a chunk that is Megatron's ``DistributedDataParallel``
+    with a trainable parameter but yields no bucket groups, dense and expert-parallel together,
+    which is what a rename of the containers looks like from here. Other chunks have no bucket
+    groups by design and are left alone: Megatron-FSDP, torch FSDP2, an unwrapped model, and a DDP
+    chunk whose parameters are all frozen (its constructor skips them, so it builds no buffers).
+
+    Returns the number of bucket groups reset.
+    """
+    drained = groups_reset = 0
+    for m in models:
+        groups = list(getattr(m, "bucket_groups", [])) + list(getattr(m, "expert_parallel_bucket_groups", []))
+        if not groups and _is_megatron_ddp(m) and any(p.requires_grad for p in m.parameters()):
+            raise RuntimeError(
+                f"{type(m).__name__} is Megatron's DistributedDataParallel with trainable parameters "
+                "but has no bucket groups "
+                "(bucket_groups and expert_parallel_bucket_groups are both missing or empty): the "
+                "DDP grad-ready calibration the warmup consumed cannot be reset, and the first real "
+                "step would run on the warmup's counts. The Megatron version changed these "
+                "attributes; update _reset_ddp_grad_ready_calibration."
+            )
+        for group in groups:
+            missing = [name for name in _CALIBRATION_ATTRIBUTES if not hasattr(group, name)]
+            if missing:
+                raise RuntimeError(
+                    f"{type(group).__name__} has no {missing}: the DDP grad-ready calibration the "
+                    "warmup consumed cannot be reset. The Megatron version changed these "
+                    "attributes; update _reset_ddp_grad_ready_calibration."
+                )
+            handle = getattr(group, "grad_reduce_handle", None)
+            if handle is not None:
+                handle.wait()
+                group.grad_reduce_handle = None
+                group.param_gather_dispatched = False
+                drained += 1
+            group.is_first_batch = True
+            group.golden_per_param_grad_ready_counts = {}
+            group.per_param_grad_ready_counts = {}
+            groups_reset += 1
+    _log(
+        f"Reset DDP grad-ready calibration on {groups_reset} bucket groups "
+        f"({drained} outstanding collectives drained)"
+    )
+    return groups_reset
 
 
 @register_patch(
@@ -466,13 +575,19 @@ def patch_mlperf_warmup(ctx: PatchContext):
         except TypeError:
             optimizer.zero_grad()
 
+        # ---- 11b. Undo the DDP grad-ready calibration the warmup steps consumed ----
+        _reset_ddp_grad_ready_calibration(models)
+
         # ---- 12. Reset counters ----
         megatron_args.consumed_train_samples = 0
         megatron_args.skipped_train_samples = 0
-        opt_param_scheduler.num_steps = saved_lr_num_steps
+        _restore_lr_scheduler(opt_param_scheduler, saved_lr_num_steps)
+        # The lr the first real step runs at. Megatron's training_log reports the lr after that
+        # step's scheduler.step, which is the next step's, so this line is the only place it shows.
         _log(
             f"Reset consumed_train_samples=0, skipped_train_samples=0, "
-            f"lr_scheduler.num_steps={saved_lr_num_steps}"
+            f"lr_scheduler.num_steps={saved_lr_num_steps}, "
+            f"param_group_lr={_param_group_lrs(optimizer)} (the first real step's)"
         )
 
         # ---- 13. Restore training_log and eval ----
