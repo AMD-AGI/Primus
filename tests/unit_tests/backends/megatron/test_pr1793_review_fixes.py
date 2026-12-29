@@ -58,9 +58,7 @@ def test_mega_moe_ep_predicate(monkeypatch, ep, expected):
     monkeypatch.setattr(
         mega_moe_patches,
         "get_args",
-        lambda _ctx: SimpleNamespace(
-            use_turbo_mega_moe=True, bf16=True, expert_model_parallel_size=ep
-        ),
+        lambda _ctx: SimpleNamespace(use_turbo_mega_moe=True, bf16=True, expert_model_parallel_size=ep),
     )
     assert mega_moe_patches._is_turbo_mega_moe_can_patch(None) is expected
 
@@ -91,9 +89,7 @@ def test_qk_norm_rope_bshd_supported_rejects_non_pow2_heads():
 
 def test_host_sync_requires_gfx1250(monkeypatch):
     monkeypatch.setattr(mega_moe_host_sync_patches, "is_gfx1250", lambda: False)
-    monkeypatch.setattr(
-        mega_moe_host_sync_patches, "_is_turbo_mega_moe_can_patch", lambda _ctx: True
-    )
+    monkeypatch.setattr(mega_moe_host_sync_patches, "_is_turbo_mega_moe_can_patch", lambda _ctx: True)
     monkeypatch.setenv("PRIMUS_MEGA_MOE_SKIP_RE_TOPK", "1")
     ctx = PatchContext(backend="megatron", phase="before_train", extra={})
     assert mega_moe_host_sync_patches._host_sync_patch_enabled(ctx) is False

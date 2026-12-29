@@ -70,9 +70,7 @@ def _patch_fused_router_attach_indices() -> bool:
     try:
         from primus_turbo.pytorch.ops.moe import fused_moe_router as router_mod
     except ImportError as exc:
-        warning_rank_0(
-            f"[Patch:megatron.turbo.mega_moe_host_sync] fused router unavailable: {exc}"
-        )
+        warning_rank_0(f"[Patch:megatron.turbo.mega_moe_host_sync] fused router unavailable: {exc}")
         return False
 
     fn_cls = router_mod.FusedGroupTopkRoutingWithAuxScoreFunction
@@ -102,9 +100,7 @@ def _patch_dispatch_prologue_no_d2h() -> bool:
         import torch
         from primus_turbo.flydsl.mega.gfx1250 import dispatch_prologue_kernel as dpk
     except ImportError as exc:
-        warning_rank_0(
-            f"[Patch:megatron.turbo.mega_moe_host_sync] gfx1250 prologue unavailable: {exc}"
-        )
+        warning_rank_0(f"[Patch:megatron.turbo.mega_moe_host_sync] gfx1250 prologue unavailable: {exc}")
         return False
 
     if getattr(dpk, "_primus_dispatch_no_d2h", False):
@@ -135,9 +131,7 @@ def _patch_dispatch_prologue_no_d2h() -> bool:
         tile_to_expert = torch.empty(num_max_pool_tokens // BLOCK_M, dtype=torch.int32, device=dev)
         dispatched_token_idx = torch.empty(num_tokens * num_topk, dtype=torch.int32, device=dev)
         num_tokens_per_expert = torch.empty(num_experts_per_rank, dtype=torch.int64, device=dev)
-        num_tokens_per_expert_prefix = torch.empty(
-            num_experts_per_rank + 1, dtype=torch.int64, device=dev
-        )
+        num_tokens_per_expert_prefix = torch.empty(num_experts_per_rank + 1, dtype=torch.int64, device=dev)
         num_tile_blocks = torch.empty(1, dtype=torch.int32, device=dev)
         combine_recv_dst_rank = torch.empty(num_experts, dtype=torch.int32, device=dev)
         combine_recv_start_row = torch.empty(num_experts, dtype=torch.int32, device=dev)
@@ -145,9 +139,7 @@ def _patch_dispatch_prologue_no_d2h() -> bool:
         if topk_weight is not None:
             topk_weight_flat = topk_weight.to(torch.float32).contiguous().view(-1)
         else:
-            topk_weight_flat = torch.zeros(
-                num_tokens * num_topk, dtype=torch.float32, device=dev
-            )
+            topk_weight_flat = torch.zeros(num_tokens * num_topk, dtype=torch.float32, device=dev)
 
         compiled(
             topk_idx_flat=topk_idx_flat,

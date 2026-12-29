@@ -235,8 +235,7 @@ def patch_qk_rmsnorm_rope(_ctx: PatchContext):
 
             triton_why = qk_norm_rope_bshd_supported(mixed_qkv, freqs, split_sizes)
             if triton_why is None and (
-                why is None
-                or why.startswith("fused QK RMSNorm + RoPE requires gfx950")
+                why is None or why.startswith("fused QK RMSNorm + RoPE requires gfx950")
             ):
                 why = None
             else:

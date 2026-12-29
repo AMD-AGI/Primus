@@ -28,15 +28,27 @@ from .rmsnorm_g90 import (
     _prepare_dy_for_bwd,
 )
 
-
 _STRIDED = _os.environ.get("PRIMUS_RRES_STRIDED", "0") == "1"
 # Whole-row-per-program kernels; keep H within a practical Triton tile budget.
 _MAX_H = int(_os.environ.get("PRIMUS_RMSNORM_G90_MAX_H", "16384"))
 
 
 @triton.jit
-def _rres_fwd_kernel(X, R, G, Y, HO, RSTD, M, H: tl.constexpr, eps, BH: tl.constexpr, RB: tl.constexpr,
-                     SX: tl.constexpr = 0, SR: tl.constexpr = 0):
+def _rres_fwd_kernel(
+    X,
+    R,
+    G,
+    Y,
+    HO,
+    RSTD,
+    M,
+    H: tl.constexpr,
+    eps,
+    BH: tl.constexpr,
+    RB: tl.constexpr,
+    SX: tl.constexpr = 0,
+    SR: tl.constexpr = 0,
+):
     """SX / SR: row strides of x / r when they are not H (row-strided views read in place; 0 = H)."""
     rows = tl.program_id(0) * RB + tl.arange(0, RB)
     cols = tl.arange(0, BH)
@@ -70,9 +82,7 @@ class RMSNormResidualG90Fn(torch.autograd.Function):
             )
         H = x.shape[-1]
         if H > _MAX_H:
-            raise ValueError(
-                f"rmsnorm_residual_g90 H={H} exceeds PRIMUS_RMSNORM_G90_MAX_H={_MAX_H}"
-            )
+            raise ValueError(f"rmsnorm_residual_g90 H={H} exceeds PRIMUS_RMSNORM_G90_MAX_H={_MAX_H}")
         x2 = x.reshape(-1, H)
         r2 = r.reshape(-1, H)
         strides = {}

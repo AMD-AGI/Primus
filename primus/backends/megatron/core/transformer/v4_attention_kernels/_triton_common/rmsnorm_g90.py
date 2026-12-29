@@ -22,7 +22,6 @@ import torch
 import triton
 import triton.language as tl
 
-
 _BWD_PROGS = int(os.environ.get("PRIMUS_RMSNORM_G90_BWD_PROGS", "256"))
 _BWD_WARPS = int(os.environ.get("PRIMUS_RMSNORM_G90_BWD_WARPS", "8"))
 # Read once: hot-path backward should not re-parse env every call.
@@ -64,21 +63,14 @@ def _glue_main_grad(gamma):
 
 def _reduce_dgamma_to_main_grad(dgp, mg, wparam, g, P, H):
     """Reduce fp32 partials into ``main_grad`` without a bf16 intermediate."""
-    from primus_turbo.pytorch.ops.utils import (
-        _get_dummy_wgrad,
-        main_grad_first_write,
-    )
+    from primus_turbo.pytorch.ops.utils import _get_dummy_wgrad, main_grad_first_write
 
     first = main_grad_first_write(wparam)
     if first and mg.dtype == torch.float32:
-        _rms_dg_reduce_kernel[(triton.cdiv(H, 64),)](
-            dgp, mg.view(-1), P, H, BH=64, BP=64, num_warps=4
-        )
+        _rms_dg_reduce_kernel[(triton.cdiv(H, 64),)](dgp, mg.view(-1), P, H, BH=64, BP=64, num_warps=4)
     else:
         dg_fp32 = torch.empty((H,), dtype=torch.float32, device=dgp.device)
-        _rms_dg_reduce_kernel[(triton.cdiv(H, 64),)](
-            dgp, dg_fp32, P, H, BH=64, BP=64, num_warps=4
-        )
+        _rms_dg_reduce_kernel[(triton.cdiv(H, 64),)](dgp, dg_fp32, P, H, BH=64, BP=64, num_warps=4)
         if first:
             mg.view(-1).copy_(dg_fp32.to(dtype=mg.dtype))
         else:
@@ -89,23 +81,13 @@ def _reduce_dgamma_to_main_grad(dgp, mg, wparam, g, P, H):
 def _prepare_dy_for_bwd(dy: torch.Tensor, H: int, *, allow_strided_dy: bool = True):
     """Normalize ``dy`` layout for the looped bwd kernel; return ``(dy2, sbk_kwargs)``."""
     sbk: dict = {}
-    if (
-        dy.dim() == 3
-        and not dy.is_contiguous()
-        and dy.stride() == (H, dy.shape[0] * H, 1)
-        and _DYSB_ENABLED
-    ):
+    if dy.dim() == 3 and not dy.is_contiguous() and dy.stride() == (H, dy.shape[0] * H, 1) and _DYSB_ENABLED:
         # dy is the [B, S, H] view of a contiguous [S, B, H] gradient
         dy2 = dy.transpose(0, 1)
         sbk = dict(SEQ=dy.shape[1], BAT=dy.shape[0], DYSB=True)
     else:
         dy2 = dy.reshape(-1, H) if dy.dim() != 2 else dy
-        if (
-            allow_strided_dy
-            and dy2.dim() == 2
-            and dy2.stride(1) == 1
-            and dy2.stride(0) > H
-        ):
+        if allow_strided_dy and dy2.dim() == 2 and dy2.stride(1) == 1 and dy2.stride(0) > H:
             sbk = dict(SDY=dy2.stride(0))
         elif not dy2.is_contiguous():
             dy2 = dy2.contiguous()
@@ -171,7 +153,18 @@ def _sb_row(rows, SEQ, BAT):
 
 @triton.jit
 def _rms_fwd_kernel(
-    X, G, Y, RSTD, M, H: tl.constexpr, eps, BH: tl.constexpr, RB: tl.constexpr, SEQ=1, BAT=1, YSB: tl.constexpr = False
+    X,
+    G,
+    Y,
+    RSTD,
+    M,
+    H: tl.constexpr,
+    eps,
+    BH: tl.constexpr,
+    RB: tl.constexpr,
+    SEQ=1,
+    BAT=1,
+    YSB: tl.constexpr = False,
 ):
     rows = tl.program_id(0) * RB + tl.arange(0, RB)
     cols = tl.arange(0, BH)
@@ -226,7 +219,9 @@ def _rms_bwd_kernel(
                 DY + _sb_row(rows, SEQ, BAT)[:, None].to(tl.int64) * H + cols[None, :], mask=m2, other=0.0
             ).to(tl.float32)
         elif SDY > 0:  # dy rows at a row stride != H (e.g. the [:, :H] view of a K-padded FP8 dgrad)
-            dy = tl.load(DY + rows[:, None].to(tl.int64) * SDY + cols[None, :], mask=m2, other=0.0).to(tl.float32)
+            dy = tl.load(DY + rows[:, None].to(tl.int64) * SDY + cols[None, :], mask=m2, other=0.0).to(
+                tl.float32
+            )
         else:
             dy = tl.load(DY + off, mask=m2, other=0.0).to(tl.float32)
         rstd = tl.load(RSTD + rows, mask=rm, other=0.0)
@@ -312,7 +307,9 @@ class RMSNormG90Fn(torch.autograd.Function):
             )
         else:
             y = torch.empty_like(x2)
-            _rms_fwd_kernel[(triton.cdiv(M, rb),)](x2, g, y, rstd, M, H, float(eps), BH=BH, RB=rb, num_warps=4)
+            _rms_fwd_kernel[(triton.cdiv(M, rb),)](
+                x2, g, y, rstd, M, H, float(eps), BH=BH, RB=rb, num_warps=4
+            )
         ctx.save_for_backward(x2, g, rstd)
         ctx.x_shape = x.shape
         # PRIMUS_GLUE_RMSNORM=1: dgamma goes straight into gamma.main_grad (no DDP hook copy / add); flagged in

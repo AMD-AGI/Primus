@@ -85,8 +85,22 @@ def _bwd_heads(dy, dystride, x, xstride, dx, g_lo, g_hi, c_lo, s_lo, c_hi, s_hi,
 
 
 @triton.jit
-def _fwd_kernel(qkv_ptr, freqs_ptr, qg_ptr, kg_ptr, out_ptr, S, B, k_off, v_off, eps,
-                NG: tl.constexpr, R: tl.constexpr, D: tl.constexpr, TOK: tl.constexpr):
+def _fwd_kernel(
+    qkv_ptr,
+    freqs_ptr,
+    qg_ptr,
+    kg_ptr,
+    out_ptr,
+    S,
+    B,
+    k_off,
+    v_off,
+    eps,
+    NG: tl.constexpr,
+    R: tl.constexpr,
+    D: tl.constexpr,
+    TOK: tl.constexpr,
+):
     pid = tl.program_id(0)
     HALF: tl.constexpr = D // 2
     j = tl.arange(0, HALF)
@@ -110,18 +124,56 @@ def _fwd_kernel(qkv_ptr, freqs_ptr, qg_ptr, kg_ptr, out_ptr, S, B, k_off, v_off,
         s_lo = tl.sin(f_lo)[None, :]
         c_hi = tl.cos(f_hi)[None, :]
         s_hi = tl.sin(f_hi)[None, :]
-        _fwd_heads(src, qs, out_ptr + orow * (NG * R * D), hq * D, qg_lo, qg_hi, c_lo, s_lo, c_hi, s_hi, eps, HALF)
-        _fwd_heads(src, ks, out_ptr + k_off + orow * (NG * D), gk * D, kg_lo, kg_hi, c_lo, s_lo, c_hi, s_hi, eps,
-                   HALF)
+        _fwd_heads(
+            src, qs, out_ptr + orow * (NG * R * D), hq * D, qg_lo, qg_hi, c_lo, s_lo, c_hi, s_hi, eps, HALF
+        )
+        _fwd_heads(
+            src,
+            ks,
+            out_ptr + k_off + orow * (NG * D),
+            gk * D,
+            kg_lo,
+            kg_hi,
+            c_lo,
+            s_lo,
+            c_hi,
+            s_hi,
+            eps,
+            HALF,
+        )
         jj = tl.arange(0, D)[None, :]
         v = tl.load(src + (ks + D)[:, None] + jj)
         tl.store(out_ptr + v_off + orow * (NG * D) + (gk * D)[:, None] + jj, v)
 
 
 @triton.jit
-def _bwd_kernel(dq_ptr, dk_ptr, dv_ptr, sq_s, sq_b, sq_h, sk_s, sk_b, sk_h, sv_s, sv_b, sv_h,
-                qkv_ptr, freqs_ptr, qg_ptr, kg_ptr, dqkv_ptr, dgq_ptr, dgk_ptr, B, eps,
-                NG: tl.constexpr, R: tl.constexpr, D: tl.constexpr, TOK: tl.constexpr):
+def _bwd_kernel(
+    dq_ptr,
+    dk_ptr,
+    dv_ptr,
+    sq_s,
+    sq_b,
+    sq_h,
+    sk_s,
+    sk_b,
+    sk_h,
+    sv_s,
+    sv_b,
+    sv_h,
+    qkv_ptr,
+    freqs_ptr,
+    qg_ptr,
+    kg_ptr,
+    dqkv_ptr,
+    dgq_ptr,
+    dgk_ptr,
+    B,
+    eps,
+    NG: tl.constexpr,
+    R: tl.constexpr,
+    D: tl.constexpr,
+    TOK: tl.constexpr,
+):
     pid = tl.program_id(0)
     HALF: tl.constexpr = D // 2
     j = tl.arange(0, HALF)
@@ -150,12 +202,38 @@ def _bwd_kernel(dq_ptr, dk_ptr, dv_ptr, sq_s, sq_b, sq_h, sk_s, sk_b, sk_h, sv_s
         s_lo = tl.sin(f_lo)[None, :]
         c_hi = tl.cos(f_hi)[None, :]
         s_hi = tl.sin(f_hi)[None, :]
-        a, b = _bwd_heads(dq_ptr + s64 * sq_s + b64 * sq_b, hq * sq_h, qkv_ptr + roff, qs, dqkv_ptr + roff,
-                          qg_lo, qg_hi, c_lo, s_lo, c_hi, s_hi, eps, HALF)
+        a, b = _bwd_heads(
+            dq_ptr + s64 * sq_s + b64 * sq_b,
+            hq * sq_h,
+            qkv_ptr + roff,
+            qs,
+            dqkv_ptr + roff,
+            qg_lo,
+            qg_hi,
+            c_lo,
+            s_lo,
+            c_hi,
+            s_hi,
+            eps,
+            HALF,
+        )
         aq_lo += a
         aq_hi += b
-        a, b = _bwd_heads(dk_ptr + s64 * sk_s + b64 * sk_b, gk * sk_h, qkv_ptr + roff, ks, dqkv_ptr + roff,
-                          kg_lo, kg_hi, c_lo, s_lo, c_hi, s_hi, eps, HALF)
+        a, b = _bwd_heads(
+            dk_ptr + s64 * sk_s + b64 * sk_b,
+            gk * sk_h,
+            qkv_ptr + roff,
+            ks,
+            dqkv_ptr + roff,
+            kg_lo,
+            kg_hi,
+            c_lo,
+            s_lo,
+            c_hi,
+            s_hi,
+            eps,
+            HALF,
+        )
         ak_lo += a
         ak_hi += b
         jj = tl.arange(0, D)[None, :]
@@ -170,7 +248,8 @@ def _bwd_kernel(dq_ptr, dk_ptr, dv_ptr, sq_s, sq_b, sq_h, sk_s, sk_b, sk_h, sv_s
 @triton.jit
 def _bwd2_heads(dy, dystride, x, xstride, dx, g, c, sw, eps, HALF: tl.constexpr):
     """[H, 2, HALF] tiles (k = lo / hi half); the rotate-half partner comes from a second (cache-hit) load at the
-    swapped half. Returns the per-element dgamma terms dn * xhat [H, 2, HALF] (summed over rows by the caller)."""
+    swapped half. Returns the per-element dgamma terms dn * xhat [H, 2, HALF] (summed over rows by the caller).
+    """
     k = tl.arange(0, 2)[None, :, None]
     j = tl.arange(0, HALF)[None, None, :]
     o = k * HALF + j
@@ -187,9 +266,33 @@ def _bwd2_heads(dy, dystride, x, xstride, dx, g, c, sw, eps, HALF: tl.constexpr)
 
 
 @triton.jit
-def _bwd_kernel2(dq_ptr, dk_ptr, dv_ptr, sq_s, sq_b, sq_h, sk_s, sk_b, sk_h, sv_s, sv_b, sv_h,
-                 qkv_ptr, freqs_ptr, qg_ptr, kg_ptr, dqkv_ptr, dgq_ptr, dgk_ptr, B, eps, RPP,
-                 NG: tl.constexpr, R: tl.constexpr, D: tl.constexpr):
+def _bwd_kernel2(
+    dq_ptr,
+    dk_ptr,
+    dv_ptr,
+    sq_s,
+    sq_b,
+    sq_h,
+    sk_s,
+    sk_b,
+    sk_h,
+    sv_s,
+    sv_b,
+    sv_h,
+    qkv_ptr,
+    freqs_ptr,
+    qg_ptr,
+    kg_ptr,
+    dqkv_ptr,
+    dgq_ptr,
+    dgk_ptr,
+    B,
+    eps,
+    RPP,
+    NG: tl.constexpr,
+    R: tl.constexpr,
+    D: tl.constexpr,
+):
     """persistent over RPP sbhd rows; dgamma partials kept per element in registers, reduced once per program."""
     pid = tl.program_id(0)
     HALF: tl.constexpr = D // 2
@@ -215,10 +318,30 @@ def _bwd_kernel2(dq_ptr, dk_ptr, dv_ptr, sq_s, sq_b, sq_h, sk_s, sk_b, sk_h, sv_
         roff = row.to(tl.int64) * (NG * (R + 2) * D)
         c = tl.cos(tl.load(freqs_ptr + s_idx * D + o))
         sw = tl.sin(tl.load(freqs_ptr + s_idx * D + osw)) * sgn
-        aq += _bwd2_heads(dq_ptr + s64 * sq_s + b64 * sq_b, hq * sq_h, qkv_ptr + roff, qs, dqkv_ptr + roff,
-                          qg, c, sw, eps, HALF)
-        ak += _bwd2_heads(dk_ptr + s64 * sk_s + b64 * sk_b, gk * sk_h, qkv_ptr + roff, ks, dqkv_ptr + roff,
-                          kg, c, sw, eps, HALF)
+        aq += _bwd2_heads(
+            dq_ptr + s64 * sq_s + b64 * sq_b,
+            hq * sq_h,
+            qkv_ptr + roff,
+            qs,
+            dqkv_ptr + roff,
+            qg,
+            c,
+            sw,
+            eps,
+            HALF,
+        )
+        ak += _bwd2_heads(
+            dk_ptr + s64 * sk_s + b64 * sk_b,
+            gk * sk_h,
+            qkv_ptr + roff,
+            ks,
+            dqkv_ptr + roff,
+            kg,
+            c,
+            sw,
+            eps,
+            HALF,
+        )
         dv = tl.load(dv_ptr + s64 * sv_s + b64 * sv_b + (gk * sv_h)[:, None] + jj)
         tl.store(dqkv_ptr + roff + (ks + D)[:, None] + jj, dv)
     po = pid * D + tl.reshape(o, [2, HALF])
@@ -226,11 +349,16 @@ def _bwd_kernel2(dq_ptr, dk_ptr, dv_ptr, sq_s, sq_b, sq_h, sk_s, sk_b, sk_h, sv_
     tl.store(dgk_ptr + po, tl.sum(ak, axis=0))
 
 
-_CFG = {"TOK_F": 1, "TOK_B": 2, "warps_f": 1, "warps_b": 1,
-        # PRIMUS_QKNR_BWD_V2=1: persistent [H, 2, HALF]-tile backward (_bwd_kernel2) with P programs
-        "v2": os.environ.get("PRIMUS_QKNR_BWD_V2", "0") == "1",
-        "v2_progs": int(os.environ.get("PRIMUS_QKNR_BWD_V2_PROGS", "2048")),
-        "v2_warps": int(os.environ.get("PRIMUS_QKNR_BWD_V2_WARPS", "2"))}
+_CFG = {
+    "TOK_F": 1,
+    "TOK_B": 2,
+    "warps_f": 1,
+    "warps_b": 1,
+    # PRIMUS_QKNR_BWD_V2=1: persistent [H, 2, HALF]-tile backward (_bwd_kernel2) with P programs
+    "v2": os.environ.get("PRIMUS_QKNR_BWD_V2", "0") == "1",
+    "v2_progs": int(os.environ.get("PRIMUS_QKNR_BWD_V2_PROGS", "2048")),
+    "v2_warps": int(os.environ.get("PRIMUS_QKNR_BWD_V2_WARPS", "2")),
+}
 
 
 def _is_power_of_two(n: int) -> bool:
@@ -248,10 +376,7 @@ def qk_norm_rope_bshd_supported(qkv, freqs, split_sizes, tok: Optional[int] = No
         return f"qk_norm_rope_bshd unsupported split_sizes={split_sizes} for W={W}"
     R = qw // D
     if not (_is_power_of_two(D // 2) and _is_power_of_two(NG) and _is_power_of_two(NG * R)):
-        return (
-            f"qk_norm_rope_bshd needs power-of-two D/2, NG, NG*R "
-            f"(got D={D}, NG={NG}, R={R})"
-        )
+        return f"qk_norm_rope_bshd needs power-of-two D/2, NG, NG*R " f"(got D={D}, NG={NG}, R={R})"
     f = freqs.reshape(freqs.shape[0], -1)
     if f.shape[1] != D:
         return f"qk_norm_rope_bshd partial rotary not supported ({tuple(freqs.shape)} vs d={D})"
@@ -277,13 +402,28 @@ class QKNormRoPEBSHD(torch.autograd.Function):
         nk = B * S * NG * D
         buf = torch.empty(nq + 2 * nk, dtype=qkv.dtype, device=qkv.device)
         tok = _CFG["TOK_F"]
-        _fwd_kernel[(S * B // tok,)](qkv, f, q_gamma, k_gamma, buf, S, B, nq, nq + nk, float(eps),
-                                     NG=NG, R=R, D=D, TOK=tok, num_warps=_CFG["warps_f"])
+        _fwd_kernel[(S * B // tok,)](
+            qkv,
+            f,
+            q_gamma,
+            k_gamma,
+            buf,
+            S,
+            B,
+            nq,
+            nq + nk,
+            float(eps),
+            NG=NG,
+            R=R,
+            D=D,
+            TOK=tok,
+            num_warps=_CFG["warps_f"],
+        )
         ctx.save_for_backward(qkv, q_gamma, k_gamma, f)
         ctx.dims = (S, B, NG, R, D, float(eps))
         q = buf[:nq].view(B, S, NG * R, D)
-        k = buf[nq:nq + nk].view(B, S, NG, D)
-        v = buf[nq + nk:].view(B, S, NG, D)
+        k = buf[nq : nq + nk].view(B, S, NG, D)
+        v = buf[nq + nk :].view(B, S, NG, D)
         return q.transpose(0, 1), k.transpose(0, 1), v.transpose(0, 1)
 
     @staticmethod
@@ -301,9 +441,34 @@ class QKNormRoPEBSHD(torch.autograd.Function):
             P = _CFG["v2_progs"]
             dgq = torch.empty((P, D), dtype=torch.float32, device=qkv.device)
             dgk = torch.empty((P, D), dtype=torch.float32, device=qkv.device)
-            _bwd_kernel2[(P,)](dq, dk, dv, dq.stride(0), dq.stride(1), dq.stride(2), dk.stride(0), dk.stride(1),
-                               dk.stride(2), dv.stride(0), dv.stride(1), dv.stride(2), qkv, f, q_gamma, k_gamma,
-                               dqkv, dgq, dgk, B, eps, S * B // P, NG=NG, R=R, D=D, num_warps=_CFG["v2_warps"])
+            _bwd_kernel2[(P,)](
+                dq,
+                dk,
+                dv,
+                dq.stride(0),
+                dq.stride(1),
+                dq.stride(2),
+                dk.stride(0),
+                dk.stride(1),
+                dk.stride(2),
+                dv.stride(0),
+                dv.stride(1),
+                dv.stride(2),
+                qkv,
+                f,
+                q_gamma,
+                k_gamma,
+                dqkv,
+                dgq,
+                dgk,
+                B,
+                eps,
+                S * B // P,
+                NG=NG,
+                R=R,
+                D=D,
+                num_warps=_CFG["v2_warps"],
+            )
             return dqkv, dgq.sum(0).to(q_gamma.dtype), dgk.sum(0).to(k_gamma.dtype), None, None, None
         tok = _CFG["TOK_B"]
         if (S * B) % tok:
@@ -311,9 +476,34 @@ class QKNormRoPEBSHD(torch.autograd.Function):
         nprog = S * B // tok
         dgq = torch.empty((nprog, D), dtype=torch.float32, device=qkv.device)
         dgk = torch.empty((nprog, D), dtype=torch.float32, device=qkv.device)
-        _bwd_kernel[(nprog,)](dq, dk, dv, dq.stride(0), dq.stride(1), dq.stride(2), dk.stride(0), dk.stride(1),
-                              dk.stride(2), dv.stride(0), dv.stride(1), dv.stride(2), qkv, f, q_gamma, k_gamma,
-                              dqkv, dgq, dgk, B, eps, NG=NG, R=R, D=D, TOK=tok, num_warps=_CFG["warps_b"])
+        _bwd_kernel[(nprog,)](
+            dq,
+            dk,
+            dv,
+            dq.stride(0),
+            dq.stride(1),
+            dq.stride(2),
+            dk.stride(0),
+            dk.stride(1),
+            dk.stride(2),
+            dv.stride(0),
+            dv.stride(1),
+            dv.stride(2),
+            qkv,
+            f,
+            q_gamma,
+            k_gamma,
+            dqkv,
+            dgq,
+            dgk,
+            B,
+            eps,
+            NG=NG,
+            R=R,
+            D=D,
+            TOK=tok,
+            num_warps=_CFG["warps_b"],
+        )
         return dqkv, dgq.sum(0).to(q_gamma.dtype), dgk.sum(0).to(k_gamma.dtype), None, None, None
 
 
@@ -337,7 +527,7 @@ def reference(qkv, q_gamma, k_gamma, freqs, split_sizes, eps):
     f = freqs.reshape(freqs.shape[0], 1, 1, -1)[:S].float()
 
     def rope(x):
-        x1, x2 = x[..., : D // 2], x[..., D // 2:]
+        x1, x2 = x[..., : D // 2], x[..., D // 2 :]
         return x * f.cos() + torch.cat([-x2, x1], -1) * f.sin()
 
     return rope(norm(q, q_gamma)).to(qkv.dtype), rope(norm(k, k_gamma)).to(qkv.dtype), v

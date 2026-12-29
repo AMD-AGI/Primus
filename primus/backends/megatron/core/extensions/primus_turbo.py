@@ -2298,11 +2298,7 @@ class PrimusTurboLayerNormColumnParallelLinear(TELayerNormColumnParallelLinear):
                         )
 
                         cls._lnlinear_rmsnorm_g90 = _lnlinear_rmsnorm_g90
-                if (
-                    cls._lnlinear_g90
-                    and x.is_cuda
-                    and x.dtype in (torch.bfloat16, torch.float16)
-                ):
+                if cls._lnlinear_g90 and x.is_cuda and x.dtype in (torch.bfloat16, torch.float16):
                     # same Triton RMSNorm as PrimusTurboRMSNorm (rmsnorm_g90)
                     norm_out = cls._lnlinear_rmsnorm_g90(x, norm_weight, self.eps)
                 else:
