@@ -272,8 +272,8 @@ def _install_hf_requirements() -> None:
     """Install the pinned diffusers, transformers and peft for ``model.impl: diffusers`` only.
 
     Native runs never reach this. For a diffusers run the install does change the running Python environment: it
-    replaces the image's diffusers (and peft, when older than the pin), and those stay in place for any later run in
-    the same container. It moves nothing else: ``--no-deps`` keeps torch, triton and the other packages as installed,
+    replaces any of diffusers, transformers and peft that does not meet its pin, and those stay in place for any later
+    run in the same container. It moves nothing else: ``--no-deps`` keeps torch, triton and the other packages as installed,
     and ``requirements.txt`` is passed as the constraints file. torchao is never installed here: it must come from the
     image, and the hook refuses to continue when the installed one is older than the pin. ``PRIMUS_SKIP_PIP=1`` skips
     the install and this check, as in the AutoModel hook.
