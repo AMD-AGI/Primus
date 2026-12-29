@@ -684,12 +684,17 @@ def test_a_log_that_already_holds_a_run_is_refused_at_setup_and_where_it_is_open
 
 
 @pytest.mark.parametrize(
-    "schedule, declared", [(("linear_warmup", 3), 3), (("constant", 3), 0), (("constant", 0), 0)]
+    "schedule, assigned_later, declared",
+    [(("linear_warmup", 3), None, 3), (("constant", 0), 3, 0), (("constant", 0), None, 0)],
 )
 def test_the_header_declares_the_warmup_the_schedule_applies(
-    train_ds, val_ds, fresh_options, schedule, declared
+    train_ds, val_ds, fresh_options, schedule, assigned_later, declared
 ):
     loop, cb, logger, *_ = build(train_ds, val_ds, schedule=schedule)
+    if assigned_later is not None:
+        # ``EngineConfig`` refuses warmup_steps > 0 with a schedule that has no warm-up, so only a field assigned after the
+        # build can hold that pair; the scheduler was built without a warm-up, and the header has to say so as well
+        loop.engine.config.warmup_steps = assigned_later
     cb.on_train_begin(loop)
     lrs = [loop.engine.lr_scheduler_step() for _ in range(4)]
     event = next(e for e in logger.events if e["key"] == "opt_learning_rate_warmup_steps")
