@@ -21,10 +21,13 @@ step (empty and ``0`` when there is none), for launchers that take a resume path
 
 The chain ends when the command exits 0, or after ``--max-restarts`` *consecutive* relaunches that did not
 reach a newer checkpoint (a relaunch that does resets the count). Run one wrapper around the whole job launcher
-(the command that starts all nodes), not one per node. The command runs in its own process group. SIGTERM/SIGINT
-sent to the wrapper are forwarded to that group, so a shell-script launcher, the torchrun it starts and the ranks
-all get them, and the wrapper then exits with 128 + signal without relaunching (also when the signal arrives
-between two launches). ``--target-step N`` ends the chain when the run has finished: a valid checkpoint at or
+(the command that starts all nodes), not one per node. The command runs in its own session, so a signal sent to
+the wrapper's process group does not reach it by itself: SIGTERM, SIGINT and SIGHUP (a closing terminal or SSH
+session hangs up the foreground job) sent to the wrapper are forwarded to the command's group, so a shell-script
+launcher, the torchrun it starts and the ranks all get them, and the wrapper then exits with 128 + signal without
+relaunching (also when the signal arrives between two launches). A wrapper started with SIGHUP ignored (``nohup``)
+keeps ignoring it, and so does the command it starts. SIGKILL cannot be forwarded: stopping the wrapper that way
+leaves the command running. ``--target-step N`` ends the chain when the run has finished: a valid checkpoint at or
 beyond step N and the run summary, which the run writes after the final weights and the export. Exit status: 0 on
 success, otherwise the last failing status (a child killed by signal N counts as 128 + N).
 """
@@ -130,7 +133,7 @@ def run_with_restarts(
     crash loop stops after ``max_restarts`` tries. ``target_step``: stop once the run has finished (see
     :func:`run_finished`), even after a failed launch: a job killed after its last artefact has finished its work,
     one killed before it is launched again and finishes it. ``interrupted()`` returns the signal number once the
-    wrapper itself was asked to stop (SIGTERM/SIGINT), checked before every launch and after it; the chain then ends
+    wrapper itself was asked to stop (SIGTERM/SIGINT/SIGHUP), checked before every launch and after it; the chain then ends
     with status 128 + signal, without a relaunch."""
     first = True
     no_progress = 0
@@ -169,9 +172,9 @@ def run_with_restarts(
 
 
 class _Launcher:
-    """Runs the command as a child in its own process group and forwards SIGTERM/SIGINT to the whole group
-    (scheduler preemption, Ctrl-C): a launcher script and every process it started get the signal, not only the
-    script's shell."""
+    """Runs the command as a child in its own process group and forwards SIGTERM/SIGINT/SIGHUP to the whole group
+    (scheduler preemption, Ctrl-C, a hangup): a launcher script and every process it started get the signal, not only
+    the script's shell."""
 
     def __init__(self, cmd: Sequence[str]):
         self.cmd = cmd
@@ -222,7 +225,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     logging.basicConfig(level=logging.INFO, format="[restart] %(message)s")
     launcher = _Launcher(cmd)
     old = {}
-    for sig in (signal.SIGTERM, signal.SIGINT):
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        if sig == signal.SIGHUP and signal.getsignal(sig) == signal.SIG_IGN:
+            continue  # started under nohup: the hangup is meant to be ignored, by the wrapper and by its command
         old[sig] = signal.signal(sig, launcher._forward)
     try:
         return run_with_restarts(

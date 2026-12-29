@@ -195,6 +195,88 @@ def test_wrapper_signal_reaches_what_a_shell_launcher_started(tmp_path):
             os.kill(pid, signal.SIGKILL)
 
 
+def _shell_launcher(tmp_path):
+    """A launcher script around a long-running process that records its pid (a torchrun inside a shell script)."""
+    (tmp_path / "grand.py").write_text(
+        f"import os,time\nopen({str(tmp_path / 'grand.pid')!r},'w').write(str(os.getpid()))\ntime.sleep(60)\n"
+    )
+    launcher = tmp_path / "launch.sh"
+    launcher.write_text(f"#!/bin/bash\n{sys.executable} {tmp_path / 'grand.py'}\necho launcher finished\n")
+    launcher.chmod(0o755)
+    out = tmp_path / "ckpt"
+    out.mkdir()
+    return launcher, out
+
+
+def _wait_for_pid(path):
+    import time
+
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline and not path.exists():
+        time.sleep(0.05)
+    time.sleep(0.2)  # the pid is written before the file is closed: let it land
+    return int(path.read_text())
+
+
+def test_a_hangup_to_the_wrappers_process_group_ends_the_launched_job(tmp_path):
+    """The command runs in its own session, so the hangup that a shell sends its job when the terminal or the SSH
+    session closes reaches only the wrapper. The wrapper has to forward it: it used to die and leave the launcher's
+    process holding the GPUs."""
+    import signal
+    import subprocess
+    import time
+
+    launcher, out = _shell_launcher(tmp_path)
+    p = subprocess.Popen(
+        [sys.executable, "-m", "primus.backends.diffusion.diffusers.resilience.restart", "--output-dir", str(out),
+         "--max-restarts", "5", "--", str(launcher)],
+        start_new_session=True,  # a job of its own, as under a shell: its group is what the hangup is sent to
+    )  # fmt: skip
+    pid = None
+    try:
+        pid = _wait_for_pid(tmp_path / "grand.pid")
+        os.killpg(p.pid, signal.SIGHUP)
+        assert p.wait(timeout=30) == 128 + signal.SIGHUP  # forwarded, then no relaunch
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline and _alive(pid):
+            time.sleep(0.05)
+        assert not _alive(pid), "the process the launcher script started is still running after the hangup"
+    finally:
+        if p.poll() is None:
+            p.kill()
+        if pid is not None and _alive(pid):
+            os.kill(pid, signal.SIGKILL)
+
+
+def test_a_wrapper_started_with_the_hangup_ignored_keeps_ignoring_it(tmp_path):
+    """``nohup`` starts a job with SIGHUP ignored so that it survives the terminal: the wrapper must not turn that
+    into a forwarded signal that ends the chain."""
+    import signal
+    import subprocess
+    import time
+
+    launcher, out = _shell_launcher(tmp_path)
+    p = subprocess.Popen(
+        [sys.executable, "-m", "primus.backends.diffusion.diffusers.resilience.restart", "--output-dir", str(out),
+         "--max-restarts", "5", "--", str(launcher)],
+        start_new_session=True,
+        preexec_fn=lambda: signal.signal(signal.SIGHUP, signal.SIG_IGN),
+    )  # fmt: skip
+    pid = None
+    try:
+        pid = _wait_for_pid(tmp_path / "grand.pid")
+        os.killpg(p.pid, signal.SIGHUP)
+        time.sleep(1.0)
+        assert p.poll() is None and _alive(pid), "an ignored hangup ended the wrapper or its command"
+        p.send_signal(signal.SIGTERM)
+        assert p.wait(timeout=30) == 128 + signal.SIGTERM
+    finally:
+        if p.poll() is None:
+            p.kill()
+        if pid is not None and _alive(pid):
+            os.kill(pid, signal.SIGKILL)
+
+
 def test_a_signal_between_two_launches_ends_the_chain(tmp_path):
     calls = []
     answers = iter([None, 15])  # nothing after the first launch returned; SIGTERM arrives before the second
