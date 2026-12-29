@@ -180,6 +180,35 @@ def test_the_model_build_draws_from_generators_seeded_with_training_seed(
     assert torch.equal(draws[0], expected) and torch.equal(draws[1], expected)
 
 
+@pytest.mark.parametrize(
+    "extra, match",
+    [
+        ({"optimizer": {"lr": 1e-3, "max_grad_norm": 0}}, r"max_grad_norm must be > 0"),
+        ({"optimizer": {"lr": 1e-3, "max_grad_norm": -1.0}}, r"max_grad_norm must be > 0"),
+        ({"lr_scheduler": {"type": "constant", "warmup_steps": 5}}, r"warmup_steps is 5"),
+        ({"lr_scheduler": {"type": "cosine"}}, r"lr_scheduler.type must be one of"),
+    ],
+)
+def test_a_bad_engine_option_is_refused_before_the_model_weights_load(
+    tmp_path, fresh_options, tiny_source, monkeypatch, extra, match
+):
+    """The engine options are checked when the engine config is built. That used to happen in ``init()`` after the model
+    build, so a 14B run loaded its weights before it told the user that ``max_grad_norm: 0`` is refused."""
+    loads = []
+    real_load = PrimusWan22A14BTransformer.load.__func__
+
+    def load(cls, config, torch_dtype=None):
+        loads.append(config)
+        return real_load(cls, config, torch_dtype=torch_dtype)
+
+    monkeypatch.setattr(PrimusWan22A14BTransformer, "load", classmethod(load))
+    t = _trainer(_args(tmp_path, HIGH_NOISE, **extra))
+    with pytest.raises(ValueError, match=match):
+        t.setup()
+        t.init()
+    assert loads == [], "the model was loaded before the option was refused"
+
+
 def test_resume_continues_the_same_expert_and_refuses_the_other(tmp_path, fresh_options, tiny_source):
     first = _trainer(_args(tmp_path, HIGH_NOISE, steps=3))
     first.setup()

@@ -122,6 +122,21 @@ class EngineConfig:
     sync_free: bool = False
     lora: LoraConfig = field(default_factory=LoraConfig)
 
+    def __post_init__(self) -> None:
+        # only ``None`` turns the clip off: ``clip_grad_norm_(params, 0)`` multiplies every gradient by 0 (the logged
+        # norm is taken before the clip, so the run looks healthy and learns nothing) and a negative value reverses them
+        if self.max_grad_norm is not None and not self.max_grad_norm > 0:
+            raise ValueError(
+                f"optimizer.max_grad_norm must be > 0, or null to turn gradient clipping off, got {self.max_grad_norm!r} "
+                "(0 does not mean 'no clipping' on this path: it would scale every gradient by 0)"
+            )
+        if self.warmup_steps > 0 and self.lr_scheduler != "linear_warmup":
+            raise ValueError(
+                f"lr_scheduler.warmup_steps is {self.warmup_steps}, but lr_scheduler.type {self.lr_scheduler!r} has no "
+                "warmup and would train at the full learning rate from step 1; set lr_scheduler.type: linear_warmup "
+                "(or warmup_steps: 0)"
+            )
+
     @classmethod
     def from_sections(cls, sections: Mapping[str, Mapping[str, Any]], device: str = "cpu") -> "EngineConfig":
         opt = sections.get("optimizer") or {}
@@ -952,8 +967,17 @@ class DiffusersEngine:
         """:meth:`sample` with an explicit sampler (validation sampling during training builds its own and leaves
         ``self.sampler`` alone) and optionally a wrapper of the policy's ``predict`` (``predict(x, t, conditioning)``,
         e.g. to pass an embedded guidance). Every rank of a sharded model must call it: the forward is a collective.
+
+        The noise, the conditioning and a ``negative_conditioning`` keyword are moved to the engine's device together:
+        the sampler concatenates the negative branch with the positive one, which needs both on the same device.
         """
-        batch = _to_device({"noise": noise, "conditioning": conditioning}, self.config.device, None)
+        moved = {"noise": noise, "conditioning": conditioning}
+        negative = kwargs.get("negative_conditioning")
+        if negative is not None:
+            moved["negative_conditioning"] = negative
+        batch = _to_device(moved, self.config.device, None)
+        if negative is not None:
+            kwargs = {**kwargs, "negative_conditioning": batch["negative_conditioning"]}
         with self.eval_mode(), torch.no_grad(), self._autocast():
             fn = self.module.predict if predict is None else predict
             return sampler.sample(fn, batch["noise"], batch["conditioning"], **kwargs)

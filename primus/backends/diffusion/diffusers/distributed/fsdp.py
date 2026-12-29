@@ -64,6 +64,17 @@ def skip_last_blocks_from_options() -> int:
     return value
 
 
+#: the options only FSDP2 reads; set explicitly where FSDP is not applied, they are ignored (the hook says so)
+_FSDP_ONLY_KEYS = (
+    "reduce_dtype",
+    "reshard_after_forward",
+    "reshard_root_after_forward",
+    "no_reshard_units",
+    "bf16_all_gather",
+    "all_gather_backend",
+    "sdma_modules",
+)
+
 _REDUCE_DTYPES = ("float32", "bfloat16")
 
 
@@ -348,30 +359,20 @@ class FsdpBuildHook:
     order = FSDP_HOOK_ORDER
 
     def applies(self, model: Any, config: Any) -> bool:
-        if sharding_from_options() not in FSDP_SHARDINGS:  # ddp / zero1: the DDP hook (distributed/ddp.py)
-            return False
+        sharding = sharding_from_options()
         if is_slice_stage(model):  # the chunks are the FSDP2 roots, not the model (slice_engine's shard hook)
             return False
         pmesh = get_parallel_mesh()
-        applies = pmesh is not None and pmesh.mesh is not None
-        if not applies:
-            ignored = [
-                k
-                for k in (
-                    "reduce_dtype",
-                    "reshard_root_after_forward",
-                    "no_reshard_units",
-                    "all_gather_backend",
-                    "sdma_modules",
-                )
-                if options.explicit(f"primus_diffusion_parallel.{k}")
-            ]
-            if ignored:
-                _LOG.warning(
-                    "primus_diffusion_parallel.%s ignored: FSDP is not applied (no device mesh, single process)",
-                    ", ".join(ignored),
-                )
-        return applies
+        if sharding not in FSDP_SHARDINGS:  # ddp / zero1: the DDP hook (distributed/ddp.py)
+            why = f"sharding: {sharding} does not use FSDP"
+        elif pmesh is None or pmesh.mesh is None:
+            why = "FSDP is not applied (no device mesh, single process)"
+        else:
+            return True
+        ignored = [k for k in _FSDP_ONLY_KEYS if options.explicit(f"primus_diffusion_parallel.{k}")]
+        if ignored:
+            _LOG.warning("primus_diffusion_parallel.%s ignored: %s", ", ".join(ignored), why)
+        return False
 
     def apply(self, model: Any, config: Any) -> Any:
         check_uniform_param_dtype(model)

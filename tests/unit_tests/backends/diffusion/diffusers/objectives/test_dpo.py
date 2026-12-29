@@ -116,17 +116,34 @@ def test_label_smoothing_and_beta_scaling():
 
 
 def test_mask_restricts_the_error_and_runs_one_forward_each():
+    """Inside the mask the policy is exact on the chosen sample and off by 1 on the rejected one, the reference is off by
+    2 and by 0; outside it both are far off. The loss then follows from the masked errors alone (0, 1, 4, 0), and a mask
+    that is ignored would put the errors outside it into every term."""
     sampler = TimestepSampler(scheme="uniform")
     batch = _pair_batch()
     mask = torch.zeros(2, 3, 4)
-    mask[:, :1] = 1
+    mask[:, :1] = 1  # 4 of the 12 elements of each sample
     batch["loss_mask"] = mask
-    pol, ref = FixedModel(lambda x, t, c: x * 0.0), FixedModel(lambda x, t, c: x * 0.0 + 5.0)
-    out = DPOObjective(1.0, sampler, reference_model=ref).compute_loss(
+    noise, _ = _noise_and_sigma(batch, 0, sampler)  # the draws compute_loss makes from this seed
+    target = torch.cat([noise - batch["latents"], noise - batch["rejected_latents"]], dim=0)
+    inside = torch.cat([mask, mask], dim=0).bool()  # stacked [chosen; rejected], as the objective stacks it
+
+    def off_by(chosen, rejected, outside):
+        per_sample = torch.tensor([chosen] * 2 + [rejected] * 2).view(4, 1, 1)
+        return torch.where(inside, per_sample, torch.full_like(target, outside))
+
+    pol = FixedModel(lambda x, t, c: target + off_by(0.0, 1.0, 100.0))
+    ref = FixedModel(lambda x, t, c: target + off_by(2.0, 0.0, 50.0))
+    beta = 0.5
+    out = DPOObjective(beta, sampler, reference_model=ref).compute_loss(
         pol, batch, generator=torch.Generator().manual_seed(0)
     )
     assert pol.calls == 1 and ref.calls == 1  # chosen and rejected stacked in one batch
-    assert torch.isfinite(out.loss)
+    # (err_w - err_l) - (ref_w - ref_l) = (0 - 1) - (4 - 0) = -5, so z = -beta * (-5)
+    z = beta * 5.0
+    assert out.metrics["model_diff"] == pytest.approx(-1.0, rel=1e-4)
+    assert out.metrics["ref_diff"] == pytest.approx(4.0, rel=1e-4)
+    assert out.loss.item() == pytest.approx(-math.log(1 / (1 + math.exp(-z))), rel=1e-4)
 
 
 def test_gradient_only_through_the_policy():

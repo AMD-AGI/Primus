@@ -17,7 +17,8 @@ How Primus-Turbo attention reaches a model:
   returns without a name.
 
 Calls Turbo cannot serve (masks, dropout, grouped-query heads, an unsupported dtype) fall back to torch SDPA, so every
-model runs on ``sdpa`` and on Turbo without edits.
+model runs on ``sdpa`` and on Turbo without edits. With ``fp8``, a call whose key length is not a multiple of 64 runs
+the bf16 Turbo kernel instead (the FP8 kernel cannot take it).
 
 Options (``primus_diffusion_attention``): ``backend`` (``sdpa`` | ``flash`` | ``fp8``, default ``flash``),
 ``deterministic`` (default false). ``sdpa`` leaves the Turbo hook off and runs plain torch SDPA. With the key unset,
@@ -237,7 +238,13 @@ class AttentionBuildHook:
             )
         set_backend: Optional[Any] = getattr(model, "set_attention_backend", None)
         if set_backend is not None:
-            set_backend("flash")  # the diffusers name whose function install_turbo_attention rebound
+            try:
+                set_backend("flash")  # the diffusers name whose function install_turbo_attention rebound
+            except Exception:
+                # diffusers checks that flash-attn is installed here and raises when it is not, after the FLASH entry
+                # was rebound: put the registry back, so a failed build does not leave Turbo attention half installed
+                db.uninstall_turbo_attention()
+                raise
         _installed = backend
         for reason in db.static_fallback_reasons(model, backend == "fp8"):
             logger.info("[PrimusTurboAttn] backend '%s': %s.", backend, reason)

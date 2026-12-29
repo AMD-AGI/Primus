@@ -12,14 +12,17 @@ rank that holds the model outputs writes files. The noise of sample ``i`` is the
 (``seed + i``), so successive validations are comparable. The conditioning comes from ``conditioning_path`` (a
 ``torch.save`` of a list of conditioning dicts, or a dict ``{"conditioning": [...], "negative_conditioning": {...}}``,
 holding plain tensors, dicts, lists, tuples, strings and numbers only: it is read with ``weights_only=True``)
-or, when it is unset, from the first samples of the latest training batch (each data-parallel rank takes its own slice, so
-the ranks sample different prompts; rank 0's are written). The latent shape is that batch's. Files:
+or, when it is unset, from the latest training batch: sample ``i`` takes the prompt ``i`` of the batch, starting again at
+the first when ``num_samples`` is larger than the batch (each data-parallel rank takes its own slice, so the ranks sample
+different prompts; rank 0's are written; every rank samples ``num_samples`` times whatever its batch size). The latent
+shape is that batch's. Files:
 ``<output_dir>/validation/step_<N>/sample_<i>_latents.pt`` always, and PNGs (frames for video) when ``decode`` names a
 model family and ``pipeline_path`` a stock pipeline with a VAE; the VAE is loaded on the writing rank only.
 
 The sigma schedule is ``primus_diffusion_sampler`` (``shift``, ``sigma_schedule``); unlike the generation CLI there is
 no pipeline scheduler to read, so Flux wants ``sigma_schedule: linspace`` and a ``shift`` there. Not supported with
-context parallelism or tensor parallelism (refused).
+context parallelism or tensor parallelism, nor with a timestep-expert model (Wan 2.2 A14B: one expert per noise
+range, which would denoise the whole schedule alone): all are refused.
 """
 
 from __future__ import annotations
@@ -102,6 +105,13 @@ class ValidationConfig:
         )
 
 
+def _sigma_window(engine: Any) -> Optional[tuple]:
+    """The noise range the model is trained on, ``None`` for a model that covers the whole ``[0, 1]``."""
+    base = engine._base_model() if hasattr(engine, "_base_model") else getattr(engine, "module", None)
+    window = getattr(base, "sigma_window", None)
+    return window() if callable(window) else None
+
+
 def _rank() -> int:
     if torch.distributed.is_available() and torch.distributed.is_initialized():
         return torch.distributed.get_rank()
@@ -160,6 +170,12 @@ class ValidationSampler(BaseStepCallback):
             raise ValueError(f"{SECTION} is not supported with context parallelism (cp={pm.dims.cp})")
         if pm is not None and pm.dims.tp > 1:
             raise ValueError(f"{SECTION} is not supported with tensor parallelism (tp={pm.dims.tp})")
+        if _sigma_window(trainer.engine) is not None:
+            raise ValueError(
+                f"{SECTION} is not supported with a timestep-expert model (Wan 2.2 A14B: one expert per noise range): "
+                "the sampler would run this one expert over the whole noise schedule, where the other expert's range "
+                f"is not its own. Set {SECTION}.every_n_steps: 0"
+            )
         self._fixed = load_conditioning(self.cfg.conditioning_path) if self.cfg.conditioning_path else None
 
     # ------------------------------------------------------------------------------------------ sampling
@@ -183,9 +199,10 @@ class ValidationSampler(BaseStepCallback):
         if self._fixed is not None:
             conds, neg = self._fixed
             return shape, [conds[i % len(conds)] for i in range(self.cfg.num_samples)], neg
+        # The count comes from the config, not from this rank's batch: a sharded forward is a collective, so every rank must
+        # run the same number of them, and with drop_last: false the ranks' batches can differ in size.
         size = int(latents.shape[0])
-        n = min(self.cfg.num_samples, size)
-        return shape, [_one(batch["conditioning"], i, size) for i in range(n)], None
+        return shape, [_one(batch["conditioning"], i % size, size) for i in range(self.cfg.num_samples)], None
 
     def validate(self, trainer: Any, step: int) -> List[torch.Tensor]:
         from primus.backends.diffusion.diffusers.generate.core import _with_guidance

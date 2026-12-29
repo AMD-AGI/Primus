@@ -360,6 +360,37 @@ def test_one_engine_flow_matching_then_flowgrpo_with_export():
     assert any(not torch.equal(b, p) for b, p in zip(before, eng.module.parameters()))
 
 
+class _RecordingSampler:
+    """A sampler that only records where its inputs are."""
+
+    def __init__(self):
+        self.seen = {}
+
+    def sample(self, predict, noise, conditioning, **kwargs):
+        self.seen = {"noise": noise, "conditioning": conditioning, "kwargs": kwargs}
+        return "sampled"
+
+
+def test_sample_with_moves_the_negative_conditioning_with_the_rest_of_the_batch():
+    """The negative branch of classifier-free guidance is read from a file on the host; the sampler concatenates it with
+    the positive conditioning, so it must be on the engine's device too. The engine runs on the meta device here, which a
+    CPU tensor is not on."""
+    eng = build()
+    eng.config.device = "meta"
+    x0, _, cond = tm.wan_batch(batch_size=1)
+    negative = {"encoder_hidden_states": torch.zeros_like(cond["encoder_hidden_states"]), "note": "text"}
+    sampler = _RecordingSampler()
+    assert eng.sample_with(sampler, x0, cond, negative_conditioning=negative, guidance_scale=4.0) == "sampled"
+    seen = sampler.seen
+    assert seen["noise"].device.type == "meta"
+    assert seen["conditioning"]["encoder_hidden_states"].device.type == "meta"
+    moved = seen["kwargs"]["negative_conditioning"]
+    assert moved["encoder_hidden_states"].device.type == "meta" and moved["note"] == "text"
+    assert seen["kwargs"]["guidance_scale"] == 4.0
+    eng.sample_with(sampler, x0, cond)  # no negative branch: none is passed on
+    assert "negative_conditioning" not in sampler.seen["kwargs"]
+
+
 def test_compute_log_probs_needs_sampler():
     with pytest.raises(NotImplementedError, match="Sampler"):
         build().compute_log_probs(Trajectory(latents=[], timesteps=[]), {})

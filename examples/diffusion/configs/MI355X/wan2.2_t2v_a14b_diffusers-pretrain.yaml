@@ -53,7 +53,8 @@ modules:
         timestep_scheme: shifted
         shift: 3.0
 
-      # Primus-Turbo flash attention (bf16); needs Primus-Turbo, setup fails without it.
+      # Primus-Turbo flash attention (bf16); needs Primus-Turbo, the model build fails without it
+      # (after the weights load).
       primus_diffusion_attention:
         backend: flash
 

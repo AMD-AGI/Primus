@@ -44,6 +44,7 @@ selective AC) is the Wan 2.1 model's.
 
 from __future__ import annotations
 
+import difflib
 import json
 import os
 import shutil
@@ -68,6 +69,8 @@ STAGES = (HIGH_NOISE, LOW_NOISE)
 WINDOW_MODES = ("truncate", "clamp")
 #: the pipeline subfolder of each expert (stock diffusers' names)
 SUBFOLDER = {HIGH_NOISE: "transformer", LOW_NOISE: "transformer_2"}
+#: the ``model.config`` keys :meth:`PrimusWan22A14BTransformer.load` reads; any other key would be ignored silently
+CONFIG_KEYS = ("load_from_pretrained_path", "subfolder", "stage", "boundary_ratio", "sigma_window_mode")
 
 
 def check_boundary_ratio(boundary_ratio) -> float:
@@ -204,8 +207,20 @@ class PrimusWan22A14BTransformer(PrimusWanTransformer):
         ``config``: ``load_from_pretrained_path`` (a Wan 2.2 A14B diffusers pipeline directory or hub id, or a bare
         expert directory such as a previous run's ``final/``), ``stage`` (required), ``boundary_ratio`` (explicit,
         else the sidecar of a bare expert directory, else the pipeline's ``model_index.json``), ``subfolder``
-        (explicit wins; by default ``transformer`` for ``high_noise`` and ``transformer_2`` for ``low_noise``).
+        (explicit wins; by default ``transformer`` for ``high_noise`` and ``transformer_2`` for ``low_noise``; the
+        stock name of the other expert is refused), ``sigma_window_mode``. Any other key is refused.
         """
+        unknown = sorted(set(config) - set(CONFIG_KEYS))
+        if unknown:
+            hints = [
+                f"{key!r}: did you mean {match[0]!r}?"
+                for key in unknown
+                if (match := difflib.get_close_matches(key, CONFIG_KEYS, n=1))
+            ]
+            raise ValueError(
+                f"model.config has keys that wan2_2_a14b does not read: {unknown} (accepted: {list(CONFIG_KEYS)})"
+                + (f"; {'; '.join(hints)}" if hints else "")
+            )
         path = config.get("load_from_pretrained_path")
         if not path:
             raise ValueError("model.config.load_from_pretrained_path is required")
@@ -214,6 +229,14 @@ class PrimusWan22A14BTransformer(PrimusWanTransformer):
             raise ValueError(
                 f"model.config.stage is required for wan2_2_a14b and must be one of {list(STAGES)}, got {stage!r}"
             )
+        explicit = config.get("subfolder")
+        for other, name in SUBFOLDER.items():
+            if explicit == name and other != stage:
+                raise ValueError(
+                    f"model.config.subfolder {explicit!r} is the {other} expert of a Wan 2.2 A14B pipeline, but "
+                    f"model.config.stage is {stage}: it would train the {other} weights as the {stage} expert. "
+                    f"Remove subfolder (the stage picks {SUBFOLDER[stage]!r}) or set stage: {other}"
+                )
         subfolder = resolve_subfolder(path, config.get("subfolder"))
         if subfolder == "transformer" and config.get("subfolder") is None:
             subfolder = SUBFOLDER[stage]  # a pipeline directory or hub id: the stage picks the expert

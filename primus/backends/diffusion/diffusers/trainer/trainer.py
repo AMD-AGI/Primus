@@ -53,6 +53,7 @@ from primus.backends.diffusion.diffusers.distributed.tp import (
 )
 from primus.backends.diffusion.diffusers.interface import (
     FLAG_REQUESTS,
+    PrimusDiffusionModel,
     as_degree,
     as_flag,
 )
@@ -338,6 +339,7 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
     # ------------------------------------------------------------------ lifecycle
     def setup(self):
         from primus.backends.diffusion.diffusers import components, models
+        from primus.backends.diffusion.diffusers.engine import EngineConfig
 
         models.load_all()
         components.load_all()  # attention, quantization, ... register their hooks
@@ -349,10 +351,15 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
             args
         )  # before the option checks: it injects the compile default
         self._validate_run_options(args)
+        # the engine options (optimizer.max_grad_norm / impl, lr_scheduler.type / warmup_steps) are checked when the
+        # engine config is built; init() builds it only after the model weights are loaded, so build it here as well:
+        # a bad value then fails before the load, not after it
+        EngineConfig.from_sections(args.sections)
         from primus.backends.diffusion.diffusers.quantization.precision import Precision
 
         Precision.from_options().validate_autocast_compat()  # after the perf policy: it may have injected a bf16 gather
         self._validate_sharding(args)
+        self._validate_context_parallel(args)
         self._validate_tp(args)
         self._validate_pp(args)
         self._validate_ep(args)
@@ -412,7 +419,9 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
             quantized=precision != "bf16" or fp8_attention,
             quant_modes=perf_policy.quant_modes_from_options(),
             fp8_attention=fp8_attention,
-            has_wrap_units=hasattr(registration.primus_cls, "fsdp_wrap_units"),
+            # every model subclasses PrimusDiffusionModel, whose fsdp_wrap_units raises: it is implemented if overridden
+            has_wrap_units=registration.primus_cls.fsdp_wrap_units
+            is not PrimusDiffusionModel.fsdp_wrap_units,
             spike_skip=(lambda c: c.spike_factor > 0 and c.spike_action == "skip")(
                 resilience_config.ResilienceConfig.from_options()
             ),
@@ -689,6 +698,20 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
         )
 
     @staticmethod
+    def _validate_context_parallel(args) -> None:
+        """``parallelism.sp_size > 1`` needs the ``context_parallel`` build hook, which splits the sequence. Without
+        it every rank of a context-parallel group runs the whole sequence, and FSDP (which divides by the data-parallel
+        size only, because the gradients are meant to be partial sums) adds their identical gradients: ``sp_size`` times
+        too large, with a loss that looks normal."""
+        sp_size = int(args.sections["parallelism"].get("sp_size", 1) or 1)
+        if sp_size > 1 and not any(h.name == "context_parallel" for h in extension_points.model_build_hooks):
+            raise ValueError(
+                f"parallelism.sp_size is {sp_size}, but this build has no context-parallel component (the "
+                "'context_parallel' model build hook): the ranks of a context-parallel group would each run the whole "
+                f"sequence and the gradients would come out {sp_size} times too large. Set parallelism.sp_size: 1"
+            )
+
+    @staticmethod
     def _validate_run_options(args) -> None:
         """Option combinations that fail here, at setup, rather than hours in (export) or silently (ignored)."""
         loaded = options.loaded_sections()
@@ -698,6 +721,20 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
                 if loaded.get(section) and not (sampling and section == "primus_diffusion_sampler"):
                     log_rank_0(f"[diffusers] warning: {section} has no consumer in this run: {why}")
                     _LOG.warning("%s has no consumer in this run: %s", section, why)
+            from primus.backends.diffusion.diffusers.distributed.fsdp import (
+                SKIP_LAST_KEY,
+            )
+
+            skip_last = options.integer(SKIP_LAST_KEY, 0) or 0
+            if skip_last > 0 and not options.flag(
+                "primus_diffusion_parallel.activation_checkpointing", False
+            ):
+                log_rank_0(
+                    f"[diffusers] warning: {SKIP_LAST_KEY} is {skip_last} but activation checkpointing is off, so "
+                    "it has no effect; set primus_diffusion_parallel.activation_checkpointing: true or remove it"
+                )
+                _LOG.warning("%s is set without activation_checkpointing: no effect", SKIP_LAST_KEY)
+
         from primus.backends.diffusion.diffusers.distributed import fsdp as fsdp_options
 
         fsdp_options.param_dtype_from_options()  # raises on a value other than float32 | bfloat16

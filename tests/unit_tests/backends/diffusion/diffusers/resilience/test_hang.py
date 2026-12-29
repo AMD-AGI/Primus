@@ -60,6 +60,25 @@ def test_watchdog_trips_on_a_stalled_step_and_dumps_stacks(tmp_path):
     assert "Thread" in stacks and "no step progress" in stacks
 
 
+def test_the_thread_starts_with_the_first_step_not_at_train_begin(tmp_path):
+    """What other callbacks do at train begin (the MLPerf warm-up, the MLflow setup) is not a step: a timeout shorter
+    than that work must not abort the run before the first step."""
+    clock = _FakeClock()
+    tripped = threading.Event()
+    wd = StepWatchdog(30, 0.05, str(tmp_path), on_hang=lambda m: tripped.set(), clock=clock)
+    wd.on_train_begin(_Trainer())
+    assert wd._thread is None
+    clock.advance(600)  # a long train begin, far past the timeout
+    time.sleep(0.3)  # a thread would have polled many times by now
+    assert not tripped.is_set()
+    wd.on_step_begin(_Trainer(), 1)  # the first step: the stall clock starts here
+    assert wd._thread is not None and wd._stalled_for(clock()) == 0
+    wd.on_step_begin(_Trainer(), 2)  # later steps find the thread running
+    clock.advance(31)
+    assert tripped.wait(10), "watchdog did not fire after the first step stalled"
+    wd.on_train_end(_Trainer())
+
+
 def test_watchdog_stays_quiet_while_steps_progress(tmp_path):
     clock = _FakeClock()
     tripped = []
@@ -76,6 +95,7 @@ def test_watchdog_stays_quiet_while_steps_progress(tmp_path):
 def test_heartbeat_file_reports_step_and_age(tmp_path):
     wd = StepWatchdog(0, 0.05, str(tmp_path), on_hang=lambda m: None)
     wd.on_train_begin(_Trainer())
+    wd.on_step_begin(_Trainer(), 7)  # the first step starts the thread
     wd.on_step_end(_Trainer(), 7, {})
     deadline = time.monotonic() + 3
     path = tmp_path / "heartbeat_rank0.json"
@@ -150,6 +170,8 @@ def test_abort_stops_the_watchdog_thread_and_nothing_fires_later(tmp_path):
     tripped = []
     wd = StepWatchdog(20, 0.05, str(tmp_path), on_hang=tripped.append, clock=clock)
     wd.on_train_begin(_Trainer())
+    wd.on_step_begin(_Trainer(), 1)
+    assert wd._thread is not None  # running: the abort has something to stop
     wd.on_train_abort(_Trainer())  # the loop raised
     clock.advance(600)  # far past the timeout; a thread that was left running would fire now
     time.sleep(0.2)

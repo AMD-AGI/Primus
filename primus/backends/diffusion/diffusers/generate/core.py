@@ -68,12 +68,19 @@ def _with_guidance(model, guidance: Optional[float]):
     return predict
 
 
+def _to_vae(vae, latents: torch.Tensor) -> torch.Tensor:
+    """``latents`` on the device and in the dtype of the VAE's weights: validation sampling keeps its samples on the
+    host, while the decode pipeline sits on the GPU."""
+    weight = next(vae.parameters())
+    return latents.to(device=weight.device, dtype=weight.dtype)
+
+
 def decode_flux(model, pipe, latents: torch.Tensor, conditioning: Conditioning) -> List[Any]:
     """Packed Flux latents ``[B, N, C]`` (model space) -> PIL images through the pipeline's VAE."""
     vae = pipe.vae
     img = model.denormalize_latents(model.unpack_latents(latents, conditioning).float())
     with torch.no_grad():
-        image = vae.decode(img.to(next(vae.parameters()).dtype), return_dict=False)[0]
+        image = vae.decode(_to_vae(vae, img), return_dict=False)[0]
     return list(pipe.image_processor.postprocess(image, output_type="pil"))
 
 
@@ -82,7 +89,7 @@ def decode_wan(model, pipe, latents: torch.Tensor) -> List[Any]:
     vae = pipe.vae
     lat = model.denormalize_latents(latents.float())
     with torch.no_grad():
-        video = vae.decode(lat.to(next(vae.parameters()).dtype), return_dict=False)[0]
+        video = vae.decode(_to_vae(vae, lat), return_dict=False)[0]
     return list(pipe.video_processor.postprocess_video(video, output_type="pil")[0])
 
 

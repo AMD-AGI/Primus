@@ -124,6 +124,11 @@ class TrainerLoop:
             {}
         )  #: resolved settings, set by the trainer; hashed into run_summary.json
         self.rollbacks = 0
+        #: batches the data position is ahead of "``step`` x ``grad_accum`` since the start": the windows that rollbacks
+        #: dropped. A checkpoint holds the data position with the drops made before it; ``_dropped_at_checkpoint`` is this
+        #: count when ``last_checkpoint`` was saved, so a rollback knows which drops came after it
+        self._dropped_batches = 0
+        self._dropped_at_checkpoint = 0
         # a step guard asked to stop (``check_step`` returned ``"stop"``); the run ended there
         self.stopped = False
         self.busy_depth = (
@@ -234,6 +239,7 @@ class TrainerLoop:
                 path, global_step=self.step, extra_state={"providers": self.ext.collect_state()}
             )
             self.last_checkpoint = path
+            self._dropped_at_checkpoint = self._dropped_batches
             in_flight = getattr(self.engine, "_pending_checkpoint", None) is not None
             if not in_flight:  # a synchronous save is COMPLETE already
                 self.prune_checkpoints()
@@ -324,6 +330,8 @@ class TrainerLoop:
             meta = self.engine.load_checkpoint(path)
             self.ext.restore_state(meta["extra"].get("providers", {}))
         self.step = int(meta["global_step"])
+        if path != self.last_checkpoint:  # one this process did not save: no drop of this process is in it
+            self._dropped_at_checkpoint = self._dropped_batches
         self.last_checkpoint = path
         return True
 
@@ -332,7 +340,9 @@ class TrainerLoop:
         past the window that produced the spike so a replay cannot hit the same batch and noise.
 
         The data source is restored to the checkpoint position and advanced over the batches of steps
-        ``checkpoint+1 .. bad_step`` (the window is dropped, not retrained), and the noise generator is reseeded
+        ``checkpoint+1 .. bad_step`` (the window is dropped, not retrained) and over the windows that earlier rollbacks
+        to this checkpoint already dropped (the checkpoint's data position does not include them, so without them a
+        second rollback would retrain the batch that caused the first), and the noise generator is reseeded
         with an offset derived from the rollback count. Returns the new data iterator, or ``None`` when rollback
         is impossible: no complete checkpoint yet, or a data source that cannot be repositioned (no
         ``state_dict``/``load_state_dict``), in which case a rollback would silently restart the epoch.
@@ -358,7 +368,9 @@ class TrainerLoop:
                 self.history.pop()
             self.rollbacks += 1
             self.generator.manual_seed(self._seed + 1_000_003 * self.rollbacks)
-            n_skip = (bad_step - ckpt_step) * self.grad_accum
+            window = (bad_step - ckpt_step) * self.grad_accum
+            n_skip = window + (self._dropped_batches - self._dropped_at_checkpoint)
+            self._dropped_batches += window
             skip = getattr(self.data, "skip", None)
             if skip is not None:  # O(1): moves the position without reading the window
                 skip(n_skip)
@@ -378,7 +390,7 @@ class TrainerLoop:
                 bad_step,
                 path,
                 ckpt_step,
-                (bad_step - ckpt_step) * self.grad_accum,
+                n_skip,
             )
             return it
 
@@ -653,6 +665,9 @@ class TrainerLoop:
                         dev_metrics.update(out["metrics"])
                     else:
                         loss_sum += out["loss"] / self.grad_accum
+                        # the objective's other metrics (``sigma_mean``, the DPO keys) are this rank's value of the last
+                        # micro-batch here; the sync-free loop logs their data-parallel mean (``LaggedMetrics``). Only
+                        # ``loss`` is the same in both loops: the mean over the micro-batches and the data-parallel ranks
                         metrics.update(out["metrics"])
                 if (
                     exhausted

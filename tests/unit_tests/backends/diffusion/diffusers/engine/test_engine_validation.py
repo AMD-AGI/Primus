@@ -4,7 +4,7 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""Engine config and setup checks: scheduler type, a multi-rank engine without a mesh, which rank writes the
+"""Engine config and setup checks: scheduler type, the gradient clip value, a multi-rank engine without a mesh, which rank writes the
 exported weights, checkpoint files that hold only tensors and plain values."""
 
 import json
@@ -23,6 +23,10 @@ from primus.backends.diffusion.diffusers.distributed.state import (  # noqa: E40
 from primus.backends.diffusion.diffusers.engine import (  # noqa: E402
     DiffusersEngine,
     EngineConfig,
+    objective_loss,
+)
+from primus.backends.diffusion.diffusers.objectives.flow_matching import (  # noqa: E402
+    FlowMatchingObjective,
 )
 from tests.unit_tests.backends.diffusion.diffusers.fixtures import (  # noqa: E402
     tiny_models as tm,
@@ -48,6 +52,50 @@ def test_null_warmup_steps_means_no_warmup():
     cfg = EngineConfig.from_sections({"lr_scheduler": {"type": "linear_warmup", "warmup_steps": 8}})
     assert cfg.warmup_steps == 8
     assert EngineConfig.from_sections({}).lr_scheduler == "constant"
+
+
+@pytest.mark.parametrize("sched", ["constant", None])
+def test_warmup_steps_with_a_scheduler_that_ignores_them_is_refused(sched):
+    """``lr_scheduler: {warmup_steps: 1600}`` with the default ``constant`` type trained at the full learning rate
+    from step 1, without a word: the warmup was accepted and dropped."""
+    section = {"warmup_steps": 1600} if sched is None else {"type": sched, "warmup_steps": 1600}
+    with pytest.raises(ValueError, match=r"warmup_steps is 1600.*linear_warmup"):
+        EngineConfig.from_sections({"lr_scheduler": section})
+    with pytest.raises(ValueError, match=r"warmup_steps is 1600.*linear_warmup"):
+        EngineConfig(lr_scheduler="constant", warmup_steps=1600)
+
+
+def test_warmup_steps_are_accepted_where_they_are_used():
+    cfg = EngineConfig.from_sections({"lr_scheduler": {"type": "linear_warmup", "warmup_steps": 1600}})
+    assert (cfg.lr_scheduler, cfg.warmup_steps) == ("linear_warmup", 1600)
+    for section in ({}, {"type": "constant"}, {"type": "constant", "warmup_steps": 0}):
+        assert EngineConfig.from_sections({"lr_scheduler": section}).warmup_steps == 0
+
+
+# ---------------------------------------------------------------- optimizer.max_grad_norm
+@pytest.mark.parametrize("bad", [0.0, 0, -1.0, float("nan")])
+def test_a_max_grad_norm_that_is_not_positive_is_refused(bad):
+    """``clip_grad_norm_(params, 0)`` multiplies every gradient by 0 (and a negative value reverses them) while the
+    logged norm, taken before the clip, looks healthy: only ``null`` turns the clip off."""
+    with pytest.raises(ValueError, match=r"max_grad_norm must be > 0, or null"):
+        EngineConfig(lr=1e-3, max_grad_norm=bad)
+    with pytest.raises(ValueError, match=r"max_grad_norm must be > 0, or null"):
+        EngineConfig.from_sections({"optimizer": {"max_grad_norm": bad}})
+
+
+def test_a_positive_or_null_max_grad_norm_trains():
+    assert EngineConfig.from_sections({"optimizer": {"max_grad_norm": None}}).max_grad_norm is None
+    assert EngineConfig.from_sections({}).max_grad_norm == 1.0
+    for value in (None, 1e-3, 1.0):
+        eng = DiffusersEngine(tm.tiny_wan(0), EngineConfig(lr=1e-3, max_grad_norm=value))
+        eng.initialize()
+        w0 = [p.detach().clone() for p in eng.module.parameters()]
+        x0, _, cond = tm.wan_batch()
+        eng.train_batch(
+            {"latents": x0, "conditioning": cond},
+            objective_loss(FlowMatchingObjective(), torch.Generator().manual_seed(0)),
+        )
+        assert any(not torch.equal(a, p.detach()) for a, p in zip(w0, eng.module.parameters())), value
 
 
 # ---------------------------------------------------------------- several ranks, no mesh

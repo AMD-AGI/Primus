@@ -21,14 +21,21 @@ step (empty and ``0`` when there is none), for launchers that take a resume path
 
 The chain ends when the command exits 0, or after ``--max-restarts`` *consecutive* relaunches that did not
 reach a newer checkpoint (a relaunch that does resets the count). Run one wrapper around the whole job launcher
-(the command that starts all nodes), not one per node. SIGTERM/SIGINT sent to the wrapper are forwarded to the
-child, and the wrapper then exits with 128 + signal without relaunching. Exit status: 0 on success, otherwise the
-last failing status (a child killed by signal N counts as 128 + N).
+(the command that starts all nodes), not one per node. The command runs in its own session, so a signal sent to
+the wrapper's process group does not reach it by itself: SIGTERM, SIGINT and SIGHUP (a closing terminal or SSH
+session hangs up the foreground job) sent to the wrapper are forwarded to the command's group, so a shell-script
+launcher, the torchrun it starts and the ranks all get them, and the wrapper then exits with 128 + signal without
+relaunching (also when the signal arrives between two launches). A wrapper started with SIGHUP ignored (``nohup``)
+keeps ignoring it, and so does the command it starts. SIGKILL cannot be forwarded: stopping the wrapper that way
+leaves the command running. ``--target-step N`` ends the chain when the run has finished: a valid checkpoint at or
+beyond step N and the run summary, which the run writes after the final weights and the export. Exit status: 0 on
+success, otherwise the last failing status (a child killed by signal N counts as 128 + N).
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import os
 import re
@@ -47,6 +54,9 @@ _PAYLOAD = (
     ".metadata",  # DCP checkpoint (FSDP2, DDP)
     "zero1_state.pt",  # ZeRO-1 checkpoint (no DCP metadata)
 )
+#: What ``metrics/summary.py`` writes at the end of a finished run (atomically, after the final weights and the
+#: export); a test keeps the name equal to ``summary.FILE_NAME``.
+_SUMMARY = "run_summary.json"
 
 
 def is_valid_checkpoint(path: str) -> bool:
@@ -66,6 +76,17 @@ def list_checkpoints(output_dir: str) -> List[Tuple[int, str]]:
         if m and os.path.isdir(os.path.join(output_dir, name)):
             found.append((int(m.group(1)), os.path.join(output_dir, name)))
     return sorted(found)
+
+
+def run_finished(output_dir: str, target_step: int) -> bool:
+    """The run reached ``target_step`` and wrote its last artefact. A valid ``step_N`` is not enough: ``final/`` (not
+    written atomically), the export and the run summary come after it, and a kill in between would otherwise end
+    the chain as a success."""
+    try:
+        with open(os.path.join(output_dir, _SUMMARY)) as f:
+            return int(json.load(f)["steps_completed"]) >= target_step
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
 
 
 def latest_valid_checkpoint(output_dir: str) -> Optional[Tuple[int, str]]:
@@ -109,19 +130,24 @@ def run_with_restarts(
 
     ``max_restarts`` counts *consecutive* restarts that did not get past the previous latest checkpoint: a
     relaunch that reaches a newer checkpoint resets the count, so a long job may be restarted many times, while a
-    crash loop stops after ``max_restarts`` tries. ``target_step``: stop as soon as a valid checkpoint at or
-    beyond it exists, even after a failed launch (a job killed after its final save has finished its work).
-    ``interrupted()`` returns the signal number once the wrapper itself was asked to stop (SIGTERM/SIGINT); the
-    chain then ends with status 128 + signal, without a relaunch."""
+    crash loop stops after ``max_restarts`` tries. ``target_step``: stop once the run has finished (see
+    :func:`run_finished`), even after a failed launch: a job killed after its last artefact has finished its work,
+    one killed before it is launched again and finishes it. ``interrupted()`` returns the signal number once the
+    wrapper itself was asked to stop (SIGTERM/SIGINT/SIGHUP), checked before every launch and after it; the chain then ends
+    with status 128 + signal, without a relaunch."""
     first = True
     no_progress = 0
     last_step = -1
     rc = 1
     while True:
+        sig = interrupted()
+        if sig is not None:  # a signal between two launches: nothing is running to forward it to
+            _LOG.warning("interrupted by signal %d: not relaunching", sig)
+            return 128 + sig
         quarantine_partial(output_dir)
         latest = latest_valid_checkpoint(output_dir)
         step, path = latest if latest else (0, None)
-        if target_step is not None and step >= target_step:
+        if target_step is not None and step >= target_step and run_finished(output_dir, target_step):
             return 0
         if not first:
             no_progress = 0 if step > last_step else no_progress + 1
@@ -146,21 +172,33 @@ def run_with_restarts(
 
 
 class _Launcher:
-    """Runs the command as a child and forwards SIGTERM/SIGINT to it (scheduler preemption, Ctrl-C)."""
+    """Runs the command as a child in its own process group and forwards SIGTERM/SIGINT/SIGHUP to the whole group
+    (scheduler preemption, Ctrl-C, a hangup): a launcher script and every process it started get the signal, not only
+    the script's shell."""
 
     def __init__(self, cmd: Sequence[str]):
         self.cmd = cmd
         self.signal: Optional[int] = None
         self.child: Optional[subprocess.Popen] = None
 
+    def _signal_group(self, signum: int) -> None:
+        if self.child is not None and self.child.poll() is None:
+            try:
+                os.killpg(self.child.pid, signum)  # the child leads its group (start_new_session)
+            except ProcessLookupError:
+                pass
+
     def _forward(self, signum, frame) -> None:
         self.signal = signum
-        if self.child is not None and self.child.poll() is None:
-            self.child.send_signal(signum)
+        self._signal_group(signum)
 
     def __call__(self, path: Optional[str], step: int) -> int:
         argv = [a.replace("{latest}", path or "").replace("{step}", str(step)) for a in self.cmd]
-        self.child = subprocess.Popen(argv)
+        self.child = subprocess.Popen(argv, start_new_session=True)
+        if (
+            self.signal is not None
+        ):  # it arrived while the child was starting, before there was a group to signal
+            self._signal_group(self.signal)
         return self.child.wait()
 
 
@@ -172,7 +210,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument(
         "--max-restarts", type=int, default=3, help="consecutive restarts without a newer checkpoint"
     )
-    parser.add_argument("--target-step", type=int, default=None)
+    parser.add_argument(
+        "--target-step",
+        type=int,
+        default=None,
+        help="end the chain when the run has finished: a valid checkpoint at or beyond this step and the run "
+        "summary (written after the final weights and the export)",
+    )
     parser.add_argument("cmd", nargs=argparse.REMAINDER, help="-- then the launch command")
     args = parser.parse_args(argv)
     cmd = args.cmd[1:] if args.cmd[:1] == ["--"] else args.cmd
@@ -181,7 +225,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     logging.basicConfig(level=logging.INFO, format="[restart] %(message)s")
     launcher = _Launcher(cmd)
     old = {}
-    for sig in (signal.SIGTERM, signal.SIGINT):
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        if sig == signal.SIGHUP and signal.getsignal(sig) == signal.SIG_IGN:
+            continue  # started under nohup: the hangup is meant to be ignored, by the wrapper and by its command
         old[sig] = signal.signal(sig, launcher._forward)
     try:
         return run_with_restarts(

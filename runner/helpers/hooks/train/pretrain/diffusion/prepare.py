@@ -223,19 +223,77 @@ def _validate_benchmark_model(
 HF_REQUIREMENTS = PRIMUS_ROOT / "primus" / "backends" / "diffusion" / "diffusers" / "requirements.txt"
 
 
-def _install_hf_requirements() -> None:
-    """Install the pinned diffusers/transformers for ``model.impl: diffusers`` only.
+# Pins the hook never installs: the image must ship them. The torchao wheel on PyPI carries CUDA extensions that do not
+# load on ROCm (the CI Dockerfile builds torchao from source for that reason), so fetching it would replace the image's
+# working build with a broken one.
+_IMAGE_PROVIDED = ("torchao",)
 
-    Native runs never reach this, so their environment is unchanged. ``PRIMUS_SKIP_PIP=1`` skips the install, as in
-    the AutoModel hook.
+
+def _installed_version(name: str) -> str | None:
+    from importlib import metadata
+
+    try:
+        return metadata.version(name)
+    except metadata.PackageNotFoundError:
+        return None
+
+
+def _read_pins() -> list[Any]:
+    """The applicable requirements of ``requirements.txt`` (blank, comment, option and excluded-marker lines skipped)."""
+    from packaging.requirements import Requirement
+
+    pins = []
+    for line in HF_REQUIREMENTS.read_text().splitlines():
+        line = line.split("#", 1)[0].strip()
+        if not line or line.startswith("-"):
+            continue
+        req = Requirement(line)
+        if req.marker is None or req.marker.evaluate():
+            pins.append(req)
+    return pins
+
+
+def _refuse_old_image_packages(pins: list[Any]) -> None:
+    """Fail before any install when a package the image must provide is installed below its pin."""
+    for req in pins:
+        if req.name not in _IMAGE_PROVIDED:
+            continue
+        installed = _installed_version(req.name)
+        if installed is not None and not req.specifier.contains(installed, prereleases=True):
+            _fail(
+                f"{req.name} {installed} is installed, but model.impl: diffusers needs {req.name}{req.specifier}. "
+                f"This hook does not install {req.name}: the PyPI wheel's compiled extensions do not load on ROCm. "
+                f"Use an image that ships {req.name} built for ROCm at that version, such as the one built from "
+                ".github/workflows/docker/Dockerfile (it builds torchao from source)."
+            )
+
+
+def _install_hf_requirements() -> None:
+    """Install the pinned diffusers, transformers and peft for ``model.impl: diffusers`` only.
+
+    Native runs never reach this. For a diffusers run the install does change the running Python environment: it
+    replaces any of diffusers, transformers and peft that does not meet its pin, and those stay in place for any later
+    run in the same container. It moves nothing else: ``--no-deps`` keeps torch, triton and the other packages as installed,
+    and ``requirements.txt`` is passed as the constraints file. torchao is never installed here: it must come from the
+    image, and the hook refuses to continue when the installed one is older than the pin. ``PRIMUS_SKIP_PIP=1`` skips
+    the install and this check, as in the AutoModel hook.
     """
     if os.environ.get("PRIMUS_SKIP_PIP", "").strip() == "1":
         _log("PRIMUS_SKIP_PIP=1: not installing diffusers/requirements.txt")
         return
-    _log(f"installing {HF_REQUIREMENTS} for model.impl: diffusers")
-    ret = subprocess.run([sys.executable, "-m", "pip", "install", "-q", "-r", str(HF_REQUIREMENTS)])
+    pins = _read_pins()
+    _refuse_old_image_packages(pins)
+    names = [req.name for req in pins if req.name not in _IMAGE_PROVIDED]
+    _log(
+        f"installing {' '.join(names)} (--no-deps, constrained by {HF_REQUIREMENTS}) for model.impl: diffusers"
+    )
+    ret = subprocess.run(
+        [sys.executable, "-m", "pip", "install", "-q", "--no-deps", "-c", str(HF_REQUIREMENTS), *names]
+    )
     if ret.returncode != 0:
-        _fail(f"pip install -r {HF_REQUIREMENTS} failed with exit code {ret.returncode}")
+        _fail(
+            f"pip install {' '.join(names)} (constraints {HF_REQUIREMENTS}) failed with exit code {ret.returncode}"
+        )
 
 
 # Runs in a fresh process, after the install: the installed packages must satisfy requirements.txt, diffusers and

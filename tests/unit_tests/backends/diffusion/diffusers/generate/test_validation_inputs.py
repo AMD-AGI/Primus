@@ -8,6 +8,7 @@
 register its callback (CPU)."""
 
 import pickle
+from types import SimpleNamespace
 
 import pytest
 
@@ -50,6 +51,21 @@ def test_conditioning_file_with_an_arbitrary_object_is_refused(tmp_path, capfd):
     with pytest.raises((pickle.UnpicklingError, RuntimeError)):
         validation.load_conditioning(str(path))
     assert "ran at load time" not in capfd.readouterr().out
+
+
+@pytest.mark.parametrize("batch_size", [1, 2, 5])
+def test_the_sample_count_comes_from_the_config_not_from_the_ranks_batch(batch_size):
+    """With ``drop_last: false`` two ranks can hold batches of different sizes in one step. Every rank must run the same
+    number of sharded forwards, so the count is ``num_samples`` whatever the batch size, and the prompts cycle.
+    """
+    callback = validation.ValidationSampler()
+    callback.cfg = validation.ValidationConfig(every_n_steps=1, num_samples=3)
+    callback._fixed = None
+    prompts = torch.arange(batch_size, dtype=torch.float32).view(batch_size, 1, 1)
+    batch = {"latents": torch.zeros(batch_size, 4, 2), "conditioning": {"encoder_hidden_states": prompts}}
+    shape, conds, negative = callback._inputs(SimpleNamespace(last_batch=batch))
+    assert shape == (4, 2) and negative is None
+    assert [int(c["encoder_hidden_states"].item()) for c in conds] == [i % batch_size for i in range(3)]
 
 
 def test_generate_package_must_register_the_validation_callback(monkeypatch):

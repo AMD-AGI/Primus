@@ -22,8 +22,9 @@ Random numbers: with a ``generator`` (the loop passes its per-rank CPU generator
 ``eps``, ``noise``, ``t`` in this order from that generator, so a run is reproducible and resumable and every
 data-parallel rank draws its own noise. With ``generator=None`` the global RNGs are used exactly as native does (the
 device RNG for ``eps`` / ``noise``, the CPU RNG for ``t``). On CUDA the generator path draws on the CPU and moves the
-tensors, so the stream differs from native's device stream (statistically the same, not bitwise; on CPU both paths are
-bitwise equal to native for equal seeds, which ``test_flux_objective.py`` checks).
+tensors, so the stream differs from native's device stream (statistically the same, not bitwise). On CPU both paths make
+the same calls in the same order as native, so they should be bitwise equal to native for equal seeds
+(``test_flux_objective.py`` checks the generator use and the loss, not equality with the native model).
 
 The timestep draw is fixed (``t ~ U(0, 1)``), so building the objective refuses the ``primus_diffusion_objective``
 options that would select another one (``profile``, ``timestep_draw``, ``timestep_scheme``, ``shift``, ``logit_mean``,
@@ -154,10 +155,13 @@ class FluxMLPerfObjective:
             return _train_t(bsz, like.device, self.dtype, generator)
         if "timestep" not in batch:
             raise ValueError("MLPerf FLUX evaluation requires per-sample integer `timestep` metadata.")
-        # checked where the ids live (the data source's CPU tensor: a host op), before the move to the device: checking
-        # on the device is a blocking read per eval batch
         raw = batch["timestep"].to(dtype=torch.int64).reshape(-1)
-        if raw.shape[0] != bsz or bool(((raw < 0) | (raw >= EVAL_TIMESTEP_LEVELS)).any()):
+        bad_count = raw.shape[0] != bsz
+        # The data source checks the range on the host, when it builds the batch. By the time the objective runs,
+        # ``infer_batch`` has moved the batch to the device, where a value check is a blocking read on every evaluation
+        # batch: the values are read only when they are still on the host (a batch that did not come from the source).
+        out_of_range = raw.device.type == "cpu" and bool(((raw < 0) | (raw >= EVAL_TIMESTEP_LEVELS)).any())
+        if bad_count or out_of_range:
             raise ValueError(
                 "MLPerf FLUX evaluation timesteps must have one integer value in [0, 7] per sample."
             )

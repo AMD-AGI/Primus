@@ -13,11 +13,12 @@ that is off costs one no-op callback.
 from __future__ import annotations
 
 import logging
-from typing import Any
+from typing import Any, Dict, Mapping
 
 from primus.backends.diffusion.diffusers.protocols import (
     BaseStepCallback,
     extension_points,
+    register_state_provider,
     register_step_callback,
     register_step_guard,
 )
@@ -67,7 +68,7 @@ class ResilienceCallback(BaseStepCallback):
         self.guard.min_steps = cfg.spike_min_steps
         self.guard.max_rollbacks = cfg.max_rollbacks
         self.guard.max_consecutive_skips = cfg.max_consecutive_skips
-        self.guard.reset_run_state(cfg.spike_window)
+        self.guard.begin_run(cfg.spike_window)  # keeps the window a resume loaded before this call
         for part in self.parts:
             part.on_train_begin(trainer)
 
@@ -93,6 +94,7 @@ class ResilienceCallback(BaseStepCallback):
         for part in self.parts:
             part.on_train_end(trainer)
         self.parts = []
+        self.guard.end_run()
 
     def on_train_abort(self, trainer: Any) -> None:
         for part in self.parts:
@@ -100,13 +102,23 @@ class ResilienceCallback(BaseStepCallback):
             if handler is not None:
                 handler(trainer)
         self.parts = []
+        self.guard.end_run()
 
 
 class _SpikeGuardAdapter:
-    """The guard object is built once at import; the callback configures it per run."""
+    """The guard object is built once at import; the callback configures it per run. It is also the state provider
+    that puts the guard's window and counters into every checkpoint."""
+
+    name = "spike_guard"  #: the key of its state in ``trainer_state.pt``
 
     def __init__(self, callback: ResilienceCallback) -> None:
         self._cb = callback
+
+    def state_dict(self) -> Dict[str, Any]:
+        return self._cb.guard.state_dict()
+
+    def load_state_dict(self, state: Mapping[str, Any]) -> None:
+        self._cb.guard.load_state_dict(state)
 
     @property
     def needs_loss(self) -> bool:
@@ -126,4 +138,6 @@ class _SpikeGuardAdapter:
 
 if not any(isinstance(c, ResilienceCallback) for c in extension_points.step_callbacks):
     _callback = register_step_callback(ResilienceCallback())
-    register_step_guard(_SpikeGuardAdapter(_callback))
+    _adapter = _SpikeGuardAdapter(_callback)
+    register_step_guard(_adapter)
+    register_state_provider(_adapter)

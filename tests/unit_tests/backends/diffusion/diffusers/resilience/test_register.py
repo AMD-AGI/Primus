@@ -33,6 +33,8 @@ def test_load_all_registers_resilience_and_metrics_once():
     guards = [type(g).__name__ for g in extension_points.step_guards]
     # other components (the MLPerf stop guard) register their own guards
     assert guards.count("_SpikeGuardAdapter") == 1 and guards.count("MLPerfStopGuard") <= 1
+    # the guard's window and counters travel in every checkpoint through the state-provider hook
+    assert "spike_guard" in extension_points.state_providers
 
 
 def test_everything_is_off_by_default_and_metrics_are_added(tmp_path, fresh_options):
@@ -160,3 +162,35 @@ def test_spike_min_steps_zero_is_honoured(fresh_options):
     options.load({SECTION: {"spike_min_steps": 0, "spike_window": 5}})
     c = ResilienceConfig.from_options()
     assert c.spike_min_steps == 0 and c.spike_window == 5
+
+
+def test_a_slow_train_begin_does_not_trip_the_watchdog_before_the_first_step(fresh_options, monkeypatch):
+    """The MLPerf warm-up (priority 60) and the MLflow setup (priority 100) run in ``on_train_begin`` after the
+    resilience callback (priority 50), outside ``busy()``; the watchdog counts from the first step."""
+    import time
+    import types
+
+    from primus.backends.diffusion.diffusers.resilience.config import SECTION
+    from primus.backends.diffusion.diffusers.resilience.hang import StepWatchdog
+
+    tripped = []
+    monkeypatch.setattr(StepWatchdog, "_abort", staticmethod(tripped.append))  # not os._exit
+    options.load({SECTION: {"hang_timeout_s": 0.4}})
+
+    class Trainer:
+        output_dir = None
+        step = 0
+        busy_depth = 0
+        engine = types.SimpleNamespace(async_checkpoint=False, checkpoint_stats={})
+
+        def wait_for_saves(self):
+            pass
+
+    trainer = Trainer()
+    callback = ResilienceCallback()
+    callback.on_train_begin(trainer)
+    time.sleep(1.2)  # the warm-up of another callback: three times the timeout
+    assert tripped == []
+    callback.on_step_begin(trainer, 1)
+    callback.on_train_end(trainer)
+    assert tripped == []

@@ -13,6 +13,9 @@ external monitor can see a live-but-stuck rank) and the stall check: no step beg
 every thread's stack (faulthandler) to ``stacks_rank<r>.txt`` and stderr and aborts the process with
 ``HANG_EXIT_CODE``, because a thread blocked in a collective cannot be interrupted from Python.
 
+The thread starts when the first step begins, not at ``on_train_begin``: what other callbacks do at train begin
+(the MLPerf warm-up, the MLflow setup) is not a step and can take longer than the timeout.
+
 The collective timeout of the process group (``collective_timeout_s``) is applied where the group is created
 (the trainer); the watchdog is the second line and also catches stalls outside collectives.
 
@@ -102,10 +105,10 @@ class StepWatchdog(BaseStepCallback):
         if self.heartbeat_dir is None and getattr(trainer, "output_dir", None):
             self.heartbeat_dir = os.path.join(trainer.output_dir, "heartbeat")
         self._progress(getattr(trainer, "step", 0))
-        self.start()
 
     def on_step_begin(self, trainer: Any, step: int) -> None:
         self._progress(step)
+        self.start()  # the first step starts the thread; later steps find it running
 
     def on_step_end(self, trainer: Any, step: int, metrics) -> None:
         self._progress(step)

@@ -96,6 +96,12 @@ class ResilienceConfig:
             raise ValueError(f"{p}heartbeat_interval_s must be > 0, got {cfg.heartbeat_interval_s}")
         if cfg.spike_window < 1:
             raise ValueError(f"{p}spike_window must be >= 1, got {cfg.spike_window}")
+        if cfg.spike_factor and cfg.spike_window < cfg.spike_min_steps:
+            raise ValueError(
+                f"{p}spike_window {cfg.spike_window} is below {p}spike_min_steps {cfg.spike_min_steps}: the window "
+                "never holds enough losses for a median, so only a non-finite loss would be caught. Raise "
+                f"{p}spike_window or lower {p}spike_min_steps"
+            )
         if cfg.spike_action not in ("skip", "rollback"):
             raise ValueError(f"{p}spike_action must be 'skip' or 'rollback', got {cfg.spike_action!r}")
         if cfg.spike_factor and cfg.spike_factor <= 1.0:

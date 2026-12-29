@@ -250,6 +250,59 @@ def test_load_validates_stage_boundary_and_paths(tmp_path):
         load({"load_from_pretrained_path": str(tmp_path / "idx"), "stage": "low_noise"})
 
 
+def _stock_pipeline(root):
+    """A pipeline directory as diffusers ships it: no ``primus_wan.json`` next to the weights, so nothing but the
+    folder name says which expert a directory holds."""
+    high, low = write_pipeline(root)
+    for sub in ("transformer", "transformer_2"):
+        (root / sub / "primus_wan.json").unlink()
+    return high, low
+
+
+@pytest.mark.parametrize("stage,sub", [(LOW_NOISE, "transformer"), (HIGH_NOISE, "transformer_2")])
+def test_a_subfolder_that_is_the_other_experts_is_refused(tmp_path, stage, sub):
+    """An explicit ``subfolder`` skipped the stage-to-folder mapping: ``stage: low_noise`` with ``subfolder:
+    transformer`` loaded the high-noise weights and trained them as the low-noise expert, with nothing to say so.
+    """
+    _stock_pipeline(tmp_path)
+    other = HIGH_NOISE if stage == LOW_NOISE else LOW_NOISE
+    with pytest.raises(ValueError, match=rf"subfolder '{sub}' is the {other} expert.*stage is {stage}"):
+        PrimusWan22A14BTransformer.load(
+            {"load_from_pretrained_path": str(tmp_path), "stage": stage, "subfolder": sub}
+        )
+
+
+def test_an_explicit_subfolder_that_agrees_with_the_stage_or_names_no_stock_expert_loads(tmp_path):
+    high, low = _stock_pipeline(tmp_path)
+    x, t, text = inputs()
+    cond = {"encoder_hidden_states": text}
+    base = {"load_from_pretrained_path": str(tmp_path)}
+    (tmp_path / "mine").symlink_to(tmp_path / "transformer_2")  # a folder that is not one of the stock names
+    with torch.no_grad():
+        for stage, sub, expected in (
+            (HIGH_NOISE, "transformer", high),
+            (LOW_NOISE, "transformer_2", low),
+            (LOW_NOISE, "mine", low),
+        ):
+            model = PrimusWan22A14BTransformer.load({**base, "stage": stage, "subfolder": sub})
+            torch.testing.assert_close(model.predict(x, t, cond), expected.predict(x, t, cond))
+            assert model.stage == stage
+
+
+def test_a_misspelled_model_config_key_is_refused(tmp_path):
+    """``sigma_window_mod: clamp`` was ignored and the run sampled with the default ``truncate``."""
+    write_pipeline(tmp_path)
+    base = {"load_from_pretrained_path": str(tmp_path), "stage": "high_noise"}
+    with pytest.raises(
+        ValueError, match=r"does not read: \['sigma_window_mod'\].*did you mean 'sigma_window_mode'"
+    ):
+        PrimusWan22A14BTransformer.load({**base, "sigma_window_mod": "clamp"})
+    with pytest.raises(ValueError, match=r"does not read: \['dtype'\]"):
+        PrimusWan22A14BTransformer.load({**base, "dtype": "bf16"})
+    for key, value in (("sigma_window_mode", "clamp"), ("boundary_ratio", B), ("subfolder", "transformer")):
+        PrimusWan22A14BTransformer.load({**base, key: value})  # every key the loader reads is accepted
+
+
 def test_checkpoint_roundtrip_keeps_the_stage_and_refuses_the_other_expert(tmp_path):
     m = tiny(LOW_NOISE, seed=5, boundary=0.9)
     m.save_pretrained(tmp_path / "final")

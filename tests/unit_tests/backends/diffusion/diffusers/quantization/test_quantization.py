@@ -475,6 +475,50 @@ def test_precision_state_records_every_option_that_changes_a_linear(caplog):
     assert not [r for r in caplog.records if "different precision" in r.getMessage()]
 
 
+def test_a_key_that_no_linear_reads_warns_once(caplog, monkeypatch):
+    """Setting a key whose mode is not active is accepted and does nothing: one warning names it."""
+    import logging
+
+    monkeypatch.setattr(prec, "_warned_inert", set(), raising=False)  # the once-per-process memory
+    inert = [
+        ({"linear": "mxfp8", "mxfp4_sensitive_layers": True}, "mxfp4_sensitive_layers"),
+        ({"linear": "mxfp4", "mxfp4_backward": "fp8", "mxfp4_gradient_sr": True}, "mxfp4_gradient_sr"),
+        ({"linear": "mxfp4", "fp8_format": "hybrid"}, "fp8_format"),
+        (
+            {"linear": "fp8", "mxfp4_sensitive_layers": True, "mxfp4_sensitive_start": 1},
+            "mxfp4_sensitive_start",
+        ),
+    ]
+    for opts, key in inert:
+        load(opts)
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger=prec.__name__):
+            prec.Precision.from_options()
+            prec.Precision.from_options()  # the same recipe again: the warning is not repeated
+        warned = [r.getMessage() for r in caplog.records if "has no effect" in r.getMessage()]
+        assert len(warned) == 1 and key in warned[0], (opts, warned)
+    # keys that are read, defaults written out, and a recipe that is off say nothing
+    quiet = [
+        {
+            "linear": "mxfp4",
+            "mxfp4_gradient_sr": True,
+            "mxfp4_sensitive_layers": True,
+            "mxfp4_sensitive_start": 1,
+        },
+        {"linear": "mxfp4", "mxfp4_backward": "fp8", "mxfp4_gradient_sr": False},
+        {"linear": "fp8", "fp8_format": "hybrid"},
+        {"linear": "mxfp8", "fp8_format": "e4m3", "mxfp4_preshuffle": True},
+        {"linear": "fp8", "groups": {"attn": "mxfp4"}, "mxfp4_sensitive_layers": True},
+        {"linear": "bf16", "fp8_format": "hybrid", "mxfp4_sensitive_layers": True},
+    ]
+    for opts in quiet:
+        load(opts)
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger=prec.__name__):
+            prec.Precision.from_options()
+        assert not [r for r in caplog.records if "has no effect" in r.getMessage()], opts
+
+
 def test_model_with_default_quant_filters_is_refused():
     class Plain(PrimusDiffusionModel, WanTransformer3DModel):
         capabilities = Capabilities(fp8=True)

@@ -11,7 +11,11 @@ Torch-free, so the choices are validated (and a typo fails) before Primus-Turbo 
 ``linear``            ``bf16`` (default, no swap) | ``fp8`` | ``mxfp8`` | ``mxfp6`` | ``mxfp4``
 ``fp8_granularity``   ``tensorwise`` (the only one supported; rowwise and blockwise are refused)
 ``fp8_format``        ``e4m3`` (default) | ``e5m2`` | ``hybrid``: the format of ``fp8`` and ``mxfp8`` linears; MXFP8
-                      takes ``e4m3`` only (another value is refused: the MXFP8 GEMM was not checked with the others)
+                      takes ``e4m3`` only (another value is refused: the MXFP8 GEMM was not checked with the others).
+                      Turbo's ``gemm_fp8`` uses the same format for the backward: ``e4m3`` quantizes the output gradient
+                      as E4M3 too, ``e5m2`` runs the forward in E5M2, and ``hybrid`` is E4M3 forward with E5M2 gradients,
+                      the recipe of ``mxfp4_backward: fp8`` and of the sensitive band. The effect of the default
+                      ``e4m3`` gradients on training has not been measured
 ``mxfp4_backward``    ``mxfp4`` (default) | ``fp8`` | ``bf16``: precision of both backward GEMMs. ``fp8`` is tensorwise
                       with the output gradient in E5M2 and the weight and the activation in E4M3, the recipe of
                       ``fp8_format: hybrid`` in Turbo's FP8 backward, so it is the same before and after
@@ -91,17 +95,24 @@ Torch-free, so the choices are validated (and a typo fails) before Primus-Turbo 
 
 Capabilities a mode needs: ``fp8`` -> ``fp8``; ``mxfp8``, ``mxfp6`` and ``mxfp4`` -> ``mx``.
 
+A key that no linear of the recipe reads is accepted and has no effect: the ``mxfp4_*`` keys without an MXFP4 linear, the
+band keys with ``mxfp4_sensitive_layers`` off, ``mxfp4_gradient_sr`` unless ``mxfp4_backward`` is ``mxfp4``, and
+``fp8_format`` without an FP8 or MXFP8 linear. Setting one to a non-default value logs one warning naming the keys.
+
 Which linears are eligible is the model's call (``quant_filters()``); the alignment each GEMM needs is
 checked on top of that (:meth:`Precision.feature_multiple`).
 """
 
 from __future__ import annotations
 
+import logging
 import re
 from dataclasses import dataclass
 from typing import Dict, Optional, Tuple
 
 from primus.backends.diffusion.diffusers import options
+
+logger = logging.getLogger(__name__)
 
 SECTION = "primus_diffusion_precision"
 #: the A6W4 FSDP2 gather's one-pass copy-out switch (a key of the ``mxfp6_prequant_gather`` family, default on): its name in the section, and
@@ -190,6 +201,23 @@ A6W4_IN_ALIGN = 1024
 #: MXFP4 packs two values per byte: HIPBLASLT needs 128, AITER needs the contraction dim a multiple of 256.
 FP4_ALIGN = 128
 AITER_K_MULTIPLE = 256
+
+#: option key -> ``Precision`` field, for the keys whose name differs from the field's
+_KEY_FIELD = {
+    "mxfp4_sensitive_layers": "band",
+    "mxfp4_sensitive_start": "band_start",
+    "mxfp4_sensitive_end": "band_end",
+    "mxfp4_sensitive_precision": "band_precision",
+}
+_BAND_KEYS = ("mxfp4_sensitive_start", "mxfp4_sensitive_end", "mxfp4_sensitive_precision")
+_MXFP4_KEYS = (
+    "mxfp4_backward",
+    "mxfp4_gradient_sr",
+    "mxfp4_preshuffle",
+    "mxfp4_sensitive_layers",
+) + _BAND_KEYS
+#: the inert keys already warned about in this process (``from_options`` runs at setup, in the hooks and at every save)
+_warned_inert: set = set()
 
 # ``blocks.N.`` and prefixed forms such as ``transformer_blocks.N.``
 _BLOCK_RE = re.compile(r"(?:^|\.)((?:\w+_)*blocks)\.(\d+)(?:\.|$)")
@@ -287,6 +315,7 @@ class Precision:
             mxfp6_prequant_gather_one_pass_copy_out=options.flag(ONE_PASS_KEY, True),
         )
         p.validate_recipe()
+        p.warn_inert_settings()
         return p
 
     def validate_recipe(self) -> None:
@@ -377,6 +406,42 @@ class Precision:
             raise ValueError(
                 f"{SECTION}.fprop_switch_scaling is the scale of the A6W4 -> FP8 forward switch, and no linear runs the "
                 "A6W4 forward (mxfp6 with mxfp6_fprop_weight: mxfp4), so it would be ignored: remove it"
+            )
+
+    def inert_settings(self) -> Tuple[Tuple[str, str], ...]:
+        """``(key, why)`` for every key set to a non-default value that no linear of this recipe reads."""
+        modes = self.modes_in_use()
+        if not modes:
+            return ()  # no low-precision linear at all: the recipe is off, its keys may be kept for a switch back on
+        mx4 = "mxfp4" in modes
+        inert = []
+        if not mx4:
+            inert += [(key, "no linear runs mxfp4") for key in _MXFP4_KEYS]
+        else:
+            if self.mxfp4_backward != "mxfp4":
+                inert.append(("mxfp4_gradient_sr", f"mxfp4_backward is {self.mxfp4_backward}, not mxfp4"))
+            if not self.band:
+                inert += [(key, "mxfp4_sensitive_layers is off") for key in _BAND_KEYS]
+        if not {"fp8", "mxfp8"} & set(modes):
+            inert.append(("fp8_format", "no linear runs fp8 or mxfp8"))
+        defaults = type(self).__dataclass_fields__
+        return tuple(
+            (key, why)
+            for key, why in inert
+            if options.explicit(f"{SECTION}.{key}")
+            and getattr(self, _KEY_FIELD.get(key, key)) != defaults[_KEY_FIELD.get(key, key)].default
+        )
+
+    def warn_inert_settings(self) -> None:
+        """Log once per process which set keys have no effect (see :meth:`inert_settings`)."""
+        inert = self.inert_settings()
+        names = tuple(key for key, _ in inert)
+        if names and names not in _warned_inert:
+            _warned_inert.add(names)
+            logger.warning(
+                "%s: set, but no linear of this recipe reads it, so it has no effect: %s",
+                SECTION,
+                "; ".join(f"{key} ({why})" for key, why in inert),
             )
 
     def _validate_a6w4(self) -> None:

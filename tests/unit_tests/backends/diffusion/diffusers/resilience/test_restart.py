@@ -6,6 +6,7 @@
 
 """Restart wrapper: latest valid checkpoint, partial directories ignored/quarantined, bounded retries."""
 
+import json
 import os
 import sys
 
@@ -146,12 +147,235 @@ def test_wrapper_signal_is_forwarded_and_not_relaunched(tmp_path):
     assert count.read_text() == "x"
 
 
+def _alive(pid):
+    """Running, as opposed to gone or a zombie that nobody has reaped yet."""
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            return f.read().rsplit(")", 1)[1].split()[0] != "Z"
+    except OSError:
+        return False
+
+
+def test_wrapper_signal_reaches_what_a_shell_launcher_started(tmp_path):
+    """A launcher script that runs torchrun is a shell around it: the signal has to reach the process the script
+    started, not only the shell (which dies and leaves it running)."""
+    import signal
+    import subprocess
+    import time
+
+    (tmp_path / "grand.py").write_text(
+        f"import os,time\nopen({str(tmp_path / 'grand.pid')!r},'w').write(str(os.getpid()))\ntime.sleep(60)\n"
+    )
+    launcher = tmp_path / "launch.sh"
+    launcher.write_text(f"#!/bin/bash\n{sys.executable} {tmp_path / 'grand.py'}\necho launcher finished\n")
+    launcher.chmod(0o755)
+    out = tmp_path / "ckpt"
+    out.mkdir()
+    p = subprocess.Popen(
+        [sys.executable, "-m", "primus.backends.diffusion.diffusers.resilience.restart", "--output-dir", str(out),
+         "--max-restarts", "5", "--", str(launcher)],
+    )  # fmt: skip
+    pid = None
+    try:
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline and not (tmp_path / "grand.pid").exists():
+            time.sleep(0.05)
+        time.sleep(0.2)  # the pid is written before the file is closed: let it land
+        pid = int((tmp_path / "grand.pid").read_text())
+        p.send_signal(signal.SIGTERM)
+        assert p.wait(timeout=30) == 128 + signal.SIGTERM
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline and _alive(pid):
+            time.sleep(0.05)
+        assert not _alive(pid), "the process the launcher script started is still running"
+    finally:
+        if p.poll() is None:
+            p.kill()
+        if pid is not None and _alive(pid):
+            os.kill(pid, signal.SIGKILL)
+
+
+def _shell_launcher(tmp_path):
+    """A launcher script around a long-running process that records its pid (a torchrun inside a shell script)."""
+    (tmp_path / "grand.py").write_text(
+        f"import os,time\nopen({str(tmp_path / 'grand.pid')!r},'w').write(str(os.getpid()))\ntime.sleep(60)\n"
+    )
+    launcher = tmp_path / "launch.sh"
+    launcher.write_text(f"#!/bin/bash\n{sys.executable} {tmp_path / 'grand.py'}\necho launcher finished\n")
+    launcher.chmod(0o755)
+    out = tmp_path / "ckpt"
+    out.mkdir()
+    return launcher, out
+
+
+def _wait_for_pid(path):
+    import time
+
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline and not path.exists():
+        time.sleep(0.05)
+    time.sleep(0.2)  # the pid is written before the file is closed: let it land
+    return int(path.read_text())
+
+
+def test_a_hangup_to_the_wrappers_process_group_ends_the_launched_job(tmp_path):
+    """The command runs in its own session, so the hangup that a shell sends its job when the terminal or the SSH
+    session closes reaches only the wrapper. The wrapper has to forward it: it used to die and leave the launcher's
+    process holding the GPUs."""
+    import signal
+    import subprocess
+    import time
+
+    launcher, out = _shell_launcher(tmp_path)
+    p = subprocess.Popen(
+        [sys.executable, "-m", "primus.backends.diffusion.diffusers.resilience.restart", "--output-dir", str(out),
+         "--max-restarts", "5", "--", str(launcher)],
+        start_new_session=True,  # a job of its own, as under a shell: its group is what the hangup is sent to
+    )  # fmt: skip
+    pid = None
+    try:
+        pid = _wait_for_pid(tmp_path / "grand.pid")
+        os.killpg(p.pid, signal.SIGHUP)
+        assert p.wait(timeout=30) == 128 + signal.SIGHUP  # forwarded, then no relaunch
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline and _alive(pid):
+            time.sleep(0.05)
+        assert not _alive(pid), "the process the launcher script started is still running after the hangup"
+    finally:
+        if p.poll() is None:
+            p.kill()
+        if pid is not None and _alive(pid):
+            os.kill(pid, signal.SIGKILL)
+
+
+def test_a_wrapper_started_with_the_hangup_ignored_keeps_ignoring_it(tmp_path):
+    """``nohup`` starts a job with SIGHUP ignored so that it survives the terminal: the wrapper must not turn that
+    into a forwarded signal that ends the chain."""
+    import signal
+    import subprocess
+    import time
+
+    launcher, out = _shell_launcher(tmp_path)
+    p = subprocess.Popen(
+        [sys.executable, "-m", "primus.backends.diffusion.diffusers.resilience.restart", "--output-dir", str(out),
+         "--max-restarts", "5", "--", str(launcher)],
+        start_new_session=True,
+        preexec_fn=lambda: signal.signal(signal.SIGHUP, signal.SIG_IGN),
+    )  # fmt: skip
+    pid = None
+    try:
+        pid = _wait_for_pid(tmp_path / "grand.pid")
+        os.killpg(p.pid, signal.SIGHUP)
+        time.sleep(1.0)
+        assert p.poll() is None and _alive(pid), "an ignored hangup ended the wrapper or its command"
+        p.send_signal(signal.SIGTERM)
+        assert p.wait(timeout=30) == 128 + signal.SIGTERM
+    finally:
+        if p.poll() is None:
+            p.kill()
+        if pid is not None and _alive(pid):
+            os.kill(pid, signal.SIGKILL)
+
+
+def test_a_signal_between_two_launches_ends_the_chain(tmp_path):
+    calls = []
+    answers = iter([None, 15])  # nothing after the first launch returned; SIGTERM arrives before the second
+
+    def launch(path, step):
+        calls.append(step)
+        return 1
+
+    rc = restart.run_with_restarts(launch, str(tmp_path), max_restarts=5, interrupted=lambda: next(answers))
+    assert rc == 128 + 15 and calls == [0]  # no relaunch
+
+
+def test_a_signal_that_arrived_while_the_child_started_is_still_delivered(tmp_path):
+    import signal
+
+    launcher = restart._Launcher([sys.executable, "-c", "import time; time.sleep(60)"])
+    launcher.signal = signal.SIGTERM  # recorded by the handler before the child existed
+    assert restart.normalize_exit_code(launcher(None, 0)) == 128 + signal.SIGTERM
+
+
+def _summary(out, steps_completed):
+    """What a finished run writes last (``metrics/summary.py``), reduced to the field the wrapper reads."""
+    (out / restart._SUMMARY).write_text(json.dumps({"steps_completed": steps_completed}))
+
+
 def test_target_step_reached_means_done(tmp_path):
     _make(tmp_path, 50)
+    _summary(tmp_path, 50)  # the run also finished writing its final weights, the export and the summary
     assert (
         restart.run_with_restarts(lambda p, s: pytest.fail("must not launch"), str(tmp_path), target_step=50)
         == 0
     )
+
+
+def test_target_step_is_not_done_before_the_run_summary_exists(tmp_path):
+    """A valid step_N exists once the last checkpoint is saved, but final/, the export and the summary come after it:
+    a launch killed in between has not finished, and the chain must run it again."""
+    _make(tmp_path, 50)
+    launches = []
+
+    def launch(path, step):
+        launches.append((path, step))
+        _summary(tmp_path, 50)  # the relaunch finishes the run
+        return 0
+
+    assert restart.run_with_restarts(launch, str(tmp_path), target_step=50) == 0
+    assert launches == [(str(tmp_path / "step_50"), 50)]
+
+
+def test_a_summary_of_an_earlier_shorter_run_does_not_count(tmp_path):
+    _make(tmp_path, 100)
+    _summary(tmp_path, 60)  # an earlier run of this directory ended at step 60
+    assert not restart.run_finished(str(tmp_path), 100)
+    (tmp_path / restart._SUMMARY).write_text("{")  # a torn or unreadable file
+    assert not restart.run_finished(str(tmp_path), 100)
+    (tmp_path / restart._SUMMARY).write_text("{}")  # no steps_completed
+    assert not restart.run_finished(str(tmp_path), 100)
+    _summary(tmp_path, 100)
+    assert restart.run_finished(str(tmp_path), 100)
+    assert not restart.run_finished(str(tmp_path / "missing"), 1)
+
+
+def test_the_summary_name_is_the_one_a_run_writes():
+    from primus.backends.diffusion.diffusers.metrics.summary import FILE_NAME
+
+    assert restart._SUMMARY == FILE_NAME
+
+
+def test_a_run_killed_while_writing_final_is_not_finished_and_a_relaunch_finishes_it(tmp_path):
+    """With the real loop: killed inside ``save_pretrained(final)``, the last checkpoint exists but the run is not
+    finished; the relaunch resumes from it, writes final/ and the summary, and then it is."""
+    from primus.backends.diffusion.diffusers.metrics.register import MetricsCallback
+    from primus.backends.diffusion.diffusers.protocols import ExtensionPoints
+    from tests.unit_tests.backends.diffusion.diffusers.resilience.helpers import (
+        build_loop,
+    )
+
+    out = tmp_path / "run"
+    ext = ExtensionPoints()
+    ext.add_step_callback(MetricsCallback())
+    loop = build_loop(3, out=out, save_steps=3, ext=ext)
+
+    def killed(path, dtype=None):
+        os.makedirs(path, exist_ok=True)
+        (out / "final" / "config.json").write_text("{")  # a partial file
+        raise KeyboardInterrupt("killed while writing final/")
+
+    loop.engine.save_pretrained = killed
+    with pytest.raises(KeyboardInterrupt):
+        loop.run(resume=False)
+    assert restart.latest_valid_checkpoint(str(out))[0] == 3  # the checkpoint is complete ...
+    assert not restart.run_finished(str(out), 3)  # ... the run is not
+
+    ext2 = ExtensionPoints()
+    ext2.add_step_callback(MetricsCallback())
+    relaunched = build_loop(3, out=out, save_steps=3, ext=ext2)
+    relaunched.run(resume=True)
+    assert relaunched.step == 3 and (out / "final").is_dir()
+    assert restart.run_finished(str(out), 3)
 
 
 def test_cli_relaunches_a_command_with_placeholders(tmp_path):

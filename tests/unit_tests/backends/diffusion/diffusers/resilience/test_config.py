@@ -82,3 +82,18 @@ def test_bad_values_raise(fresh_options):
     options.load({config.SECTION: {"spike_factor": 0.5}})
     with pytest.raises(ValueError):
         config.ResilienceConfig.from_options()
+
+
+def test_a_spike_window_below_the_warmup_is_refused(fresh_options):
+    """The median would never be taken: the guard would catch only non-finite losses while reporting itself on."""
+    options.load({config.SECTION: {"spike_factor": 3, "spike_window": 5}})  # spike_min_steps defaults to 10
+    with pytest.raises(ValueError, match=r"spike_window 5 .*spike_min_steps 10"):
+        config.ResilienceConfig.from_options()
+    options.load({config.SECTION: {"spike_factor": 3, "spike_window": 5, "spike_min_steps": 5}})
+    assert (
+        config.ResilienceConfig.from_options().spike_window == 5
+    )  # equal: the window fills at the warm-up's end
+    options.load({config.SECTION: {"spike_factor": 3, "spike_window": 1, "spike_min_steps": 0}})
+    assert config.ResilienceConfig.from_options().spike_min_steps == 0  # no warm-up: any window will do
+    options.load({config.SECTION: {"spike_window": 5}})  # the guard is off: nothing to refuse
+    assert config.ResilienceConfig.from_options().spike_factor == 0

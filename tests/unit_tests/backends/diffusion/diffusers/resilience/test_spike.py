@@ -93,7 +93,9 @@ def _registered_ext(action, **kw):
     ext = ExtensionPoints()
     callback = ResilienceCallback()
     ext.add_step_callback(callback)
-    ext.add_step_guard(_SpikeGuardAdapter(callback))
+    adapter = _SpikeGuardAdapter(callback)
+    ext.add_step_guard(adapter)
+    ext.add_state_provider(adapter)  # its window and counters go into every checkpoint
     options.load({SECTION: {"spike_factor": 4, "spike_action": action, "spike_min_steps": 3, **kw}})
     return ext
 
@@ -165,11 +167,20 @@ def test_rollback_skips_the_bad_window_so_a_deterministic_spike_does_not_recur(t
 
 def test_rollback_reseeds_the_noise(tmp_path, make_ext):
     loop = build_loop(8, out=tmp_path, save_steps=4, ext=make_ext("rollback"), make=_spiky(6, 1))
+    after_rollback = []
+    rollback = loop._rollback
+
+    def spy(bad_step):
+        it = rollback(bad_step)
+        after_rollback.append(loop.generator.get_state().clone())  # before any step draws from it again
+        return it
+
+    loop._rollback = spy
     loop.run(resume=False)
-    assert loop.rollbacks == 1
-    # the generator was reseeded with an offset of the rollback count, not restored to the checkpoint state
+    assert loop.rollbacks == 1 and len(after_rollback) == 1
+    # the generator was reseeded with an offset of the rollback count, not left at the checkpoint's state
     ref = torch.Generator().manual_seed(loop._seed + 1_000_003)
-    assert loop.generator.get_state().shape == ref.get_state().shape
+    assert torch.equal(after_rollback[0], ref.get_state())
 
 
 def test_rollback_drops_the_guards_view_of_rolled_back_steps(tmp_path, make_ext):
@@ -293,3 +304,78 @@ def test_min_steps_zero_means_no_warmup_and_state_resets_per_run():
     g.reset_run_state(window=7)
     assert (g.consecutive_rollbacks, g.consecutive_skips, g._rolled_back_from) == (0, 0, -1)
     assert (len(g.history), g.history.maxlen) == (0, 7)
+
+
+# ------------------------------------------------------------------------------------------ the guard's state in a checkpoint
+def test_a_resumed_run_keeps_the_window_and_skips_the_spike_the_uninterrupted_run_skips(
+    tmp_path, fresh_options
+):
+    def skipped_steps(history, first_step):
+        return [first_step + i for i, m in enumerate(history) if m.get("skipped")]
+
+    whole = build_loop(8, ext=_registered_ext("skip"), make=_spiky(6, 10**6))  # batch 6 is step 7
+    assert skipped_steps(whole.run(resume=False), 1) == [7]
+
+    out = tmp_path / "run"
+    first = build_loop(4, out=out, save_steps=4, ext=_registered_ext("skip"), make=_spiky(6, 10**6))
+    first.run(resume=False)
+    # a new process: new guard, empty window; the checkpoint at step 4 carries the four accepted losses
+    resumed = build_loop(8, out=out, save_steps=4, ext=_registered_ext("skip"), make=_spiky(6, 10**6))
+    history = resumed.run(resume=True)
+    assert resumed.step == 8 and len(history) == 4  # steps 5-8
+    assert skipped_steps(history, 5) == [
+        7
+    ]  # with an empty window (min_steps 3) step 7 would have been accepted
+
+
+def test_guard_state_round_trips_and_is_plain_data():
+    import io
+
+    g = LossSpikeGuard(factor=2.0, action="rollback", window=5, min_steps=2, max_rollbacks=4)
+    g.begin_run(5)
+    for i, v in enumerate([1.0, 1.1, 0.9, 1.0], start=1):
+        g.check(None, i, v)
+    assert g.check(None, 5, 9.0) == "rollback"
+    buf = io.BytesIO()
+    torch.save(g.state_dict(), buf)  # what a checkpoint writer does with it
+    buf.seek(0)
+    state = torch.load(buf, weights_only=True)
+    h = LossSpikeGuard(factor=2.0, action="rollback", window=5, min_steps=2, max_rollbacks=4)
+    h.load_state_dict(state)  # before begin_run: a resume
+    h.begin_run(5)
+    assert list(h.history) == list(g.history)
+    assert (h.spikes, h.consecutive_rollbacks, h._rolled_back_from) == (1, 1, 5)
+    assert h.check(None, 6, 9.0) == "rollback" and h.consecutive_rollbacks == 2  # continues the count
+    h.end_run()
+    h.begin_run(5)  # a run that loaded nothing starts empty
+    assert (len(h.history), h.spikes, h.consecutive_rollbacks, h._rolled_back_from) == (0, 0, 0, -1)
+
+
+def test_a_resume_into_a_smaller_or_larger_window_keeps_the_newest_losses():
+    g = LossSpikeGuard(factor=2.0, window=6, min_steps=1)
+    g.begin_run(6)
+    for i in range(1, 7):
+        g.check(None, i, float(i))
+    state = g.state_dict()
+    small = LossSpikeGuard(factor=2.0, window=3, min_steps=1)
+    small.load_state_dict(state)
+    small.begin_run(3)
+    assert [s for s, _ in small.history] == [4, 5, 6] and small.history.maxlen == 3
+    large = LossSpikeGuard(
+        factor=2.0, window=2, min_steps=1
+    )  # built with a smaller window than the saved one
+    large.load_state_dict(state)
+    large.begin_run(10)
+    assert [s for s, _ in large.history] == [1, 2, 3, 4, 5, 6] and large.history.maxlen == 10
+
+
+def test_a_rollbacks_state_load_restores_the_window_and_keeps_the_retry_count():
+    g = LossSpikeGuard(factor=2.0, action="rollback", min_steps=1, max_rollbacks=2)
+    g.begin_run(10)
+    g.check(None, 1, 1.0)
+    saved = g.state_dict()  # the checkpoint at step 1
+    g.check(None, 2, 1.0)
+    assert g.check(None, 3, 10.0) == "rollback"
+    g.load_state_dict(saved)  # the loop restores the checkpoint, then tells the guard
+    assert [s for s, _ in g.history] == [1]  # the window is the checkpoint's
+    assert (g.consecutive_rollbacks, g._rolled_back_from, g.spikes) == (1, 3, 1)  # the bound still counts
