@@ -146,13 +146,16 @@ MLPERF = {
 }
 
 
-def build(train_ds, val_ds, *, steps=20, ga=1, mlperf=None, factory=None, seed=7, lr=1e-3):
+def build(
+    train_ds, val_ds, *, steps=20, ga=1, mlperf=None, factory=None, seed=7, lr=1e-3,
+    schedule=("linear_warmup", 3),
+):  # fmt: skip
     options.load({SECTION: {**MLPERF, **(mlperf or {})}})
     torch.manual_seed(0)
     model = PrimusFluxTransformer(**{**tm.FLUX_CONFIG})
     ext = ExtensionPoints()
-    cfg = EngineConfig(lr=lr, weight_decay=0.1, betas=(0.9, 0.95), eps=1e-8, max_grad_norm=1.0, warmup_steps=3,
-                       lr_scheduler="linear_warmup", autocast_dtype=torch.bfloat16)  # fmt: skip
+    cfg = EngineConfig(lr=lr, weight_decay=0.1, betas=(0.9, 0.95), eps=1e-8, max_grad_norm=1.0,
+                       lr_scheduler=schedule[0], warmup_steps=schedule[1], autocast_dtype=torch.bfloat16)  # fmt: skip
     engine = DiffusersEngine(model, cfg, extension_points=ext)
     engine.initialize()
     adapter = model.conditioning_adapter()
@@ -457,10 +460,8 @@ def test_a_resumed_run_is_refused(train_ds, val_ds, fresh_options):
 
 @pytest.mark.parametrize("action", ["rollback", "skip"])
 def test_spike_guard_is_refused_in_mlperf_mode(train_ds, val_ds, fresh_options, action):
-    import types
-
     loop, cb, *_ = build(train_ds, val_ds)
-    ok = types.SimpleNamespace(objective_name="flux_mlperf")
+    ok = _setup_trainer()
     options.load(
         {SECTION: MLPERF, "primus_diffusion_resilience": {"spike_factor": 3.0, "spike_action": action}}
     )
@@ -543,7 +544,7 @@ def test_on_setup_validates_early(train_ds, val_ds, fresh_options):
     import types
 
     loop, cb, *_ = build(train_ds, val_ds)
-    ok = types.SimpleNamespace(objective_name="flux_mlperf")
+    ok = _setup_trainer()
     cb.on_setup(ok)  # a valid section and objective
     with pytest.raises(ValueError, match="needs primus_diffusion_objective.name: flux_mlperf"):
         cb.on_setup(types.SimpleNamespace(objective_name="flow_matching"))
@@ -579,3 +580,74 @@ def test_mllog_file_and_line_name_the_callback(train_ds, val_ds, tmp_path, fresh
         json.loads(ln.split(" ", 1)[1]) for ln in path.read_text().splitlines() if ln.startswith(":::MLLOG")
     ]
     assert events and all(e["metadata"]["file"].endswith("callback.py") for e in events)
+
+
+# ------------------------------------------------------------------------------------------ refusals at setup, before the model is built
+def _setup_trainer(optimizer=None, checkpoint=None, output_dir="/nonexistent/out"):
+    """What ``on_setup`` reads of the trainer: the objective name and the YAML sections."""
+    import types
+
+    sections = {
+        "training": {"output_dir": output_dir} if output_dir else {},
+        "optimizer": optimizer or {},
+        "checkpoint": checkpoint or {},
+    }
+    return types.SimpleNamespace(
+        objective_name="flux_mlperf", backend_args=types.SimpleNamespace(sections=sections)
+    )
+
+
+REFERENCE_OPTIMIZER = {"betas": [0.9, 0.95], "eps": 1e-8, "weight_decay": 0.1, "max_grad_norm": 1.0}
+CLOSED = {**MLPERF, "submission_division": "closed", "output_file": "/nonexistent/dir/mlperf.log"}
+
+
+@pytest.mark.parametrize(
+    "bad, key",
+    [
+        ({"betas": [0.9, 0.999]}, r"optimizer\.betas \(0.9, 0.999\) != \(0.9, 0.95\)"),
+        ({"eps": 1e-6}, r"optimizer\.eps 1e-06 != 1e-08"),
+        ({"weight_decay": 0.01}, r"optimizer\.weight_decay 0.01 != 0.1"),
+        ({"max_grad_norm": 2.0}, r"optimizer\.max_grad_norm 2.0 != 1.0"),
+        ({"max_grad_norm": None}, r"optimizer\.max_grad_norm None != 1.0"),
+    ],
+)
+def test_on_setup_refuses_a_closed_division_optimizer_and_names_the_key(fresh_options, bad, key):
+    options.load({SECTION: CLOSED})
+    cb = MLPerfCallback()
+    cb.on_setup(_setup_trainer(optimizer=REFERENCE_OPTIMIZER))  # the reference values pass
+    with pytest.raises(ValueError, match=rf"closed division.*{key}"):
+        cb.on_setup(_setup_trainer(optimizer={**REFERENCE_OPTIMIZER, **bad}))
+    options.load({SECTION: {**CLOSED, "submission_division": "open"}})
+    cb.on_setup(_setup_trainer(optimizer={**REFERENCE_OPTIMIZER, **bad}))  # the open division may differ
+
+
+def test_on_setup_refuses_a_resume_when_the_output_dir_holds_a_checkpoint(tmp_path, fresh_options):
+    options.load({SECTION: {**MLPERF, "output_file": str(tmp_path / "mlperf.log")}})
+    cb = MLPerfCallback()
+    out = tmp_path / "out"
+    cb.on_setup(_setup_trainer(output_dir=str(out)))  # no directory yet: nothing to resume
+    (out / "step_3").mkdir(parents=True)
+    cb.on_setup(_setup_trainer(output_dir=str(out)))  # a step directory without COMPLETE is not loaded either
+    (out / "step_3" / "COMPLETE").write_text("{}")
+    with pytest.raises(ValueError, match=r"does not resume.*checkpoint\.resume.*step_3"):
+        cb.on_setup(_setup_trainer(output_dir=str(out)))  # checkpoint.resume defaults to true
+    cb.on_setup(_setup_trainer(output_dir=str(out), checkpoint={"resume": False}))
+
+
+def test_on_setup_needs_a_log_path_and_the_mllog_package(tmp_path, fresh_options, monkeypatch):
+    options.load({SECTION: MLPERF})  # no output_file
+    cb = MLPerfCallback()
+    with pytest.raises(ValueError, match=r"primus_diffusion_mlperf\.output_file"):
+        cb.on_setup(_setup_trainer(output_dir=None))  # and no training.output_dir for the default path
+    cb.on_setup(_setup_trainer(output_dir=str(tmp_path)))  # <output_dir>/mlperf_compliance.log
+    pytest.importorskip("mlperf_logging")
+
+    def missing():
+        raise ImportError("mlperf_logging is not installed")
+
+    monkeypatch.setattr(ml, "import_mllog", missing)
+    with pytest.raises(ImportError, match="mlperf_logging"):
+        cb.on_setup(_setup_trainer(output_dir=str(tmp_path)))  # the default logger imports it: fail at setup
+    MLPerfCallback(logger_factory=lambda cfg, trainer: None).on_setup(
+        _setup_trainer(output_dir=str(tmp_path))
+    )

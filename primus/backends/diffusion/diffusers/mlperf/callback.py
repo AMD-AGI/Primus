@@ -48,6 +48,20 @@ def _barrier() -> None:
         torch.distributed.barrier()
 
 
+def _optimizer_problems(betas, eps, weight_decay, max_grad_norm) -> list:
+    """What the closed-division checker would reject in the optimizer settings, each message naming its YAML key."""
+    return [
+        msg
+        for ok, msg in (
+            (tuple(betas) == (0.9, 0.95), f"optimizer.betas {tuple(betas)} != (0.9, 0.95)"),
+            (eps == 1e-8, f"optimizer.eps {eps} != 1e-08"),
+            (weight_decay == 0.1, f"optimizer.weight_decay {weight_decay} != 0.1"),
+            (max_grad_norm == 1.0, f"optimizer.max_grad_norm {max_grad_norm} != 1.0"),
+        )
+        if not ok
+    ]
+
+
 def _base_seed(trainer: Any) -> int:
     """``training.seed``, as the training data source stores it (``dropout_seed``: the trainer passes ``training.seed``
     to every source); the loop's own seed is ``training.seed + dp_rank`` and is not used."""
@@ -89,15 +103,19 @@ class MLPerfCallback(BaseStepCallback):
         mllog, constants = mllog_utils.import_mllog()  # on every rank: a missing package fails everywhere
         if _rank() != 0:
             return mllog_utils.MLLog(_NullLogger(), constants)
-        path = cfg.output_file or (
-            f"{trainer.output_dir}/mlperf_compliance.log" if trainer.output_dir else None
-        )
+        return mllog_utils.open_logger(MLPerfCallback._log_path(cfg, trainer.output_dir), mllog, constants)
+
+    @staticmethod
+    def _log_path(cfg: MlperfConfig, output_dir: Optional[str]) -> str:
+        """The mllog file, from ``output_file`` or the default under ``training.output_dir``; it must be named. Checked
+        at setup and again where it is opened."""
+        path = cfg.output_file or (f"{output_dir}/mlperf_compliance.log" if output_dir else None)
         if not path:
             raise ValueError(
                 "MLPerf mode needs primus_diffusion_mlperf.output_file (or training.output_dir for the default "
                 "<output_dir>/mlperf_compliance.log)"
             )
-        return mllog_utils.open_logger(path, mllog, constants)
+        return path
 
     @staticmethod
     def _build_eval_source(trainer: Any) -> Any:
@@ -118,8 +136,10 @@ class MLPerfCallback(BaseStepCallback):
 
     # ------------------------------------------------------------------------------------------ setup
     def on_setup(self, trainer: Any) -> None:
-        """Early validation (``DiffusersTrainer.setup``): a bad ``primus_diffusion_mlperf`` section, the wrong objective
-        or ignored objective options fail before the model is built, not after the data and warm-up."""
+        """Early validation (``DiffusersTrainer.setup``): a bad ``primus_diffusion_mlperf`` section, the wrong objective,
+        ignored objective options, and everything else that needs only the options (a resume, the closed-division
+        optimizer settings, the log file, the ``mlperf_logging`` package) fail before the model is built, not after the
+        model build, the checkpoint restore and the data."""
         cfg = MlperfConfig.from_options()  # validates the section (stray keys, required keys, ranges)
         if not cfg.enable:
             return
@@ -142,6 +162,41 @@ class MLPerfCallback(BaseStepCallback):
                 "skipped instead of raising), a rollback reloads a checkpoint and re-evaluates at an earlier "
                 "samples_count. Leave spike_factor unset"
             )
+        self._check_setup_run(trainer, cfg)
+
+    def _check_setup_run(self, trainer: Any, cfg: MlperfConfig) -> None:
+        """What ``on_train_begin`` would refuse after the model build and the checkpoint restore, but that the YAML sections
+        already decide (the trainer holds no model, engine or data yet). ``on_train_begin`` repeats the checks that read
+        the built engine."""
+        sections = trainer.backend_args.sections
+        output_dir = (sections.get("training") or {}).get("output_dir")
+        if self._logger_factory is MLPerfCallback._open_logger:  # the default logger needs the package
+            mllog_utils.import_mllog()  # on every rank: a missing package fails everywhere
+        self._log_path(cfg, output_dir)
+        if bool((sections.get("checkpoint") or {}).get("resume", True)) and output_dir:
+            from primus.backends.diffusion.diffusers.trainer.loop import (
+                latest_checkpoint,
+            )
+
+            latest = latest_checkpoint(output_dir)
+            if latest:
+                raise ValueError(
+                    f"MLPerf mode does not resume: checkpoint.resume is on (the default) and {output_dir} holds the "
+                    f"complete checkpoint {latest}, which the loop would restore, so the log would claim a fresh run "
+                    "with a nonzero samples_count. Set checkpoint.resume: false and start from an empty "
+                    "training.output_dir"
+                )
+        if cfg.submission_division == "closed":
+            from primus.backends.diffusion.diffusers.engine import EngineConfig
+
+            ec = EngineConfig.from_sections(
+                sections
+            )  # what the trainer builds the engine and its optimizer from
+            problems = _optimizer_problems(ec.betas, ec.eps, ec.weight_decay, ec.max_grad_norm)
+            if problems:
+                raise ValueError(
+                    "closed division: the compliance checker would reject this run: " + "; ".join(problems)
+                )
 
     # ------------------------------------------------------------------------------------------ wiring checks
     def _check_wiring(self, trainer: Any, cfg: MlperfConfig) -> None:
@@ -191,7 +246,9 @@ class MLPerfCallback(BaseStepCallback):
     def _check_run(self, trainer: Any, cfg: MlperfConfig) -> None:
         """Refuse what makes the log non-compliant: a resumed or rolled-back run, a non-bf16 compute dtype and, in the
         closed division, settings the 6.1.0 checker rejects (a failed full run is expensive). (The loss-spike guard, whose skip and rollback
-        would also break the accounting, is refused at setup, see ``on_setup``.)
+        would also break the accounting, is refused at setup, see ``on_setup``, which also refuses a resume, the
+        optimizer settings and the log file from the options; this is the check of the built engine and loop, and of
+        the evaluation cadence, which needs the data batch size and the mesh.)
         """
         engine = trainer.engine
         if trainer.step > 0:
@@ -209,24 +266,14 @@ class MLPerfCallback(BaseStepCallback):
             group = engine.optimizer.param_groups[0]
             freq = math.ceil(cfg.eval_interval_samples / self._gbs())
             want = math.ceil(262_144 / self._gbs())
-            problems = [
-                msg
-                for ok, msg in (
-                    (tuple(group["betas"]) == (0.9, 0.95), f"betas {tuple(group['betas'])} != (0.9, 0.95)"),
-                    (group["eps"] == 1e-8, f"eps {group['eps']} != 1e-08"),
-                    (group["weight_decay"] == 0.1, f"weight_decay {group['weight_decay']} != 0.1"),
-                    (
-                        engine.config.max_grad_norm == 1.0,
-                        f"max_grad_norm {engine.config.max_grad_norm} != 1.0",
-                    ),
-                    (
-                        freq == want,
-                        f"eval_interval_samples {cfg.eval_interval_samples} gives an evaluation every {freq} steps, "
-                        f"the rule is ceil(262144 / global batch {self._gbs()}) = {want}",
-                    ),
+            problems = _optimizer_problems(
+                group["betas"], group["eps"], group["weight_decay"], engine.config.max_grad_norm
+            )
+            if freq != want:
+                problems.append(
+                    f"primus_diffusion_mlperf.eval_interval_samples {cfg.eval_interval_samples} gives an evaluation "
+                    f"every {freq} steps, the rule is ceil(262144 / global batch {self._gbs()}) = {want}"
                 )
-                if not ok
-            ]
             if problems:
                 raise ValueError(
                     "closed division: the compliance checker would reject this run: " + "; ".join(problems)
