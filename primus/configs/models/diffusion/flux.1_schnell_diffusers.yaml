@@ -5,8 +5,11 @@
 # `clip_encodings` and `mean`), and `variant: dev` needs a `guidance` value that no data source or objective supplies.
 # variant: schnell (no guidance embedder). init: torchtitan reproduces the native TorchTitan init bit-exactly.
 # qk_norm_eps: null is the native nn.RMSNorm(eps=None) behaviour: aten uses the fp32 compute epsilon (2**-23) also for
-# bf16 inputs, not finfo(bf16).eps; remove the key to keep the stock diffusers 1e-6. To fine-tune stock weights
-# instead, set load_from_pretrained_path (a diffusers-format directory or hub id) and remove `init`.
+# bf16 inputs, not finfo(bf16).eps; remove the key to keep the stock diffusers 1e-6.
+# To fine-tune stock weights instead, use a copy of this file without the keys `init`, `variant` and `qk_norm_eps`, and set
+# load_from_pretrained_path (a diffusers-format directory or hub id). The keys have to be removed: `load` refuses `init`
+# and `variant` whenever they are present, even as null, an override cannot delete a key, and `qk_norm_eps: null` would
+# change a stock checkpoint's QK-norm epsilon from 1e-6 to about 1.19e-7.
 model:
   name: flux
   impl: diffusers
