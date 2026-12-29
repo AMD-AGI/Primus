@@ -120,6 +120,10 @@ light_log_sync: false
 # loss (training_log reads their trackers); MoE with moe_router_load_balancing_type none
 # and no moe_z_loss_coeff is supported.
 light_log_sync_events: false
+# Skip the distributed optimizer's gradient reduce-scatter and parameter all-gather for buckets whose
+# data-parallel group is a single rank (e.g. the experts at EP = DP): RCCL runs those as kernels that read and
+# rewrite the whole bucket for an identity result. Groups of two or more ranks are unchanged.
+ddp_skip_single_rank_grad_reduce: false
 # Create the communicator of each NCCL process group Megatron creates through
 # parallel_state.create_group at the group's first collective instead of at group creation
 # (PyTorch >= 2.17 creates it at creation, and one RCCL communicator holds about 2.1 GiB of

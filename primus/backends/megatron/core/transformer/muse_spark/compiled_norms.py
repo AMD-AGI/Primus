@@ -19,6 +19,10 @@ Inductor would keep that bf16 sum in fp32.
 ``gated_residual_norm_math`` also folds the next sublayer's centered norm into the gated
 residual (``MuseSparkGatedResidual.gated`` hands the norm output to the next norm, see
 ``link_next_norm`` in ``norms.py``); ``swiglu_math`` is the expert activation.
+
+Training only: a module in eval mode (evaluation, generation) takes its non-compiled path.
+Generation calls every region with a new sequence length at each token and without autograd,
+each a new graph of the same code object, and ``fullgraph=True`` stops at the recompile limit.
 """
 
 import torch
@@ -191,6 +195,14 @@ def gated_residual_bwd_accum_math(
 
 _COMPILED = {}
 
+# Dynamo's limit of graphs per region (its default: 8; with fullgraph a hard failure). A region has
+# one graph per variant of its arguments (a weightless post norm passes None; the first layer's
+# residual can have the strides of a transposed [b, s, h] tensor), and each variant compiles
+# again, with dynamic shapes, once a shape changes, and once more per size range Inductor's
+# reduction heuristics tell apart (e.g. fewer / more than 640 tokens at hidden 8192). Measured
+# with variable-length image-QA batches: up to 11 graphs for one region, the same at any depth.
+RECOMPILE_LIMIT = 32
+
 
 def compiled(fn):
     """``fn`` compiled once per process (no graph breaks). Inductor may keep
@@ -200,8 +212,19 @@ def compiled(fn):
 
     Shapes are static until one changes: under expert parallelism the expert SwiGLU sees a
     different row count every step, and ``dynamic=False`` would recompile for each until
-    ``fullgraph=True`` hits the recompile limit."""
+    ``fullgraph=True`` hits the recompile limit. Dynamo's limit is raised to
+    ``RECOMPILE_LIMIT`` (never lowered) so the variants of a region fit at changing shapes.
+
+    Inductor's coordinate-descent tuning picks each reduction's block sizes and warps: on gfx1250 the gated residual
+    regions and the backward regions run 15-45 % faster than with its default heuristics, for a few seconds more
+    compile time per region and shape."""
     c = _COMPILED.get(fn)
     if c is None:
-        c = _COMPILED[fn] = torch.compile(fn, dynamic=None, fullgraph=True)
+        import torch._dynamo
+
+        if torch._dynamo.config.recompile_limit < RECOMPILE_LIMIT:
+            torch._dynamo.config.recompile_limit = RECOMPILE_LIMIT
+        c = _COMPILED[fn] = torch.compile(
+            fn, dynamic=None, fullgraph=True, options={"coordinate_descent_tuning": True}
+        )
     return c

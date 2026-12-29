@@ -34,6 +34,9 @@ def _script(name):
         "runtime_tunables.sh",
         "config_MI355X_1x8x1_cut4.sh",
         "config_MI355X_16x8x1.sh",
+        "configs/MI455X/config_MI455X_1x1x1_cut1.sh",
+        "configs/MI455X/run_MI455X_1x1x1_cut1.sh",
+        "configs/MI455X/setup_MI455X_1x1x1_cut1.sh",
     ],
 )
 def test_the_shell_scripts_parse(name):
@@ -107,6 +110,32 @@ def test_the_full_model_config_uses_the_memory_checked_layout(monkeypatch):
     assert o["sft_eval_generation_samples"] == 0  # the whole validation set
     assert o["sft_eval_kv_cache"] is True
     assert o["distributed_timeout_minutes"] == 20  # a dead node stops the run in minutes
+
+
+def test_the_mi455x_experiment_resolves_for_the_one_gpu_cut(monkeypatch):
+    from primus.core.config.yaml_loader import parse_yaml
+
+    env = _config_env("configs/MI455X/config_MI455X_1x1x1_cut1.sh")
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+    assert env["EXP"].endswith("muse_spark_open/configs/MI455X/muse_spark_open_textvqa_sft.yaml")
+    assert env["NNODES"] == "1" and env["GPUS_PER_NODE"] == "1"
+    cfg = parse_yaml(str(RECIPE / "configs" / "MI455X" / "muse_spark_open_textvqa_sft.yaml"))
+    o = cfg["modules"]["post_trainer"]["overrides"]
+    assert o["num_layers"] == 1
+    assert o["tokenizer_model"] == o["sft_image_processor_path"] == "/data/Muse-Spark-Open-816B-A42B-cut1"
+    assert (o["tensor_model_parallel_size"], o["pipeline_model_parallel_size"]) == (1, 1)
+    assert o["expert_model_parallel_size"] == 1
+    # 12 micro-batches per step, as the MAIDAS projection's Config 1
+    assert o["micro_batch_size"] == 1 and o["global_batch_size"] == 12
+    assert o["use_turbo_attention"] is True and o["turbo_grouped_gemm_backend"] == "default"
+    assert o["muse_spark_compile_norms"] is True and o["muse_spark_fused_qk_norm_rope"] is True
+    assert cfg["env"]["PRIMUS_FUSED_ADAM_CLIP"] == "1"
+    # the tower stays fp32 unless PRIMUS_MUSE_VISION_FP32=false
+    assert o["muse_spark_vision_fp32"] is True and env["PRIMUS_MUSE_VISION_FP32"] == "true"
+    assert o["profile"] is True and o["use_pytorch_profiler"] is True
+    assert (o["profile_step_start"], o["profile_step_end"]) == (20, 22)
+    assert not [k for k, v in o.items() if v == "null"]
 
 
 def test_the_cut_keeps_the_first_layers_and_every_other_tensor():

@@ -137,8 +137,8 @@ def validate_eval_micro_batch_size(args) -> None:
 
     Evaluation swaps ``args.micro_batch_size`` to ``eval_micro_batch_size`` (so the
     tensor-parallel batch broadcast agrees), but buffers sized from the training
-    microbatch at init are not rebuilt: Turbo sync-free MoE stages 2 and 3, TP
-    communication overlap and per-layer CUDA graphs.
+    microbatch at init are not rebuilt: Turbo sync-free MoE stages 2 and 3, the Turbo DeepEP
+    worst-case receive buffers, TP communication overlap and per-layer CUDA graphs.
     """
     eval_size = getattr(args, "eval_micro_batch_size", None)
     if eval_size is None or eval_size == args.micro_batch_size:
@@ -146,6 +146,8 @@ def validate_eval_micro_batch_size(args) -> None:
     conflicts = []
     if (getattr(args, "turbo_sync_free_moe_stage", 0) or 0) >= 2:
         conflicts.append("turbo_sync_free_moe_stage >= 2")
+    if getattr(args, "turbo_deepep_worst_case_recv", False):
+        conflicts.append("turbo_deepep_worst_case_recv=True")
     if getattr(args, "tp_comm_overlap", False):
         conflicts.append("tp_comm_overlap=True")
     if getattr(args, "cuda_graph_impl", "none") in ("local", "transformer_engine"):
@@ -258,6 +260,17 @@ def validate_turbo_grouped_gemm_with_muon(args) -> None:
         )
 
 
+def validate_turbo_deepep_worst_case_recv(args) -> None:
+    """The worst-case DeepEP receive buffers leave the per-expert token counts on the device, which
+    only the Turbo grouped GEMM experts read."""
+    option = "turbo_deepep_worst_case_recv"
+    if not getattr(args, option, False):
+        return
+    for required in ("enable_primus_turbo", "use_turbo_deepep", "use_turbo_grouped_gemm"):
+        if not getattr(args, required, False):
+            raise ValueError(f"{option}=True requires {required}=True.")
+
+
 def validate_turbo_fp8_permute(args) -> None:
     """The FP8 permute handoff only has one consumer: the fused grouped MLP behind Turbo DeepEP."""
     option = "turbo_fp8_permute"
@@ -334,6 +347,56 @@ def validate_mxfp8_on_gfx1250(args) -> None:
             "fp8_recipe=mxfp8 on gfx1250 needs a Primus-Turbo with the gfx1250 MXFP8 GEMMs; the installed one "
             "has none (no primus_turbo.pytorch.ops.mx_wgrad_accum_supported)."
         ) from None
+
+
+def validate_turbo_mega_moe_balance(args) -> None:
+    """Primus-Turbo's in-kernel expert balance (``turbo_mega_moe_balance``) runs in the BF16 fused MegaMoE op
+    on gfx1250 only, which has no expert bias."""
+    if not getattr(args, "turbo_mega_moe_balance", False):
+        return
+    from primus.core.utils.gpu_arch import is_gfx1250
+
+    option = "turbo_mega_moe_balance"
+    if not getattr(args, "use_turbo_mega_moe", False):
+        raise ValueError(f"{option} requires use_turbo_mega_moe=True.")
+    if (getattr(args, "turbo_mega_moe_precision", "bf16") or "bf16") != "bf16":
+        raise ValueError(f"{option} requires turbo_mega_moe_precision=bf16.")
+    if getattr(args, "add_bias_linear", False):
+        raise ValueError(f"{option} does not support add_bias_linear (the fused op has no bias).")
+    # Without these MegaMoE does not replace the MoE layer (mega_moe_patches), so the option would do nothing.
+    if not getattr(args, "enable_primus_turbo", False):
+        raise ValueError(f"{option} requires enable_primus_turbo=True.")
+    if not getattr(args, "bf16", False):
+        raise ValueError(f"{option} requires bf16=True.")
+    ep_size = int(getattr(args, "expert_model_parallel_size", 1))
+    if not 1 < ep_size <= 8:
+        raise ValueError(f"{option} requires 1 < expert_model_parallel_size <= 8, got {ep_size}.")
+    if getattr(args, "model_type", None) == "deepseek_v4":
+        raise ValueError(f"{option} is not supported for deepseek_v4: its MoE builds its own experts.")
+    if int(getattr(args, "tensor_model_parallel_size", 1)) != 1:
+        raise ValueError(f"{option} requires tensor_model_parallel_size=1 (MegaMoE is EP-only).")
+    # Each layer counts the step's training forwards and gathers on the get_num_microbatches()-th: features
+    # that replay a captured forward, split off the weight gradient or run a rank-local micro-batch count
+    # would gather on the wrong micro-batch, or after the gradient reduction.
+    if (getattr(args, "cuda_graph_impl", "none") or "none") != "none" or getattr(
+        args, "enable_cuda_graph", False
+    ):
+        raise ValueError(f"{option} does not support CUDA graphs.")
+    if getattr(args, "delay_wgrad_compute", False):
+        raise ValueError(f"{option} does not support delay_wgrad_compute.")
+    if getattr(args, "patch_zero_bubble", False) or getattr(args, "patch_primus_pipeline", False):
+        raise ValueError(f"{option} does not support patch_zero_bubble or patch_primus_pipeline.")
+    if getattr(args, "enable_odc_lb_mini", False):
+        raise ValueError(f"{option} does not support enable_odc_lb_mini (a rank-local micro-batch count).")
+    slots = getattr(args, "turbo_mega_moe_balance_slots", 4)
+    max_lend = getattr(args, "turbo_mega_moe_balance_max_lend", 8)
+    if slots < 1 or max_lend < 0:
+        raise ValueError(
+            "turbo_mega_moe_balance_slots must be >= 1 and turbo_mega_moe_balance_max_lend >= 0, "
+            f"got {slots} and {max_lend}."
+        )
+    if not is_gfx1250():
+        raise ValueError(f"{option} needs a gfx1250 GPU.")
 
 
 def _bf16_grouped_gemm_backend(value) -> str:
@@ -495,6 +558,7 @@ def validate_moe_replica(args) -> None:
             raise ValueError(f"{option} requires {name}=1, got {value}.")
     unsupported = {
         "use_turbo_mega_moe": "MegaMoE replaces the DeepEP dispatcher",
+        "muse_spark_mega_moe": "the Muse Spark MoE layer then runs Primus-Turbo's Mega MoE in place of the dispatcher",
         "turbo_fused_grouped_gemm": "replicas run on the BF16 grouped GEMM only",
         "fp8": "replicas run on the BF16 grouped GEMM only",
         "fp4": "replicas run on the BF16 grouped GEMM only",
@@ -716,10 +780,12 @@ def validate_args_on_rocm(args):
     validate_turbo_grouped_gemm_without_padding(args)
     validate_turbo_grouped_gemm_with_muon(args)
     validate_turbo_fp8_permute(args)
+    validate_turbo_deepep_worst_case_recv(args)
     validate_turbo_attention_backend(args)
     # After sync-free MoE, which may auto-enable use_turbo_grouped_gemm.
     warn_turbo_grouped_gemm_without_expandable_segments(args)
     validate_mxfp8_on_gfx1250(args)
+    validate_turbo_mega_moe_balance(args)
     validate_moe_replica(args)
 
     # turbo deepep

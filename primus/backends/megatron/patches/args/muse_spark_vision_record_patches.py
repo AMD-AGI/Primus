@@ -30,6 +30,9 @@ is not loaded is ignored. The tower is then built with the checkpoint's sizes.
   checkpoint expects them.
 * No checkpoint at all: refused. The frozen tower is never trained, so a run without
   converted vision weights would only carry random ones (and save them as ``vision.*``).
+  The exception is ``mock_data: true`` (a benchmark on synthetic data): the tower is built
+  from ``muse_spark_vision_fields``, else the released sizes, with its random init (a warning
+  says so).
 * An explicit ``muse_spark_vision_fields`` (a dict, or its JSON text; any set value, also
   ``{}``, is checked by ``check_vision_fields``: a ValueError naming the key) must build the
   same tower as the loaded checkpoint's record, both cut to ``muse_spark_vision_num_layers``;
@@ -144,6 +147,14 @@ def patch_muse_spark_vision_record(ctx: PatchContext):
     if not bool_flag(getattr(args, "muse_spark_vision", None), "muse_spark_vision", False):
         return
     loaded = loaded_checkpoint_dir(args)
+    if loaded is None and bool_flag(getattr(args, "mock_data", None), "mock_data", False):
+        # a benchmark on synthetic data: no weights to load, the tower keeps its random init
+        # (the explicit fields, else the released sizes, as the config resolves them)
+        warning_rank_0(
+            f"{_TAG} mock_data: this run loads no checkpoint, the vision tower runs with RANDOM "
+            "weights (a benchmark on synthetic data; never a fine-tune)"
+        )
+        return
     if loaded is None:
         raise ValueError(
             f"{_TAG} muse_spark_vision builds the frozen vision tower, but this run loads no checkpoint "

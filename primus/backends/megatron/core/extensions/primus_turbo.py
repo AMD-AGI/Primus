@@ -3108,7 +3108,8 @@ class PrimusTurboDeepEPTokenDispatcher(MoETokenDispatcher):
 
         # enable sync-free moe to elimiate deepep cpu busy-wait
         num_worst_tokens, permute_max_token_num = 0, 0
-        if args.turbo_sync_free_moe_stage > 1:
+        # turbo_deepep_worst_case_recv: the worst-case receive buffers of stage 2 without its fused router
+        if args.turbo_sync_free_moe_stage > 1 or getattr(args, "turbo_deepep_worst_case_recv", False):
             if args.sequence_parallel:
                 seq_length = args.seq_length // self.tp_size
             else:
@@ -3217,7 +3218,27 @@ class PrimusTurboDeepEPTokenDispatcher(MoETokenDispatcher):
         # type "uniform" keeps token_indices=None and relies on the router's upstream
         # random-logits balancing.
         token_indices = None
-        if self.moe_router_force_load_balancing and self.moe_router_force_load_balancing_type == "even":
+        # Experts the router computed with the probs (ascending: what DeepEP's stable sort of the map gives),
+        # so DeepEP gathers the probs without sorting the routing map (Muse Spark's fused top-k routing).
+        # Not with expert replication: its routes are remapped to the physical experts below.
+        precomputed = getattr(routing_map, "_primus_dispatch_topk", None)
+        if precomputed is not None and self.deepep_dispatcher.tp_size == 1 and self.router is None:
+            token_indices = precomputed[0]
+        force_even = (
+            self.moe_router_force_load_balancing and self.moe_router_force_load_balancing_type == "even"
+        )
+        if (
+            token_indices is not None
+            and not force_even
+            and len(precomputed) > 4
+            and precomputed[4] is probs
+            and self.deepep_dispatcher.capacity_factor is None
+        ):
+            # their probs from the routing kernel too: no gather from the dense probs (and no scatter back)
+            self.deepep_dispatcher.hidden_shape = hidden_states.shape
+            self.deepep_dispatcher.token_indices = token_indices
+            return hidden_states, precomputed[3]
+        if force_even:
             token_indices = (
                 torch.arange(num_tokens * self.config.moe_router_topk, device=hidden_states.device).view(
                     num_tokens, self.config.moe_router_topk
