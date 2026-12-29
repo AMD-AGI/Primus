@@ -118,6 +118,15 @@ class EngineConfig:
     sync_free: bool = False
     lora: LoraConfig = field(default_factory=LoraConfig)
 
+    def __post_init__(self) -> None:
+        # only ``None`` turns the clip off: ``clip_grad_norm_(params, 0)`` multiplies every gradient by 0 (the logged
+        # norm is taken before the clip, so the run looks healthy and learns nothing) and a negative value reverses them
+        if self.max_grad_norm is not None and not self.max_grad_norm > 0:
+            raise ValueError(
+                f"optimizer.max_grad_norm must be > 0, or null to turn gradient clipping off, got {self.max_grad_norm!r} "
+                "(0 does not mean 'no clipping' on this path: it would scale every gradient by 0)"
+            )
+
     @classmethod
     def from_sections(cls, sections: Mapping[str, Mapping[str, Any]], device: str = "cpu") -> "EngineConfig":
         opt = sections.get("optimizer") or {}
