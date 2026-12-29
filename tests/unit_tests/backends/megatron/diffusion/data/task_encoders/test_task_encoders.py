@@ -10,6 +10,8 @@ RawDiffusionTaskEncoder (raw images and text).
 
 
 import pytest
+import torch
+from megatron.energon.errors import FatalSampleError
 
 from primus.backends.megatron.data.diffusion.task_encoders import (
     DiffusionSample,
@@ -166,6 +168,160 @@ class TestEncodedDiffusionTaskEncoder:
         assert batch["latents"].shape[0] == 2
         assert batch["prompt_embeds"].shape[0] == 2
         assert batch["pooled_prompt_embeds"].shape[0] == 2
+
+
+class TestSidecarTimestep:
+    """The sidecar's ``timestep`` is one integer or the sample is refused, never silently dropped."""
+
+    @staticmethod
+    def _sample(sidecar):
+        import json
+
+        return {"__key__": "k9", "json": json.dumps(sidecar).encode()}
+
+    @pytest.mark.parametrize("value", [0, 3, 7])
+    def test_an_integer_becomes_an_int64_scalar(self, value):
+        from primus.backends.megatron.data.diffusion.task_encoders.image import (
+            _sidecar_timestep,
+        )
+
+        timestep = _sidecar_timestep(self._sample({"key": "k9", "timestep": value}))
+        assert timestep.dtype == torch.int64 and timestep.ndim == 0 and int(timestep) == value
+
+    def test_a_dict_sidecar_is_read_as_well(self):
+        from primus.backends.megatron.data.diffusion.task_encoders.image import (
+            _sidecar_timestep,
+        )
+
+        assert int(_sidecar_timestep({"json": {"timestep": 4}})) == 4
+
+    @pytest.mark.parametrize("sample", [{}, {"json": b"{}"}, {"json": b'{"key": "k9"}'}])
+    def test_no_field_means_no_timestep(self, sample):
+        from primus.backends.megatron.data.diffusion.task_encoders.image import (
+            _sidecar_timestep,
+        )
+
+        assert _sidecar_timestep(sample) is None
+
+    @pytest.mark.parametrize("value", [None, "5", {"t": 5}, 5.0, 2.5, True, False, [2, 3]], ids=repr)
+    def test_anything_but_an_integer_is_fatal_and_names_the_sample(self, value):
+        from primus.backends.megatron.data.diffusion.task_encoders.image import (
+            _sidecar_timestep,
+        )
+
+        with pytest.raises(FatalSampleError, match="one integer per sample.*'k9'"):
+            _sidecar_timestep(self._sample({"key": "k9", "timestep": value}))
+
+
+class TestValidationTimestepCollation:
+    """Tests for per-sample timestep validation during batching.
+
+    MLPerf validation is defined per-sample at t in {0..7}; a batch that
+    silently loses the field falls back to a positional assignment in
+    forward_step, so these are error paths rather than conveniences. Each
+    raises FatalSampleError, the one error Energon's handler re-raises (see
+    test_energon_timestep_collate.py for why a plain ValueError is not enough).
+    """
+
+    @staticmethod
+    def _sample(key, timestep, latents, prompt_embeds, pooled):
+        return DiffusionSample(
+            __key__=key,
+            __restore_key__=lambda: key,
+            __subflavors__={"encoding": "preencoded"},
+            latents=latents.squeeze(0),
+            prompt_embeds=prompt_embeds.squeeze(0),
+            pooled_prompt_embeds=pooled.squeeze(0),
+            timestep=None if timestep is None else torch.tensor(timestep),
+        )
+
+    def _batch(self, timesteps, sample_latents, sample_prompt_embeds, sample_pooled_prompt_embeds):
+        encoder = EncodedDiffusionTaskEncoder(worker_config=None)
+        samples = [
+            self._sample(f"s{i}", t, sample_latents, sample_prompt_embeds, sample_pooled_prompt_embeds)
+            for i, t in enumerate(timesteps)
+        ]
+        return encoder.batch(samples)
+
+    def test_timesteps_are_collated(self, sample_latents, sample_prompt_embeds, sample_pooled_prompt_embeds):
+        batch = self._batch([0, 4, 7], sample_latents, sample_prompt_embeds, sample_pooled_prompt_embeds)
+
+        assert "timestep" in batch
+        assert batch["timestep"].tolist() == [0, 4, 7]
+
+    def test_absent_timesteps_leave_key_out(
+        self, sample_latents, sample_prompt_embeds, sample_pooled_prompt_embeds
+    ):
+        """The training split has no timestep; batching must not invent one."""
+        batch = self._batch([None, None], sample_latents, sample_prompt_embeds, sample_pooled_prompt_embeds)
+
+        assert "timestep" not in batch
+
+    def test_partially_missing_timestep_raises_with_keys(
+        self, sample_latents, sample_prompt_embeds, sample_pooled_prompt_embeds
+    ):
+        """Checking samples[0] alone would let this through or crash opaquely."""
+        with pytest.raises(FatalSampleError, match="lack a 'timestep' field") as excinfo:
+            self._batch([3, None, 5], sample_latents, sample_prompt_embeds, sample_pooled_prompt_embeds)
+
+        assert "s1" in str(excinfo.value)
+
+    def test_missing_timestep_on_first_sample_is_still_caught(
+        self, sample_latents, sample_prompt_embeds, sample_pooled_prompt_embeds
+    ):
+        """The inverse ordering: samples[0] absent but later ones present."""
+        with pytest.raises(FatalSampleError, match="lack a 'timestep' field"):
+            self._batch([None, 2, 6], sample_latents, sample_prompt_embeds, sample_pooled_prompt_embeds)
+
+    def test_out_of_range_timestep_raises(
+        self, sample_latents, sample_prompt_embeds, sample_pooled_prompt_embeds
+    ):
+        with pytest.raises(FatalSampleError, match=r"must be in \[0, 7\]") as excinfo:
+            self._batch([0, 9, 3], sample_latents, sample_prompt_embeds, sample_pooled_prompt_embeds)
+
+        assert "s1" in str(excinfo.value)
+
+    def test_negative_timestep_raises(
+        self, sample_latents, sample_prompt_embeds, sample_pooled_prompt_embeds
+    ):
+        with pytest.raises(FatalSampleError, match=r"must be in \[0, 7\]"):
+            self._batch([-1, 3], sample_latents, sample_prompt_embeds, sample_pooled_prompt_embeds)
+
+    def test_float_timestep_raises(self, sample_latents, sample_prompt_embeds, sample_pooled_prompt_embeds):
+        """sigma = t / 8 expects an integer index, not a pre-divided float."""
+        with pytest.raises(FatalSampleError, match="one integer per sample") as excinfo:
+            self._batch([0.5, 0.25], sample_latents, sample_prompt_embeds, sample_pooled_prompt_embeds)
+
+        assert "s0" in str(excinfo.value) and "s1" in str(excinfo.value)
+
+    def test_bool_timestep_raises(self, sample_latents, sample_prompt_embeds, sample_pooled_prompt_embeds):
+        """A JSON true is a bool tensor, which would pass an "is it an integer" check as 1."""
+        with pytest.raises(FatalSampleError, match="one integer per sample"):
+            self._batch([True, False], sample_latents, sample_prompt_embeds, sample_pooled_prompt_embeds)
+
+    def test_a_float_or_bool_among_integers_is_not_promoted_away(
+        self, sample_latents, sample_prompt_embeds, sample_pooled_prompt_embeds
+    ):
+        """torch.stack promotes a mix to one dtype, so the check has to look at each sample."""
+        for odd in (1.0, True):
+            with pytest.raises(FatalSampleError, match="one integer per sample") as excinfo:
+                self._batch([3, odd, 5], sample_latents, sample_prompt_embeds, sample_pooled_prompt_embeds)
+            assert "s1" in str(excinfo.value) and "s0" not in str(excinfo.value)
+
+    def test_a_timestep_that_is_not_a_scalar_raises(
+        self, sample_latents, sample_prompt_embeds, sample_pooled_prompt_embeds
+    ):
+        encoder = EncodedDiffusionTaskEncoder(worker_config=None)
+        samples = [
+            self._sample("s0", 3, sample_latents, sample_prompt_embeds, sample_pooled_prompt_embeds),
+            self._sample("s1", 3, sample_latents, sample_prompt_embeds, sample_pooled_prompt_embeds),
+        ]
+        samples[1].timestep = torch.tensor([3, 4])
+
+        with pytest.raises(FatalSampleError, match="one integer per sample") as excinfo:
+            encoder.batch(samples)
+
+        assert "s1" in str(excinfo.value)
 
 
 class TestRawDiffusionTaskEncoder:

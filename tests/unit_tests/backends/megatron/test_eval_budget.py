@@ -25,6 +25,7 @@ from primus.backends.megatron.training.eval_budget import (
     DEFAULT_VAL_NUM_WORKERS,
     EvalCoverageError,
     assert_eval_budget_samples_applied,
+    assert_mlperf_timestep_source,
     assert_val_worker_divisibility,
     get_val_num_workers,
     resolve_eval_iters,
@@ -129,6 +130,44 @@ class TestWorkerDivisibility:
         assert_val_worker_divisibility(_args(val_num_workers=4, **shape))
         with pytest.raises(EvalCoverageError, match="batches per rank      = 12"):
             assert_val_worker_divisibility(_args(val_num_workers=5, **shape))
+
+
+class TestMlperfTimestepSource:
+    """The one combination that reports a plausible number instead of failing.
+
+    Injected timesteps give a correct-looking loss whatever fraction of the
+    split was read, so under mlperf_mode the setting is refused rather than
+    trusted to the recipe. trainer_base.yaml still defaults to equidistant,
+    which the non-MLPerf diffusion recipes depend on.
+    """
+
+    def test_an_mlperf_run_on_dataset_timesteps_is_accepted(self):
+        assert_mlperf_timestep_source(_args(mlperf_mode=True, eval_timestep_source="dataset"))
+
+    @pytest.mark.parametrize("source", ["equidistant", "dataset", None])
+    def test_a_non_mlperf_run_is_left_alone(self, source):
+        assert_mlperf_timestep_source(_args(mlperf_mode=False, eval_timestep_source=source))
+
+    def test_a_run_that_never_set_mlperf_mode_is_left_alone(self):
+        """Recipes with no annotated split keep running unchanged."""
+        assert_mlperf_timestep_source(_args(eval_timestep_source="equidistant"))
+
+    def test_an_mlperf_run_on_injected_timesteps_is_refused(self):
+        args = _args(mlperf_mode=True, eval_timestep_source="equidistant")
+
+        with pytest.raises(EvalCoverageError, match="eval_timestep_source is 'equidistant'") as excinfo:
+            assert_mlperf_timestep_source(args)
+
+        # Refusing is only half of it: the message has to name the setting to
+        # change and the config that produces shards the setting can be met on.
+        message = str(excinfo.value)
+        assert "eval_timestep_source: dataset" in message
+        assert "mlperf_flux1_val.yaml" in message
+
+    def test_an_absent_setting_fails_closed(self):
+        """An MLPerf recipe that inherits nothing must not be read as 'dataset'."""
+        with pytest.raises(EvalCoverageError, match="eval_timestep_source is None"):
+            assert_mlperf_timestep_source(_args(mlperf_mode=True))
 
 
 class TestResolveEvalIters:

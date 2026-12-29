@@ -6,6 +6,7 @@ Tests for download utilities (download.py).
 
 Covers:
 - parse_md5_manifest: parsing, filtering, sorting
+- fetch_manifest: the suffix filter reaches the parser
 - download_with_backoff: retry logic, MD5 verification, timeout handling
 - fetch_url_text: basic HTTP text fetch
 """
@@ -21,6 +22,7 @@ import pytest
 
 from primus.backends.megatron.data.diffusion.preprocessing.download import (
     download_with_backoff,
+    fetch_manifest,
     fetch_url_text,
     parse_md5_manifest,
 )
@@ -58,6 +60,33 @@ class TestParseMd5Manifest:
         text = "abc123 data-00000.arrow\nbadline\n\n  \n"
         entries = parse_md5_manifest(text)
         assert len(entries) == 1
+
+
+class TestFetchManifest:
+    """MLCommons manifests list dataset metadata beside the Arrow data."""
+
+    _MD5 = "aaa data-00001.arrow\nbbb dataset_info.json\nccc data-00000.arrow\nddd state.json\n"
+
+    def _fetch(self, **kwargs):
+        texts = {"https://host/split.uri": "https://host/files/", "https://host/split.md5": self._MD5}
+        with patch(f"{_DOWNLOAD_MODULE}.fetch_url_text", side_effect=lambda url, **kw: texts[url]):
+            return fetch_manifest("https://host/split.uri", **kwargs)
+
+    def test_suffix_filter_drops_the_metadata_files(self):
+        base_url, entries = self._fetch(suffix_filter=".arrow")
+
+        assert base_url == "https://host/files/"
+        assert entries == [("ccc", "data-00000.arrow"), ("aaa", "data-00001.arrow")]
+
+    def test_without_a_filter_every_listed_file_is_returned(self):
+        _, entries = self._fetch()
+
+        assert [name for _, name in entries] == [
+            "data-00000.arrow",
+            "data-00001.arrow",
+            "dataset_info.json",
+            "state.json",
+        ]
 
 
 class TestDownloadWithBackoff:
