@@ -9,6 +9,8 @@ packers and A6W6 GEMM); Primus contains no MXFP6 kernel.
 
 Example recipe: `examples/megatron/configs/MI355X/diffusion/flux_12b_ddp_energon_schnell_resample_local_spec_mxfp6.yaml`.
 
+Convergence with this MXFP6 recipe is not validated yet.
+
 ## Prerequisites
 
 - **Hardware:** gfx950 (MI355X). The layers check Turbo's `check_mxfp6_support()` when they are built.
