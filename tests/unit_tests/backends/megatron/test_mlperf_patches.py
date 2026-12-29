@@ -680,6 +680,25 @@ def _records(mllogger):
     ]
 
 
+def _count_evaluations(mt):
+    """Replace the fake ``evaluate`` with one that records each call; returns the record list."""
+    calls = []
+    mt.evaluate = lambda *a, **k: (calls.append(1), {"loss": 0.500})[1]
+    return calls
+
+
+class _DoValidCannotBeCleared(SimpleNamespace):
+    """Megatron args whose ``do_valid`` stays set: the early stop's clearing of it raises."""
+
+    @property
+    def do_valid(self):
+        return True
+
+    @do_valid.setter
+    def do_valid(self, value):
+        raise RuntimeError("do_valid is read-only")
+
+
 class TestEvaluationAfterRunStop:
     """The submission log ends at run_stop, and a converged run does not evaluate again.
 
@@ -725,16 +744,31 @@ class TestEvaluationAfterRunStop:
 
         assert _run_stops(mllogger) == ["success"]
 
-    def test_the_evaluation_itself_still_runs(self, monkeypatch):
-        """The guard withholds records, not the caller's evaluation."""
+    def test_no_evaluation_runs_after_run_stop(self, monkeypatch):
+        """The guard returns before the evaluation, as the repeat-skip branch does."""
         mt, _, _ = _flux_run_with_eval_loss(monkeypatch, 0.500)
         _evaluate_at(mt, 512)
 
-        calls = []
-        mt.evaluate = lambda *a, **k: (calls.append(1), {"loss": 0.500})[1]
+        calls = _count_evaluations(mt)
+        result = mt.evaluate_and_print_results("p", lambda: None, None, [MagicMock()], 512, None, MagicMock())
+
+        assert calls == [] and result is None
+
+    def test_no_evaluation_runs_when_clearing_do_valid_failed(self, monkeypatch):
+        """Clearing do_valid only logs a warning when it fails; the guard still holds."""
+        import sys
+
+        mt, megatron_args, mllogger = _flux_run_with_eval_loss(monkeypatch, 0.500)
+        stuck = _DoValidCannotBeCleared(**{k: v for k, v in vars(megatron_args).items() if k != "do_valid"})
+        monkeypatch.setattr(sys.modules["megatron.training"], "get_args", lambda: stuck)
+
+        _evaluate_at(mt, 512)
+        assert _run_stops(mllogger) == ["success"] and stuck.do_valid is True
+        emitted = _records(mllogger)
+        calls = _count_evaluations(mt)
         _evaluate_at(mt, 512)
 
-        assert calls == [1]
+        assert calls == [] and _records(mllogger) == emitted
 
     def test_an_aborted_run_also_closes_the_log(self, monkeypatch):
         """``converged`` would miss this; the guard keys on run_stop having fired."""
@@ -743,10 +777,11 @@ class TestEvaluationAfterRunStop:
         _evaluate_at(mt, 300)
         assert _run_stops(mllogger) == ["aborted"]
         emitted = _records(mllogger)
+        calls = _count_evaluations(mt)
 
         _evaluate_at(mt, 300)
 
-        assert _records(mllogger) == emitted
+        assert _records(mllogger) == emitted and calls == []
 
 
 # ============================================================================
