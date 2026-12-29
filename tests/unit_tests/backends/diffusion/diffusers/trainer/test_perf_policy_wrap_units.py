@@ -61,8 +61,10 @@ def test_a_model_that_overrides_it_gets_the_performance_defaults(fresh_options, 
 
 def test_the_registered_models_have_wrap_units():
     components.load_all()
-    from primus.backends.diffusion.diffusers import models  # noqa: F401
+    from primus.backends.diffusion.diffusers import models
 
+    models.load_all()  # importing the package registers nothing: without this the loop below would run over no model
+    assert registry.registered_names(), "no model is registered"
     for name in registry.registered_names():
         cls = registry.get_by_name(name).primus_cls
         assert cls.fsdp_wrap_units is not PrimusDiffusionModel.fsdp_wrap_units, name
