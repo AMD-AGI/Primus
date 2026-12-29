@@ -116,6 +116,18 @@ def test_eval_timesteps_are_id_over_eight_and_validated():
             obj.timesteps({"timestep": bad}, like, False)
 
 
+def test_eval_timesteps_on_the_device_are_not_read_back():
+    """``infer_batch`` has moved the batch to the device when the objective runs, and the data source has checked the range
+    on the host: a value check on the device would be a blocking read on every evaluation batch. A meta tensor cannot be
+    read, so a read raises here; the number of timesteps is still checked (it is the shape)."""
+    obj = FluxMLPerfObjective()
+    like = torch.empty(B, 1, 1, 1, dtype=torch.bfloat16, device="meta")
+    t = obj.timesteps({"timestep": torch.empty(B, dtype=torch.int64, device="meta")}, like, False)
+    assert t.shape == (B,) and t.device.type == "meta" and t.dtype == torch.bfloat16
+    with pytest.raises(ValueError, match=r"one integer value in \[0, 7\] per sample"):
+        obj.timesteps({"timestep": torch.empty(B - 1, dtype=torch.int64, device="meta")}, like, False)
+
+
 def test_training_ignores_the_batch_timestep_and_eval_does_not_draw_t():
     obj, like = FluxMLPerfObjective(), torch.zeros(B, 1, dtype=torch.bfloat16)
     g1, g2 = torch.Generator().manual_seed(3), torch.Generator().manual_seed(3)

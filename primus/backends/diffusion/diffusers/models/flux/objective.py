@@ -92,10 +92,13 @@ class FluxMLPerfObjective:
             return to_device_async(t, like.device, self.dtype)
         if "timestep" not in batch:
             raise ValueError("MLPerf FLUX evaluation requires per-sample integer `timestep` metadata.")
-        # checked where the ids live (the data source's CPU tensor: a host op), before the move to the device: checking
-        # on the device is a blocking read per eval batch
         raw = batch["timestep"].to(dtype=torch.int64).reshape(-1)
-        if raw.shape[0] != bsz or bool(((raw < 0) | (raw >= EVAL_TIMESTEP_LEVELS)).any()):
+        bad_count = raw.shape[0] != bsz
+        # The data source checks the range on the host, when it builds the batch. By the time the objective runs,
+        # ``infer_batch`` has moved the batch to the device, where a value check is a blocking read on every evaluation
+        # batch: the values are read only when they are still on the host (a batch that did not come from the source).
+        out_of_range = raw.device.type == "cpu" and bool(((raw < 0) | (raw >= EVAL_TIMESTEP_LEVELS)).any())
+        if bad_count or out_of_range:
             raise ValueError(
                 "MLPerf FLUX evaluation timesteps must have one integer value in [0, 7] per sample."
             )
