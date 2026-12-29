@@ -279,8 +279,9 @@ units, quantization filters and FLOPs). Wan 2.2 A14B is two 14B transformers spl
   draws from the scheme's distribution conditioned on the window; `clamp` is the AutoModel / PAM behaviour and puts every
   out-of-window draw on the boundary sigma (with shift 3.0 and boundary 0.875: 70 % of the high-noise and 30 % of the
   low-noise draws). **The loss curves only match PAM / AutoModel with `clamp`**; the default differs from them on
-  purpose. An explicit `primus_diffusion_objective` `sigma_min` / `sigma_max` is intersected with the window (logged;
-  setup refuses an empty intersection).
+  purpose. The window is intersected with the timestep sampler's own sigma range (`[0, 1]` for `profile: generic`; there
+  is no `sigma_min` / `sigma_max` option) and the result is logged; an empty intersection is refused when the model is
+  loaded.
 * Rank-identical by construction: the expert and window come from the configuration every rank reads; no step picks an
   expert from data, so every rank runs the same FSDP units and no collective can mismatch. Training both experts in
   one run would need a per-step choice from a generator shared by all ranks and 2x the parameter, gradient and
@@ -344,7 +345,7 @@ weights, both directions), `init.py` (TorchTitan init: the native rules, drawn i
     `mlperf_counts: false`. Validation reads `primus_diffusion_data.eval_path` through a private source that is rewound
     before every evaluation and is never part of a checkpoint.
   * *Run*: header and disclosure events and `INIT_START`; warm-up (`warmup_train_steps` / `warmup_val_steps`, run on
-    validation batches and undone: gradients are dropped without an optimizer step, RNGs restored, so weights, optimizer,
+    synthetic batches and undone: gradients are dropped without an optimizer step, RNGs restored, so weights, optimizer,
     schedule and data position are untouched); `INIT_STOP`, `RUN_START`, `BLOCK_START`; every
     `ceil(eval_interval_samples / global batch)` steps `BLOCK_STOP`, `EVAL_START`, the validation loss over all
     `eval_total_samples` (sum and count all-reduced, a count mismatch raises), `EVAL_ACCURACY`, `EVAL_STOP`; at loss <=
@@ -357,7 +358,8 @@ weights, both directions), `init.py` (TorchTitan init: the native rules, drawn i
     are also validated at `DiffusersTrainer.setup()` (the callback's `on_setup`), before the model is built. Leave `training.output_dir` unset for a timed run (the loop would save and export after the
     stop) and give `primus_diffusion_mlperf.output_file`. The log holds one run: setup refuses a log file that is not empty
     (mllog appends, and the checker rejects two `RUN_START`s), so a relaunch needs a new path.
-  * *Refused in this mode*: resuming (`training.resume` / a step > 0 at `on_train_begin`; the timer, the evaluation index and
+  * *Refused in this mode*: resuming (a complete checkpoint in `training.output_dir` with `checkpoint.resume` on, the default,
+    is refused at setup, and a step > 0 at `on_train_begin` is the backstop; the timer, the evaluation index and
     the data position would not be those of a fresh run), the loss-spike guard, `spike_factor > 0` with any `spike_action` (a rollback reloads a checkpoint and rewinds the
     timed run, a skip leaves `samples_count` ahead of the updates; refused at setup), a non-bf16 compute dtype or objective dtype (sigma / t and the noise are bf16 as native; there is no `sigma_dtype` option), and, for `submission_division: closed`, an
     optimizer / clip / evaluation cadence that differs from the reference. `evaluation_frequency` is logged as
@@ -638,7 +640,7 @@ key fails `options.validate()`.
 primus_diffusion_precision:
   linear: mxfp4            # bf16 (default, no swap) | fp8 | mxfp8 | mxfp4
   fp8_granularity: tensorwise # fp8 only: tensorwise (the only one; rowwise and blockwise are not supported)
-  fp8_format: e4m3         # fp8: e4m3 (default) | e5m2 | hybrid (also the gradient format, see below); mxfp8: e4m3 only
+  fp8_format: e4m3         # fp8: e4m3 (default) | e5m2 | hybrid (also the gradient format, see below); mxfp8 takes e4m3 only (setup refuses the others)
   mxfp4_backward: fp8      # mxfp4: mxfp4 (default) | fp8 | bf16 (precision of both backward GEMMs)
   mxfp4_sensitive_layers: true   # optional band of first/last blocks kept above MXFP4
   mxfp4_sensitive_start: 2       # (mxfp4_sensitive_end: 8, mxfp4_sensitive_precision: tw_fp8 | bf16)
