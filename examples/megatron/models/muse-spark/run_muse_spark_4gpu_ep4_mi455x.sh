@@ -45,7 +45,7 @@ export PRIMUS_USER=${PRIMUS_USER:-$(whoami)}
 if [ "${PRIMUS_LAUNCHER}" = "container" ]; then
   ENV_ARGS=()
   for v in MOE DTYPE MBS GBS TRAIN_ITERS PRIMUS_TEAM PRIMUS_USER PRIMUS_EXP_NAME HIP_VISIBLE_DEVICES EXTRA_ARGS \
-           HSA_COREDUMP_PATTERN; do
+           HSA_COREDUMP_PATTERN ENABLE_NUMA_BINDING; do
     if [ -n "${!v+x}" ]; then ENV_ARGS+=(-e "${v}"); fi
   done
   echo "[muse-spark] launching MOE=${MOE} DTYPE=${DTYPE} MBS=${MBS} in ${DOCKER_IMAGE}"
@@ -67,6 +67,11 @@ unset TRITON_HIP_USE_EXPERT_SCHEDULING
 export PRIMUS_SKIP_PIP=${PRIMUS_SKIP_PIP:-1}
 # A GPU fault otherwise writes a multi-GB core file per rank into the working directory.
 export HSA_COREDUMP_PATTERN=${HSA_COREDUMP_PATTERN:-/dev/null}
+# Each rank on its own physical cores of its GPU's NUMA node (primus-cli direct --numa, runner/helpers/numa_bind.sh):
+# the host-bound MXFP8 step otherwise slows whenever the scheduler crowds a rank's Python thread.
+export ENABLE_NUMA_BINDING=${ENABLE_NUMA_BINDING:-1}
+RUNNER_ARGS=()
+if [ "${ENABLE_NUMA_BINDING}" = 1 ]; then RUNNER_ARGS+=(--numa); fi
 
 ################################ Parallelism #################################
 export NNODES=1
@@ -98,7 +103,7 @@ mkdir -p "${LOGDIR}"
 echo "[muse-spark] moe=${MOE} dtype=${DTYPE} mbs=${MBS} gbs=${GBS} iters=${TRAIN_ITERS} log=${LOGDIR}"
 
 # shellcheck disable=SC2086
-./primus-cli direct -- train pretrain --config "${EXP}" \
+./primus-cli direct "${RUNNER_ARGS[@]}" -- train pretrain --config "${EXP}" \
   --train_iters "${TRAIN_ITERS}" \
   --micro_batch_size "${MBS}" --global_batch_size "${GBS}" \
   "${MOE_ARGS[@]}" ${EXTRA_ARGS:-} \
