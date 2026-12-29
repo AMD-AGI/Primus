@@ -536,6 +536,7 @@ def test_moe_replica_accepts_supported(overrides):
         ({"tensor_model_parallel_size": 2}, "tensor_model_parallel_size=1"),
         ({"expert_tensor_parallel_size": 2}, "expert_tensor_parallel_size=1"),
         ({"use_turbo_mega_moe": True}, "use_turbo_mega_moe"),
+        ({"muse_spark_mega_moe": True}, "muse_spark_mega_moe"),
         ({"fp8": "e4m3"}, "does not support fp8"),
         ({"turbo_fused_grouped_gemm": True}, "turbo_fused_grouped_gemm"),
         ({"delay_wgrad_compute": True}, "delay_wgrad_compute"),

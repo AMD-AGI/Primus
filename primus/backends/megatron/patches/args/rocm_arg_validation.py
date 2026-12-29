@@ -502,6 +502,7 @@ def validate_moe_replica(args) -> None:
             raise ValueError(f"{option} requires {name}=1, got {value}.")
     unsupported = {
         "use_turbo_mega_moe": "MegaMoE replaces the DeepEP dispatcher",
+        "muse_spark_mega_moe": "the Muse Spark MoE layer then runs Primus-Turbo's Mega MoE in place of the dispatcher",
         "turbo_fused_grouped_gemm": "replicas run on the BF16 grouped GEMM only",
         "fp8": "replicas run on the BF16 grouped GEMM only",
         "fp4": "replicas run on the BF16 grouped GEMM only",

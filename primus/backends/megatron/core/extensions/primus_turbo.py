@@ -3220,8 +3220,9 @@ class PrimusTurboDeepEPTokenDispatcher(MoETokenDispatcher):
         token_indices = None
         # Experts the router computed with the probs (ascending: what DeepEP's stable sort of the map gives),
         # so DeepEP gathers the probs without sorting the routing map (Muse Spark's fused top-k routing).
+        # Not with expert replication: its routes are remapped to the physical experts below.
         precomputed = getattr(routing_map, "_primus_dispatch_topk", None)
-        if precomputed is not None and self.deepep_dispatcher.tp_size == 1:
+        if precomputed is not None and self.deepep_dispatcher.tp_size == 1 and self.router is None:
             token_indices = precomputed[0]
         force_even = (
             self.moe_router_force_load_balancing and self.moe_router_force_load_balancing_type == "even"
