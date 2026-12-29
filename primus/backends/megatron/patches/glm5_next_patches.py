@@ -36,8 +36,13 @@ import json
 import os
 import sys
 
+from primus.backends.megatron.patches.te_patches.hipblaslt_workspace_patches import (
+    enlarge_te_gemm_workspace,
+    parse_workspace_mib,
+    te_gemm_module,
+)
 from primus.core.patches import PatchContext, get_args, register_patch
-from primus.core.utils.module_utils import log_rank_0, warning_rank_0
+from primus.core.utils.module_utils import log_rank_0
 
 
 def _is_glm5_next(ctx: PatchContext) -> bool:
@@ -173,31 +178,13 @@ def patch_glm5_next_hf_load(ctx: PatchContext):
     log_rank_0(f"[Patch:megatron.glm5_next.hf_load] hf={hf_path} eval_in={eval_in} eval_out={eval_out}")
 
 
-GLM5_WORKSPACE_MB_DEFAULT = 512
-
-
-def _glm5_workspace_mb() -> int:
-    """``PRIMUS_TE_GEMM_WORKSPACE_MB`` in MiB, or 512 when it is unset or blank. A value that is not a positive
-    whole number is ignored with a warning (512 MiB is used), so a malformed experiment ``env:`` entry no longer
-    aborts training at startup."""
-    raw = os.environ.get("PRIMUS_TE_GEMM_WORKSPACE_MB", "").strip()
-    if not raw:
-        return GLM5_WORKSPACE_MB_DEFAULT
-    try:
-        mib = int(raw)
-    except ValueError:
-        mib = None
-    if mib is None or mib <= 0:
-        warning_rank_0(
-            f"[Patch:megatron.glm5_next.te_gemm_workspace] PRIMUS_TE_GEMM_WORKSPACE_MB={raw!r} is not a positive "
-            f"whole number of MiB; {GLM5_WORKSPACE_MB_DEFAULT} MiB is used"
-        )
-        return GLM5_WORKSPACE_MB_DEFAULT
-    return mib
+GLM5_WORKSPACE_ENV_VAR = "PRIMUS_TE_GEMM_WORKSPACE_MB"  # in MiB despite its name (kept for GLM-5.3 runs)
+GLM5_WORKSPACE_PATCH_ID = "megatron.glm5_next.te_gemm_workspace"
+GLM5_WORKSPACE_MIB_DEFAULT = 512
 
 
 @register_patch(
-    "megatron.glm5_next.te_gemm_workspace",
+    GLM5_WORKSPACE_PATCH_ID,
     backend="megatron",
     phase="before_train",
     description="GLM-5.3: enlarge the TE hipBLASLt GEMM workspace (64 MiB is too small for some shapes).",
@@ -212,16 +199,24 @@ def patch_glm5_next_te_gemm_workspace(ctx: PatchContext):
 
     if torch.version.hip is None:
         return
-    from primus.backends.megatron.patches.te_patches.hipblaslt_workspace_patches import (
-        enlarge_te_gemm_workspace,
-        te_gemm_module,
-    )
-
-    # PRIMUS_TE_GEMM_WORKSPACE_MB is in MiB (name kept so GLM-5.3 runs see no rename). The shared
-    # helpers find TE's workspace getter where this TE keeps it (cpp_extensions.gemm, or
-    # module.base on TE 2.8) and only enlarge it.
-    mib = _glm5_workspace_mb()
-    source = f"PRIMUS_TE_GEMM_WORKSPACE_MB={mib}"
+    # PRIMUS_TE_GEMM_WORKSPACE_MB: unset or blank is GLM-5.3's 512 MiB, a value <= 0 turns the resize off,
+    # a malformed value is warned about and the 512 MiB default is used. The shared helpers find TE's
+    # workspace getter where this TE keeps it (cpp_extensions.gemm, or module.base on older TE) and only
+    # enlarge it.
+    state, mib = parse_workspace_mib(GLM5_WORKSPACE_ENV_VAR)
+    raw = os.environ.get(GLM5_WORKSPACE_ENV_VAR, "").strip()
+    if state == "off":
+        log_rank_0(
+            f"[Patch:{GLM5_WORKSPACE_PATCH_ID}] {GLM5_WORKSPACE_ENV_VAR}={raw!r}: TE's GEMM workspace is not resized"
+        )
+        return
+    if state == "value":
+        source = f"{GLM5_WORKSPACE_ENV_VAR}={raw}"
+    else:
+        mib = GLM5_WORKSPACE_MIB_DEFAULT
+        source = f"GLM-5.3's default {mib} MiB" + (
+            f" ({GLM5_WORKSPACE_ENV_VAR}={raw!r} ignored)" if raw else ""
+        )
     te_gemm = te_gemm_module(source)
     if te_gemm is not None:
-        enlarge_te_gemm_workspace(te_gemm, mib, source, "megatron.glm5_next.te_gemm_workspace")
+        enlarge_te_gemm_workspace(te_gemm, mib, source, GLM5_WORKSPACE_PATCH_ID)

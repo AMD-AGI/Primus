@@ -7,10 +7,11 @@
 """Strict yes/no parsing of config values (a YAML value from an environment substitution other
 than true/false stays a string, which plain truthiness would read as True).
 
-A model-neutral helper; today used by the Muse Spark and Mistral Large 4 code (Muse Spark's
-``model_types`` re-exports it for its earlier importers)."""
+A model-neutral helper. ``bool_flag`` and ``config_flag`` were Muse Spark's (``model_types``
+re-exports them, with ``TRUE_TEXT`` / ``FALSE_TEXT``, for its earlier importers); ``is_unset`` is new."""
 
 import numbers
+from collections.abc import Mapping
 
 __all__ = ["FALSE_TEXT", "TRUE_TEXT", "bool_flag", "config_flag", "is_unset"]
 
@@ -80,13 +81,10 @@ def bool_flag(value, key, default=False) -> bool:
 
 
 def config_flag(config, key, default) -> bool:
-    """The boolean ``key`` of a config or args namespace (read with ``getattr``), parsed with
-    :func:`bool_flag`: ``default`` when it has no such attribute or it is unset (e.g. YAML ``~``
-    or an unset env value), so a default-on feature is not turned off by an empty value;
-    ``"false"`` / ``"0"`` are False and a typo raises ValueError.
-
-    Limits: the key is read as an attribute, so a ``dict`` / Mapping
-    config is not looked into (its keys are not attributes: the default is returned), and a
-    misspelled ``key`` in the calling code also gives the default. Pass an args / config
-    namespace, or read a mapping with ``bool_flag(mapping.get(key), key, default)``."""
-    return bool_flag(getattr(config, key, None), key, default)
+    """The boolean ``key`` of a config: an args / config namespace (read with ``getattr``) or a
+    ``dict`` / Mapping (read with ``.get``), parsed with :func:`bool_flag`: ``default`` when the key
+    is absent or unset (e.g. YAML ``~`` or an unset env value), so a default-on feature is not turned
+    off by an empty value; ``"false"`` / ``"0"`` are False and a typo raises ValueError. A misspelled
+    ``key`` in the calling code also gives the default."""
+    value = config.get(key) if isinstance(config, Mapping) else getattr(config, key, None)
+    return bool_flag(value, key, default)

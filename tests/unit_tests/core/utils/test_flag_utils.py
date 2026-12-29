@@ -84,9 +84,14 @@ def test_config_flag_reads_the_attribute():
         assert config_flag(SimpleNamespace(k=falsy), "k", True) is False
 
 
-def test_config_flag_reads_attributes_only():
-    """As on main: a config is read with getattr (a dict has no attribute ``k``: the default)."""
-    assert config_flag({"k": False}, "k", True) is True
+def test_config_flag_reads_a_mapping_by_key():
+    """A dict / Mapping config is read with ``.get`` (before, getattr silently gave the default)."""
+    assert config_flag({"k": False}, "k", True) is False
+    assert config_flag({"k": "on"}, "k", False) is True
+    assert config_flag({}, "k", True) is True
+    assert config_flag({"k": None}, "k", True) is True
+    with pytest.raises(ValueError, match="^k="):
+        config_flag({"k": "ture"}, "k", False)
 
 
 @pytest.mark.parametrize(

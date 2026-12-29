@@ -36,7 +36,6 @@ def _no_other_loaded_te(monkeypatch):
 @pytest.fixture
 def warnings(monkeypatch):
     # a fresh once-per-value record per test
-    monkeypatch.setattr(patches, "_MALFORMED_WARNED", set())
     seen = []
     monkeypatch.setattr(patches, "warning_rank_0", lambda msg, *a, **k: seen.append(msg))
     return seen
@@ -351,14 +350,44 @@ def test_a_numpy_int_size_is_a_known_size(te_gemm, warnings):
     assert warnings == []
 
 
-@pytest.mark.parametrize("mib", [4, 32, 63, 64, 128])
-def test_unreadable_size_installs_any_request_with_a_warning(te_gemm, warnings, mib):
-    """With the size unknown, any explicit request
-    is installed, small ones included, and one warning says it could be below TE's default."""
+@pytest.mark.parametrize("mib", [64, 128, 512])
+def test_unreadable_size_installs_a_request_at_or_above_te_default_with_a_warning(te_gemm, warnings, mib):
+    """With the size unknown and nothing held, a request of at least TE's default is installed, with
+    one warning that the size cannot be read."""
     _unreadable_size(te_gemm)
     patches.enlarge_te_gemm_workspace(te_gemm, mib, "a test")
     assert te_gemm.get_cublas_workspace_size_bytes() == mib * MIB
     assert len(warnings) == 1 and "cannot be read" in warnings[0]
+
+
+@pytest.mark.parametrize("mib", [4, 32, 63])
+def test_unreadable_size_never_installs_below_te_default(te_gemm, warnings, mib):
+    """With the size unknown and nothing held, a request below TE's default is not applied: it could
+    shrink the workspace and cause 'HIPBLASLT Error: 6' (review on #1802)."""
+    _unreadable_size(te_gemm)
+    getter = te_gemm.get_cublas_workspace_size_bytes
+    patches.enlarge_te_gemm_workspace(te_gemm, mib, "a test")
+    assert te_gemm.get_cublas_workspace_size_bytes is getter
+    assert len(warnings) == 1 and "not resized" in warnings[0] and str(patches._TE_DEFAULT_MIB) in warnings[0]
+
+
+def test_every_te_module_ends_at_one_size(monkeypatch, warnings):
+    """Two TE modules at different sizes both end at the largest of the request and their sizes (review on
+    #1802: before, a module already above the request kept its size and the other got only the request)."""
+    a = types.ModuleType("transformer_engine.pytorch.cpp_extensions.gemm")
+    b = types.ModuleType("transformer_engine.pytorch.module.base")
+    for m, size in ((a, 1024), (b, 64)):
+        m.get_cublas_workspace_size_bytes = (lambda s: lambda: s * MIB)(size)
+        m.get_cublas_workspace = functools.lru_cache(maxsize=None)(
+            lambda m=m: m.get_cublas_workspace_size_bytes()
+        )
+    monkeypatch.setattr(patches, "_loaded_module", lambda name: {a.__name__: a, b.__name__: b}.get(name))
+    monkeypatch.setattr(patches, "log_rank_0", lambda *x, **k: None)
+    patches.enlarge_te_gemm_workspace(a, 512, "a test")
+    assert (
+        a.get_cublas_workspace_size_bytes() == 1024 * MIB
+        and b.get_cublas_workspace_size_bytes() == 1024 * MIB
+    )
 
 
 def test_log_lines_carry_the_patch_id(monkeypatch, te_gemm):
@@ -393,6 +422,39 @@ def test_the_real_te_has_a_module_with_the_api_the_patch_replaces():
     module = patches.te_gemm_module("a test")
     assert module is not None and module.__name__ in patches.TE_WORKSPACE_MODULES
     assert callable(module.get_cublas_workspace_size_bytes)
+
+
+def test_the_real_te_hands_out_a_workspace_of_the_new_size(monkeypatch):
+    """On a GPU image with Transformer Engine: after the resize, the workspace TE itself hands out
+    (``get_workspace`` / ``get_cublas_workspace``) has the new size, on whichever module holds it
+    (cpp_extensions.gemm, or module.base on TE 2.8). The module's getter, held workspace and caches are
+    restored afterwards. Skipped without TE or a GPU (review on #1802)."""
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("transformer_engine.pytorch")
+    if not torch.cuda.is_available():
+        pytest.skip("no GPU")
+    monkeypatch.setattr(patches, "_loaded_module", lambda name: None)
+    module = patches.te_gemm_module("a test")
+    get = getattr(module, "get_workspace", None) or getattr(module, "get_cublas_workspace", None)
+    if get is None:
+        pytest.skip(f"{module.__name__} hands out no single workspace")
+    monkeypatch.setattr(module, "get_cublas_workspace_size_bytes", module.get_cublas_workspace_size_bytes)
+    if hasattr(module, "_cublas_workspace"):
+        monkeypatch.setattr(module, "_cublas_workspace", getattr(module, "_cublas_workspace"))
+    target = module.get_cublas_workspace_size_bytes() // MIB + 64
+    patches.enlarge_te_gemm_workspace(module, target, "a test")
+    try:
+        import inspect
+
+        params = inspect.signature(get).parameters
+        # TE 2.21: get_cublas_workspace(device, ub, grouped_gemm); older TE: get_workspace()
+        ws = get(torch.cuda.current_device(), False, False) if len(params) >= 3 else get()
+        held = ws[0] if isinstance(ws, (list, tuple)) else ws
+        assert held.numel() * held.element_size() >= target * MIB
+    finally:
+        for f in (get, getattr(module, "get_cublas_workspace_size_bytes", None)):
+            if hasattr(f, "cache_clear"):
+                f.cache_clear()
 
 
 def test_te_module_base_holds_the_api(monkeypatch, warnings):
@@ -723,6 +785,7 @@ def glm5(monkeypatch):
 
     monkeypatch.setitem(sys.modules, "torch", types.SimpleNamespace(version=types.SimpleNamespace(hip="6.4")))
     monkeypatch.setattr(patches, "log_rank_0", lambda *a, **k: None)
+    monkeypatch.setattr(glm5_next_patches, "log_rank_0", lambda *a, **k: None)
     return glm5_next_patches
 
 
@@ -752,17 +815,33 @@ def test_glm5_next_reads_its_own_variable_in_mib_and_never_shrinks(monkeypatch, 
 
 def test_glm5_next_skips_without_te(monkeypatch, glm5, warnings):
     _resolver(monkeypatch, {})
+    monkeypatch.delenv("PRIMUS_TE_GEMM_WORKSPACE_MB", raising=False)
     glm5.patch_glm5_next_te_gemm_workspace(None)  # warns, never raises
-    assert any("PRIMUS_TE_GEMM_WORKSPACE_MB" in w for w in warnings)
+    assert any("GLM-5.3's default 512 MiB" in w for w in warnings)
 
 
-@pytest.mark.parametrize("raw", ["", "  ", "512MiB", "1.5", "abc", "0", "-64"])
-def test_glm5_next_a_blank_or_malformed_value_uses_512_and_never_raises(monkeypatch, glm5, raw):
+@pytest.mark.parametrize(
+    "raw,warned", [("", False), ("  ", False), ("512MiB", True), ("1.5", True), ("abc", True)]
+)
+def test_glm5_next_a_blank_or_malformed_value_uses_512_and_never_raises(
+    monkeypatch, glm5, warnings, raw, warned
+):
+    """Blank is GLM-5.3's 512 MiB default, silently; a malformed value is warned about once and the default is
+    used; neither raises."""
     module = _fake_te_module("transformer_engine.pytorch.cpp_extensions.gemm")
     _resolver(monkeypatch, {"transformer_engine.pytorch.cpp_extensions.gemm": module})
-    seen = []
-    monkeypatch.setattr(glm5, "warning_rank_0", lambda msg, *a, **k: seen.append(msg))
     monkeypatch.setenv("PRIMUS_TE_GEMM_WORKSPACE_MB", raw)
     glm5.patch_glm5_next_te_gemm_workspace(None)
     assert module.get_cublas_workspace_size_bytes() == 512 * MIB
-    assert bool(seen) is bool(raw.strip())  # blank is the default, silently; malformed is warned about
+    assert any("PRIMUS_TE_GEMM_WORKSPACE_MB" in w for w in warnings) is warned
+
+
+@pytest.mark.parametrize("raw", ["0", "-64"])
+def test_glm5_next_a_value_at_or_below_zero_turns_the_resize_off(monkeypatch, glm5, raw):
+    """PRIMUS_TE_GEMM_WORKSPACE_MB <= 0 leaves TE's workspace as it is (GLM-5.3's opt-out, as before)."""
+    module = _fake_te_module("transformer_engine.pytorch.cpp_extensions.gemm")
+    _resolver(monkeypatch, {"transformer_engine.pytorch.cpp_extensions.gemm": module})
+    monkeypatch.setenv("PRIMUS_TE_GEMM_WORKSPACE_MB", raw)
+    getter = module.get_cublas_workspace_size_bytes
+    glm5.patch_glm5_next_te_gemm_workspace(None)
+    assert module.get_cublas_workspace_size_bytes is getter and getter() == 64 * MIB
