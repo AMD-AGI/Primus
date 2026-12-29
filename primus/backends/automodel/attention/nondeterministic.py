@@ -109,9 +109,9 @@ def warm_backend_cache() -> None:
     happens inside the compiled transformer blocks, where torch.compile tracks that store, cannot
     rebuild the enum-keyed dicts the cache already holds (the GEMM backend variable's parse) and gives up
     on the whole frame: every block then runs eagerly. A Primus-Turbo without these symbols has nothing
-    to warm. A variable naming an unknown backend raises ``SystemExit`` here, naming the value: AutoModel
-    runs its patches without ``stop_on_error``, so an ordinary exception would only be logged, and the run
-    would train on without the override, on the slower deterministic attention.
+    to warm. A variable naming an unknown backend or an unknown precision raises ``SystemExit`` here,
+    naming the value: AutoModel runs its patches without ``stop_on_error``, so an ordinary exception would
+    only be logged, and the run would train on without the override, on the slower deterministic attention.
     """
     try:
         from primus_turbo.pytorch.core.backend import (
@@ -120,7 +120,7 @@ def warm_backend_cache() -> None:
         )
 
         GlobalBackendManager.get_attn_backend(PrecisionType.BF16_FP16_FP32)
-    except (KeyError, ValueError) as exc:
+    except (KeyError, ValueError, AssertionError) as exc:
         # SystemExit is a BaseException, which the patch runner does not catch.
         raise SystemExit(
             f"{_LOG_PREFIX} PRIMUS_TURBO_ATTN_BACKEND={os.environ.get('PRIMUS_TURBO_ATTN_BACKEND')!r} "

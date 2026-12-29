@@ -597,17 +597,28 @@ class TestWarmBackendCache:
         assert calls == []
         assert any("could not warm" in r.getMessage() for r in caplog.records)
 
-    def test_an_unknown_backend_name_stops_the_run_and_names_the_value(self, monkeypatch, turbo_backend):
-        """SystemExit, not KeyError: AutoModel runs its patches without ``stop_on_error``, so only a
-        ``BaseException`` reaches the run. It is raised before anything is rebound, and names the value."""
+    @pytest.mark.parametrize(
+        "value, error",
+        [
+            ("NOPE", KeyError("NOPE")),
+            ("fp16x:aiter", AssertionError("Precision FP16X not supported.")),
+        ],
+    )
+    def test_an_unknown_backend_name_stops_the_run_and_names_the_value(
+        self, monkeypatch, turbo_backend, value, error
+    ):
+        """SystemExit, not KeyError or AssertionError: AutoModel runs its patches without ``stop_on_error``,
+        so only a ``BaseException`` reaches the run. It is raised before anything is rebound, and names the
+        value. Primus-Turbo rejects an unknown backend with a KeyError and an unknown precision with an
+        AssertionError."""
         module, _ = turbo_backend
 
         def get_attn_backend(precision):
-            raise KeyError("NOPE")
+            raise error
 
         module.GlobalBackendManager.get_attn_backend = staticmethod(get_attn_backend)
-        monkeypatch.setenv("PRIMUS_TURBO_ATTN_BACKEND", "NOPE")
-        with pytest.raises(SystemExit, match="PRIMUS_TURBO_ATTN_BACKEND='NOPE'"):
+        monkeypatch.setenv("PRIMUS_TURBO_ATTN_BACKEND", value)
+        with pytest.raises(SystemExit, match=f"PRIMUS_TURBO_ATTN_BACKEND='{value}'"):
             self.install_with_probe_only(monkeypatch).install("flash")
 
     def test_a_known_backend_name_does_not_stop_the_run(self, monkeypatch, turbo_backend):
