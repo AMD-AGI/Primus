@@ -34,12 +34,12 @@ WHAT:
   ``_default_processor_cls`` only when ``processor`` is None: the default class is set (for modules built
   without a processor), and ``FluxAttention.__init__`` is wrapped so that a module that ends up holding
   exactly diffusers' ``FluxAttnProcessor`` gets ``PrimusFluxAttnProcessor`` through ``set_processor``.
-  Subclasses and other processors (IP-adapter and the like) are left alone. Nothing in diffusers is replaced, so no diffusers source is
-  pinned: the processor reads only the attention module's projections, norms and head size (the same
-  in diffusers 0.38.0 to 0.43.0), and the block tests compare it with diffusers' processor on the
-  installed diffusers. Other calls (unfused projections, no RoPE, other dtypes, head_dim != 128,
-  weightless norms) take diffusers' ``__call__``; projections that are not stock ``nn.Linear``
-  modules keep their own forward and autograd sums their bias gradients.
+  Subclasses and other processors (IP-adapter and the like) are left alone. Nothing in diffusers is
+  replaced, so no diffusers source is pinned: the processor reads only the attention module's
+  projections, norms and head size (the same in diffusers 0.38.0 to 0.43.0), and the block tests compare
+  it with diffusers' processor on the installed diffusers. Other calls (unfused projections, no RoPE,
+  other dtypes, head_dim != 128, weightless norms) take diffusers' ``__call__``; projections that are
+  not stock ``nn.Linear`` modules keep their own forward and autograd sums their bias gradients.
 
 NUMERICS:
   The QKV GEMMs run without their biases and the op adds them to the BF16 GEMM output (and rounds the sum to
@@ -207,8 +207,9 @@ def fused_eps_reason(attn, hidden_states, encoder_hidden_states, image_rotary_em
 
 def install() -> bool:
     """Make every FLUX attention module built from now on use ``PrimusFluxAttnProcessor``. Idempotent;
-    edits no diffusers source. Declines, changing nothing in diffusers, when diffusers' default processor is not its
-    own ``FluxAttnProcessor`` (another patch replaced it, or diffusers builds processors otherwise)."""
+    edits no diffusers source. Declines, changing nothing in diffusers, when diffusers' default processor
+    is not its own ``FluxAttnProcessor`` (another patch replaced it, or diffusers builds processors
+    otherwise)."""
     from diffusers.models.transformers.transformer_flux import (
         FluxAttention,
         FluxAttnProcessor,

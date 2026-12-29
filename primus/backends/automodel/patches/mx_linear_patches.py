@@ -14,8 +14,8 @@ The patch only rebinds the swap symbol. The settings are checked by the swap its
 AutoModel builds the model: a patch that raises is logged and the run goes on in bf16, a swap that raises
 stops the run.
 
-Shares a priority with the FP8 and MXFP4 swaps because the three are mutually exclusive by construction --
-at most one can be active, so their relative order never comes up.
+Shares a priority with the FP8 swap and the two MXFP4 swaps because the four are mutually exclusive by
+construction -- at most one can be active, so their relative order never comes up.
 """
 
 from primus.backends.automodel import options

@@ -54,6 +54,8 @@ DEFAULT_KEEP_BF16 = ("condition_embedder.",)
 FORWARD_FORMATS = ("mxfp8",)
 BACKWARD_FORMATS = ("mxfp4",)
 SCALE_ROUNDING_MODES = (0, 1, 2)
+# Mode 1 raises a block's E8M0 scale whenever the block's largest value would not fit in MXFP4, so it never
+# clips that value. Primus-Turbo's default, mode 0, clips it when its mantissa lies between 1.5 and 1.75.
 DEFAULT_SCALE_ROUNDING_MODE = 1
 GEMM_BACKENDS = ("flydsl",)
 

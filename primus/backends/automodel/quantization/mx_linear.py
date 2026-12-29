@@ -34,10 +34,10 @@ backward that is not listed, raises at swap time:
                                    name prefixes kept in bf16, as a list or a comma-separated string, beyond
                                    AutoModel's own check and the multiple of 256 on both sides
 
-Run it with ``PRIMUS_TURBO_GEMM_BACKEND=fp8:flydsl,fp4:flydsl``, ``PRIMUS_TURBO_AUTO_TUNE=0`` and
-``PRIMUS_TURBO_STRICT_DISPATCH=1``: the first fixes the library for the job, the second keeps repeated runs
-identical, and the third turns a silent fallback to another library into an error. The layer sets none of
-them, because Primus-Turbo caches them process-wide at their first read.
+Run it with ``PRIMUS_TURBO_AUTO_TUNE=0`` and ``PRIMUS_TURBO_STRICT_DISPATCH=1``: the first keeps repeated
+runs identical, and the second turns a silent fallback to another library into an error. The layer sets
+neither, because Primus-Turbo caches them process-wide at their first read. The library itself needs no
+variable: ``mx_gemm_backend`` sets the ``default_backend`` of every GEMM the layer calls.
 
 Leave ``model.transformer_engine_fp8`` off: it would wrap the swapped layers in TE's FP8 autocast as well.
 
@@ -90,8 +90,8 @@ class MXLinear(nn.Linear):
         )
 
     def forward_no_bias(self, x):
-        """The forward without its bias add, for callers that fuse the bias into the op that follows (the
-        fused FLUX GELU, the q/k norm + RoPE op) and then own the bias and its gradient."""
+        """The forward without its bias add, for a caller that fuses the bias into the op that follows and
+        then owns the bias and its gradient: the FLUX q/k norm + RoPE op, with ``flux_qkv_bias_in_op``."""
         out = self._gemm_2d(x)
         return out.view(*x.shape[:-1], self.out_features)
 
