@@ -42,7 +42,9 @@
 # ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH
 # DAMAGE.
 
-"""TorchTitan Flux initialization, bit-exact against the native ``Flux.init_weights``.
+"""TorchTitan Flux initialization, written to reproduce the native ``Flux.init_weights`` bit for bit: the same rules, drawn
+in the same order on the same shapes. The unit tests check the rules (zeros, ones, bounds), not equality with the native
+model's draws.
 
 The native init draws xavier-uniform on the **fused** shapes (``qkv`` is ``[3h, h]``, a single block's ``linear1`` is
 ``[3h + mlp, h]``), so the unfused diffusers layout cannot draw per tensor and still match: the draws are

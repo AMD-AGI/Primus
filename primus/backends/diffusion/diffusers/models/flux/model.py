@@ -10,7 +10,8 @@ Parameter names, shapes and forward math are the stock diffusers ones, so a chec
 diffusers. Differences from the native (MLPerf, BFL-port) Flux are handled outside the forward:
 
 * **Weights**: native fuses ``qkv`` and a single block's ``[q, k, v, mlp]``; ``convert.py`` converts both ways.
-* **Init**: ``init_weights`` reproduces the native TorchTitan init bit-exactly (see ``init.py``); diffusers has none.
+* **Init**: ``init_weights`` follows the native TorchTitan init, the same rules drawn in the native order on the native
+  fused shapes (see ``init.py``; the unit tests check the rules, not equality with the native model); diffusers has none.
 * **QK-norm epsilon**: native uses ``nn.RMSNorm(eps=None)``; aten then takes the epsilon of its *computation* dtype,
   float32 for bf16/fp16/fp32 inputs, i.e. 1.19e-7 (not ``finfo(bf16).eps`` = 0.0078 as the ``nn.RMSNorm`` docstring
   suggests; native's ``fused_norm_rope.default_eps`` documents the same, and a test pins it). Diffusers hard-codes 1e-6.
@@ -287,7 +288,7 @@ class PrimusFluxTransformer(PrimusDiffusionModel, FluxTransformer2DModel):
         return out
 
     def init_weights(self, seed: Optional[int] = None) -> None:
-        """TorchTitan init, bit-exact with the native ``Flux.init_weights`` (see ``init.py``)."""
+        """TorchTitan init, in the rules and draw order of the native ``Flux.init_weights`` (see ``init.py``)."""
         init_torchtitan(self, seed)
 
     @classmethod

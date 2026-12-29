@@ -22,8 +22,9 @@ Random numbers: with a ``generator`` (the loop passes its per-rank CPU generator
 ``eps``, ``noise``, ``t`` in this order from that generator, so a run is reproducible and resumable and every
 data-parallel rank draws its own noise. With ``generator=None`` the global RNGs are used exactly as native does (the
 device RNG for ``eps`` / ``noise``, the CPU RNG for ``t``). On CUDA the generator path draws on the CPU and moves the
-tensors, so the stream differs from native's device stream (statistically the same, not bitwise; on CPU both paths are
-bitwise equal to native for equal seeds, which ``test_flux_objective.py`` checks).
+tensors, so the stream differs from native's device stream (statistically the same, not bitwise). On CPU both paths make
+the same calls in the same order as native, so they should be bitwise equal to native for equal seeds
+(``test_flux_objective.py`` checks the generator use and the loss, not equality with the native model).
 
 The timestep draw is fixed (``t ~ U(0, 1)``), so building the objective refuses the ``primus_diffusion_objective``
 options that would select another one (``profile``, ``timestep_draw``, ``timestep_scheme``, ``shift``, ``logit_mean``,
