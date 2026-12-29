@@ -726,8 +726,9 @@ def glm5(monkeypatch):
     return glm5_next_patches
 
 
-@pytest.mark.parametrize("where", ["transformer_engine.pytorch.cpp_extensions.gemm",
-                                   "transformer_engine.pytorch.module.base"])
+@pytest.mark.parametrize(
+    "where", ["transformer_engine.pytorch.cpp_extensions.gemm", "transformer_engine.pytorch.module.base"]
+)
 def test_glm5_next_enlarges_the_workspace_wherever_te_keeps_it(monkeypatch, glm5, where):
     module = _fake_te_module(where)
     _resolver(monkeypatch, {where: module})
@@ -751,5 +752,17 @@ def test_glm5_next_reads_its_own_variable_in_mib_and_never_shrinks(monkeypatch, 
 
 def test_glm5_next_skips_without_te(monkeypatch, glm5, warnings):
     _resolver(monkeypatch, {})
-    glm5.patch_glm5_next_te_gemm_workspace(None)        # warns, never raises
+    glm5.patch_glm5_next_te_gemm_workspace(None)  # warns, never raises
     assert any("PRIMUS_TE_GEMM_WORKSPACE_MB" in w for w in warnings)
+
+
+@pytest.mark.parametrize("raw", ["", "  ", "512MiB", "1.5", "abc", "0", "-64"])
+def test_glm5_next_a_blank_or_malformed_value_uses_512_and_never_raises(monkeypatch, glm5, raw):
+    module = _fake_te_module("transformer_engine.pytorch.cpp_extensions.gemm")
+    _resolver(monkeypatch, {"transformer_engine.pytorch.cpp_extensions.gemm": module})
+    seen = []
+    monkeypatch.setattr(glm5, "warning_rank_0", lambda msg, *a, **k: seen.append(msg))
+    monkeypatch.setenv("PRIMUS_TE_GEMM_WORKSPACE_MB", raw)
+    glm5.patch_glm5_next_te_gemm_workspace(None)
+    assert module.get_cublas_workspace_size_bytes() == 512 * MIB
+    assert bool(seen) is bool(raw.strip())  # blank is the default, silently; malformed is warned about
