@@ -476,6 +476,79 @@ class TestIsEnabledMXFP6FusedWgrad:
         assert gbo._is_enabled(ctx=None) is False
 
 
+# The args that switch a fused-wgrad producer on, next to the grouped hook's (``grad_accum_group``,
+# ``grad_accum_first_write``): an MXFP6 local-spec linear, and the AdaLN modulation linear, which stores beta=0
+# (and records the slice) only on Turbo's AdaLN GEMM and adds into main_grad on torch.
+_MXFP6_LINEAR = {"mxfp6_fused_wgrad_accum": True}
+_ADALN_ON_TURBO = {"adaln_wgrad_main_grad": True, "adaln_gemm_backend": "turbo"}
+_ADALN_ON_TORCH = {"adaln_wgrad_main_grad": True, "adaln_gemm_backend": "hipblaslt"}
+_ADALN_BACKEND_ONLY = {"adaln_wgrad_main_grad": False, "adaln_gemm_backend": "turbo"}
+
+# (grad_accum_group, grad_accum_first_write) -> whether the grouped hook alone records a claim
+_GROUPED_MODES = {
+    "no grouped pass": ({}, False),
+    "group, the pass only adds": ({"grad_accum_group": 2, "grad_accum_first_write": False}, False),
+    "group and first write": ({"grad_accum_group": 2, "grad_accum_first_write": True}, True),
+    "first write without a group": ({"grad_accum_group": 0, "grad_accum_first_write": True}, False),
+    "a group of one, first write": ({"grad_accum_group": 1, "grad_accum_first_write": True}, False),
+}
+
+
+class TestIsEnabledAdaLNWithGroupedAccum:
+    """The AdaLN modulation linear's fused wgrad beside the grouped hook's ``grad_accum_group`` /
+    ``grad_accum_first_write``: it is trusted as an MXFP6 linear is, in every grouped mode, and only on Turbo's
+    AdaLN GEMM. Without a producer of its own, only the grouped first-write pass enables the patch."""
+
+    @staticmethod
+    def _enabled(monkeypatch, **args):
+        monkeypatch.setattr(gbo, "_DISABLED", False)
+        args = SimpleNamespace(gradient_accumulation_fusion=False, **args)
+        monkeypatch.setattr(gbo, "get_args", lambda ctx: args)
+        monkeypatch.setattr(gbo, "is_primus_turbo_can_patch", lambda ctx: True)
+        return gbo._is_enabled(ctx=None)
+
+    @pytest.mark.parametrize("mode", _GROUPED_MODES)
+    @pytest.mark.parametrize(
+        "producer", [_MXFP6_LINEAR, _ADALN_ON_TURBO], ids=["mxfp6_linear", "adaln_on_turbo"]
+    )
+    def test_a_fused_wgrad_producer_enables_the_patch_in_every_grouped_mode(
+        self, monkeypatch, producer, mode
+    ):
+        grouped, _records_a_claim = _GROUPED_MODES[mode]
+
+        assert self._enabled(monkeypatch, **producer, **grouped) is True
+
+    @pytest.mark.parametrize("mode", _GROUPED_MODES)
+    @pytest.mark.parametrize(
+        "no_producer",
+        [{}, _ADALN_ON_TORCH, _ADALN_BACKEND_ONLY, {"mxfp6_fused_wgrad_accum": False}],
+        ids=["keys_unset", "adaln_on_torch", "adaln_backend_only", "mxfp6_off"],
+    )
+    def test_without_a_producer_only_the_grouped_first_write_pass_enables_it(
+        self, monkeypatch, no_producer, mode
+    ):
+        grouped, records_a_claim = _GROUPED_MODES[mode]
+
+        assert self._enabled(monkeypatch, **no_producer, **grouped) is records_a_claim
+
+    @pytest.mark.parametrize("mode", _GROUPED_MODES)
+    @pytest.mark.parametrize(
+        "producer", [_MXFP6_LINEAR, _ADALN_ON_TURBO], ids=["mxfp6_linear", "adaln_on_turbo"]
+    )
+    def test_cuda_graphs_still_block_a_producer_in_every_grouped_mode(self, monkeypatch, producer, mode):
+        grouped, _records_a_claim = _GROUPED_MODES[mode]
+        monkeypatch.setattr(gbo, "_DISABLED", False)
+        args = SimpleNamespace(
+            gradient_accumulation_fusion=False, enable_cuda_graph=True, **producer, **grouped
+        )
+        monkeypatch.setattr(gbo, "get_args", lambda ctx: args)
+        monkeypatch.setattr(
+            gbo, "is_primus_turbo_can_patch", lambda ctx: pytest.fail("must short-circuit before this")
+        )
+
+        assert gbo._is_enabled(ctx=None) is False
+
+
 class TestOwnershipRotation:
     def test_pipeline_warmup_writes_are_discarded_before_iteration_zero(self):
         warmup_grad = torch.empty(8)
