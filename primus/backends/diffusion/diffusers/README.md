@@ -318,7 +318,7 @@ GPU (no run with AC off has been made); it costs some step time.
 ## Flux (MLPerf recipe on the diffusers layout)
 
 `models/flux/`: `PrimusFluxTransformer` (stock unfused `FluxTransformer2DModel` layout), `convert.py` (native <-> diffusers
-weights, both directions), `init.py` (TorchTitan init, bit-exact with the native one), preset
+weights, both directions), `init.py` (TorchTitan init: the native rules, drawn in the native order on the native fused shapes; the unit tests check the rules, not equality with the native model), preset
 `primus/configs/models/diffusion/flux.1_schnell_diffusers.yaml`.
 
 * **MLPerf mode** (`primus_diffusion_mlperf.enable: true`, package `diffusers/mlperf/`): the `flux_mlperf` objective, validation,
@@ -327,8 +327,9 @@ weights, both directions), `init.py` (TorchTitan init, bit-exact with the native
     (`mean + exp(0.5 * logvar) * eps` in bf16, then `(x - 0.1159) * 0.3611`, then 2x2 packing; the batch's `latents` is
     ignored), `t` drawn in float32 on the CPU and cast to bf16, `x_t = (1 - t) x0 + t noise`, loss `mse(sum) / numel`;
     evaluation uses `t = timestep_id / 8`. Draws come from the loop's per-rank generator (checkpointed, rank-distinct): on CPU
-    they equal native's bitwise for equal seeds; on CUDA they are CPU draws moved to the device, so statistically the
-    same as native's device RNG, not bitwise. The objective options of flow matching (`profile`, `timestep_scheme`,
+    they make the same calls in the same order as native, so they should equal native's for equal seeds (the unit tests check the
+    generator use and the loss, not equality with the native model); on CUDA they are CPU draws moved to the device, so
+    statistically the same as native's device RNG, not bitwise. The objective options of flow matching (`profile`, `timestep_scheme`,
     `shift`, ...) are refused next to it. An MLPerf YAML uses `stage: pretrain` (the objective declares it; `posttrain`
     still works, it is only a label).
   * *Data*: `data.source: flux_precomputed` with `sharding: contiguous`; MLPerf mode forces the sample counts
