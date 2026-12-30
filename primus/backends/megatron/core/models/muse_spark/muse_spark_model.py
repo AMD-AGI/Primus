@@ -603,10 +603,15 @@ class MuseSparkModel(GPTModel):
             raise RuntimeError(
                 "pixel_values given, but this MuseSparkModel has no vision tower (muse_spark_vision)"
             )
-        labels = kwargs.get("labels", args[4] if len(args) > 4 else None)
+        return super().forward(*args, **kwargs)
+
+    def _postprocess(self, *args, **kwargs):
+        # decided here rather than in forward(): the combined 1F1B schedule (the expert-parallel all-to-all overlap)
+        # calls _postprocess without forward()
+        labels = kwargs.get("labels", args[3] if len(args) > 3 else None)
         self._muse_defer_softcap = labels is not None and self._softcap_into_loss()
         try:
-            return super().forward(*args, **kwargs)
+            return super()._postprocess(*args, **kwargs)
         finally:
             self._muse_defer_softcap = False
 
@@ -627,15 +632,19 @@ class MuseSparkModel(GPTModel):
         m, cap = pending
         cross_entropy = language_module.te_parallel_cross_entropy
         round_once = getattr(cross_entropy, "_primus_deferred_round_once", None)
+        zero_ignored = getattr(cross_entropy, "_primus_deferred_zero_ignored", False)
         target = labels.transpose(0, 1).contiguous()
         tp_group = self.pg_collection.tp
         if (
             round_once is not None
             and eligible(logits, target, tp_group, False)
             and self._triton_softcap_ok(logits, m, cap)
-            and softcap_cross_entropy_matches(logits, target, m, cap, round_once, cross_entropy, tp_group)
+            and softcap_cross_entropy_matches(
+                logits, target, m, cap, round_once, cross_entropy, tp_group, zero_ignored
+            )
         ):
-            return softcap_cross_entropy(logits, target, m, cap, round_once).transpose(0, 1).contiguous()
+            loss = softcap_cross_entropy(logits, target, m, cap, round_once, zero_ignored)
+            return loss.transpose(0, 1).contiguous()
         return super().compute_language_model_loss(labels, self._softcap(logits, m, cap))
 
     def _triton_softcap_ok(self, logits, m, cap) -> bool:

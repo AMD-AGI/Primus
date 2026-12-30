@@ -18,7 +18,8 @@ with the installed TE's rounding, so loss and gradient match it bit for bit:
 * TE with a separate FP32 gradient buffer (``cross_entropy_kernel`` takes a
   ``grad_input_ptr``) rounds once, after the upstream multiply in backward.
 * TE with ``cross_entropy_backward_kernel`` already builds the gradient in
-  backward itself, so the patch stays off (``te_defers_gradient``).
+  backward itself, so the patch keeps TE (``te_defers_gradient``) and only tags it
+  (``tag_te_deferred``) for the kernels that fold an elementwise op into it.
 
 The first eligible call runs this path and the TE path it replaces (TE's
 ``overwrite_input`` one under ``te_ce_overwrite_input``, where the installed TE has it)
@@ -237,8 +238,24 @@ def make_deferred_cross_entropy(original, round_once=None):
         return DeferredCrossEntropy.apply(logits, labels, round_once)
 
     te_parallel_cross_entropy._primus_deferred_ce = True
-    # read by kernels that fold an elementwise op into this cross entropy (Muse Spark's soft-cap)
+    # read by kernels that fold an elementwise op into this cross entropy (Muse Spark's soft-cap): the gradient's
+    # rounding, and whether an ignored row's gradient is +0 (else 0 * upstream, -0 for a negative upstream)
     te_parallel_cross_entropy._primus_deferred_round_once = round_once
+    te_parallel_cross_entropy._primus_deferred_zero_ignored = False
+    return te_parallel_cross_entropy
+
+
+def tag_te_deferred(original):
+    """Megatron's ``te_parallel_cross_entropy`` unchanged, for a TE that builds the gradient in backward itself
+    (``te_defers_gradient``), with the tags of :func:`make_deferred_cross_entropy`: TE's backward kernel rounds
+    the FP32 gradient once and stores +0 for an ignored row."""
+
+    def te_parallel_cross_entropy(logits, labels, tp_group, is_cg_capturable=False):
+        return original(logits, labels, tp_group, is_cg_capturable)
+
+    te_parallel_cross_entropy._primus_deferred_ce = True
+    te_parallel_cross_entropy._primus_deferred_round_once = True
+    te_parallel_cross_entropy._primus_deferred_zero_ignored = True
     return te_parallel_cross_entropy
 
 
@@ -269,9 +286,12 @@ def patch_te_cross_entropy_deferred(ctx: PatchContext) -> None:
     if original is None or getattr(original, "_primus_deferred_ce", False):
         return
     if te_defers_gradient():
+        tagged = tag_te_deferred(original)
+        te_ext.te_parallel_cross_entropy = tagged
+        language_module.te_parallel_cross_entropy = tagged
         log_rank_0(
-            "[Patch:megatron.te.cross_entropy_deferred] skipped: the installed TE already "
-            "builds the cross entropy gradient in backward"
+            "[Patch:megatron.te.cross_entropy_deferred] the installed TE already builds the cross "
+            "entropy gradient in backward; TE kept, tagged for the fused soft-cap"
         )
         return
     round_once = te_rounds_once()
