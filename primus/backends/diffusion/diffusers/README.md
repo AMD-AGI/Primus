@@ -344,7 +344,8 @@ weights, both directions), `init.py` (TorchTitan init: the native rules, drawn i
   To start from a stock diffusers checkpoint instead of the TorchTitan init, use a copy of the preset without `init`,
   `variant` and `qk_norm_eps`: the loader refuses `init` and `variant` whenever they are present, even as null, and an
   override cannot delete a key; `qk_norm_eps` is not refused, but `qk_norm_eps: null` would change a stock checkpoint's QK-norm
-  epsilon from 1e-6 to about 1.19e-7.
+  epsilon from 1e-6 to about 1.19e-7. Put the copy in `primus/configs/models/diffusion/` and name it in `model:`: a config's
+  `model:` file name is looked up in that directory, and a path that leaves `primus/configs/` is refused.
 * **MLPerf mode** (`primus_diffusion_mlperf.enable: true`, package `diffusers/mlperf/`): the `flux_mlperf` objective, validation,
   the MLPerf log and stop at the target. Not validated on a GPU yet (CPU tests only).
   * *Objective* (`primus_diffusion_objective.name: flux_mlperf`, `models/flux/objective.py`): samples the posterior itself
