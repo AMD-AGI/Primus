@@ -560,7 +560,7 @@ def test_on_setup_validates_early(train_ds, val_ds, fresh_options):
     options.load({SECTION: MLPERF, "primus_diffusion_objective": {"shift": 3.0}})
     with pytest.raises(ValueError, match="primus_diffusion_objective.shift"):
         cb.on_setup(ok)
-    # a bf16 reduce is disclosed under FSDP2 but the replicated shardings have no reduce-scatter: refused before the model is built
+    # a bf16 reduce is disclosed under FSDP2 but the disclosure says fp32 for the replicated shardings: refused before the model is built
     options.load(
         {SECTION: MLPERF, "primus_diffusion_parallel": {"sharding": "zero1", "reduce_dtype": "bfloat16"}}
     )

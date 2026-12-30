@@ -298,11 +298,11 @@ class MLPerfCallback(BaseStepCallback):
 
     @staticmethod
     def _check_reduce_dtype() -> None:
-        """Refuse a gradient ``reduce_dtype`` other than float32 together with ``sharding: ddp`` / ``zero1``. ``reduce_dtype``
-        is FSDP2's reduce-scatter dtype: with a replicated sharding the option does nothing here, so the disclosure would
-        say fp32 for whatever dtype the gradients are actually reduced in (a gradient-compression hook on the DDP
-        all-reduce would reduce in bfloat16 and still be disclosed as fp32). Use ``zero2`` / ``zero3`` for a bf16 reduce, or leave
-        the key unset."""
+        """Refuse a gradient ``reduce_dtype`` other than float32 together with ``sharding: ddp`` / ``zero1``. The disclosure
+        takes the gradient reduce dtype from ``reduce_dtype`` only where FSDP2 reduces (``_precisions``) and says fp32 for the
+        replicated shardings, whatever the key is. Whether the key does anything there depends on the DDP hook: a
+        gradient-compression hook on the DDP all-reduce would reduce in bfloat16 and still be disclosed as fp32. The refusal
+        holds either way. Use ``zero2`` / ``zero3`` for a bf16 reduce, or leave the key unset."""
         from primus.backends.diffusion.diffusers.distributed import ddp as ddp_options
         from primus.backends.diffusion.diffusers.distributed import fsdp as fsdp_options
 
@@ -311,9 +311,9 @@ class MLPerfCallback(BaseStepCallback):
         if sharding in ddp_options.REPLICATED and reduce_dtype != "float32":
             raise ValueError(
                 f"MLPerf mode: primus_diffusion_parallel.reduce_dtype={reduce_dtype} with sharding: {sharding}. "
-                "reduce_dtype is the dtype of FSDP2's gradient reduce-scatter and the replicated shardings have none, so the "
-                "precision disclosure (fp32 for the reduce) would not describe the run. Leave reduce_dtype unset, or use "
-                "sharding: zero2 / zero3"
+                "The precision disclosure takes the gradient reduce dtype from reduce_dtype only where FSDP2 reduces and says "
+                "fp32 for the replicated shardings, so it would not describe a bfloat16 reduce. Leave reduce_dtype unset, or "
+                "use sharding: zero2 / zero3"
             )
 
     def _precisions(self, trainer: Any) -> dict:
