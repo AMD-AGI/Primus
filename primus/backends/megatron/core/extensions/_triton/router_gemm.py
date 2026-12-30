@@ -565,6 +565,12 @@ def forward_fp32_weight(x: torch.Tensor, w_pieces: torch.Tensor) -> torch.Tensor
     return out
 
 
+# The three-piece dW partials' column block by expert count, where a wider one was faster (gfx1250, 4096 tokens x
+# 8192 hidden, 256 experts: -25%). The row block and the split count (_dw_config) fix each sum; the column block
+# does not change it.
+_DW_G3_BLOCK_H = {256: 128}
+
+
 def _dx_w2_tile(n: int, device: int):
     """(BLOCK_M, BLOCK_H) of the gfx1250 dX kernel: the widest tile whose operands (g's two pieces, W's two) fit
     in LDS."""
@@ -601,6 +607,7 @@ def backward_fp32_weight(g: torch.Tensor, x: torch.Tensor, w_pieces: torch.Tenso
         num_warps=_DX_WARPS,
     )
     dw_block_m, dw_block_h, splits, warps = _dw_config(n)
+    dw_block_h = _DW_G3_BLOCK_H.get(n, dw_block_h)
     per = triton.cdiv(triton.cdiv(m, splits), dw_block_m) * dw_block_m
     p = torch.empty(splits, n, k, dtype=torch.float32, device=g.device)
     _router_dw_g3_kernel[(k // dw_block_h, splits)](

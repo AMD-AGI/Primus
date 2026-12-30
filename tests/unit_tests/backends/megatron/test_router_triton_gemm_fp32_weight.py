@@ -81,6 +81,21 @@ def test_tiled_forward_is_bitwise_one_tile_of_all_experts(monkeypatch, tokens):
 
 
 @needs_gfx1250
+@pytest.mark.parametrize("tokens", [4096, 777])
+def test_wide_dw_column_block_is_bitwise_the_default(monkeypatch, tokens):
+    # the dW partials' column block (256 experts) changes no sum: the row block and the splits fix them
+    from primus.backends.megatron.core.extensions._triton import router_gemm
+
+    x, w, g = _inputs(tokens, 8192, 256, seed=3)
+    p = router_gemm.split3(w)
+    assert router_gemm._DW_G3_BLOCK_H[256] != router_gemm._dw_config(256)[1]
+    dx, dw = router_gemm.backward_fp32_weight(g, x, p)
+    monkeypatch.setattr(router_gemm, "_DW_G3_BLOCK_H", {})
+    dx0, dw0 = router_gemm.backward_fp32_weight(g, x, p)
+    assert torch.equal(dx, dx0) and torch.equal(dw.view(torch.int32), dw0.view(torch.int32))
+
+
+@needs_gfx1250
 def test_fp32_weight_kernels_are_deterministic_and_accumulate():
     from primus.backends.megatron.core.extensions._triton import router_gemm
 
