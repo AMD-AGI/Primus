@@ -41,8 +41,9 @@ KEPT_LINEAR_OPS = ("primus_automodel::kept_linear.default",)
 # one ``namespace::name`` per op. The linear adds its bias inside the op, and in a Wan block its output feeds ops
 # whose backward saves it: the FFN activation, and for the fused QKV the QK RMSNorm and the attention. Checked on GPU
 # on Wan blocks with Inductor's reuse on, narrow and at a Wan model's width, including that the output leaves the
-# compiled forward (``test_keep_policy_inductor_reuse.py``); a kept op routed in other blocks, or one not listed here,
-# compiles its blocks with the reuse off.
+# compiled forward (``test_keep_policy_inductor_reuse.py``). The declaration holds for Wan blocks only and is the
+# caller's to make: nothing checks the block type, so a caller wrapping other blocks must not pass it, or those blocks
+# compile with the reuse on. A kept op not declared safe compiles its blocks with the reuse off.
 REUSE_SAFE_OPS = ("primus_automodel::kept_linear",)
 
 
