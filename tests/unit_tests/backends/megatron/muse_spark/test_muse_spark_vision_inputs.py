@@ -8,6 +8,8 @@
 multiples of the merge size), the ``pixel_values`` shape, and the checked path of
 ``segment_attention`` (empty bounds, key / value shapes)."""
 
+import collections
+import functools
 from types import SimpleNamespace
 
 import pytest
@@ -75,6 +77,19 @@ def test_pixel_shuffle_rejects_grid_not_multiple_of_merge():
         vg.pixel_shuffle(torch.randn(6, 3), torch.tensor([[1, 2, 3]]), 2)
 
 
+def test_host_to_device_keeps_the_values():
+    t = torch.arange(12).view(3, 4)
+    empty = torch.zeros((0,), dtype=torch.long)
+    assert torch.equal(vg.host_to_device(t, "cpu"), t)
+    assert vg.host_to_device(empty, torch.device("cpu")).shape == (0,)
+    if not torch.cuda.is_available():
+        return
+    out = vg.host_to_device(t, torch.device("cuda"))  # pinned, non-blocking
+    assert out.is_cuda and torch.equal(out.cpu(), t)
+    assert vg.host_to_device(empty, "cuda").is_cuda
+    assert vg.host_to_device(out, "cuda") is out  # already there
+
+
 def test_good_and_empty_grids_pass():
     assert vg.check_vision_grid(torch.tensor([[2, 4, 6]]), 2) == [(2, 4, 6)]
     assert vg.check_vision_grid(torch.zeros((0, 3), dtype=torch.long), 2) == []
@@ -83,13 +98,16 @@ def test_good_and_empty_grids_pass():
 
 
 def _fake_tower(in_dim=24, hidden=8, merge=2):
-    """Just what ``embed`` / the start of ``forward`` read (no Megatron block)."""
+    """Just what ``embed`` / ``grid_plan`` / the start of ``forward`` read (no Megatron block)."""
     cfg = SimpleNamespace(pos_emb_size=4, merge_size=merge)
-    return SimpleNamespace(
+    tower = SimpleNamespace(
         config=cfg,
         patch_embed=torch.nn.Linear(in_dim, hidden, bias=False),
         position_embeddings=torch.nn.Embedding(16, hidden),
+        _grid_plans=collections.OrderedDict(),
     )
+    tower.grid_plan = functools.partial(_tower_cls().grid_plan, tower)
+    return tower
 
 
 def test_embed_accepts_matching_pixels():

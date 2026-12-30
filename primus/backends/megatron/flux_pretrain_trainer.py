@@ -29,6 +29,10 @@ from primus.backends.megatron.training.diffusion.schedulers import (
 from primus.backends.megatron.training.diffusion.timestep_sampling import (
     create_timestep_sampler,
 )
+from primus.backends.megatron.training.eval_timesteps import (
+    EQUIDISTANT_TIMESTEPS,
+    EVAL_TIMESTEP_SOURCES,
+)
 from primus.core.utils.module_utils import log_rank_0
 
 
@@ -107,6 +111,25 @@ class FluxPretrainTrainer(DiffusionPretrainTrainer):
         self.per_step_rng_reseed = getattr(params, "per_step_rng_reseed", False)
         self.nemo_chimera_init = getattr(params, "nemo_chimera_init", False)
 
+        # single_block_reference_init takes its Xavier bounds from the single blocks' weight
+        # shapes, which tensor parallelism shards. Flux does not support pipeline parallelism at
+        # all, and the key picks the single blocks by their position in the whole model. FluxConfig
+        # is never given either size, so the refusal has to be made here, from the arguments.
+        if getattr(params, "single_block_reference_init", False):
+            tp_size = getattr(params, "tensor_model_parallel_size", 1) or 1
+            pp_size = getattr(params, "pipeline_model_parallel_size", 1) or 1
+            if tp_size != 1:
+                raise ValueError(
+                    f"single_block_reference_init requires tensor_model_parallel_size=1 (got {tp_size}): "
+                    "the Xavier bounds come from the weight shapes, which tensor parallelism shards."
+                )
+            if pp_size != 1:
+                raise ValueError(
+                    f"single_block_reference_init requires pipeline_model_parallel_size=1 (got {pp_size}): "
+                    "Flux does not support pipeline parallelism, and the single blocks are selected by "
+                    "their position in the whole model."
+                )
+
         # These come from the 'overrides' section in the YAML
         self.use_guidance_embed = getattr(params, "guidance_embed", False)
         self.guidance_scale = getattr(params, "guidance_scale", 3.5)
@@ -153,6 +176,16 @@ class FluxPretrainTrainer(DiffusionPretrainTrainer):
             log_rank_0(f"VAE latent mode: resample (reparameterization from mean+logvar each step)")
         else:
             log_rank_0(f"VAE latent mode: presampled (stored latents used directly)")
+
+        # Validated here rather than at the first forward so a typo fails at
+        # startup instead of after the first eval_interval steps.
+        self.eval_timestep_source = getattr(params, "eval_timestep_source", EQUIDISTANT_TIMESTEPS)
+        if self.eval_timestep_source not in EVAL_TIMESTEP_SOURCES:
+            raise ValueError(
+                f"eval_timestep_source must be one of {list(EVAL_TIMESTEP_SOURCES)}, "
+                f"got '{self.eval_timestep_source}'"
+            )
+        log_rank_0(f"Validation timestep source: {self.eval_timestep_source}")
 
         log_rank_0(f"Guidance embedding: {self.use_guidance_embed}")
         log_rank_0(f"Scheduler shift: {self.scheduler_shift}")
@@ -623,6 +656,11 @@ class FluxPretrainTrainer(DiffusionPretrainTrainer):
         config_params["adaln_always_jit_fuser"] = getattr(
             params,
             "adaln_always_jit_fuser",
+            False,
+        )
+        config_params["single_block_reference_init"] = getattr(
+            params,
+            "single_block_reference_init",
             False,
         )
         config_params["optimizer_foreach"] = getattr(

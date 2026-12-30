@@ -17,16 +17,23 @@ from typing import Any, Callable, Iterator, Tuple
 
 import torch
 
+from primus.backends.megatron.sft.supervised_head import supervised_rows_kwargs
+from primus.backends.megatron.training import token_count
+
 _PRE_FORWARD_CANARY_DONE = False
 
 
-def _image_inputs(batch) -> dict:
+def _image_inputs(batch, nonblocking: bool = False) -> dict:
     """``{"pixel_values", "image_grid_thw"}`` of an image-QA batch (``sft/image_qa_dataset.py``),
-    or ``{}`` for a text batch. Each sample carries at most one image as fixed-shape tensors so
-    the default collate stacks them: ``pixel_values`` ``[b, max_patches, dim]`` (zero-padded),
-    ``image_patches`` ``[b]`` (its real patch count, 0 for no image) and ``image_grid_thw``
-    ``[b, 3]``. The padding is dropped and the images are concatenated in batch order, which
-    is the order the model fills the image placeholders (batch-major, as HF)."""
+    or ``{}`` for a text batch. Each sample carries at most one image: ``image_patches`` ``[b]``
+    (its patch count, 0 for no image) and ``image_grid_thw`` ``[b, 3]``. In the fixed layout the
+    default collate stacks ``pixel_values`` ``[b, max_patches, dim]`` (zero-padded): the padding
+    is dropped and the images are concatenated in batch order, which is the order the model
+    fills the image placeholders (batch-major, as HF). In the variable-length layout
+    (``collate_image_qa``) ``pixel_values`` are already that concatenation, ``[patches, dim]``.
+    ``nonblocking`` (``sft_nonblocking_batch``): the patches go to the GPU without waiting for it
+    (:func:`_move_to_runtime_device`); in the fixed layout the padded batch is copied as the data
+    loader pinned it and the padding is dropped on the device."""
     pv = batch.get("pixel_values")
     if pv is None:
         return {}
@@ -35,9 +42,19 @@ def _image_inputs(batch) -> dict:
     keep = [i for i, n in enumerate(counts) if n]
     if not keep:
         return {"pixel_values": None, "image_grid_thw": None}
-    pixel_values = torch.cat([pv[i, : int(counts[i])] for i in keep], dim=0)
+    if pv.dim() == 2:
+        if pv.shape[0] != int(sum(counts)):
+            raise ValueError(
+                f"image_qa: pixel_values has {pv.shape[0]} rows, image_patches sum to {int(sum(counts))}"
+            )
+        pixel_values = _move_to_runtime_device(pv, nonblocking)
+    elif nonblocking:
+        on_device = _move_to_runtime_device(pv, True)
+        pixel_values = torch.cat([on_device[i, : int(counts[i])] for i in keep], dim=0)
+    else:
+        pixel_values = _move_to_runtime_device(torch.cat([pv[i, : int(counts[i])] for i in keep], dim=0))
     return {
-        "pixel_values": _move_to_runtime_device(pixel_values),
+        "pixel_values": pixel_values,
         "image_grid_thw": grid[keep].long().cpu(),
     }
 
@@ -184,9 +201,16 @@ def _pre_forward_canary(model: Any) -> None:
         print(f"[PRE-FORWARD canary] OUTER ERR {type(e).__name__}: {e}", flush=True)
 
 
-def _move_to_runtime_device(tensor: torch.Tensor) -> torch.Tensor:
-    """Move tensors to CUDA when available, keep CPU for unit tests."""
+def _move_to_runtime_device(tensor: torch.Tensor, nonblocking: bool = False) -> torch.Tensor:
+    """Move tensors to CUDA when available, keep CPU for unit tests. ``nonblocking``
+    (``sft_nonblocking_batch``): the copy is queued behind the kernels already launched instead
+    of waited for -- ``.cuda()`` returns only when the stream has drained, which at the first
+    copy of a step is the previous step's optimizer. It takes pinned memory and
+    ``non_blocking=True``: the data loader pins its batches, anything else is pinned here
+    (PyTorch's pinned allocator keeps the block until the copy has run). Same values."""
     if torch.cuda.is_available():
+        if nonblocking and tensor.device.type == "cpu" and tensor.numel():
+            return tensor.pin_memory().cuda(non_blocking=True)
         return tensor.cuda()
     return tensor
 
@@ -367,10 +391,13 @@ def create_sft_forward_step() -> Callable:
             # Return None and a no-op loss function for iteration completion
             return None, lambda output: _empty_loss_result()
 
-        # Extract tensors from batch
-        tokens = _move_to_runtime_device(batch["input_ids"]).long()
-        labels = _move_to_runtime_device(batch["labels"]).long()
-        loss_mask = _move_to_runtime_device(batch["loss_mask"]).float()
+        # Extract tensors from batch. sft_nonblocking_batch: with copies the host does not wait
+        # for (and, further down, the model's own reads of the token ids from their host copy)
+        nonblocking = bool(getattr(args, "sft_nonblocking_batch", False))
+        to_device = partial(_move_to_runtime_device, nonblocking=nonblocking)
+        tokens = to_device(batch["input_ids"]).long()
+        labels = to_device(batch["labels"]).long()
+        loss_mask = to_device(batch["loss_mask"]).float()
         packed_seq_params = batch.get("packed_seq_params")
 
         # Ensure proper shapes [batch, seq]
@@ -382,7 +409,12 @@ def create_sft_forward_step() -> Callable:
             loss_mask = loss_mask.unsqueeze(0)
 
         batch_size, seq_len = tokens.size()
-        images = _image_inputs(batch)
+        lengths = batch.get("length")
+        if lengths is not None and getattr(model, "training", True):
+            # a data path that gives the samples' own lengths (image_qa): the log's unpadded throughput
+            consumed = getattr(args, "consumed_train_samples", 0) or 0
+            token_count.add(tokens.numel(), int(lengths.sum()), consumed)
+        images = _image_inputs(batch, nonblocking)
         if images.get("pixel_values") is not None and (
             getattr(args, "use_legacy_models", False) or return_schedule_plan
         ):
@@ -434,7 +466,7 @@ def create_sft_forward_step() -> Callable:
         #     because tokens in different sub-samples could share the same
         #     position id, making relative-distance computation meaningless.
         if use_packed_attention and "position_ids" in batch:
-            position_ids = _move_to_runtime_device(batch["position_ids"]).long()
+            position_ids = to_device(batch["position_ids"]).long()
             if position_ids.dim() == 1:
                 position_ids = position_ids.unsqueeze(0)
         else:
@@ -531,6 +563,16 @@ def create_sft_forward_step() -> Callable:
         }
         if packed_seq_params is not None:
             model_kwargs["packed_seq_params"] = packed_seq_params
+        if cp_group is None:
+            # sft_supervised_rows_head: the LM head and the loss on the supervised positions only;
+            # the row index comes from the host copy of the mask (no device sync)
+            base = _unwrap_to_base(model)
+            host_mask = batch["loss_mask"].reshape(batch_size, seq_len)
+            model_kwargs.update(supervised_rows_kwargs(args, base, host_mask, to_device))
+            if nonblocking and getattr(base, "takes_host_input_ids", False):
+                # a model that reads the token ids on the host (Muse Spark's image merge) gets
+                # the data loader's copy: nothing is read back from the device
+                model_kwargs["host_input_ids"] = batch["input_ids"].reshape(batch_size, seq_len)
 
         output_tensor = model(tokens, position_ids, attention_mask, **model_kwargs)
 

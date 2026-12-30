@@ -65,6 +65,7 @@ from primus.backends.megatron.core.models.muse_spark.vision_fields import (
     check_vision_tp,
     cut_for_text_config,
 )
+from primus.backends.megatron.core.models.muse_spark.vision_grid import host_to_device
 from primus.backends.megatron.core.transformer.muse_spark.norms import (
     link_next_norm,
     weightless_rms,
@@ -474,14 +475,24 @@ class MuseSparkModel(GPTModel):
             and getattr(cfg, "cuda_graph_impl", None) != "full_iteration"
         )
 
-    def _training_decoder_input(self, input_ids, pixel_values, image_grid_thw, image_features=None):
+    def _training_decoder_input(
+        self, input_ids, pixel_values, image_grid_thw, image_features=None, host_input_ids=None
+    ):
         """The decoder input ``[s(/tp), b, h]`` of a training step with images, on the first
         pipeline stage: the embedding of ``input_ids`` (image placeholders looked up as token 0),
         with the image features in place of the placeholders (batch-major, as HF), and gradients
         through both. ``image_features``: each image's features, computed beforehand
         (:meth:`image_features_for_decoder`), instead of ``pixel_values`` / ``image_grid_thw``. Under sequence parallelism the embedding is gathered, merged and scattered
         back. Without images, a trainable tower still takes part with zero weight, so its
-        gradient buckets reduce. Context parallelism is not supported with images yet."""
+        gradient buckets reduce. Context parallelism is not supported with images yet.
+
+        ``host_input_ids``: the host copy of ``input_ids`` (the data loader's batch, same shape).
+        With it nothing here waits for the GPU: the placeholder checks and the placeholder count
+        read the host copy (on the device each is a read-back that stops the host until every
+        kernel launched so far has run), and the features are put in place by row index
+        (``index_copy``), whose backward selects the rows by the same index; ``masked_scatter``'s
+        backward selects them with ``nonzero`` on the device, one more wait in the middle of the
+        backward. The decoder input and every gradient have the same bits either way."""
         cfg = self.config
         if int(getattr(cfg, "context_parallel_size", 1) or 1) > 1:
             raise NotImplementedError(
@@ -492,13 +503,20 @@ class MuseSparkModel(GPTModel):
             int(cfg.muse_spark_video_token_id),
             int(cfg.muse_spark_audio_token_id),
         )
-        if bool(((input_ids == video_id) | (input_ids == audio_id)).any()):
+        if host_input_ids is not None and tuple(host_input_ids.shape) != tuple(input_ids.shape):
+            raise ValueError(
+                f"Muse Spark: host_input_ids has shape {tuple(host_input_ids.shape)}, "
+                f"input_ids {tuple(input_ids.shape)}"
+            )
+        # where the checks read the ids: the host copy when there is one (no device read-back)
+        ids = input_ids if host_input_ids is None else host_input_ids
+        if bool(((ids == video_id) | (ids == audio_id)).any()):
             raise NotImplementedError(
                 f"Muse Spark: video ({video_id}) and audio ({audio_id}) placeholders are not ported"
             )
         image_mask = input_ids == image_id  # [b, s]
         embeds = self.embedding(input_ids=input_ids.masked_fill(image_mask, 0), position_ids=None)
-        n = int(image_mask.sum())
+        n = int((ids == image_id).sum())
         if pixel_values is not None and n == 0:
             # the images would be dropped and the step trained on the text alone (HF raises too)
             raise ValueError(
@@ -534,21 +552,42 @@ class MuseSparkModel(GPTModel):
             embeds = gather_from_sequence_parallel_region(
                 embeds, tensor_parallel_output_grad=False, group=tp_group
             )
-        merged = (
-            embeds.transpose(0, 1)
-            .masked_scatter(image_mask.unsqueeze(-1), feats.to(device=embeds.device, dtype=embeds.dtype))
-            .transpose(0, 1)
-            .contiguous()
-        )
+        feats = feats.to(device=embeds.device, dtype=embeds.dtype)
+        if host_input_ids is None:
+            merged = (
+                embeds.transpose(0, 1)
+                .masked_scatter(image_mask.unsqueeze(-1), feats)
+                .transpose(0, 1)
+                .contiguous()
+            )
+        else:
+            # the placeholders' rows in the embeddings' own [s, b] layout, in batch-major order
+            # (the order of the features), from the host copy of the ids
+            b_idx, s_idx = (host_input_ids == image_id).nonzero(as_tuple=True)
+            rows = host_to_device(s_idx * embeds.shape[1] + b_idx, embeds.device)
+            merged = embeds.reshape(-1, embeds.shape[-1]).index_copy(0, rows, feats).view(embeds.shape)
         if sp:
             merged = scatter_to_sequence_parallel_region(merged, group=tp_group)
         return merged
 
-    def forward(self, *args, pixel_values=None, image_grid_thw=None, image_features=None, **kwargs):
+    # forward(host_input_ids=): the SFT forward step passes the batch's host token ids to a model
+    # that says so here (sft_nonblocking_batch)
+    takes_host_input_ids = True
+
+    def forward(
+        self,
+        *args,
+        pixel_values=None,
+        image_grid_thw=None,
+        image_features=None,
+        host_input_ids=None,
+        **kwargs,
+    ):
         """``GPTModel.forward``; with ``pixel_values`` / ``image_grid_thw`` or ``image_features``
         (or a trainable tower) the first stage's decoder input is the text embedding with the
         image features merged in (:meth:`_training_decoder_input`). Later pipeline stages ignore
-        them."""
+        them. ``host_input_ids``: the host copy of the token ids, for a merge that does not wait
+        for the GPU (:meth:`_training_decoder_input`); unused where there is nothing to merge."""
         decoder_given = kwargs.get("decoder_input") is not None or (len(args) > 3 and args[3] is not None)
         if (
             self.pre_process
@@ -558,7 +597,7 @@ class MuseSparkModel(GPTModel):
         ):
             input_ids = args[0] if args else kwargs.get("input_ids")
             kwargs["decoder_input"] = self._training_decoder_input(
-                input_ids, pixel_values, image_grid_thw, image_features
+                input_ids, pixel_values, image_grid_thw, image_features, host_input_ids
             )
         elif pixel_values is not None and self.pre_process and self.vision is None:
             raise RuntimeError(

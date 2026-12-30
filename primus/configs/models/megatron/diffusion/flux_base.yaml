@@ -100,6 +100,17 @@ guidance_embed: false      # Set true to enable CFG embedding
 # These defaults are compatible with Primus training conventions
 
 # ==============================================================================
+# Initialization
+# ==============================================================================
+
+# MLPerf Flux reference init: draw the single blocks' split linears (qkv, fc1 | proj, fc2) from
+# the Xavier bound of the reference's fused linear1 | linear2 instead of one bound per piece, which
+# is 1.10x-1.73x wider. The draw is made in fp32 and copied into the weights. Refused with
+# tensor_model_parallel_size or pipeline_model_parallel_size above 1. false keeps Megatron's
+# per-piece Xavier init.
+single_block_reference_init: false
+
+# ==============================================================================
 # Notes
 # ==============================================================================
 

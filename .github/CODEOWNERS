@@ -79,8 +79,14 @@
 /primus/backends/megatron/patches/parallelism/rccl_sdma_param_all_gather_patches.py     @lorri-rao @Xiaoming-AMD @wenxie-amd
 /primus/backends/megatron/patches/parallelism/rccl_sdma_grad_reduce_scatter_patches.py  @lorri-rao @Xiaoming-AMD @wenxie-amd
 /primus/backends/megatron/patches/parallelism/sdma_param_all_gather_patches.py          @lorri-rao @Xiaoming-AMD @wenxie-amd
+/primus/backends/automodel/distributed/ce_common.py                                     @lorri-rao @Xiaoming-AMD @wenxie-amd @jasainio
+/primus/backends/automodel/distributed/ce_all_gather.py                                 @lorri-rao @Xiaoming-AMD @wenxie-amd @jasainio
+/primus/backends/automodel/distributed/ce_reduce_scatter.py                             @lorri-rao @Xiaoming-AMD @wenxie-amd @jasainio
+/primus/backends/automodel/patches/fsdp_ce_all_gather_patches.py                        @lorri-rao @Xiaoming-AMD @wenxie-amd @jasainio
+/primus/backends/automodel/patches/fsdp_ce_reduce_scatter_patches.py                    @lorri-rao @Xiaoming-AMD @wenxie-amd @jasainio
 /tests/unit_tests/backends/test_rccl_sdma_param_gather.py                               @lorri-rao @Xiaoming-AMD @wenxie-amd
 /tests/unit_tests/backends/test_rccl_sdma_grad_reduce_scatter.py                        @lorri-rao @Xiaoming-AMD @wenxie-amd
 /tests/unit_tests/backends/torchtitan/test_sdma_symm_mem_collectives_patch.py           @lorri-rao @Xiaoming-AMD @wenxie-amd
 /tests/unit_tests/backends/diffusion/test_flux_rccl_sdma_all_gather.py                  @lorri-rao @Xiaoming-AMD @wenxie-amd @jasainio
+/tests/unit_tests/backends/automodel/test_fsdp_copy_engine.py                           @lorri-rao @Xiaoming-AMD @wenxie-amd @jasainio
 /docs/04-technical-guides/rccl-sdma-torchtitan.md                                       @lorri-rao @Xiaoming-AMD @wenxie-amd

@@ -88,7 +88,14 @@ modules:
 
       train_iters: 5000
       eval_interval: 512
-      eval_iters: 10
+      # Evaluate the whole validation split: 29696 samples, 3712 at each of the 8
+      # timesteps. The budget sets eval_iters (here 58), so eval_iters is not set.
+      eval_budget_samples: 29696
+      # MLPerf assigns each val image one fixed timestep, carried in the Arrow
+      # 'timestep' column. Requires a val split ingested with that column (see
+      # primus/configs/data/megatron/diffusion/preprocessing/mlperf_flux1_val.yaml);
+      # mlperf_mode refuses to start under any other value.
+      eval_timestep_source: dataset
       log_interval: 10
       save_interval: 10000
 
