@@ -27,8 +27,8 @@ backward computes in.
 """
 from __future__ import annotations
 
+import functools
 import logging
-import types
 from typing import Optional
 
 import torch
@@ -100,7 +100,8 @@ def route(linear: torch.nn.Module) -> bool:
     """Make a plain ``nn.Linear`` call ``primus_automodel::kept_linear``; False for anything else."""
     if type(linear) is not torch.nn.Linear:
         return False
-    linear.forward = types.MethodType(_kept_forward, linear)
+    # A partial, not a bound method: a bound method pickles as an attribute lookup by name, which fails on load.
+    linear.forward = functools.partial(_kept_forward, linear)
     return True
 
 

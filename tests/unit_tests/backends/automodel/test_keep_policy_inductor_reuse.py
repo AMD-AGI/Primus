@@ -25,7 +25,7 @@ WHY THIS TEST EXISTS:
   rounding. The CPU tests check the compile options, that AutoModel's per-layer compile passes them (and the hook
   logs once), that keeps declared safe and plain full and selective AC leave Inductor's settings alone, that only
   the wrapped blocks compile keep-safe, that another backend gets no options and a warning, and that the instance
-  compile survives a deep copy and pickling.
+  compile and a routed linear's forward survive a deep copy and pickling.
 
 Needs torch. AutoModel only for the tests of its own paths (its per-layer compile, plain full and selective AC); the
 others use a stand-in for the two AutoModel hooks the keep policy calls, so they also run in an image without it.
@@ -68,6 +68,12 @@ KEEP_HELPERS = (
 
 KEPT_OPS = ("primus_ac_reuse_test::two_output_linear.default",)  # torch's name form, as Turbo exports
 SAFE = ("primus_ac_reuse_test::two_output_linear",)
+# What a canary that stops failing means, for its assertion message.
+CANARY_PASSED = (
+    "If this torch has https://github.com/pytorch/pytorch/pull/201974 (selective checkpointing copies the outputs it "
+    "caches), that is expected of every canary in this file, and the keep-safe compile can go. If not, find a block "
+    "that still triggers the overwrite"
+)
 
 
 @torch.library.custom_op("primus_ac_reuse_test::two_output_linear", mutates_args=())
@@ -288,6 +294,36 @@ def test_keep_safe_compile_survives_pickling(monkeypatch):
         torch.testing.assert_close(loaded.weight, module.weight)
 
 
+def test_a_routed_linear_survives_pickling_and_a_deep_copy():
+    """``kept_linear.route`` replaces the linear's ``forward`` on the instance: a loaded or copied linear keeps the
+    kept op and computes with its own weight, not the original's."""
+    import io
+    import pickle
+
+    from primus.backends.automodel.models.wan import kept_linear
+
+    module = nn.Linear(4, 6)
+    assert kept_linear.route(module)
+    buffer = io.BytesIO()
+    torch.save(module, buffer)
+    buffer.seek(0)
+    x = torch.randn(3, 4)
+    want = module(x)
+    clones = (
+        torch.load(buffer, weights_only=False),
+        pickle.loads(pickle.dumps(module)),
+        copy.deepcopy(module),
+    )
+    for clone in clones:
+        assert clone.forward.func is kept_linear._kept_forward
+        torch.testing.assert_close(clone(x), want)
+        with torch.no_grad():
+            clone.weight.zero_()
+            clone.bias.zero_()
+        assert torch.count_nonzero(clone(x)) == 0
+        torch.testing.assert_close(module(x), want)
+
+
 def test_keep_safe_compile_survives_a_deep_copy(monkeypatch):
     """The instance compile is a partial over the module, so a deep copy (an EMA or eval copy) compiles itself, not
     the original, with the keep-safe options."""
@@ -414,8 +450,8 @@ def test_a_compiled_block_hands_back_the_kept_output_it_computed(monkeypatch, va
         assert torch.equal(g, w)
     assert got_graphs == want_graphs, "the keep-safe options made the blocks compile more graphs"
     assert canary_wrong, (
-        "canary: without the fix the gradients are right too, so Inductor no longer overwrites the kept output "
-        "in this block; find a block that still triggers it"
+        "canary: without the fix the gradients are right too, so the kept output is no longer overwritten in this "
+        f"block. {CANARY_PASSED}"
     )
 
 
@@ -732,14 +768,14 @@ def test_a_wan_block_with_reuse_on_hands_back_the_kept_outputs(monkeypatch, kept
         assert kept_calls, "no kept op in the compiled graphs, so the check of their outputs saw nothing"
     if kept == "undeclared_biasless_up":
         assert keep_safe == [True] * count
-        assert not all(all(leaving) for _, leaving in kept_calls), (
-            "the undeclared kept op's outputs all leave the compiled forward here, so this block no longer shows "
-            "the check catching an exposed output"
+        # Output 0 only: nothing reads the scale, so it never leaves and would satisfy the check by itself.
+        assert not any(leaving[0] for _, leaving in kept_calls), (
+            "the undeclared kept op's output leaves the compiled forward here, so this block no longer shows the "
+            f"check catching an exposed output: {kept_calls}"
         )
         assert canary_deviation > 4 * BF16_LAST_BIT, (
             f"canary: without the fix this Wan block's gradients deviate by {canary_deviation:.3g} relative, not "
-            "well above rounding, so Inductor no longer overwrites the kept output here; find a block that still "
-            "triggers it"
+            f"well above rounding, so the kept output is no longer overwritten here. {CANARY_PASSED}"
         )
     else:
         assert keep_safe == [False] * count, "declared-safe keeps must compile with Inductor's settings"

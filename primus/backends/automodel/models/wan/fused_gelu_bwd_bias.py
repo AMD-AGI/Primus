@@ -97,7 +97,7 @@ def _eligible(module, x, kept_forward) -> bool:
         and not has_hooks(
             proj
         )  # forward and backward hooks: the wrapper calls the linear on proj.weight itself
-        and (own_forward is None or getattr(own_forward, "__func__", None) is kept_forward)
+        and (own_forward is None or getattr(own_forward, "func", None) is kept_forward)
     )
 
 
