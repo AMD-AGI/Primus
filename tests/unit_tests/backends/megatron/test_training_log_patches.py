@@ -306,6 +306,41 @@ def test_parse_training_log_line_does_not_confuse_iteration_and_elapsed():
     assert info.throughput_tflops == pytest.approx(1255.4)
 
 
+def test_throughput_reports_the_unpadded_tokens_a_variable_length_path_counted(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """``token_count`` (variable-length SFT batches): the log line gains the rate of the samples'
+    own tokens in its iterations next to Megatron's ``seq_length`` per sample, also when it is
+    written after the next iteration's forward (``light_log_sync_events``); without counts the
+    line is unchanged."""
+    from primus.backends.megatron.training import token_count
+
+    monkeypatch.setattr(token_count, "_iterations", type(token_count._iterations)())
+    monkeypatch.setattr(prl_patches, "log_rank_0", lambda *a, **k: None)
+    args = SimpleNamespace(seq_length=2048, world_size=8, data_parallel_size=2)
+    ext = tl_patches.ThroughputAverageExtension(args=args)
+
+    def render(iteration, consumed, ms):
+        line = (
+            f"iteration {iteration:8d}/      50 | consumed samples: {consumed:12d} | "
+            f"elapsed time per iteration (ms): {ms:.1f} | "
+            "throughput per GPU (TFLOP/s/GPU): 100.0 | global batch size:     8 | lm loss: 1.0E+00"
+        )
+        parsed = prl_patches.parse_training_log_line(line)
+        ext.inject(line, parsed=parsed)
+        return prl_patches.render_training_log_line(parsed)
+
+    # this rank's replica, 4 samples per iteration at width 1024: 800 tokens each, then 500 each
+    token_count.add(2 * 1024, 2 * 800, consumed=16)  # iteration 3, two micro-batches
+    token_count.add(2 * 1024, 2 * 800, consumed=16)
+    token_count.add(4 * 1024, 4 * 500, consumed=24)  # iteration 4 has run before line 3 is written
+    out = render(3, 24, 2000.0)
+    assert "tokens/s/GPU inst/harmonic mean: 1024.0/1024.0" in out  # 2048 x 8 / 2 s / 8 GPUs
+    assert "unpadded tokens/s/GPU: 400.0 (78 % of the computed tokens)" in out  # 3200 x 2 / 2 s / 8
+    assert "unpadded tokens/s/GPU: 500.0 (49 % of the computed tokens)" in render(4, 32, 1000.0)
+    assert "unpadded" not in render(5, 40, 1000.0)  # nothing counted: Megatron's field alone
+
+
 def test_bridge_forward_patch_wraps_and_forwards(monkeypatch: pytest.MonkeyPatch):
     """
     Megatron-Bridge forwarding patch.

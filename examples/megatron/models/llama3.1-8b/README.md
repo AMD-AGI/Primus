@@ -88,6 +88,14 @@ the container. With Primus's own tuning flow (`PRIMUS_HIPBLASLT_TUNING=1`, see `
 launcher sets no default, so its stage 3 uses the stage-2 result unless the variable is set. The file was made
 like the DeepSeek-V3 example's; see hipBLASLt tuning in its README.
 
+The directory also has the file of hipBLASLt 702906f4c (ROCm 10.4.0a20261215),
+`hipblaslt_tuning/llama3.1_8b-gfx1250-hipblaslt_702906f4c-rocm_10.4.0a20261215.txt`: 5 rows, the shapes for
+which a kernel other than that build's own choice is at least 3% faster when the GEMM is benchmarked alone. On
+an image with that build Primus uses it in place of the launcher's default (`hipblaslt_tuning_match_build`,
+`docs/03-configuration-reference/megatron-parameters.md`), and the log line
+`[Patch:megatron.env.hipblaslt_tuning_match_build]` names it. One GPU, BF16, against hipBLASLt's own choice:
+36,747 -> 37,171 tokens/s/GPU (+1.2%).
+
 ## Reference
 
 What each step of the default configuration gains, at MBS 4 (one micro-batch of 4 x 8192 tokens per GPU and

@@ -123,6 +123,7 @@ class FluxMLPerfLogger:
         self.log_every_n_steps = log_every_n_steps
         self.timer = ThroughputTimer(global_batch_size)
         self._converged = False
+        self._run_stopped = False
 
         self.profiler = os.getenv("PROFILER", "")
         self.profiler_warmup_steps = int(os.getenv("PROF_WARMUP_STEPS", "0"))
@@ -304,7 +305,17 @@ class FluxMLPerfLogger:
     def converged(self):
         return self._converged
 
+    @property
+    def run_stopped(self):
+        """Whether run_stop has been emitted, however the run ended.
+
+        Distinct from ``converged``, which is only the success path. Anything
+        guarding against records past the end of the run wants this one.
+        """
+        return self._run_stopped
+
     def log_run_stop(self, success: bool, global_step: int):
+        self._run_stopped = True
         if success:
             self._converged = True
         if int(os.environ.get("RANK", "0")) == 0:
@@ -432,9 +443,10 @@ def patch_mlperf_logging(ctx: PatchContext):
     # --- Wrap evaluate_and_print_results ---
     _orig_eval = megatron_training.evaluate_and_print_results
     _evaluated = set()
-    # Megatron evaluates again after the loop when the last step was an eval step (and after an
-    # early stop). Other benchmarks skip those calls: one eval_accuracy per step, nothing after
-    # run_stop. Flux keeps its behaviour (every call evaluates).
+    # Megatron evaluates again after the loop when the last step was an eval step. Other
+    # benchmarks skip those calls: one eval_accuracy per step, nothing after run_stop. Flux
+    # keeps its behaviour (every call evaluates until run_stop); after run_stop the guard below
+    # returns without evaluating, whatever the call site.
     _skip_repeats = mlperf_logger.benchmark != "flux1"
 
     def _mlperf_evaluate_and_print_results(*eval_args, **eval_kwargs):
@@ -444,6 +456,19 @@ def patch_mlperf_logging(ctx: PatchContext):
             if iteration in _evaluated or mlperf_logger.converged:
                 return None
             _evaluated.add(iteration)
+
+        # The run is over and run_stop is EXACTLY_ONE, so an evaluation reaching
+        # here is outside the measured region and contributes nothing to the
+        # submission. Clearing do_valid keeps pretrain's post-loop validation
+        # from calling at all; this guard covers every other call after
+        # run_stop (the test-set evaluation, an aborted run, a failed
+        # clearing), so "no evaluation after run_stop" holds structurally
+        # rather than by call ordering. Neither the evaluation nor its records
+        # happen; Megatron's callers (train() in the loop, pretrain() after it)
+        # ignore the return value.
+        if mlperf_logger.run_stopped:
+            log_rank_0(f"[MLPerf] run_stop already logged; skipping the evaluation at step {iteration}")
+            return None
 
         mlperf_logger.on_validation_start(iteration)
 
@@ -555,9 +580,16 @@ def patch_mlperf_logging(ctx: PatchContext):
                 try:
                     from megatron.training import get_args as megatron_get_args
 
-                    megatron_get_args().train_iters = iteration
+                    megatron_args = megatron_get_args()
+                    megatron_args.train_iters = iteration
+                    # Breaking the loop returns into pretrain(), which runs one
+                    # more validation whenever do_valid is set. That evaluation
+                    # is past run_stop, which is EXACTLY_ONE: one of the two early
+                    # returns at the top of the wrapper would skip it, and clearing
+                    # do_valid saves the call.
+                    megatron_args.do_valid = False
                 except Exception:
-                    logger.warning("Could not set args.train_iters for early stop")
+                    logger.warning("Could not set args.train_iters/do_valid for early stop")
             elif tf_loss is not None and iteration >= int(_margs().train_iters):
                 # the image-QA loss metric's last step without the target: the run ends here, as in
                 # the accuracy branch (Megatron's own validation loss, Flux's, keeps its behaviour)

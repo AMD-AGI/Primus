@@ -100,6 +100,17 @@ def get_checkpoint_config(config_file: str) -> tuple[str | None, str | None]:
                 params, "pretrained_checkpoint", "load"
             ) or _first_config_value(module, "pretrained_checkpoint", "load")
 
+            # Synthetic image-QA rows (mock_data: true with sft_conversation_format: image_qa, the
+            # one SFT data path that reads mock_data) are a benchmark from random weights:
+            # tokenizer_model names no weights to convert.
+            def text(name):
+                value = _first_config_value(params, name)
+                return str(_first_config_value(module, name) if value is None else value).strip().lower()
+
+            if text("mock_data") in ("true", "1") and text("sft_conversation_format") == "image_qa":
+                log_info("mock_data: true with image_qa (synthetic rows): no HF checkpoint to convert")
+                hf_path = None
+
             break
 
     return hf_path, checkpoint_path
