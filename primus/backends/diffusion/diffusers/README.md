@@ -376,8 +376,10 @@ weights, both directions), `init.py` (TorchTitan init: the native rules, drawn i
     imported only in this mode. The `primus_diffusion_mlperf` section, the objective name and the ignored objective options
     are also validated at `DiffusersTrainer.setup()` (the callback's `on_setup`), before the model is built. Leave `training.output_dir` unset for a timed run (the loop would save and export after the
     stop) and give `primus_diffusion_mlperf.output_file`. The log holds one run: by default
-    (`primus_diffusion_mlperf.log_exists: refuse`) global rank 0, the only writer, refuses a log file that is not empty, at setup
-    and where it opens the file (mllog appends, and the checker rejects two `RUN_START`s), so a relaunch needs a new path.
+    (`primus_diffusion_mlperf.log_exists: refuse`) every rank refuses a log file that is not empty at setup, so in a run of several
+    nodes every rank stops with the same message, and rank 0, the only writer, checks again where it opens the file, after a barrier
+    (mllog appends, and the checker rejects two `RUN_START`s), so a relaunch needs a new path. Every rank looks at the path, so on
+    several nodes it has to be one that every node sees (`run_with_docker_slurm.sh` puts it under `LOGDIR`, which its nodes share).
     `log_exists: append` lets the run append instead. It is for a launcher that records the file's size before each trial
     and cuts the trial's part out afterwards, as `examples/mlperf/flux1/run_with_docker_slurm.sh` does for its `NEXP` trials
     in one `MLLOG_OUTPUT_FILE`: the file then holds every trial, so only each trial's slice (one header, one `RUN_START`) goes to
