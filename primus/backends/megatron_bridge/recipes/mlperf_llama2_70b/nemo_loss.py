@@ -8,7 +8,7 @@
 ###############################################################################
 
 """
-NeMo-equivalent training/validation loss for Primus (exact port of
+NeMo-equivalent training/validation loss for Primus (adapted from
 ``MaskedTokenLossReduction.forward + reduce``).
 
 Background
@@ -29,7 +29,7 @@ depending on its constructor flags:
       stacked to produce ``[loss_for_ub, valid_indicator]``.
     * across microbatches:  ``vstack(stacked).sum(dim=0)`` → returns
       ``[total_loss_sum, total_valid_sample_count]``.
-    * the eval-time CP all-reduce on ``loss_mask`` / ``loss_for_ub`` is
+    * the eval-time CP all-reduce on counts / ``loss_for_ub`` is
       gated by ``disabled_cp_for_eval`` (i.e., CP is **off** for eval).
 
 This is **not** equivalent to Megatron-Bridge's default
@@ -53,7 +53,7 @@ reporting tensor depends on the path:
   After Megatron-Bridge's ``output /= clamp(num_tokens, 1); output /=
   num_microbatches`` and DP+microbatch ``[sum, count]`` aggregation, the
   effective backward target and reported loss are both
-  ``mean over (microbatch, sample) of per_sample_mean`` -- byte-identical
+  ``mean over (microbatch, sample) of per_sample_mean`` -- mathematically equivalent
   to NeMo's ``concat(per_sample_means).mean()`` when ``B`` is uniform.
 
 * **val_drop_last=False path** (eval, NeMo default): ``num_tokens =
@@ -77,7 +77,7 @@ CP gating (``cp_eval`` / ``disabled_cp_for_eval``)
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 NeMo's ``cp_eval`` parameter (``CustomLlamaModel.config.cp_eval``) toggles
 ``disabled_cp_for_eval``: when CP is **disabled** for eval, the CP
-all-reduces on ``loss_mask`` and ``loss_for_ub`` must be **skipped** (the
+all-reduces on counts and ``loss_for_ub`` must be **skipped** (the
 data isn't actually sharded across CP ranks even though
 ``parallel_state.get_context_parallel_world_size() > 1``). We expose this
 through env var ``PRIMUS_NEMO_LOSS_DISABLED_CP_FOR_EVAL`` (default ``0``,
@@ -185,7 +185,7 @@ def _disabled_cp_for_eval() -> bool:
     When CP is disabled for the eval forward pass (i.e., the model
     doesn't actually shard across CP ranks during eval, even though
     ``parallel_state.get_context_parallel_world_size() > 1``), the CP
-    all-reduces on ``loss_mask`` and ``loss_for_ub`` MUST be skipped --
+    all-reduces on counts and ``loss_for_ub`` MUST be skipped --
     otherwise we double-count along the CP dimension. NeMo encodes this
     via ``cp_eval is not None`` in ``MaskedTokenLossReduction.__init__``.
     Default here is ``False`` (CP-on-for-eval); set
@@ -223,7 +223,7 @@ def _cp_eval_value() -> Optional[int]:
 
 
 # ============================================================================
-# Byte-identical port of NeMo's ``MaskedTokenLossReduction`` class.
+# Port of NeMo's ``MaskedTokenLossReduction`` class.
 #
 # Source:
 #     mlperf_code_llama2_70b_0430/src/custom_llama.py:160-221
@@ -232,12 +232,11 @@ def _cp_eval_value() -> Optional[int]:
 #     megatron.core.parallel_state                            -> identical
 #     torch                                                   -> identical
 #
-# The class body is reproduced as-is so the per-microbatch loss math, the
-# CP / DP all-reduce gating, and the train vs. val branching are
-# guaranteed identical to NeMo. The Megatron-Bridge wiring (which
-# expects a (loss, num_tokens, dict) 3-tuple instead of NeMo's
-# (loss_for_ub, dict)) lives in ``nemo_masked_next_token_loss`` further
-# down -- it instantiates the right train / val singleton, calls
+# Keep NeMo's forward formula and collective ordering. Empty rows use a
+# safe divisor so their backward gradients are zero.
+# The Megatron-Bridge wiring expects a (loss, num_tokens, dict) 3-tuple
+# instead of NeMo's (loss_for_ub, dict). See ``nemo_masked_next_token_loss``
+# below. It instantiates the right train / val singleton, calls
 # ``forward(batch, per_token_losses)``, and repackages the return.
 # ============================================================================
 
@@ -253,9 +252,9 @@ class MegatronLossReduction:
 
 
 class MaskedTokenLossReduction(MegatronLossReduction):
-    """Byte-identical port of NeMo's ``MaskedTokenLossReduction``.
+    """Port of NeMo's ``MaskedTokenLossReduction``.
 
-    Identical to ``custom_llama.MaskedTokenLossReduction`` (lines 160-221
+    Based on ``custom_llama.MaskedTokenLossReduction`` (lines 160-221
     of ``mlperf_code_llama2_70b_0430/src/custom_llama.py``):
 
     * ``__init__`` signature, attribute names, and ``disabled_cp_for_eval``
@@ -298,18 +297,23 @@ class MaskedTokenLossReduction(MegatronLossReduction):
             batch["loss_mask"] = loss_mask
         masked_losses = per_token_losses * batch["loss_mask"]
 
-        cp_size = parallel_state.get_context_parallel_world_size()
-        if cp_size > 1 and (self.train_step or not self.disabled_cp_for_eval):
-            torch.distributed.all_reduce(
-                batch["loss_mask"], group=parallel_state.get_context_parallel_group()
-            )
-
+        # Backward needs the local mask saved by the multiplication above.
+        # Only the per-sample denominator is shared across context ranks.
         num_valid_tokens = batch["loss_mask"].sum(1)
-        loss_for_ub = torch.sum(masked_losses, dim=1) / num_valid_tokens
-        loss_for_ub = torch.where(num_valid_tokens == 0, torch.zeros_like(loss_for_ub), loss_for_ub)
+        cp_size = parallel_state.get_context_parallel_world_size()
+        use_cp = cp_size > 1 and (self.train_step or not self.disabled_cp_for_eval)
+        if use_cp:
+            torch.distributed.all_reduce(num_valid_tokens, group=parallel_state.get_context_parallel_group())
 
-        if cp_size > 1 and (self.train_step or not self.disabled_cp_for_eval):
-            torch.distributed.all_reduce(loss_for_ub, group=parallel_state.get_context_parallel_group())
+        # Masking after division alone still gives 0/0 in DivBackward for empty rows.
+        empty = num_valid_tokens == 0
+        loss_for_ub = torch.sum(masked_losses, dim=1) / num_valid_tokens.masked_fill(empty, 1)
+        loss_for_ub = torch.where(empty, torch.zeros_like(loss_for_ub), loss_for_ub)
+
+        if use_cp:
+            # Report the global sum while differentiating only the local contribution.
+            with torch.no_grad():
+                torch.distributed.all_reduce(loss_for_ub, group=parallel_state.get_context_parallel_group())
 
         if self.validation_step and not self.val_drop_last:
             num_valid_tokens_in_ub = (num_valid_tokens > 0).long()
@@ -404,20 +408,18 @@ def nemo_masked_next_token_loss(
     check_for_nan_in_loss: bool = True,
     check_for_spiky_loss: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, dict[str, torch.Tensor]]:
-    """Megatron-Bridge adapter for the byte-identical ``MaskedTokenLossReduction``.
+    """Megatron-Bridge adapter for the ``MaskedTokenLossReduction``.
 
     All loss math (CP / DP all-reduces, val_drop_last branching,
-    train vs. eval gating) lives in the class above and is identical
-    to NeMo. This adapter does three things:
+    train vs. eval gating) lives in the class above. This adapter does three things:
 
     1. Picks the right per-process singleton (train vs. val) based on
        ``torch.is_grad_enabled()`` -- Megatron-Bridge wraps eval in
        ``with torch.no_grad():`` (``eval.py:118``) and reuses the same
        ``forward_step`` for both, so this is the only stable signal.
     2. Calls ``MaskedTokenLossReduction.forward(batch, per_token_losses)``
-       with a ``batch = {"loss_mask": loss_mask}`` shim. The class
-       mutates ``batch["loss_mask"]`` in-place via the CP all-reduce --
-       same as NeMo, so we accept the side effect.
+       with a ``batch = {"loss_mask": loss_mask}`` shim. CP workers sum
+       per-sample token counts and keep the local mask for backward.
     3. Repackages NeMo's 2-tuple ``(loss_for_ub, dict)`` return into the
        Megatron-Core schedule's expected 3-tuple
        ``(loss, num_tokens, {"lm loss": [sum, count]})``:
@@ -427,7 +429,7 @@ def nemo_masked_next_token_loss(
              Megatron-Core computes ``loss / clamp(num_tokens, 1) /
              num_microbatches`` for backward, giving
              ``mean over (microbatch, sample) of per_sample_mean`` --
-             byte-identical to NeMo's ``concat(...).mean()`` reduction
+             mathematically equivalent to NeMo's ``concat(...).mean()`` reduction
              when ``B`` is uniform across microbatches and DP ranks.
        * ``"loss_sum_and_ub_size"`` branch (val w/ ``val_drop_last=False``):
            - The class already DP-all-reduced the (B, 2) tensor inside
