@@ -33,6 +33,7 @@ TEST_SCRIPTS=(
     "$SCRIPT_DIR/lib/test_common.sh"
     "$SCRIPT_DIR/lib/test_validation.sh"
     "$SCRIPT_DIR/lib/test_config.sh"
+    "$SCRIPT_DIR/lib/test_image_identity.sh"
     "$SCRIPT_DIR/helpers/test_execute_hooks.sh"
     "$SCRIPT_DIR/helpers/test_fla_autotune_hook.sh"
     "$SCRIPT_DIR/helpers/test_build_xattention_hook.sh"

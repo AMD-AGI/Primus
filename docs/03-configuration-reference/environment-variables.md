@@ -198,6 +198,8 @@ Primus seeds many of these in `runner/helpers/envs/base_env.sh`. RCCL honors NCC
 | `MLFLOW_TRACKING_URI` | (unset) | User | `mlflow` (via Megatron integrations) | MLflow tracking server URI. **Optional** unless using MLflow. |
 | `MLFLOW_REGISTRY_URI` | (unset) | User | MLflow | Model registry endpoint. |
 | `PRIMUS_MLFLOW_EXPERIMENT` | `automodel-diffusion` | User, container passthrough | `primus/configs/modules/automodel/mlflow.yaml` (`mlflow.experiment_name`) | **Where tracked runs appear.** The MLflow experiment name, or on Databricks the workspace path (`/Performance-data/Automodel/Flux/bf16`). Set it per run: a value exported in a container applies to every recipe launched there, so a Wan run inherits a path named for Flux unless it is overridden. Only read when a config composes `mlflow.yaml` — see the AutoModel `*_mlflow` module configs. |
+| `PRIMUS_RUN_IMAGE` | (unset) | `runner/primus-cli-container.sh` | `primus/backends/automodel/patches/mlflow_patches.py` | The image reference the container was launched from, e.g. `rocm/primus:v26.11`. Absent on a bare-metal or `primus-cli direct` run. An OUTPUT: `PRIMUS_IMAGE` is the INPUT that selects an image (see the hybrid-model guides), named apart so the two cannot contradict each other. Generated, so a host export is ignored; a `container.options.env` entry still wins. |
+| `SUITE_IMAGE_DIGEST` | (unset) | `runner/primus-cli-container.sh`, `tools/auto_benchmark/…` | Same | The image's content digest, e.g. `rocm/primus@sha256:…`; `local:sha256:…` for a locally built image, `unresolved:<ref>` when it cannot be read. A rebuilt `v26.11` reads identically to the old one, so the tag alone is not enough. `tools/auto_benchmark`'s own name, reused rather than duplicated — on a container launch the launcher computes it after its pull and reserves the name, so a host export is not forwarded; on a direct run auto_benchmark's value is inherited. |
 | `NLTK_DATA` | (unset) | User | `runner/helpers/hooks/train/pretrain/megatron/preprocess_data.py`, Megatron-LM tools | Punkt and other tokenizer data for preprocessing. |
 | `TOKENIZED_DATA_PATH` | per-hook default | User | `runner/helpers/hooks/train/pretrain/megatron/prepare.py` | Final Megatron indexed-data prefix (`.bin`/`.idx` omitted). Used for the whole corpus when validation is not requested and as the validation-flow training fallback. |
 | `TOKENIZED_TRAIN_DATA_PATH` | per-hook default | User | `runner/helpers/hooks/train/pretrain/megatron/prepare.py` | Final training prefix when the hook must create a held-out validation split; overrides `TOKENIZED_DATA_PATH`. |
@@ -245,6 +247,8 @@ Primus seeds many of these in `runner/helpers/envs/base_env.sh`. RCCL honors NCC
 ## 11. Container passthrough
 
 `runner/.primus.yaml` lists names forwarded from the host into training containers (`container.options.env`). Primus does not assign values here; it only allowlists keys for `--env` forwarding.
+
+Separately, `runner/primus-cli-container.sh` auto-forwards every host variable whose name starts `PRIMUS_`, `NCCL_`, `RCCL_`, `GLOO_`, `IONIC_`, `HIPBLASLT_` or `SUITE_`, so those need no entry below. `SUITE_` carries `tools/auto_benchmark`'s provenance record into the container; its `SUITE_IMAGE_DIGEST` is the one exception, computed by the launcher instead (see §10).
 
 Forwarded keys:
 

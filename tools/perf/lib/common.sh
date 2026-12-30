@@ -14,6 +14,23 @@
 # and perf_on_nodes.
 ###############################################################################
 
+# Shared with runner/primus-cli-container.sh and tools/auto_benchmark: one
+# function, no trap.
+#
+# Located from THIS file, not PRIMUS_PATH. The rest of the file needs
+# PRIMUS_PATH only inside functions at call time; reading it here would make a
+# caller that does not set it -- the unit tests -- abort at this line.
+_primus_lib_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)" || {
+    echo "[ERROR] Could not resolve the Primus root from ${BASH_SOURCE[0]}" >&2
+    exit 1
+}
+# shellcheck disable=SC1091
+source "${_primus_lib_root}/runner/lib/image_identity.sh" || {
+    echo "[ERROR] Failed to load image identity library: ${_primus_lib_root}/runner/lib/image_identity.sh" >&2
+    exit 1
+}
+unset _primus_lib_root
+
 # ---------------------------------------------------------------------------
 # yq bootstrap
 #
@@ -504,9 +521,10 @@ perf_image_digest() {
     [ -n "$image" ] || { echo "unknown (DOCKER_IMAGE unset)"; return 0; }
     command -v docker >/dev/null 2>&1 || { echo "unknown (docker not on PATH)"; return 0; }
 
+    # Shared with the container launcher and auto_benchmark: prefers the repo
+    # digest matching the image, else any, else the config digest as `local:`.
     local digest
-    digest=$(docker image inspect --format '{{if .RepoDigests}}{{index .RepoDigests 0}}{{end}}' \
-        "$image" 2>/dev/null)
+    digest=$(resolve_image_digest "$image")
     if [ -n "$digest" ]; then
         echo "$digest"
     else

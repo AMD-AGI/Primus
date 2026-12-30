@@ -584,3 +584,50 @@ class TestFreeTextAssignmentsAreNotScanned:
     def test_a_credential_with_a_known_shape_is_still_caught(self, argv):
         """Removing the assignment rule costs nothing a shape rule covers."""
         assert looks_like_secret("run__argv", argv) is True
+
+
+class TestAnImageReferenceCanCarryItsDigest:
+    """A digest-pinned image is the most precisely identified kind of run.
+
+    `rocm/primus@sha256:<64 hex>` is normal practice for reproducibility, and
+    the 64-hex segment clears the entropy floor -- so without the name
+    vouching, the runs that pin hardest are the ones that record no image.
+    """
+
+    PINNED = "rocm/primus@sha256:" + "74f3095af3b6c6f0268c16e2d939a692" + "499b00c136cd7dd94eb7847a7427cdcf"
+
+    @pytest.mark.parametrize(
+        "name",
+        ["env__PRIMUS_RUN_IMAGE", "env__SUITE_IMAGE_DIGEST", "env__PRIMUS_IMAGE", "IMAGE"],
+    )
+    def test_an_image_name_vouches_for_the_digest(self, name):
+        assert looks_like_secret(name, self.PINNED) is False
+
+    def test_the_name_still_has_to_say_image(self):
+        """The exemption is name-gated like every other digest exemption: the
+        same value under a name that claims nothing still drops."""
+        assert looks_like_secret("env__PRIMUS_THING", self.PINNED) is True
+
+    def test_a_tagged_reference_was_never_at_risk(self):
+        assert looks_like_secret("env__PRIMUS_RUN_IMAGE", "rocm/primus:v26.11") is False
+
+    def test_an_image_name_does_not_vouch_for_a_non_digest(self):
+        """IMAGE vouches for hex, not for anything high-entropy that happens to
+        sit under an image-ish name."""
+        assert looks_like_secret("env__PRIMUS_RUN_IMAGE", "aZ3kQ9mP2xR7vL4nB8tY") is True
+
+    @pytest.mark.parametrize(
+        "name",
+        ["env__PRIMUS_IMAGE_SESSION", "env__IMAGE_TOKEN_BLOB", "env__SUITE_IMAGE_NONCE"],
+    )
+    def test_the_name_has_to_END_in_image(self, name):
+        """IMAGE is END-anchored, like PINS and REV.
+
+        A field that holds an image reference names it last. Word-anchoring it
+        would let any allow-listed name merely STARTING with IMAGE_ vouch for
+        hex, so a session token parked under one would publish.
+        """
+        assert (
+            looks_like_secret(name, "bd582ae432692458aef5c1e015db2fea76680058a4996ddd2bcbd3847bdfd0da")
+            is True
+        )
