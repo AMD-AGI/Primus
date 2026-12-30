@@ -2,7 +2,8 @@
 # Train it with `primus_diffusion_objective.name: flux_mlperf` on Flux-layout data (`data.source: flux_precomputed`, or
 # `synthetic_latents` with `pooled_dim`). Other combinations stop at the first batch: `flow_matching` refuses that data
 # (its `latents` are posterior means), `dpo` has no Flux data source (the Flux adapter reads `t5_encodings`,
-# `clip_encodings` and `mean`), and `variant: dev` needs a `guidance` value that no data source or objective supplies.
+# `clip_encodings` and `mean`), and a dev model (`variant: dev`, or a FLUX.1-dev checkpoint, i.e. `guidance_embeds: true`)
+# needs a `guidance` value that no data source or objective supplies.
 # variant: schnell (no guidance embedder). init: torchtitan follows the native TorchTitan init (the same rules and draw order).
 # qk_norm_eps: null is the native nn.RMSNorm(eps=None) behaviour: aten uses the fp32 compute epsilon (2**-23) also for
 # bf16 inputs, not finfo(bf16).eps; remove the key to keep the stock diffusers 1e-6.
