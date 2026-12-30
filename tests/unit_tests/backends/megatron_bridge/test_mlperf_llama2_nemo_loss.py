@@ -21,6 +21,7 @@ _RECIPE = Path(__file__).resolve().parents[4] / "primus/backends/megatron_bridge
 def nemo_loss(monkeypatch):
     # Load the recipe without installing its process-wide Megatron patches.
     monkeypatch.setenv("PRIMUS_NEMO_LOSS", "0")
+    monkeypatch.delenv("PRIMUS_NEMO_LOSS_CP_EVAL", raising=False)
     state = SimpleNamespace(get_context_parallel_world_size=lambda: 1, get_data_parallel_group=lambda: None)
     monkeypatch.setitem(sys.modules, "megatron.core", SimpleNamespace(parallel_state=state))
     monkeypatch.setitem(
@@ -52,55 +53,128 @@ def test_masked_rows_have_zero_gradients(nemo_loss, weight):
     torch.testing.assert_close(losses.grad, torch.tensor([[grad, grad], [0.0, 0.0]]))
 
 
-def test_validation_still_excludes_empty_rows(nemo_loss, monkeypatch):
-    monkeypatch.setenv("PRIMUS_NEMO_LOSS_VAL_DROP_LAST", "0")
-    monkeypatch.setenv("PRIMUS_NEMO_LOSS_DISABLED_CP_FOR_EVAL", "0")
-    monkeypatch.setattr(torch.distributed, "all_reduce", lambda tensor, group: None)
-    mask = torch.tensor([[1.0, 1.0], [0.0, 0.0]])
-    losses = torch.tensor([[2.0, 4.0], [1.0, 2.0]])
-    with torch.no_grad():
-        loss, count, report = nemo_loss.nemo_masked_next_token_loss(mask, losses, check_for_nan_in_loss=False)
-    assert loss.item() == 3.0
-    assert count.item() == 1
-    torch.testing.assert_close(report["lm loss"], torch.tensor([3.0, 1.0]))
+@pytest.fixture
+def shards():
+    # [CP, batch, local sequence]. Row 1 is empty on rank 0, row 2 on both.
+    masks = torch.tensor(
+        [
+            [[1, 0, 1], [0, 0, 0], [0, 0, 0], [1, 0, 0]],
+            [[0, 1, 0], [1, 1, 0], [0, 0, 0], [0, 0, 1]],
+        ],
+        dtype=torch.float32,
+    )
+    values = torch.arange(1, masks.numel() + 1, dtype=torch.float32).view_as(masks)
+    return values, masks
 
 
-@pytest.mark.parametrize("dynamic_mask", [False, True])
-def test_context_parallel_keeps_local_mask_for_backward(nemo_loss, monkeypatch, dynamic_mask):
+def _mock_collectives(monkeypatch, nemo_loss, values, masks, rank):
     state = nemo_loss.parallel_state
     state.get_context_parallel_world_size = lambda: 2
     state.get_context_parallel_group = lambda: "cp"
-    # The peer contributes one token per row with losses 4 and 5.
-    # Row 1 is empty locally, but its global count is one.
-    peer = iter([torch.tensor([1.0, 1.0]), torch.tensor([2.0, 5.0])])
-    shapes = []
+    state.get_data_parallel_group = lambda: "dp"
+    peer = 1 - rank
+    counts = masks.sum((0, 2))
+    peer_means = (values[peer] * masks[peer]).sum(1) / counts.clamp_min(1)
+    contributions = iter((masks[peer].sum(1), peer_means))
+    calls = []
 
-    def reduce(tensor, group):
-        assert group == "cp"
-        if tensor.requires_grad:
-            assert not torch.is_grad_enabled()
-        shapes.append(tensor.shape)
-        tensor.add_(next(peer))
+    def reduce(tensor, group=None):
+        calls.append(group)
+        if group == "cp":
+            assert tensor.shape == (masks.size(1),)
+            if tensor.requires_grad:
+                assert not torch.is_grad_enabled()
+            tensor.add_(next(contributions))
 
     monkeypatch.setattr(torch.distributed, "all_reduce", reduce)
-    losses = torch.tensor([[2.0, 3.0], [7.0, 8.0]], requires_grad=True)
-    mask = torch.tensor([[1.0, 0.0], [0.0, 0.0]])
-    original = mask.clone()
-    output = (losses, mask) if dynamic_mask else losses
-    supplied = torch.ones_like(mask) if dynamic_mask else mask
-    loss, count, report = nemo_loss.nemo_masked_next_token_loss(supplied, output, check_for_nan_in_loss=False)
-    assert shapes == [(2,), (2,)]
-    assert count.item() == 2
-    assert loss.item() == 8.0
-    torch.testing.assert_close(report["lm loss"], torch.tensor([8.0, 2.0]))
-    torch.testing.assert_close(mask, original)
-    loss.backward()
-    torch.testing.assert_close(losses.grad, torch.tensor([[0.5, 0.0], [0.0, 0.0]]))
+    return calls
 
 
-def test_validation_with_unsharded_context_skips_cp(nemo_loss):
-    nemo_loss.parallel_state.get_context_parallel_world_size = lambda: 2
-    reduction = nemo_loss.MaskedTokenLossReduction(validation_step=True, val_drop_last=True, cp_eval=1)
-    batch = {"loss_mask": torch.tensor([[1.0, 0.0], [0.0, 0.0]])}
-    values, _ = reduction.forward(batch, torch.tensor([[2.0, 4.0], [1.0, 2.0]]))
-    torch.testing.assert_close(values, torch.tensor([2.0, 0.0]))
+@pytest.mark.parametrize("dense", [False, True])
+@pytest.mark.parametrize("dynamic_mask", [False, True])
+@pytest.mark.parametrize("per_token", [False, True])
+def test_context_parallel_gradient_matches_unsharded(
+    nemo_loss, monkeypatch, shards, dense, dynamic_mask, per_token
+):
+    values, masks = shards
+    if dense:
+        masks.fill_(1)
+    cp_size, batch, _ = masks.shape
+
+    def run(x, mask):
+        weight = torch.tensor(1.0, requires_grad=True)
+        losses = weight * x
+        losses.retain_grad()
+        output = (losses, mask) if dynamic_mask else losses
+        supplied = torch.ones_like(mask) if dynamic_mask else mask
+        original = mask.clone()
+        loss, count, report = nemo_loss.nemo_masked_next_token_loss(
+            supplied, output, check_for_nan_in_loss=False
+        )
+        torch.testing.assert_close(mask, original)
+        assert count.item() == batch
+        assert not report["lm loss"].requires_grad
+        torch.testing.assert_close(report["lm loss"], torch.tensor([loss.item(), batch]))
+        if not per_token:
+            # Megatron's 3-tuple schedule, one microbatch.
+            loss /= count.clamp_min(1)
+        loss.backward()
+        return weight.grad, losses.grad, report["lm loss"]
+
+    full_values = values.transpose(0, 1).reshape(batch, -1)
+    full_mask = masks.transpose(0, 1).reshape(batch, -1)
+    ref, ref_tokens, ref_report = run(full_values, full_mask)
+    grads = []
+    for rank in range(cp_size):
+        calls = _mock_collectives(monkeypatch, nemo_loss, values, masks, rank)
+        grad, tokens, report = run(values[rank], masks[rank])
+        assert calls == ["cp", "cp"]
+        torch.testing.assert_close(report, ref_report)
+        torch.testing.assert_close(tokens, ref_tokens.chunk(cp_size, dim=1)[rank] * cp_size)
+        grads.append(grad)
+
+    if per_token:
+        # Sum gradients, then finalize_model_grads divides by the global count.
+        actual = sum(grads) / (cp_size * batch)
+        ref = ref / batch
+    else:
+        # DDP averages across DP x CP (DP=1 here).
+        actual = sum(grads) / cp_size
+    torch.testing.assert_close(actual, ref)
+
+
+@pytest.mark.parametrize("cp_size, disable_cp", [(1, False), (2, False), (2, True)])
+@pytest.mark.parametrize("drop_last", [False, True])
+def test_context_parallel_validation(nemo_loss, monkeypatch, shards, cp_size, disable_cp, drop_last):
+    monkeypatch.setenv("PRIMUS_NEMO_LOSS_DISABLED_CP_FOR_EVAL", str(int(disable_cp)))
+    monkeypatch.setenv("PRIMUS_NEMO_LOSS_VAL_DROP_LAST", str(int(drop_last)))
+    values, masks = shards
+    calls = _mock_collectives(monkeypatch, nemo_loss, values, masks, rank=0)
+    nemo_loss.parallel_state.get_context_parallel_world_size = lambda: cp_size
+    use_cp = cp_size > 1 and not disable_cp
+    with torch.no_grad():
+        loss, count, report = nemo_loss.nemo_masked_next_token_loss(
+            masks[0], values[0], check_for_nan_in_loss=False
+        )
+    expected_calls = ["cp", "cp"] if use_cp else []
+    if not drop_last:
+        expected_calls.append(None if disable_cp else "dp")
+    assert calls == expected_calls
+
+    if not use_cp:
+        values, masks = values[:1], masks[:1]
+    counts = masks.sum((0, 2))
+    expected = ((values * masks).sum((0, 2)) / counts.clamp_min(1)).sum()
+    valid = counts.numel() if drop_last else (counts > 0).sum().item()
+    torch.testing.assert_close(loss, expected)
+    assert count.item() == valid
+    torch.testing.assert_close(report["lm loss"], torch.tensor([expected, valid]))
+
+
+def test_context_parallel_loss_without_grad(nemo_loss, monkeypatch, shards):
+    values, masks = shards
+    calls = _mock_collectives(monkeypatch, nemo_loss, values, masks, rank=0)
+    loss, count, _ = nemo_loss.nemo_masked_next_token_loss(masks[0], values[0], check_for_nan_in_loss=False)
+    assert calls == ["cp", "cp"]
+    assert count.item() == masks.size(1)
+    assert not loss.requires_grad

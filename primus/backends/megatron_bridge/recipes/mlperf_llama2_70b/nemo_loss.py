@@ -8,7 +8,7 @@
 ###############################################################################
 
 """
-NeMo-equivalent training/validation loss for Primus (adapted from
+Per-sample training and validation loss for Primus (adapted from
 ``MaskedTokenLossReduction.forward + reduce``).
 
 Background
@@ -40,26 +40,25 @@ and produce different gradient directions.
 
 Implementation
 --------------
-We expose a NeMo-equivalent per-microbatch loss function that returns the
+We expose a per-microbatch loss function that returns the
 3-tuple Megatron-Core's pipeline schedule expects::
 
     (loss, num_tokens, {"lm loss": [loss_sum, count]})
 
-For both paths, ``loss = loss_for_ub.sum()`` (sum over the microbatch's
-per-sample means). The choice of ``num_tokens`` and the ``[sum, count]``
-reporting tensor depends on the path:
+The returned loss and count depend on the reduction path:
 
 * **Train / val_drop_last=True path**: ``num_tokens = num_samples = B``.
-  After Megatron-Bridge's ``output /= clamp(num_tokens, 1); output /=
-  num_microbatches`` and DP+microbatch ``[sum, count]`` aggregation, the
-  effective backward target and reported loss are both
-  ``mean over (microbatch, sample) of per_sample_mean`` -- mathematically equivalent
-  to NeMo's ``concat(per_sample_means).mean()`` when ``B`` is uniform.
+  The loss is the sum of per-sample means. When context parallelism
+  (CP) is active, each rank reports the same sum. During training,
+  each rank differentiates its local tokens using global counts.
+  The adapter multiplies the training gradient by the CP size to offset
+  averaging over CP ranks without changing the reported loss or count.
 
-* **val_drop_last=False path** (eval, NeMo default): ``num_tokens =
-  num_samples = sum_i (num_valid_tokens_i > 0)``. Empty-mask samples
-  (those whose entire sequence is masked) are excluded from the
-  denominator -- mirroring NeMo's ``num_valid_tokens_in_ub`` indicator.
+* **val_drop_last=False path** (eval, NeMo default): the loss and
+  ``num_tokens`` are the sum of per-sample means and the valid sample
+  count after DP aggregation (world group if CP is disabled for eval).
+  Empty-mask samples are excluded from the denominator, mirroring
+  NeMo's ``num_valid_tokens_in_ub`` indicator.
   Because ``loss_for_ub`` is already zeroed for those samples, the
   numerator (sum) is unaffected. Megatron-Bridge's eval reduction does
   ``total_loss_sum / total_valid_count`` across DP+CP+microbatch, which
@@ -142,7 +141,7 @@ _INSTALLED: bool = False
 
 
 def _enabled() -> bool:
-    """Return True when the NeMo-equivalent loss should be active."""
+    """Return True when the per-sample loss should be active."""
     flag = os.environ.get("PRIMUS_NEMO_LOSS", "1").strip().lower()
     return flag not in ("0", "false", "no", "off")
 
@@ -201,9 +200,8 @@ def _cp_eval_value() -> Optional[int]:
     NeMo's ``CustomLlamaModel.validation_loss_reduction`` passes
     ``cp_eval=self.config.cp_eval``, which is the *integer*
     ``cfg.model.eval_cp`` (or ``None``). The class only checks
-    ``cp_eval is not None`` to set ``disabled_cp_for_eval``, so the
-    integer value itself never affects the loss math -- but we keep the
-    int-or-None contract to remain byte-identical to NeMo.
+    ``cp_eval is not None`` to set ``disabled_cp_for_eval``. The
+    integer value itself does not affect the loss calculation.
 
     Resolution order:
       1. ``PRIMUS_NEMO_LOSS_CP_EVAL`` (preferred). Set to an integer
@@ -232,8 +230,8 @@ def _cp_eval_value() -> Optional[int]:
 #     megatron.core.parallel_state                            -> identical
 #     torch                                                   -> identical
 #
-# Keep NeMo's forward formula and collective ordering. Empty rows use a
-# safe divisor so their backward gradients are zero.
+# Reduce per-sample counts across CP instead of modifying the local mask
+# saved for backward. Empty rows use a safe divisor and have zero gradients.
 # The Megatron-Bridge wiring expects a (loss, num_tokens, dict) 3-tuple
 # instead of NeMo's (loss_for_ub, dict). See ``nemo_masked_next_token_loss``
 # below. It instantiates the right train / val singleton, calls
@@ -298,7 +296,7 @@ class MaskedTokenLossReduction(MegatronLossReduction):
         masked_losses = per_token_losses * batch["loss_mask"]
 
         # Backward needs the local mask saved by the multiplication above.
-        # Only the per-sample denominator is shared across context ranks.
+        # Reduce counts instead of the full mask to get each sample's denominator.
         num_valid_tokens = batch["loss_mask"].sum(1)
         cp_size = parallel_state.get_context_parallel_world_size()
         use_cp = cp_size > 1 and (self.train_step or not self.disabled_cp_for_eval)
@@ -311,7 +309,8 @@ class MaskedTokenLossReduction(MegatronLossReduction):
         loss_for_ub = torch.where(empty, torch.zeros_like(loss_for_ub), loss_for_ub)
 
         if use_cp:
-            # Report the global sum while differentiating only the local contribution.
+            # The forward value includes all CP shards. Keep the in-place collective
+            # out of autograd. The adapter scales the local derivative for Megatron.
             with torch.no_grad():
                 torch.distributed.all_reduce(loss_for_ub, group=parallel_state.get_context_parallel_group())
 
@@ -410,8 +409,8 @@ def nemo_masked_next_token_loss(
 ) -> tuple[torch.Tensor, torch.Tensor, dict[str, torch.Tensor]]:
     """Megatron-Bridge adapter for the ``MaskedTokenLossReduction``.
 
-    All loss math (CP / DP all-reduces, val_drop_last branching,
-    train vs. eval gating) lives in the class above. This adapter does three things:
+    The class reduces per-sample losses. This adapter also accounts for
+    Megatron-Core's gradient normalization when training with CP.
 
     1. Picks the right per-process singleton (train vs. val) based on
        ``torch.is_grad_enabled()`` -- Megatron-Bridge wraps eval in
@@ -426,11 +425,12 @@ def nemo_masked_next_token_loss(
 
        * ``"avg"`` branch (train / ``val_drop_last=True``):
            - ``loss = loss_for_ub.sum()``, ``num_tokens = B``.
-             Megatron-Core computes ``loss / clamp(num_tokens, 1) /
-             num_microbatches`` for backward, giving
-             ``mean over (microbatch, sample) of per_sample_mean`` --
-             mathematically equivalent to NeMo's ``concat(...).mean()`` reduction
-             when ``B`` is uniform across microbatches and DP ranks.
+             The 3-tuple schedule does not multiply by CP size. By default
+             it divides by B and the number of microbatches, then DDP
+             averages over DP x CP. With ``calculate_per_token_loss``,
+             gradients are summed and the finalizer divides by the total
+             count, which includes B once per CP rank. In either case
+             scale the local gradient by CP size only during training.
        * ``"loss_sum_and_ub_size"`` branch (val w/ ``val_drop_last=False``):
            - The class already DP-all-reduced the (B, 2) tensor inside
              ``forward``. We sum dim=0 (matches NeMo's ``vstack(...).sum(dim=0)``
@@ -442,8 +442,8 @@ def nemo_masked_next_token_loss(
              the final ratio ``loss_sum / count`` is identical to
              NeMo's reported eval loss.
 
-    NaN / Inf / spike validation runs on the local per-sample sum so it
-    triggers regardless of which branch the class took.
+    NaN / Inf / spike checks use the sum of per-sample means, including
+    all context shards when CP is active. They do not use the DP report.
     """
     if isinstance(output_tensor, tuple):
         per_token_losses, dynamic_mask = output_tensor
@@ -464,20 +464,26 @@ def nemo_masked_next_token_loss(
     loss_for_ub, reduced_dict = reduction.forward(batch, per_token_losses)
 
     loss_sum = loss_for_ub.sum()
+    if reduction.train_step and loss_sum.requires_grad:
+        cp_size = parallel_state.get_context_parallel_world_size()
+        if cp_size > 1:
+            # Compensate for CP averaging in backward only. The forward
+            # value already includes every shard and is used for reporting.
+            loss_sum.register_hook(lambda grad: grad * cp_size)
 
     rerun_state_machine = get_rerun_state_machine()
     if check_for_nan_in_loss:
         rerun_state_machine.validate_result(
             result=loss_sum,
             rejection_func=torch.isnan,
-            message="found NaN in local forward loss calculation",
+            message="found NaN in forward loss calculation",
             tolerance=0.0,
             fatal=True,
         )
         rerun_state_machine.validate_result(
             result=loss_sum,
             rejection_func=torch.isinf,
-            message="found Inf in local forward loss calculation",
+            message="found Inf in forward loss calculation",
             tolerance=0.0,
             fatal=True,
         )
@@ -532,7 +538,7 @@ def create_nemo_masked_next_token_loss_function(
 
 
 def install_nemo_loss_if_enabled() -> bool:
-    """Monkey-patch Megatron-Bridge step modules to use the NeMo-equivalent loss.
+    """Monkey-patch Megatron-Bridge step modules to use the per-sample loss.
 
     Affected bindings:
 
@@ -567,7 +573,7 @@ def install_nemo_loss_if_enabled() -> bool:
         _vlm._create_loss_function = create_nemo_masked_next_token_loss_function
         _safe_log_rank_0(
             "[primus.nemo_loss] Patched megatron.bridge.training.vlm_step._create_loss_function "
-            "-> NeMo MaskedTokenLossReduction-equivalent (per-sample token-mean)"
+            "-> NeMo-style per-sample token-mean loss"
         )
         patched_any = True
     except Exception as e:  # pragma: no cover - defensive
@@ -590,6 +596,6 @@ def install_nemo_loss_if_enabled() -> bool:
 
 
 # Auto-install on import. Importing this module from ``llama2_custom.py``
-# (or any recipe entry point) is sufficient to activate NeMo-equivalent
-# loss reporting + gradient semantics for the entire training run.
+# (or any recipe entry point) activates per-sample loss reporting and
+# the corresponding Megatron-Bridge training gradient.
 install_nemo_loss_if_enabled()
