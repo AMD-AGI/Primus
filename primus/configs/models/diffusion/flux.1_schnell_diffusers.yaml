@@ -10,7 +10,9 @@
 # To fine-tune stock weights instead, use a copy of this file without the keys `init`, `variant` and `qk_norm_eps`, and set
 # load_from_pretrained_path (a diffusers-format directory or hub id). The keys have to be removed: `load` refuses `init`
 # and `variant` whenever they are present, even as null, an override cannot delete a key, and `qk_norm_eps: null` would
-# change a stock checkpoint's QK-norm epsilon from 1e-6 to about 1.19e-7.
+# change a stock checkpoint's QK-norm epsilon from 1e-6 to about 1.19e-7. Put the copy in primus/configs/models/diffusion/
+# and name it in `model:`: a config's `model:` file name is looked up in that directory, and a path that leaves
+# primus/configs/ is refused.
 model:
   name: flux
   impl: diffusers
