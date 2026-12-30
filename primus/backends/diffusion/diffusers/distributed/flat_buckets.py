@@ -761,7 +761,27 @@ class FlatBuildHook:
         )
 
         pmesh = get_parallel_mesh()
-        return pmesh is not None and pmesh.mesh is not None and sharding_from_options() == FLAT
+        applies = pmesh is not None and pmesh.mesh is not None and sharding_from_options() == FLAT
+        if not applies and sharding_from_options() == FLAT:
+            # The buckets are built only with a device mesh. The FSDP hook leaves the keys this layout reads out of its
+            # warning, so with no mesh (a single process) nothing reads them: say so here, as the FSDP hook does for the
+            # keys it does not read.
+            from primus.backends.diffusion.diffusers.distributed.fsdp import (
+                FSDP_KEYS_READ_BY_LAYOUT,
+            )
+
+            ignored = [
+                k
+                for k in FSDP_KEYS_READ_BY_LAYOUT.get(FLAT, ())
+                if options.explicit(f"primus_diffusion_parallel.{k}")
+            ]
+            if ignored:
+                _LOG.warning(
+                    "primus_diffusion_parallel.%s ignored: %s is not applied (no device mesh, single process)",
+                    ", ".join(ignored),
+                    FLAT,
+                )
+        return applies
 
     def apply(self, model: Any, config: Any) -> Any:
         pmesh = get_parallel_mesh()
