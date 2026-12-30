@@ -18,7 +18,7 @@ torch = pytest.importorskip("torch")
 
 from primus.backends.diffusion.diffusers import components  # noqa: E402
 from primus.backends.diffusion.diffusers.args import DiffusersArgBuilder  # noqa: E402
-from primus.backends.diffusion.diffusers.distributed import fsdp  # noqa: E402
+from primus.backends.diffusion.diffusers.distributed import ddp, fsdp  # noqa: E402
 from primus.backends.diffusion.diffusers.trainer import DiffusersTrainer  # noqa: E402
 
 TRAINER_LOGGER = "primus.backends.diffusion.diffusers.trainer.trainer"
@@ -84,8 +84,24 @@ def test_fsdp_only_options_warn_under_a_layout_without_fsdp(fresh_options, caplo
         assert not fsdp.FsdpBuildHook().applies(None, None)
     messages = _warned(caplog, "ignored")
     assert len(messages) == 1
-    assert "reduce_dtype, no_reshard_units, bf16_all_gather ignored" in messages[0]
+    assert "no_reshard_units, bf16_all_gather ignored" in messages[0]  # reduce_dtype is read by ddp and zero1
+    assert "reduce_dtype" not in messages[0]
     assert f"sharding: {sharding}" in messages[0]
+
+
+@pytest.mark.parametrize("sharding", ["ddp", "zero1"])
+def test_reduce_dtype_is_read_under_ddp_and_zero1_so_it_is_not_called_ignored(
+    fresh_options, caplog, sharding
+):
+    """``reduce_dtype: bfloat16`` makes ddp and zero1 compress the gradient all-reduce (``bf16_compress_hook``): the
+    FSDP hook, which does not run there, must not say the key is ignored."""
+    components.load_all()
+    fresh_options.load({"primus_diffusion_parallel": {"sharding": sharding, "reduce_dtype": "bfloat16"}})
+    fresh_options.validate()
+    assert ddp.ddp_reduce_dtype() == "bfloat16"  # the key is read
+    with caplog.at_level(logging.WARNING, logger=fsdp.__name__):
+        assert not fsdp.FsdpBuildHook().applies(None, None)
+    assert not caplog.records
 
 
 def test_a_key_the_layout_reads_is_not_called_ignored(fresh_options, caplog, monkeypatch):

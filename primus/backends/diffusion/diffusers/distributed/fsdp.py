@@ -74,8 +74,9 @@ _FSDP_ONLY_KEYS = (
 #: per layout without FSDP, the keys of ``_FSDP_ONLY_KEYS`` that the layout reads all the same: the hook does not call
 #: those ignored. A layout that starts to read one of them lists it here; a layout that is not listed reads none.
 FSDP_KEYS_READ_BY_LAYOUT: dict[str, tuple[str, ...]] = {
-    "zero1": (),
-    "ddp": (),
+    # the DDP gradient all-reduce in bf16 (``bf16_compress_hook``, distributed/ddp.py)
+    "zero1": ("reduce_dtype",),
+    "ddp": ("reduce_dtype",),
     # (a layout that is not listed reads none of the keys)
 }
 
