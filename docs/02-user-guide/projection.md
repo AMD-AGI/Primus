@@ -117,6 +117,38 @@ Opt out with `--skip-hw-calibration`. Override the bandwidth with `--hbm-bandwid
 
 **GPUs without a built-in profile.** The clock model is the projection's `--gemm-backend`, which can be an installed plugin, with Origami as the fallback. On a GPU that Primus does not recognise, `--gpu-arch` names that backend's hardware profile. The backend then also supplies the spec HBM peak (`hbm_bandwidth_gbps`) and the matrix-core rates (`matrix_flops_per_cu_per_clk()`) for the lower bound. Without such a backend, calibration still measures STREAM and reports the live SCLK.
 
+### Reusing a benchmark (benchmark mode)
+
+The layer benchmark is most of a benchmark-mode run, and what it measures does not depend on the cluster being projected to. Each measurement is therefore stored, and a later run that would measure the same thing reads it back instead of building the model again:
+
+```text
+[Primus:Bench Cache] Reusing the layer benchmark measured 2026-12-04 12:24 UTC on node-17; it took 40 s.
+[Primus:Bench Cache]   entry: /workspace/cache_persist/bench_cache/7263bb340edb8617-776960bbab53b3f7.json
+[Primus:Bench Cache]   measure again with --bench-cache refresh; switch reuse off with --bench-cache off
+```
+
+Two runs measure the same thing when all of these match:
+
+- the **bench-shaped config**: the YAML and overrides after the benchmark's own reductions (pipeline flattened, layers trimmed, EP/TP fitted to the bench GPUs). Runs that differ only in `--target-nodes`, pipeline depth or schedule share one measurement; a different batch size, sequence length, TP, EP or precision does not;
+- the **arguments the benchmark reads**: `--data-path`, `--backend-path`, `--skip-hw-calibration`, and the clock model the calibration is compared against (`--gemm-backend`, `--gpu-arch`);
+- the **software**: the Primus and backend sources by content, plus torch and the kernel libraries;
+- the **hardware**: GPU models, CPU and driver;
+- the **environment**: every variable except those that only identify the shell, the launch or the rank.
+
+Anything not known to be irrelevant counts, so an unrecognised difference costs a re-measurement rather than a stale answer; the message for a miss says what differed. `projection memory` and the tuning agent's benchmark mode read the same store.
+
+| Setting | Effect |
+|---------|--------|
+| `--bench-cache on` (default) | Read the stored measurement when there is one; store it otherwise. |
+| `--bench-cache refresh` | Measure again and replace the stored one. Use it after anything the key cannot see: a power cap, a BIOS setting, a noisy neighbour during the first run. |
+| `--bench-cache off` | Neither read nor store. |
+| `PRIMUS_BENCH_CACHE` | Default for `--bench-cache`. |
+| `PRIMUS_BENCH_CACHE_DIR` | Where measurements are kept. Defaults to `$PRIMUS_CACHE_ROOT/bench_cache`, else `~/.cache/primus/bench_cache`. In a container, mount it to keep measurements between containers. |
+| `PRIMUS_BENCH_CACHE_MAX_AGE_HOURS` | Measure again when the stored one is older than this. |
+| `PRIMUS_BENCH_CACHE_IGNORE_ENV` | Comma-separated names or globs of further environment variables to leave out of the comparison. |
+
+An entry is an ordinary bench artifact, so `--load-benchmark <entry>` works on it. Reuse is skipped, with a note, when the benchmark's ranks are not all started by one `torchrun` on one host.
+
 ### Projecting to a specific node count
 
 ```bash
@@ -195,6 +227,7 @@ primus-cli [global-options] <mode> [mode-args] -- projection {memory,performance
 | `--gpu-arch` | Target architecture for simulation (for example `mi300x`, `gfx942`, `mi355x`, `gfx950`); can use `PRIMUS_GPU_ARCH`. |
 | `--gpu-clock-mhz` | Override GPU clock in MHz for simulation; can use `PRIMUS_GPU_CLOCK_MHZ`. |
 | `--hbm-bandwidth-gbps` | Override the peak-equivalent HBM bandwidth (GB/s) for memory-bound terms; takes precedence over the benchmark-mode STREAM calibration and the `--gpu-arch` profile. Can use `PRIMUS_HBM_BANDWIDTH_GBPS`. |
+| `--bench-cache` | `on` (default), `refresh` or `off`: whether a layer benchmark measured before is read back instead of measured again. Accepted by `memory`, `performance`, and `both`. See [Reusing a benchmark](#reusing-a-benchmark-benchmark-mode). |
 | `--skip-hw-calibration` | Skip the benchmark-mode compute-clock and STREAM-bandwidth calibration (also `PRIMUS_BENCH_SKIP_HW_CALIB=1`). Accepted by `memory`, `performance`, and `both`. |
 | `--pipeline-schedule-algorithm` | Pipeline simulation scheduler (`auto`, zero-bubble variants, or `all` for comparison). |
 | `--enable-zero-bubble` | Enable zero-bubble pipeline scheduling for projection. |

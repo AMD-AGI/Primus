@@ -275,6 +275,22 @@ def _add_save_benchmark_arg(parser):
     )
 
 
+def _add_bench_cache_arg(parser):
+    """``--bench-cache``: whether a benchmark measured before is read back or measured again."""
+    parser.add_argument(
+        "--bench-cache",
+        choices=("on", "off", "refresh"),
+        default=None,
+        help=(
+            "Reuse of layer-benchmark measurements between runs. 'on' (default) reads the stored "
+            "measurement when the same benchmark - same bench-shaped config, software, hardware "
+            "and environment - was measured before, and stores it otherwise. 'refresh' measures "
+            "again and replaces the stored one. 'off' neither reads nor stores. "
+            "PRIMUS_BENCH_CACHE sets the default; PRIMUS_BENCH_CACHE_DIR moves the store."
+        ),
+    )
+
+
 def _add_load_benchmark_arg(parser, *, include_compute_baseline_alias: bool):
     """``--load-benchmark`` (skip bench, project from saved artifact).
 
@@ -682,6 +698,7 @@ def register_subcommand(subparsers):
     _add_topology_args(memory)
     _add_hw_calibration_arg(memory)
     _add_save_benchmark_arg(memory)
+    _add_bench_cache_arg(memory)
     _add_load_benchmark_arg(memory, include_compute_baseline_alias=True)
 
     # ---------- performance ----------
@@ -693,6 +710,7 @@ def register_subcommand(subparsers):
     _add_performance_args(performance)
     _add_hw_calibration_arg(performance)
     _add_save_benchmark_arg(performance)
+    _add_bench_cache_arg(performance)
     # ``--load-benchmark`` skips the bench entirely and runs the perf
     # projection from a saved artifact (timing + reduction info come from
     # the artifact's metadata).  Memory's deprecated ``--compute-baseline``
@@ -718,6 +736,7 @@ def register_subcommand(subparsers):
     # margin from the memory side.
     _add_memory_safety_margin_arg(both)
     _add_save_benchmark_arg(both)
+    _add_bench_cache_arg(both)
     # `both` registers --compute-baseline for the perf bg=1 baseline only;
     # it should NOT be a memory-load alias here because the orchestrator
     # always runs a fresh bench.

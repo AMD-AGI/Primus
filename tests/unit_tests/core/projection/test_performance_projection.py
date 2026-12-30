@@ -756,6 +756,78 @@ def test_save_load_profiling_roundtrip(tmp_path):
     assert metadata["benchmark_ep"] == 8 and metadata["original_ep"] == 16
 
 
+def _all_reduce_timings():
+    return {
+        2: {"measured_median_ms": 2.9, "by_size": {1024: 0.1, 4096: 0.3}},
+        4: {"measured_median_ms": 1.5, "by_size": {1024: 0.2}},
+    }
+
+
+def test_a_reloaded_artifact_keeps_the_measurements_looked_up_by_number(tmp_path):
+    import json
+
+    # The TP all-reduce timings are keyed by group size and read with
+    # ``.get(target_tp)``.  JSON writes the keys as strings, so a reloaded
+    # artifact used to answer nothing and the projection fell back to the
+    # analytical collective model without saying so.
+    pr = {
+        0: {"forward_time_ms": 1.0, "type": "dense"},
+        "_tp_allreduce_benchmark": _all_reduce_timings(),
+        "_by_name": {"2": "two", "4": "four"},
+    }
+    path = str(tmp_path / "artifact.json")
+    _save_profiling_results(pr, {"benchmark_tp": 1}, path)
+    loaded, _ = _load_profiling_results(path)
+    assert loaded["_tp_allreduce_benchmark"] == _all_reduce_timings()
+    assert loaded["_tp_allreduce_benchmark"].get(2)["measured_median_ms"] == 2.9
+    assert loaded["_tp_allreduce_benchmark"][2]["by_size"].get(4096) == 0.3
+    # A block that really is keyed by digit strings stays as it was written.
+    assert loaded["_by_name"] == {"2": "two", "4": "four"}
+    with open(path) as f:
+        named = json.load(f)["int_keyed"]
+    assert sorted(named) == [
+        ["_tp_allreduce_benchmark"],
+        ["_tp_allreduce_benchmark", "2", "by_size"],
+        ["_tp_allreduce_benchmark", "4", "by_size"],
+    ]
+
+
+def test_an_artifact_with_no_numbered_blocks_is_written_as_before(tmp_path):
+    import json
+
+    path = str(tmp_path / "artifact.json")
+    _save_profiling_results({0: {"forward_time_ms": 1.0}}, {"benchmark_tp": 1}, path)
+    with open(path) as f:
+        assert "int_keyed" not in json.load(f)
+
+
+def test_an_artifact_saved_before_blocks_were_named_gets_its_all_reduce_timings_back(tmp_path):
+    import json
+
+    path = str(tmp_path / "old.json")
+    with open(path, "w") as f:
+        json.dump(
+            {
+                "schema_version": 2,
+                "metadata": {},
+                "profiling_results": {
+                    "0": {"forward_time_ms": 1.0},
+                    "_tp_allreduce_benchmark": {"2": {"measured_median_ms": 2.9}, "8": {}},
+                    "_by_name": {"2": "two"},
+                    "_optimizer_benchmark": {"step_ms": 3.0},
+                },
+                "memory_results": None,
+            },
+            f,
+        )
+    loaded, _ = _load_profiling_results(path)
+    assert set(loaded["_tp_allreduce_benchmark"]) == {2, 8}
+    assert loaded["_tp_allreduce_benchmark"].get(2) == {"measured_median_ms": 2.9}
+    # Only the block known to be keyed by number is touched.
+    assert loaded["_by_name"] == {"2": "two"}
+    assert loaded["_optimizer_benchmark"] == {"step_ms": 3.0}
+
+
 def test_load_artifact_upgrades_v1_payload(tmp_path):
     import json
 
