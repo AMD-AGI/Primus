@@ -22,7 +22,8 @@ exercise here (no GPU / torch.distributed required):
   * ``_compute_micro_batches``;
   * per-layer-type timing extraction + IO-layer folding;
   * ``_limit_layers_for_projection`` / ``_calculate_single_node_config``
-    benchmark config reduction.
+    benchmark config reduction;
+  * ``_apply_profiling_overrides`` bench-model config edits.
 """
 
 from __future__ import annotations
@@ -33,9 +34,15 @@ import pytest
 
 pytest.importorskip("primus.core.projection.performance_projection.projection")
 
+from primus.core.projection import param_counts  # noqa: E402
+from primus.core.projection.module_profilers.language_model import (  # noqa: E402
+    build_profiler,
+    get_language_model_profiler_spec,
+)
 from primus.core.projection.performance_projection.projection import (  # noqa: E402
     _BYTES_PER_GB,
     _add_io_layer_timings,
+    _apply_profiling_overrides,
     _calculate_min_gpus,
     _calculate_single_node_config,
     _compute_ep_mlp_scale,
@@ -544,6 +551,27 @@ def test_ep_mlp_scale_unity_fallback_without_expert_counts():
 
 
 # ─────────────────────────────────────────────────────────────────────────────
+# _apply_profiling_overrides (bench-model config edits)
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+def test_profiling_overrides_build_the_bench_model_without_a_checkpoint():
+    cfg = SimpleNamespace(load="/ckpt/run", pretrained_checkpoint="/ckpt/base")
+    _apply_profiling_overrides(cfg)
+    assert cfg.load is None
+    assert cfg.pretrained_checkpoint is None
+
+
+@pytest.mark.parametrize("lora", [False, True], ids=["full", "lora"])
+def test_profiling_overrides_leave_turbo_grouped_gemm_off_with_lora(lora):
+    cfg = SimpleNamespace(multi_latent_attention=True, num_experts=8, lora=SimpleNamespace(enabled=lora))
+    _apply_profiling_overrides(cfg)
+    assert cfg.enable_primus_turbo and cfg.use_turbo_gemm
+    # LoRA cannot wrap Primus Turbo's grouped expert linears.
+    assert getattr(cfg, "use_turbo_grouped_gemm", False) is not lora
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 # Communication-time estimators (use the analytical collective model)
 # ─────────────────────────────────────────────────────────────────────────────
 
@@ -623,6 +651,21 @@ def _full_config(**mp):
 def test_get_parameter_memory_positive_gb(_single_node_env, monkeypatch):
     monkeypatch.setenv("RANK", "0")
     assert _get_parameter_memory(_full_config(), pp_rank=0) > 0
+
+
+def test_get_parameter_memory_counts_grads_and_optimizer_state_for_lora_adapters_only(
+    _single_node_env, monkeypatch
+):
+    monkeypatch.setenv("RANK", "0")
+    lora_cfg = _full_config()
+    lora_cfg.model_config.lora_dim = 16
+    lora_cfg.model_config.lora_target_modules = list(param_counts.LORA_TARGET_MODULES)
+    bytes_per_param = build_profiler(get_language_model_profiler_spec(lora_cfg)).get_num_bytes_per_param()
+    num_params = _get_parameter_memory(_full_config(), pp_rank=0) * _BYTES_PER_GB / bytes_per_param
+
+    # Frozen base weights: bf16 copy only; adapters: weights, grads and optimizer state.
+    expected = num_params * 2 + param_counts.lora_params(lora_cfg) * bytes_per_param
+    assert _get_parameter_memory(lora_cfg, pp_rank=0) == pytest.approx(expected / _BYTES_PER_GB)
 
 
 def test_get_parameter_memory_rank_out_of_range_raises(_single_node_env, monkeypatch):

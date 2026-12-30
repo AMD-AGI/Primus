@@ -100,6 +100,89 @@ def test_train_selects_model_provider_by_model_type(
     }
 
 
+def _stub_megatron_model_build(monkeypatch: pytest.MonkeyPatch, run_config_api: bool):
+    """Stub the Megatron calls setup_model_only makes; return the providers it builds with."""
+    built_with = []
+
+    if run_config_api:  # Megatron-core 0.19+
+
+        def initialize_megatron():
+            pass
+
+        def setup_model_and_optimizer(
+            model_type, model_provider_func, checkpointing_context, cfg_container, pg_collection
+        ):
+            assert (cfg_container, pg_collection) == ("RUN_CONFIG", "MPU_GROUPS")
+            built_with.append(model_provider_func)
+            return ["MODEL"], "OPTIMIZER", "SCHEDULER"
+
+        monkeypatch.setitem(
+            sys.modules,
+            "megatron.core.process_groups_config",
+            types.SimpleNamespace(
+                ProcessGroupCollection=SimpleNamespace(use_mpu_process_groups=lambda: "MPU_GROUPS")
+            ),
+        )
+        monkeypatch.setattr(
+            "primus.backends.megatron.training.run_config.build_run_config", lambda: "RUN_CONFIG"
+        )
+    else:
+
+        def initialize_megatron(args_defaults=None):
+            pass
+
+        def setup_model_and_optimizer(model_provider, model_type, checkpointing_context=None):
+            built_with.append(model_provider)
+            return ["MODEL"], "OPTIMIZER", "SCHEDULER"
+
+    model_type = SimpleNamespace(encoder_or_decoder="ENCODER_OR_DECODER")
+    monkeypatch.setitem(sys.modules, "megatron.core.enums", types.SimpleNamespace(ModelType=model_type))
+    monkeypatch.setitem(
+        sys.modules,
+        "megatron.training.initialize",
+        types.SimpleNamespace(initialize_megatron=initialize_megatron),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "megatron.training.training",
+        types.SimpleNamespace(setup_model_and_optimizer=setup_model_and_optimizer),
+    )
+    monkeypatch.setattr(
+        "primus.backends.megatron.megatron_base_trainer.log_rank_0",
+        lambda *args, **kwargs: None,
+    )
+    return built_with
+
+
+@pytest.mark.parametrize("run_config_api", [True, False], ids=["core-0.19", "legacy-api"])
+@pytest.mark.parametrize("lora", [True, False], ids=["lora", "full-finetune"])
+def test_setup_model_only_builds_the_training_model(
+    monkeypatch: pytest.MonkeyPatch, lora: bool, run_config_api: bool
+):
+    trainer = _build_trainer(monkeypatch)
+    built_with = _stub_megatron_model_build(monkeypatch, run_config_api)
+
+    base_provider = object()
+    lora_provider = object()
+    monkeypatch.setattr(
+        "primus.core.utils.import_utils.get_model_provider",
+        lambda model_type: base_provider,
+    )
+    if lora:
+        trainer.peft = object()
+        monkeypatch.setattr(
+            trainer,
+            "_create_model_provider_with_lora",
+            lambda provider: lora_provider if provider is base_provider else None,
+        )
+
+    model = trainer.setup_model_only()
+
+    assert built_with == [lora_provider if lora else base_provider]
+    assert model == trainer.model == ["MODEL"]
+    assert trainer.optimizer == "OPTIMIZER"
+
+
 def test_create_sft_datasets_provider_uses_runtime_args(monkeypatch: pytest.MonkeyPatch):
     calls = []
     fake_args = SimpleNamespace(

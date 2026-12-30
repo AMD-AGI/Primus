@@ -41,6 +41,11 @@ from primus.core.projection.memory_projection.extrapolation import (  # noqa: E4
     estimate_deepep_buffer_bytes,
     extract_bench_measurement,
     extrapolate_per_rank_peak,
+    static_breakdown_for_profiler,
+)
+from primus.core.projection.training_config import (  # noqa: E402
+    ModelConfig,
+    ModelParallelConfig,
 )
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -213,10 +218,11 @@ class _FakeProfiler:
     ``extrapolate_per_rank_peak`` only calls ``estimated_num_params``,
     ``get_dp_size`` and ``estimated_activation_memory`` on the point-estimate
     path when there is no per-layer correction to apply (empty bench
-    per-layer dict), so that is all we implement here.
+    per-layer dict), and reads ``config`` for LoRA, so that is all we implement here.
     """
 
-    def __init__(self, n_params: int, dp_size: int, act_bytes: int):
+    def __init__(self, n_params: int, dp_size: int, act_bytes: int, config=None):
+        self.config = config or SimpleNamespace(model_config=SimpleNamespace())
         self._n = n_params
         self._dp = dp_size
         self._act = act_bytes
@@ -229,6 +235,32 @@ class _FakeProfiler:
 
     def estimated_activation_memory(self, batch_size: int, seq_len: int) -> int:
         return self._act
+
+
+def test_static_breakdown_without_lora_trains_every_parameter():
+    s = static_breakdown_for_profiler(_FakeProfiler(n_params=1_000_000, dp_size=4, act_bytes=0))
+    assert (s.params_bytes, s.grads_bytes, s.optimizer_bytes) == (2_000_000, 2_000_000, 3_000_000)
+
+
+def test_static_breakdown_with_lora_gives_grads_and_optimizer_state_to_adapters_only():
+    # Two layers, LoRA dim 8 on linear_qkv only: 2 * 8 * (64 + (4 + 2 * 4) * 16) = 4096 adapter params.
+    model = ModelConfig(
+        num_layers=2,
+        hidden_size=64,
+        num_attention_heads=4,
+        kv_channels=16,
+        num_query_groups=4,
+        ffn_hidden_size=128,
+        lora_dim=8,
+        lora_target_modules=["linear_qkv"],
+    )
+    config = SimpleNamespace(model_config=model, model_parallel_config=ModelParallelConfig())
+    s = static_breakdown_for_profiler(
+        _FakeProfiler(n_params=1_000_000, dp_size=4, act_bytes=0, config=config)
+    )
+    assert s.params_bytes == (1_000_000 + 4096) * 2  # frozen base + adapter weights, bf16
+    assert s.grads_bytes == 4096 * 2
+    assert s.optimizer_bytes == 4096 * 12 // 4
 
 
 def _sum_breakdown_total(d: dict) -> int:

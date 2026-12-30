@@ -120,6 +120,10 @@ class ModelConfig:
     fused_ce_mode: int = None
     moe_router_topk: int = 0
     moe_shared_expert_intermediate_size: int = 0
+    moe_grouped_gemm: bool = False
+    # LoRA fine-tuning (Megatron SFT ``lora:`` block); 0 trains every parameter.
+    lora_dim: int = 0
+    lora_target_modules: list = None
     # Optimizer (Muon adds Newton-Schulz orthogonalization compute on 2D weights)
     optimizer: str = ""
     muon_num_ns_steps: int = 0
@@ -533,6 +537,10 @@ def megatron_derive_default_args(args):
     # naming conversion
     args.sequence_length = args.seq_length
     args.context_model_parallel_size = args.context_parallel_size
+    lora = getattr(args, "lora", None)
+    if getattr(lora, "enabled", False):
+        args.lora_dim = lora.dim
+        args.lora_target_modules = list(getattr(lora, "target_modules", None) or [])
 
     # Pad the model's vocab the way Megatron does (_vocab_size_with_padding); the
     # fixed default only applies when the config carries no vocab_size at all.

@@ -12,6 +12,7 @@ and derived defaults (kv_channels, data_parallel_size, vpp). Pure CPU, no deps.
 """
 
 import argparse
+from types import SimpleNamespace
 
 import pytest
 
@@ -112,3 +113,14 @@ def test_moe_pattern_str_expression_is_evaluated():
 def test_padded_vocab_size_defaulted_when_missing():
     args = megatron_derive_default_args(_make_megatron_args(padded_vocab_size=None))
     assert args.padded_vocab_size == 100352
+
+
+def test_lora_block_carries_dim_and_target_modules():
+    lora = SimpleNamespace(enabled=True, dim=16, target_modules=["linear_qkv", "linear_proj"])
+    mc = update_config_from_args(ModelConfig(), megatron_derive_default_args(_make_megatron_args(lora=lora)))
+    assert mc.lora_dim == 16
+    assert mc.lora_target_modules == ["linear_qkv", "linear_proj"]
+
+    lora.enabled = False
+    mc = update_config_from_args(ModelConfig(), megatron_derive_default_args(_make_megatron_args(lora=lora)))
+    assert mc.lora_dim == 0

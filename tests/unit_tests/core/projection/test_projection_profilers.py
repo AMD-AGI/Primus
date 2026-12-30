@@ -16,6 +16,8 @@ the GPU benchmarking path, so they run on CPU with no extra dependencies.
 
 import pytest
 
+from primus.core.projection import param_counts
+from primus.core.projection.memory_projection import simulate
 from primus.core.projection.module_profilers.attention import AttentionProfiler
 from primus.core.projection.module_profilers.dense_mlp import DenseMLPProfiler
 from primus.core.projection.module_profilers.embedding import EmbeddingProfiler
@@ -256,3 +258,29 @@ def test_dense_model_omits_moe_subtree(monkeypatch):
     assert "moe_transformer_layer" in moe.sub_profilers
     # Dense totals must still be correct without the MoE branch.
     assert dense.estimated_num_params(rank=None) > 0
+
+
+def _simulate_memory(monkeypatch, training_config):
+    monkeypatch.setattr(simulate, "convert_primus_config_to_projection_config", lambda _cfg: training_config)
+    monkeypatch.setattr(simulate, "assert_recompute_pipeline_compat", lambda *_a, **_kw: None)
+    return simulate.project_from_config(None, rank=0, verbose=False)
+
+
+def test_lora_memory_counts_grads_and_optimizer_state_for_adapters_only(monkeypatch):
+    monkeypatch.setenv("RANK", "0")
+    monkeypatch.setenv("NNODES", "1")
+    monkeypatch.setenv("GPUS_PER_NODE", "8")
+    full = _simulate_memory(monkeypatch, _training_config(moe=True))
+    lora_cfg = _training_config(
+        moe=True, lora_dim=16, lora_target_modules=list(param_counts.LORA_TARGET_MODULES)
+    )
+    lora = _simulate_memory(monkeypatch, lora_cfg)
+
+    adapters = param_counts.lora_params(lora_cfg)
+    assert 0 < adapters < full["num_params"]
+    assert lora["num_params"] == full["num_params"]
+    # Frozen base weights: bf16 copy only; adapters: weights, grads and optimizer state.
+    assert lora["param_optimizer_bytes"] == int(
+        full["num_params"] * 2 + adapters * full["num_bytes_per_param"]
+    )
+    assert lora["param_optimizer_bytes"] < full["param_optimizer_bytes"] / 4

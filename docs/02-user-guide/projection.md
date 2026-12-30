@@ -30,7 +30,7 @@ Projection reads the `framework` field of your experiment's `pre_trainer` module
 | `maxtext` (or `jax`) | `model_name`, `ici_*` / `dcn_*` mesh axes, `per_device_batch_size`, `remat_policy`, `quantization` | Yes | Yes |
 | `torchrec_dlrm` | DLRM arguments | Yes | Yes |
 
-Benchmark-anchored projection runs the real trainer on one node to measure a representative layer, then scales that measurement analytically. Everything downstream of the measurement — pipeline scheduling, communication modeling, node-count scaling — is identical across backends, so the only thing a backend has to supply is the measurement itself.
+Benchmark-anchored projection runs the real trainer on one node to measure a representative layer, then scales that measurement analytically. Everything downstream of the measurement — pipeline scheduling, communication modeling, node-count scaling — is identical across backends, so the only thing a backend has to supply is the measurement itself. The benchmark model keeps its random initial weights: `load` and `pretrained_checkpoint` are cleared, since a checkpoint does not fit the trimmed layer stack.
 
 Megatron, TorchTitan and DLRM all share one harness, because they share torch: the projection builds the real model, walks to the layer it wants, and times it with CUDA events while reading the caching allocator. A backend joins that harness by saying where its layers live and what shape their forward wants — TorchTitan's blocks take `[batch, seq, hidden]` and a rope table where Megatron's take `[seq, batch, hidden]` and a mask, and that is most of the difference between them.
 
@@ -78,6 +78,8 @@ Adjust `--config` to your experiment YAML. Memory estimation is analytical; the 
 | **Activation memory** | Activations retained for the backward pass for a given microbatch and sequence length. |
 
 The tool walks a hierarchical profiler structure aligned with the model (embeddings, dense and MoE layers, output head, loss) and aggregates per-component contributions.
+
+With Megatron SFT LoRA (`lora.enabled: true`), the base weights are counted as frozen bf16 weights, and gradients and optimizer state only for the adapters. The adapter parameter count is estimated from `lora.dim` and the `linear_qkv`, `linear_proj`, `linear_fc1` and `linear_fc2` entries of `lora.target_modules`; other target modules are not counted and the summary prints a warning. The per-rank parameter memory of `projection performance` follows the same accounting; its optimizer-step and gradient all-reduce times still assume every parameter is trained. With LoRA, benchmark mode does not auto-enable Primus Turbo grouped GEMM for MLA or DeepEP configs, since LoRA cannot wrap its expert linears.
 
 ### How to interpret results
 

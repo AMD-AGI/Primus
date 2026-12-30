@@ -3567,6 +3567,56 @@ def _benchmark_optimizer_step(trainer, rank, num_warmup=2, num_iters=5):
         return None
 
 
+def _apply_profiling_overrides(cfg):
+    """Adjust the bench-shaped ``pre_trainer`` config before the benchmark model is built."""
+    # Disable overlap features and FSDP2 for profiling (they add complexity without benefiting isolated layer benchmarking)
+    # FSDP2 uses DTensor which causes issues with benchmarking inputs
+    cfg.overlap_grad_reduce = False
+    cfg.overlap_param_gather = False
+    cfg.use_torch_fsdp2 = False
+    # The benchmark needs shapes, not weights, and a checkpoint does not fit the
+    # trimmed model (SFT's LoRA pre-wrap load and Megatron's load_checkpoint read these).
+    cfg.load = None
+    cfg.pretrained_checkpoint = None
+
+    # Auto-enable Primus Turbo kernels when MLA or DeepEP is configured.
+    # Do not override explicit YAML kernel choices (e.g. legacy grouped GEMM).
+    _turbo_candidates = {
+        "enable_primus_turbo": True,
+        "use_turbo_gemm": getattr(cfg, "multi_latent_attention", False),
+        "use_turbo_grouped_gemm": bool(getattr(cfg, "num_experts", 0)),
+    }
+    if getattr(cfg, "multi_latent_attention", False) or getattr(cfg, "use_turbo_deepep", False):
+        wants_legacy_grouped = bool(getattr(cfg, "moe_use_legacy_grouped_gemm", False))
+        # LoRA cannot wrap Primus Turbo grouped linears (the experts' linear_fc1/fc2).
+        lora_enabled = bool(getattr(getattr(cfg, "lora", None), "enabled", False))
+        for flag, val in _turbo_candidates.items():
+            if not val:
+                continue
+            if flag == "use_turbo_grouped_gemm" and (wants_legacy_grouped or lora_enabled):
+                if not getattr(cfg, flag, False):
+                    reason = (
+                        "Respecting moe_use_legacy_grouped_gemm=true"
+                        if wants_legacy_grouped
+                        else "LoRA cannot wrap Turbo grouped linears"
+                    )
+                    print(
+                        f"[Primus:Performance Projection] {reason}: NOT auto-enabling use_turbo_grouped_gemm"
+                    )
+                continue
+            if not getattr(cfg, flag, False):
+                setattr(cfg, flag, True)
+                print(f"[Primus:Performance Projection] Auto-enabled {flag} for profiling accuracy")
+
+    print("[Primus:Performance Projection] Config (with profiling overrides):")
+    print(f"  overlap_grad_reduce: {cfg.overlap_grad_reduce}")
+    print(f"  overlap_param_gather: {cfg.overlap_param_gather}")
+    print(f"  use_torch_fsdp2: {cfg.use_torch_fsdp2}")
+    if getattr(cfg, "multi_latent_attention", False):
+        print(f"  enable_primus_turbo: {cfg.enable_primus_turbo}")
+        print(f"  use_turbo_gemm: {cfg.use_turbo_gemm}")
+
+
 def _run_layer_benchmark(primus_config, unknown_overrides, reduction_info=None, args=None):
     module_config = primus_config.get_module_config("pre_trainer")
     _limit_layers_for_projection(module_config)
@@ -3595,44 +3645,7 @@ def _run_layer_benchmark(primus_config, unknown_overrides, reduction_info=None, 
     print("[Primus:Performance Projection] Preparing benchmark model build...")
     cfg = primus_config.get_module_config("pre_trainer")
     framework = framework_of(cfg)
-
-    # Disable overlap features and FSDP2 for profiling (they add complexity without benefiting isolated layer benchmarking)
-    # FSDP2 uses DTensor which causes issues with benchmarking inputs
-    cfg.overlap_grad_reduce = False
-    cfg.overlap_param_gather = False
-    cfg.use_torch_fsdp2 = False
-
-    # Auto-enable Primus Turbo kernels when MLA or DeepEP is configured.
-    # Do not override explicit YAML kernel choices (e.g. legacy grouped GEMM).
-    _turbo_candidates = {
-        "enable_primus_turbo": True,
-        "use_turbo_gemm": getattr(cfg, "multi_latent_attention", False),
-        "use_turbo_grouped_gemm": bool(getattr(cfg, "num_experts", 0)),
-    }
-    if getattr(cfg, "multi_latent_attention", False) or getattr(cfg, "use_turbo_deepep", False):
-        wants_legacy_grouped = bool(getattr(cfg, "moe_use_legacy_grouped_gemm", False))
-        for flag, val in _turbo_candidates.items():
-            if not val:
-                continue
-            if flag == "use_turbo_grouped_gemm" and wants_legacy_grouped:
-                if not getattr(cfg, flag, False):
-                    print(
-                        "[Primus:Performance Projection] Respecting "
-                        "moe_use_legacy_grouped_gemm=true: NOT auto-enabling "
-                        "use_turbo_grouped_gemm"
-                    )
-                continue
-            if not getattr(cfg, flag, False):
-                setattr(cfg, flag, True)
-                print(f"[Primus:Performance Projection] Auto-enabled {flag} for profiling accuracy")
-
-    print("[Primus:Performance Projection] Config (with profiling overrides):")
-    print(f"  overlap_grad_reduce: {cfg.overlap_grad_reduce}")
-    print(f"  overlap_param_gather: {cfg.overlap_param_gather}")
-    print(f"  use_torch_fsdp2: {cfg.use_torch_fsdp2}")
-    if getattr(cfg, "multi_latent_attention", False):
-        print(f"  enable_primus_turbo: {cfg.enable_primus_turbo}")
-        print(f"  use_turbo_gemm: {cfg.use_turbo_gemm}")
+    _apply_profiling_overrides(cfg)
 
     # Build the model via the new core runtime instead of the legacy trainer.
     # The runtime reuses the exact real-training init pipeline (adapter config
@@ -4441,7 +4454,7 @@ def _get_parameter_memory(training_config, pp_rank: int) -> float:
     param_profiler.layers = layers
     num_params = param_profiler.estimated_num_params(pp_rank * mp_group)
 
-    return num_params * bytes_per_param / _BYTES_PER_GB
+    return param_counts.param_optimizer_bytes(training_config, num_params, bytes_per_param) / _BYTES_PER_GB
 
 
 # FSDP2 runs every layer slower in training than in the isolated layer benchmark,

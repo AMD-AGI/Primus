@@ -638,6 +638,21 @@ class MegatronSFTTrainer(MegatronBaseTrainer):
 
         return model_provider_with_lora
 
+    def _get_model_provider(self):
+        """The model provider for ``model_type``, wrapped with LoRA when it is enabled.
+
+        Used by both :meth:`train` and ``setup_model_only``, so a model-only
+        build (e.g. benchmark-anchored projection) gets the same model.
+        """
+        from primus.core.utils.import_utils import get_model_provider
+
+        base_model_provider = get_model_provider(model_type=self.model_type)
+        if self.peft is None:
+            return base_model_provider
+
+        log_rank_0("Using LoRA-enabled model provider")
+        return self._create_model_provider_with_lora(base_model_provider)
+
     def train(self):
         """
         Execute Megatron SFT training.
@@ -649,26 +664,16 @@ class MegatronSFTTrainer(MegatronBaseTrainer):
 
         from megatron.training import pretrain  # type: ignore
 
-        from primus.core.utils.import_utils import get_model_provider
-
         from .sft.forward_step import create_sft_forward_step
         from .sft.runtime import create_sft_datasets_provider, run_sft_pretrain
 
         train_valid_test_datasets_provider = create_sft_datasets_provider()
         forward_step = create_sft_forward_step()
 
-        base_model_provider = get_model_provider(model_type=self.model_type)
-
-        if self.peft is not None:
-            model_provider = self._create_model_provider_with_lora(base_model_provider)
-            log_rank_0("Using LoRA-enabled model provider")
-        else:
-            model_provider = base_model_provider
-
         run_sft_pretrain(
             pretrain_fn=pretrain,
             datasets_provider=train_valid_test_datasets_provider,
-            model_provider=model_provider,
+            model_provider=self._get_model_provider(),
             forward_step=forward_step,
         )
 
