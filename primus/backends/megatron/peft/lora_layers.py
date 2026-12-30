@@ -24,6 +24,12 @@ import transformer_engine.pytorch as te
 from megatron.core.transformer.moe.moe_utils import apply_random_logits
 
 from primus.backends.megatron.peft.adapter_wrapper import AdapterWrapper
+from primus.backends.megatron.peft.fused_lora import (
+    FUSED_LORA_STATS,
+    fused_lora_apply,
+    fused_lora_path,
+    fused_lora_unsupported_reason,
+)
 
 # Try to import bitsandbytes for quantization support
 try:
@@ -63,6 +69,35 @@ class LoRALinear(AdapterWrapper):
         linear_output, bias, layernorm_output = self.base_linear_forward(x, *args, **kwargs)
         if not self._adapter_enabled:
             return linear_output, bias
+        adapter_output = self.adapter(layernorm_output.contiguous())
+        adapter_output = adapter_output.reshape(linear_output.shape)
+        return linear_output + adapter_output, bias
+
+
+class FusedLoRALinear(LoRALinear):
+    """``LoRALinear`` whose adapter runs through the graph-split fused path.
+
+    State-dict layout, ``to_wrap`` / ``adapter`` attributes and merge behaviour
+    are identical to :class:`LoRALinear`; only ``forward`` differs.  The adapter
+    output is accumulated into the base linear output, in place when autograd
+    allows it (see :mod:`primus.backends.megatron.peft.fused_lora`).  Any call
+    the fused path cannot serve (dtype mismatch, non-contiguous output, ...)
+    falls back to the stock :class:`LoRALinear` computation.
+    """
+
+    def forward(
+        self, x: torch.Tensor, *args: Any, **kwargs: Any
+    ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+        linear_output, bias, layernorm_output = self.base_linear_forward(x, *args, **kwargs)
+        if not self._adapter_enabled:
+            return linear_output, bias
+        reason = fused_lora_unsupported_reason(self.adapter, layernorm_output, linear_output)
+        if reason is None:
+            if FUSED_LORA_STATS.pending(self):
+                FUSED_LORA_STATS.note(self, fused_lora_path(self.adapter, layernorm_output))
+            return fused_lora_apply(self.adapter, layernorm_output, linear_output), bias
+        if FUSED_LORA_STATS.pending(self):
+            FUSED_LORA_STATS.note(self, "fallback:" + reason)
         adapter_output = self.adapter(layernorm_output.contiguous())
         adapter_output = adapter_output.reshape(linear_output.shape)
         return linear_output + adapter_output, bias

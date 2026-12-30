@@ -27,7 +27,12 @@ from megatron.core.transformer.moe.router import TopKRouter
 from megatron.core.utils import unwrap_model
 
 from primus.backends.megatron.peft.base import PEFT
+from primus.backends.megatron.peft.fused_lora import (
+    FUSED_LORA_STATS,
+    fused_lora_static_reason,
+)
 from primus.backends.megatron.peft.lora_layers import (
+    FusedLoRALinear,
     LinearAdapter,
     LoRALinear,
     LoRATopKRouter,
@@ -43,6 +48,20 @@ from primus.backends.megatron.peft.utils import (
 )
 
 logger = logging.getLogger(__name__)
+
+_WARNED: set = set()
+
+
+def _warn_once(key: str, msg: str) -> None:
+    """Log ``msg`` through this module's logger the first time ``key`` is seen.
+
+    Mirrors ``fused_lora._warn_once``; both keep their own registry so a message
+    is attributed to the module that raises it.
+    """
+    if key not in _WARNED:
+        _WARNED.add(key)
+        logger.warning(msg)
+
 
 try:
     import bitsandbytes
@@ -83,6 +102,12 @@ class LoRA(PEFT, ModuleMatcher):
         lora_A_init_method (str): Initialization method for the low-rank matrix A. Defaults to "xavier".
         lora_B_init_method (str): Initialization method for the low-rank matrix B. Defaults to "zero".
         lora_dtype (torch.dtype): Parameter data type for LoRA weights. Default None (will use model's dtype).
+        use_fused_lora (bool): Opt in to the graph-split fused adapter path (LoRAFusion, EuroSys '26):
+            the adapter output is accumulated into the base GEMM output with a beta=1 epilogue,
+            dropout is regenerated from a seed in backward, and the scale is folded into rank-r tensors.
+            Applies to dense, non-expert adapters at TP=1 with 'pre' dropout; every other adapter keeps the
+            stock path. Ignored (with a warning) when ``use_transformer_engine_op_fuser`` selects
+            ``TEFusedLoRALinear``. Defaults to False. See ``docs/04-technical-guides/fused-lora.md``.
     """
 
     target_modules: List[str] = field(
@@ -96,6 +121,7 @@ class LoRA(PEFT, ModuleMatcher):
     lora_B_init_method: str = "zero"
     a2a_experimental: bool = False
     lora_dtype: torch.dtype = None
+    use_fused_lora: bool = False
 
     def transform(
         self, module: nn.Module, name: Optional[str] = None, prefix: Optional[str] = None
@@ -112,7 +138,7 @@ class LoRA(PEFT, ModuleMatcher):
             nn.Module: The modified module with LoRA applied, or the original module if not a target.
         """
         # Skip already transformed modules
-        adapter_types = (LinearAdapter, LoRALinear, LoRATopKRouter)
+        adapter_types = (LinearAdapter, LoRALinear, FusedLoRALinear, LoRATopKRouter)
         adapter_types = adapter_types + (TELinearAdapter,)
         if isinstance(module, adapter_types):
             return module
@@ -179,9 +205,32 @@ class LoRA(PEFT, ModuleMatcher):
             if isinstance(module, TopKRouter):
                 return LoRATopKRouter(module, adapter)
             if enable_op_fuser:
+                if self.use_fused_lora:
+                    _warn_once(
+                        "te_op_fuser",
+                        "lora.use_fused_lora is ignored for layers that use the Transformer Engine "
+                        "op fuser (use_transformer_engine_op_fuser): they keep TEFusedLoRALinear.",
+                    )
+                    FUSED_LORA_STATS.register_static_fallback("te_op_fuser")
                 return TEFusedLoRALinear(module, adapter)
-            else:
+            if not self.use_fused_lora:
                 return LoRALinear(module, adapter)
+            static_reason = fused_lora_static_reason(
+                adapter,
+                is_expert=is_expert,
+                tp_size=parallel_state.get_tensor_model_parallel_world_size(),
+            )
+            if static_reason is not None:
+                FUSED_LORA_STATS.register_static_fallback(static_reason)
+                logger.debug(
+                    f"[LoRA-AUDIT] {full_name}: stock LoRALinear (fused path unavailable: {static_reason})"
+                )
+                return LoRALinear(module, adapter)
+            wrapped = FusedLoRALinear(module, adapter)
+            # Static decision only; the runtime breakdown is logged once after the first forward (FusedLoRAStats).
+            FUSED_LORA_STATS.register(wrapped, full_name)
+            logger.debug(f"[LoRA-AUDIT] {full_name}: FusedLoRALinear")
+            return wrapped
         return module
 
 

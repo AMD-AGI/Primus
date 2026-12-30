@@ -86,6 +86,7 @@ Deep technical topics for advanced users.
 - [Diffusion models](./04-technical-guides/diffusion-models/README.md): Flux diffusion architecture, data pipeline, and FP8 / MXFP4 training
 - [Recommendation models](./04-technical-guides/recommendation/README.md): DLRMv4 (HSTU on yambda-5b) MLPerf training
 - [Native SFT and LoRA](./04-technical-guides/native-sft-lora.md): Megatron-native SFT/LoRA runbook (BF16 / FP8 / FP4), no Megatron-Bridge dependency
+- [Fused LoRA](./04-technical-guides/fused-lora.md): opt-in fused LoRA kernels for Megatron SFT: enabling, fallbacks, MI355X numbers
 - [SpecForge](./04-technical-guides/specforge/introduction.md): speculative-decoding draft training — capture, offline train, and online train through `primus-cli`
 
 ### [Operations](./05-operations/)
@@ -144,6 +145,7 @@ Long-form articles on the reasoning behind Primus features, most of them publish
 | Even out an imbalanced expert-parallel MoE layer | [MoE expert replication](./04-technical-guides/moe-expert-replication.md) |
 | Train a diffusion (Flux) model | [Diffusion models](./04-technical-guides/diffusion-models/README.md) |
 | Fine-tune with native SFT / LoRA | [Native SFT and LoRA](./04-technical-guides/native-sft-lora.md) |
+| Speed up LoRA with fused kernels | [Fused LoRA](./04-technical-guides/fused-lora.md) |
 | Auto-tune my training configuration | [Tuning agent](./02-user-guide/tuning-agent.md) |
 | Profile a training run | [Profiling and observability](./04-technical-guides/profiling-and-observability.md) |
 | Track experiments (WandB/MLflow/TensorBoard) | [Logging and experiment tracking](./04-technical-guides/logging-and-experiment-tracking.md) |

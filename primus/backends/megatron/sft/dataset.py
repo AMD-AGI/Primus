@@ -15,7 +15,6 @@ from primus.backends.megatron.sft.formatters import create_formatter
 from primus.backends.megatron.sft.preprocessing import (
     load_local_records,
     log_rank_0,
-    normalize_sft_sample,
     tokenize_formatted_sft_sample,
 )
 
@@ -75,7 +74,7 @@ class SFTDataset(Dataset):
 
     def __getitem__(self, idx: int):
         """Return the normalized/tokenized SFT training sample."""
-        sample = normalize_sft_sample(self.dataset[idx])
+        sample = self.formatter.normalize(self.dataset[idx])
         formatted_sample = self.formatter.format_sample(sample)
         input_ids, labels, loss_mask = tokenize_formatted_sft_sample(
             formatted_sample=formatted_sample,

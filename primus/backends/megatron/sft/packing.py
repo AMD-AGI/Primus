@@ -65,7 +65,6 @@ from primus.backends.megatron.sft.preprocessing import (
     _resolve_eos_token_id,
     _resolve_pad_token_id,
     log_rank_0,
-    normalize_sft_sample,
     tokenize_text,
 )
 from primus.backends.megatron.sft.schema import FormattedSFTSample
@@ -691,7 +690,7 @@ class PackedSFTDataset(Dataset):
         tokenized: List[Dict[str, np.ndarray]] = []
         dropped_too_long = 0
         for i in range(len(raw_dataset)):
-            sample = normalize_sft_sample(raw_dataset[i])
+            sample = self.formatter.normalize(raw_dataset[i])
             formatted = self.formatter.format_sample(sample)
             tok = _tokenize_no_pad(
                 formatted,
