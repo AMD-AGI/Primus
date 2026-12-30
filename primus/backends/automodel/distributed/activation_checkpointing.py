@@ -55,8 +55,8 @@ WHY FULL AC CAN KEEP THE SELF-ATTENTION OUTPUT (apply_keeping_self_attention):
 """
 from __future__ import annotations
 
+import functools
 import logging
-import types
 from typing import Any, List, Optional, Sequence, Tuple
 
 logger = logging.getLogger(__name__)
@@ -380,15 +380,31 @@ def make_keep_self_attention_context_fn(helpers: Any, extra_ops: Sequence[str] =
 KEEP_SAFE_INDUCTOR_OPTIONS = {"inplace_buffers": False, "allow_buffer_reuse": False}
 # whether _keep_safe_compile has logged, so the line appears at the first block it compiles, not at every block
 _keep_safe_compile_logged = False
+# whether _keep_safe_compile has warned about a backend other than "inductor" (once per process)
+_keep_safe_backend_warned = False
 
 
 def _keep_safe_compile(self: Any, *args: Any, **kwargs: Any) -> None:
     """``nn.Module.compile`` with ``KEEP_SAFE_INDUCTOR_OPTIONS`` added (see ``compile_keeping_outputs_intact``).
 
     Logs once per process, when it first adds the options: a run whose blocks should compile keep-safe and that
-    lacks the line compiled them some other way (for example a wrapper compiled from outside)."""
-    global _keep_safe_compile_logged
-    if kwargs.get("backend", "inductor") == "inductor":
+    lacks the line compiled them some other way (for example a wrapper compiled from outside). Warns once per process
+    when a backend other than the string ``"inductor"`` gets no options: a callable that runs Inductor itself would
+    compile the block with the reuse on."""
+    global _keep_safe_compile_logged, _keep_safe_backend_warned
+    backend = kwargs.get("backend", "inductor")
+    if not (isinstance(backend, str) and backend == "inductor"):
+        if not _keep_safe_backend_warned:
+            _keep_safe_backend_warned = True
+            logger.warning(
+                "compiling %s with backend %r: the Inductor options %s that keep its kept outputs intact are added "
+                "only for backend='inductor'; a backend that runs Inductor itself compiles it with the reuse on "
+                "(warned once)",
+                type(self).__name__,
+                backend,
+                KEEP_SAFE_INDUCTOR_OPTIONS,
+            )
+    else:
         options = dict(kwargs.get("options") or {})
         mode = kwargs.pop("mode", None)
         if mode is not None:  # torch.compile takes mode or options, not both: spell the mode out as options
@@ -419,11 +435,12 @@ def compile_keeping_outputs_intact(module: Any) -> None:
 
     AutoModel's per-layer compile calls ``compile()`` on the module inside each plain checkpoint wrapper, after
     the wrapping. Compile is lazy, so a config patch around that call would not reach Inductor; an instance
-    ``compile`` that adds the options does, and leaves the process-wide Inductor config alone. It is bound as a
-    method, so a deep copy of the module compiles the copy. A ``mode`` is passed on as that mode's Inductor
-    options; a backend other than Inductor gets no options.
+    ``compile`` that adds the options does, and leaves the process-wide Inductor config alone. It is a
+    ``functools.partial`` over the module: a deep copy of the module compiles the copy, and the module still
+    pickles (``torch.save`` of a whole model), which a bound method stored on the instance would not. A ``mode``
+    is passed on as that mode's Inductor options; a backend other than Inductor gets no options, with a warning.
     """
-    module.compile = types.MethodType(_keep_safe_compile, module)
+    module.compile = functools.partial(_keep_safe_compile, module)
 
 
 def apply_keeping_self_attention(

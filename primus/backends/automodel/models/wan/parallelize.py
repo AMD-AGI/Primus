@@ -181,7 +181,7 @@ def _build(base):
                     if keep_ffn_down_fused:
                         if ffn_down_fused.ensure():
                             extra_ops = tuple(extra_ops) + ffn_down_fused.KEPT_OPS
-                            reuse_safe_ops = tuple(reuse_safe_ops) + ffn_down_fused.REUSE_SAFE_OPS
+                            reuse_safe_ops += ffn_down_fused.REUSE_SAFE_OPS
                         else:
                             logger.warning(
                                 "%s primus_perf.wan_ac_keep_ffn_down_fused is on but the fused op is not used (see the "

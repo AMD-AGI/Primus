@@ -13,18 +13,19 @@ WHY THIS TEST EXISTS:
   reuse on, may write a later kernel's result into it: a kept projection followed by its bias add and an
   activation got ``out + bias`` written into the kept output, and the recompute added the bias again. The loss
   barely moves over a short run, so only a gradient comparison shows it. The policy compiles each wrapped
-  block with both reuses off. The GPU tests check the gradients for an in-place case, a buffer-reuse case and
-  a consumed scale output, each with a canary that compiles the same block without the fix and must get
-  different gradients (so the test cannot pass vacuously on an Inductor that stops reusing). The fix applies
-  unless every kept op is declared safe (``reuse_safe_ops``), and each declaration is checked here on real Wan
+  block with both reuses off unless every kept op is declared safe (``reuse_safe_ops``). The GPU tests check the
+  gradients for an in-place case, a buffer-reuse case and a consumed scale output, each with a canary that
+  compiles the same block without the fix and must get different gradients (so the test cannot pass vacuously on
+  an Inductor that stops reusing). Each declaration is checked here on real Wan
   blocks, narrow and at a Wan model's width, with Inductor's reuse on: gradients bit-identical, the kept ops and
   the self-attention forward run once (so the attention-only case does not pass on gradients alone), and every
   output of a declared kept op leaves the compiled forward (what makes it safe at any shape).
   An undeclared kept op on a Wan block shows both checks biting: its output stays inside the compiled forward, and
   without the fix its gradients deviate from the same blocks compiled without checkpointing by well more than
   rounding. The CPU tests check the compile options, that AutoModel's per-layer compile passes them (and the hook
-  logs once), that keeps declared safe and plain full and selective AC leave Inductor's settings alone, and that
-  the instance compile survives a deep copy.
+  logs once), that keeps declared safe and plain full and selective AC leave Inductor's settings alone, that only
+  the wrapped blocks compile keep-safe, that another backend gets no options and a warning, and that the instance
+  compile survives a deep copy and pickling.
 
 Needs torch. AutoModel only for the tests of its own paths (its per-layer compile, plain full and selective AC); the
 others use a stand-in for the two AutoModel hooks the keep policy calls, so they also run in an image without it.
@@ -185,6 +186,16 @@ def test_keeps_declared_safe_leave_inductor_alone(reuse_on, monkeypatch, extra_o
         assert "options" not in _compile_options(monkeypatch, block._checkpoint_wrapped_module)
 
 
+def test_only_the_wrapped_blocks_compile_keep_safe():
+    """With ``wrap_blocks``, the blocks left unwrapped keep Inductor's settings."""
+    model = _Model()
+    ac.apply_keeping_self_attention(
+        KEEP_HELPERS, model, ("blocks",), log_prefix="[test]", extra_ops=KEPT_OPS, wrap_blocks=1
+    )
+    assert _keep_safe(model) == [True, False]
+    assert not hasattr(model.blocks[1], "_checkpoint_wrapped_module")
+
+
 def test_one_undeclared_kept_op_is_enough():
     model = _Model()
     ac.apply_keeping_self_attention(
@@ -236,9 +247,50 @@ def test_keep_compile_options_merge_with_options_and_mode(monkeypatch):
     }
 
 
+def test_another_backend_gets_no_options_and_a_warning_once(monkeypatch, caplog):
+    """Only the string ``"inductor"`` gets the options; anything else (a callable that may run Inductor itself
+    included) is compiled as asked, with one warning per process."""
+    monkeypatch.setattr(ac, "_keep_safe_backend_warned", False)
+    module = nn.Linear(4, 4)
+    ac.compile_keeping_outputs_intact(module)
+    seen = []
+    monkeypatch.setattr(torch, "compile", lambda fn, **kw: seen.append(kw) or fn)
+
+    def my_backend(gm, example_inputs):
+        return gm
+
+    with caplog.at_level("WARNING", logger=ac.__name__):
+        module.compile(backend=my_backend)
+        module.compile(backend="aot_eager")
+    assert seen == [{"backend": my_backend}, {"backend": "aot_eager"}]
+    warned = [r for r in caplog.records if "added only for backend='inductor'" in r.getMessage()]
+    assert len(warned) == 1 and "my_backend" in warned[0].getMessage()
+
+
+def test_keep_safe_compile_survives_pickling(monkeypatch):
+    """A whole-model ``torch.save`` / ``torch.load`` (or a pickle round trip) keeps the instance compile, bound to
+    the loaded module."""
+    import io
+    import pickle
+
+    module = nn.Linear(4, 4)
+    ac.compile_keeping_outputs_intact(module)
+    buffer = io.BytesIO()
+    torch.save(module, buffer)
+    buffer.seek(0)
+    for loaded in (torch.load(buffer, weights_only=False), pickle.loads(pickle.dumps(module))):
+        compiled = []
+        monkeypatch.setattr(torch, "compile", lambda fn, **kw: compiled.append((fn, kw)) or fn)
+        loaded.compile()
+        ((fn, kwargs),) = compiled
+        assert fn.__self__ is loaded
+        assert kwargs["options"] == ac.KEEP_SAFE_INDUCTOR_OPTIONS
+        torch.testing.assert_close(loaded.weight, module.weight)
+
+
 def test_keep_safe_compile_survives_a_deep_copy(monkeypatch):
-    """The instance compile is a bound method, so a deep copy (an EMA or eval copy) compiles itself, not the
-    original, with the keep-safe options."""
+    """The instance compile is a partial over the module, so a deep copy (an EMA or eval copy) compiles itself, not
+    the original, with the keep-safe options."""
     module = nn.Linear(4, 4)
     ac.compile_keeping_outputs_intact(module)
     clone = copy.deepcopy(module)
