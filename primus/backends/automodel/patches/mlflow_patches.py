@@ -11,45 +11,42 @@ the run, logs the config and installs a FAILED excepthook, and
 use it; the diffusion recipe does not. This patch calls what is already there and
 adds the four things upstream has no opinion about:
 
-* **Provenance** -- what produced the run: argv, Primus's commit and submodule
-  pins, the repos checked out beside it, the ROCm and RCCL versions actually
-  linked, and the filtered environment. Upstream logs the recipe config; it does
-  not know what a training image is.
-* **What actually installed** -- the applied and failed patch ids. A gate set
-  true whose patch then raised still reads true in the config, so the two are
+* **Provenance** -- argv, Primus's commit and submodule pins, the repos beside
+  it, the ROCm and RCCL versions actually linked, the filtered environment.
+  Upstream logs the recipe config; it does not know what a training image is.
+* **What actually installed** -- applied and failed patch ids. A gate set true
+  whose patch then raised still reads true in the config, so the two are
   recorded separately.
-* **A KILLED handler** -- the FAILED excepthook comes from ``MLflowConfig.build``,
-  but the SIGTERM path is wired per-recipe and diffusion has no such wiring. It
-  also says WHY, since a peer rank's crash and a cancellation arrive alike.
-* **A ``perf/*`` run summary** -- mean step time, harmonic-mean samples/s/GPU and
-  peak memory, parsed from the run's own log after the loop returns. Reading the
-  log afterwards costs the run nothing and cannot perturb what it measures.
+* **A KILLED handler** -- ``MLflowConfig.build`` gives a FAILED excepthook, but
+  the SIGTERM path is wired per-recipe and diffusion has none. It also says WHY,
+  since a peer rank's crash and a cancellation arrive alike.
+* **A ``perf/*`` run summary** -- mean step time, harmonic-mean samples/s/GPU
+  and peak memory, parsed from the run's own log after the loop returns, so it
+  costs the run nothing and cannot perturb what it measures.
 
-Gated on ``primus_mlflow.enable``, false by default: a Primus run must not start
-contacting a tracking server because this module exists. The gate is the patch
-``condition`` rather than an early return, so a disabled run reads as "skipped" in
-the run log instead of "✓ Applied" -- which would claim a run was tracked when
-nothing was. Turning the gate on for a config with no ``mlflow:`` block raises
-``MLflowConfigError`` rather than falling back to untracked, which is the same
-claim reached from the other direction: only the ``*_mlflow`` module configs
-extend ``mlflow.yaml`` -- two of twelve -- so on the other ten the gate alone
-tracks nothing.
+Gated on ``primus_mlflow.enable``, false by default: a Primus run must not
+start contacting a tracking server because this module exists. The gate is the
+patch ``condition`` rather than an early return, so a disabled run reads as
+"skipped" rather than "✓ Applied", which would claim a run was tracked when
+nothing was. The gate on with no ``mlflow:`` block raises ``MLflowConfigError``
+rather than falling back to untracked -- the same claim from the other
+direction, since only the two ``*_mlflow`` module configs of twelve extend
+``mlflow.yaml``.
 
-**Why the loop is wrapped rather than split across two phases.** Not because
-``after_train`` never fires -- ``_run_trainer_lifecycle`` does dispatch it for
-every backend. It fires only after ``trainer.train()`` RETURNS, so a teardown
-patch registered there runs on exactly the runs that did not need it and is
-skipped on every crash, OOM and cancellation. Those are the runs whose status
-has to be right. Wrapping ``run_train_validation_loop`` keeps setup and teardown
-together and puts teardown on the exception path too.
+**Why the loop is wrapped rather than split across two phases.**
+``after_train`` does fire -- ``_run_trainer_lifecycle`` dispatches it for every
+backend -- but only after ``trainer.train()`` RETURNS, so a teardown patch
+there runs on exactly the runs that did not need it and is skipped on every
+crash, OOM and cancellation, which are the runs whose status has to be right.
+Wrapping ``run_train_validation_loop`` puts teardown on the exception path too.
 ``torch_profiler_patches`` wraps the same method for the same reason.
 
-**Two config blocks, deliberately.** ``mlflow:`` is AutoModel-native, consumed by
-``RecipeConfig.mlflow`` (experiment, tracking URI, tags, resume); it must reach
-AutoModel, so it is *not* a ``primus_`` section and may hold only ``MLflowConfig``
-fields -- an unknown key there is a ``TypeError`` at config build.
-``primus_mlflow:`` holds what AutoModel has no concept of (the gate, the summary
-policy, the environment allow-list) and is stripped before AutoModel sees it.
+**Two config blocks, deliberately.** ``mlflow:`` is AutoModel-native, consumed
+by ``RecipeConfig.mlflow``; it must reach AutoModel, so it is *not* a
+``primus_`` section and may hold only ``MLflowConfig`` fields -- an unknown key
+there is a ``TypeError`` at config build. ``primus_mlflow:`` holds what
+AutoModel has no concept of (the gate, the summary policy, the environment
+allow-list) and is stripped before AutoModel sees it.
 """
 
 from __future__ import annotations
@@ -91,17 +88,16 @@ _INSTALLED_FLAG = "_primus_mlflow_installed"
 class MLflowConfigError(RuntimeError):
     """The recipe asked to be tracked with a config that cannot track it.
 
-    Its own type because ``patched_loop`` deliberately swallows everything else
-    ``_start_run`` raises -- tracking is observability and does not get to end a
-    training run -- and that rule is about a server being down or a network
-    being slow, which are transient and leave the training itself fine. This is
-    neither: it is deterministic, it fails identically on every launch, and
-    "continuing untracked" is the exact outcome the caller asked not to have.
+    Its own type because ``patched_loop`` swallows everything else
+    ``_start_run`` raises -- tracking is observability and does not end a
+    training run -- but that rule is about a server being down or a network
+    being slow, which are transient. This is deterministic, fails identically
+    on every launch, and "continuing untracked" is the outcome the caller asked
+    not to have.
 
-    Raised at loop entry, which is the first point that can stop the job rather
-    than the earliest point the problem is visible -- see ``apply``. No training
-    step runs, but ``recipe.setup()`` has already built the model and the
-    dataloader, so the failure does cost that time.
+    Raised at loop entry, the first point that can stop the job rather than the
+    earliest the problem is visible (see ``apply``). No training step runs, but
+    ``recipe.setup()`` has already cost its time.
     """
 
 
@@ -242,45 +238,35 @@ def _derive_precision(recipe: Any) -> Dict[str, str]:
 
     Not from the filename (not logged, and overridable), the experiment path (a
     convention, so an FP8 run without the override lands in bf16), or
-    ``compute_dtype`` -- that stays bfloat16 on an FP8 run because Turbo swaps
-    nn.Linear internals while the surrounding compute stays bf16, leaving all
-    three dtype fields identical across a BF16/FP8 pair.
+    ``compute_dtype`` -- Turbo swaps nn.Linear internals while the surrounding
+    compute stays bf16, so all three dtype fields are identical across a
+    BF16/FP8 pair.
 
     Most-aggressive first: a run with mxfp4 and fp8 both on is doing mxfp4.
 
-    There are TWO Transformer-Engine-versus-Turbo pairs here and they are
-    resolved by different rules, so neither paragraph below applies to the
-    other pair:
+    The two Transformer-Engine-versus-Turbo pairs resolve by different rules:
 
-    * **Within mxfp4**, the quantization selector decides: ``te_mxfp4_linear``
-      registers precedence 30 against ``_fp4_common``'s 20, so with both
-      requested TE is the backend that installs, and the detail names it.
-      Naming the other would name a gate that did not run.
-
-      No shipped config turns mxfp4 on, so this branch is covered by unit
-      tests and has never run end to end. Worth knowing before trusting an
-      mxfp4 label from a hand-written config: the derivation and the entity
-      key are tested, the kernels reporting through them are not.
+    * **Within mxfp4**, the quantization selector decides -- ``te_mxfp4_linear``
+      registers precedence 30 against ``_fp4_common``'s 20 -- so the detail
+      names the backend that actually installed. No shipped config turns mxfp4
+      on, so the derivation and entity key are unit-tested while the kernels
+      reporting through them have never run end to end.
     * **Within fp8**, nothing decides, because the combination is not meant to
       exist: ``fp8_linear.py`` says to leave ``model.transformer_engine_fp8``
-      off with the swap, ``_common.py`` warns at runtime when both are set,
-      and no shipped config sets both. The Turbo gate is read first purely so
-      the label is deterministic -- a tie-break, not a finding about which
-      kernel wins.
+      off with the swap, ``_common.py`` warns when both are set, and no shipped
+      config sets both. Reading the Turbo gate first is a tie-break for a
+      deterministic label, not a claim about which kernel wins.
 
     **Every low-precision gate has to be read here, including the ones that are
-    not Primus's.** A gate this does not know about falls through to the else
-    and the run reports ``compute_dtype`` -- which is bfloat16 on every
-    low-precision run, so the output is not "unknown" but a confident, wrong
-    "bf16". ``model.transformer_engine_fp8`` is AutoModel's own, set by a
-    shipped recipe, and was missed for exactly that reason: it is spelled under
-    ``model.`` rather than ``primus_*``, so it did not look like a gate.
+    not Primus's.** An unknown gate falls through to ``compute_dtype``, which
+    is bfloat16 on every low-precision run -- so the output is not "unknown"
+    but a confident, wrong "bf16". ``model.transformer_engine_fp8`` is
+    AutoModel's own and spelled under ``model.`` rather than ``primus_*``, so
+    it does not look like a gate.
 
-    Wrong here is wrong three times over: the ``precision`` params, the
-    ``precision`` TAG that the MLflow UI filters on, and the logged-model
-    entity, whose key is built from this result -- so a TE-FP8 run would adopt
-    the bf16 entity and that entity would then claim a precision no run of it
-    used.
+    Wrong here is wrong three times: the ``precision`` params, the ``precision``
+    TAG the UI filters on, and the logged-model entity keyed from this result,
+    which would then claim a precision no run of it used.
     """
     # ASK the registry rather than re-deriving its order. Every low-precision
     # linear swap registers itself with a precedence and active_backend()
@@ -366,21 +352,18 @@ def _primus_section_params() -> Dict[str, str]:
     """Every resolved ``primus_*`` feature gate, as run params.
 
     ``_start_run`` logs ``recipe.cfg.to_dict()``, the config AFTER
-    ``strip_primus_keys`` removed every ``primus_*`` section -- so without this an
-    FP8 run and a BF16 run log identical inputs, and a stale config running with
-    every fusion silently off still looks like a real number. ``primus__`` (double
-    underscore) matches the ``env__``/``pkg__`` convention and cannot collide with
-    AutoModel's flattened config keys.
+    ``strip_primus_keys`` removed every ``primus_*`` section -- so without this
+    an FP8 run and a BF16 run log identical inputs, and a stale config running
+    with every fusion off still looks like a real number. ``primus__`` matches
+    the ``env__``/``pkg__`` convention and cannot collide with AutoModel's
+    flattened keys.
 
-    These are Primus's own settings rather than the environment, so the
-    allow-list does not apply. A site that puts a token in a ``primus_*``
-    section -- a tracking URI with embedded credentials is the realistic case
-    -- is caught at the publish gate rather than here; see ``_publishable``.
-    Returns raw values, so a caller using this for anything but publishing
-    sees what the config actually holds.
+    Primus's own settings, not the environment, so the allow-list does not
+    apply; a token in a ``primus_*`` section is caught at the publish gate
+    instead (see ``_publishable``). Returns raw values.
 
-    Note these are the gates as CONFIGURED. What actually installed is a
-    separate question and a separate param set -- see ``_patch_result_params``.
+    These are the gates as CONFIGURED -- what actually installed is
+    ``_patch_result_params``.
     """
     params: Dict[str, str] = {}
     try:
@@ -403,12 +386,11 @@ def _primus_section_params() -> Dict[str, str]:
 def _patch_result_params() -> Dict[str, str]:
     """Which patches actually installed, and which raised.
 
-    Separate from the gate settings because they answer different questions and
-    can disagree. A gate set true whose patch then RAISED still reads true in
-    ``_primus_section_params`` -- ``run_patches`` logs the failure and the run
-    carries on -- so a config recorded from the gates alone reports a fusion as
-    on when it never installed. ``deferred_host_sync`` is the live example: it
-    fails exactly that way when something wraps the loop before it.
+    Separate from the gate settings, which answer a different question and can
+    disagree: a gate set true whose patch RAISED still reads true in
+    ``_primus_section_params``, since ``run_patches`` logs the failure and the
+    run carries on. ``deferred_host_sync`` is the live example, failing exactly
+    that way when something wraps the loop before it.
     """
     params: Dict[str, str] = {}
     try:
@@ -622,19 +604,15 @@ def _link_logged_model(
     ``model.compute_dtype``: that field stays bfloat16 on an FP8 run, so taking
     it here would label every run bf16 whatever it actually ran.
 
-    ``detail`` is part of the KEY too, and that is the point rather than a
-    nicety. ``precision`` is "mxfp4" for BOTH the Transformer Engine and the
-    Turbo swap -- different kernels with different numerics -- so keying on it
-    alone shares one entity between them. Note that splitting the detail string
-    is not enough on its own: the label is then right while the entity is
-    still shared, because the key is what decides reuse.
-
-    ``attention`` is part of the KEY, not decoration. ``fp8_attention`` is a
-    gate independent of the linears, so a run with FP8 attention and bf16
-    linears derives ``precision='bf16'`` -- and keying on precision alone made
-    it adopt the plain-bf16 entity, which then claimed bf16 for a run that did
-    not use it throughout. That is the failure ``_derive_precision``'s own
-    docstring describes for TE-FP8, reached by a different route. Latent
+    ``detail`` and ``attention`` are part of the KEY, not decoration.
+    ``precision`` is "mxfp4" for BOTH the Transformer Engine and the Turbo swap
+    -- different kernels, different numerics -- so keying on it alone shares
+    one entity between them, and splitting only the label leaves the entity
+    shared because the key decides reuse. ``fp8_attention`` is independent of
+    the linears, so a run with FP8 attention and bf16 linears derives
+    ``precision='bf16'`` and would adopt the plain-bf16 entity, which then
+    claims bf16 for a run that did not use it throughout -- the failure
+    ``_derive_precision`` describes for TE-FP8, by another route. Latent
     today, since no shipped config sets the gate, which is the reason to close
     it before one does.
     """
@@ -693,17 +671,12 @@ def _link_logged_model(
                 """Same name, and every keyed param identical.
 
                 Compared against `params` -- what this run would PUBLISH --
-                because the stored params went through the same gate. A value
-                the gate drops or truncates is not equal to its raw form, so
-                comparing raw would miss the entity and mint a duplicate.
-
-                `variant` is in the key because the entity carries it: without
-                it a run from checkpoint B adopts checkpoint A's entity and the
-                Models page reports the wrong checkpoint.
-
-                `.get` on both sides, so a param absent here and absent there
-                match -- which is how a bf16 entity, carrying no
-                precision_detail, keeps matching.
+                because the stored params went through the same gate; comparing
+                raw would miss any entity the gate had altered and mint a
+                duplicate. `variant` is in the key because the entity carries
+                it, or a run from checkpoint B adopts checkpoint A's. `.get` on
+                both sides, so a param absent on both matches -- which is how a
+                bf16 entity, carrying no precision_detail, keeps matching.
                 """
                 params_ = model.params or {}
                 return model.name == name and all(
@@ -757,22 +730,16 @@ def _link_logged_model(
 def _peer_failure_dir(exp_root: Optional[str]) -> Optional[str]:
     """Where ranks leave word that they died, or None when there are no peers.
 
-    Keyed by ``TORCHELASTIC_RUN_ID``, and that key is NOT unique per launch
-    here, which is worth stating plainly because the name suggests otherwise.
-    torchrun mints a fresh id when it generates one, but under primus-cli the
-    variable arrives as the literal string ``"none"`` -- measured, and visible
-    in the path, which ends ``.primus_mlflow_failed/none/``. So every run in a
-    workspace shares one directory, and a marker outliving its run would be
-    read as this run's.
+    Keyed by ``TORCHELASTIC_RUN_ID``, which is NOT unique per launch here
+    despite the name: under primus-cli it arrives as the literal ``"none"``,
+    visible in the path ending ``.primus_mlflow_failed/none/``. Every run in a
+    workspace therefore shares one directory, and a marker outliving its run
+    would read as this run's. The clear at ``install()`` is what makes that
+    safe, not the key -- which is kept only because it costs nothing and does
+    separate runs wherever torchelastic supplies a real one.
 
-    What makes that safe is the clear at ``install()``, not the key: rank 0
-    empties the directory on the way in, so "a marker exists" means this run.
-    The key is kept because it costs nothing and does separate runs wherever
-    torchelastic does supply a real one.
-
-    None when the variable is absent, which means the process was not started
-    by torchrun and therefore has no peers to be killed by. The mechanism is
-    skipped entirely rather than guessing.
+    None when the variable is absent: the process was not started by torchrun
+    and has no peers, so the mechanism is skipped rather than guessed at.
     """
     run_id = os.environ.get("TORCHELASTIC_RUN_ID")
     if not run_id:
@@ -803,18 +770,15 @@ def _record_own_failure(exc: BaseException) -> None:
     first and on every rank.
 
     Ordering makes the read reliable: this writes while the rank is still
-    unwinding, and the agent only signals the survivors after it has exited.
-
+    unwinding, and the agent signals the survivors only after it has exited.
     Best-effort -- a failure to record a failure must not replace the exception
     on its way out.
 
     A cancellation is not a rank failure, so KeyboardInterrupt and SystemExit
-    write nothing. Ctrl-C on an interactive torchrun raises KeyboardInterrupt
-    on EVERY rank, and a marker from each has rank 0 report killed_because =
-    peer_rank_failure naming ranks that were cancelled alongside it -- the one
-    distinction these markers exist to draw, inverted.
-    The run is still recorded FAILED by the caller; only the peer-facing note
-    is withheld.
+    write nothing: Ctrl-C raises on EVERY rank, and a marker from each would
+    have rank 0 report ``peer_rank_failure`` naming ranks cancelled alongside
+    it -- the one distinction these markers exist to draw, inverted. The caller
+    still records the run FAILED; only the peer-facing note is withheld.
     """
     if isinstance(exc, (KeyboardInterrupt, SystemExit)):
         return
@@ -853,35 +817,25 @@ def _peer_failures(exp_root: Optional[str]) -> list:
 def _clear_peer_failure_markers(exp_root: Optional[str], stale_only: bool = False) -> None:
     """Remove this run's marker directory. Safe to call when there is none.
 
-    ``stale_only`` keeps markers written since this process started, and is
-    what ``install()`` passes. Ranks do not start in lockstep: a fast peer can
-    crash and write its marker before rank 0 has reached ``install()`` at all,
-    and an unconditional clear there erases it, leaving rank 0 to report
-    ``killed_because = external`` for what was a peer failure. Comparing
-    against ``_job_boundary`` keeps that marker while still dropping anything
-    a PREVIOUS job left in the same directory, which is what the clear is for
-    -- the directory is keyed on ``TORCHELASTIC_RUN_ID``, which primus-cli
-    leaves as the literal string "none", so every run in a workspace shares it.
+    ``stale_only``, which ``install()`` passes, keeps markers written since
+    ``_job_boundary``. Ranks do not start in lockstep, so a fast peer can crash
+    and write its marker before rank 0 reaches ``install()``; an unconditional
+    clear there erases it and rank 0 reports ``killed_because = external`` for
+    what was a peer failure. The boundary still drops anything a PREVIOUS job
+    left, which is what the clear is for: the directory is keyed on
+    ``TORCHELASTIC_RUN_ID``, left as the literal "none" by primus-cli, so every
+    run in a workspace shares it. Local clock against local files -- each node
+    reads only its own markers.
 
-    This is a local clock comparison against local files, not a cross-host one:
-    without shared storage each node reads only its own markers anyway, and
-    with it the surviving window is the few seconds between a peer's crash and
-    rank 0's install.
+    No disarm flag is needed WITHIN a process: this rank writes its marker on
+    the way INTO ``_finalize`` and never after, and the signal handler clears
+    markers without ever writing one.
 
-    No disarm flag is needed WITHIN a process: this rank writes its marker in
-    ``_tracked_loop``, on the way INTO ``_finalize``, and never after it. The
-    signal handler clears markers but never writes one -- a cancelled run has
-    no failure of its own to record.
-
-    Across ranks it is a race, and saying otherwise would overstate it. Rank 0
-    clears here while a slower peer may still be in ``_record_own_failure``,
-    whose ``makedirs(exist_ok=True)`` then puts the directory back with a
-    marker in it. No ordering is available to close that: the peers are
-    separate processes being torn down concurrently, and rank 0 cannot wait for
-    them inside a signal handler it has ~30s to leave. What makes the residue
-    harmless is the clear at ``install()`` -- the next run starts by removing
-    this directory, so a late marker is dropped before anything reads it rather
-    than being attributed to a run that had no peer failure at all.
+    Across ranks it IS a race: rank 0 clears while a slower peer may still be
+    in ``_record_own_failure``, whose ``makedirs(exist_ok=True)`` puts the
+    directory back. No ordering can close that -- separate processes torn down
+    concurrently, and rank 0 cannot wait inside a handler it has ~30s to leave.
+    The clear at ``install()`` is what makes the residue harmless.
     """
     directory = _peer_failure_dir(exp_root)
     if not directory or not os.path.isdir(directory):
@@ -909,13 +863,11 @@ def _tag_terminated_by(signum: int, deadline: Optional[float] = None) -> None:
     separates them, from the markers the dying rank left.
 
     ``deadline`` is a ``time.monotonic()`` stamp past which no further tag is
-    attempted. Each tag is a separate HTTP call, so a per-request timeout alone
-    bounds each one and nothing in aggregate; against an unreachable server the
-    three calls here would spend three timeouts in a row. Checked BETWEEN calls
-    rather than inside one, which is the per-request timeout's job. Tags are
-    evidence about the run, not the run's status -- abandoning them half-written
-    costs a detail, whereas overrunning the caller's budget costs the status
-    itself.
+    attempted, checked BETWEEN calls -- bounding each one is the per-request
+    timeout's job, and against an unreachable server these three calls would
+    otherwise spend three timeouts in a row. Tags are evidence, not the run's
+    status: abandoning them half-written costs a detail, overrunning the
+    caller's budget costs the status itself.
     """
 
     def _out_of_time() -> bool:
@@ -984,17 +936,15 @@ def _install_killed_handler() -> None:
     ``end_mlflow_active_run_as_killed`` from their own signal handling; diffusion
     has none. Chains the previous handler so other cleanup still runs.
 
-    **What KILLED actually means here, which is wider than "someone cancelled
-    it".** Measured on a 2-process torchrun: rank 1 raising a RuntimeError exits
-    1, and rank 0 then receives SIGTERM rather than any exception -- so a peer
-    rank's OOM is recorded by rank 0, which owns the run, as KILLED. A scancel,
-    a ``docker stop`` and a peer rank's crash are indistinguishable in the
-    status alone. The ``primus/terminated_by`` tag says which signal ended it;
-    the peer's own traceback is in the run's logs.
+    **KILLED is wider than "someone cancelled it".** Measured on a 2-process
+    torchrun: rank 1 raising exits 1, and rank 0 then receives SIGTERM rather
+    than any exception, so a peer's OOM is recorded by rank 0 as KILLED. A
+    scancel, a ``docker stop`` and a peer crash are indistinguishable in the
+    status alone; ``primus/terminated_by`` says which signal, and the peer's
+    traceback is in the run's logs.
 
-    **Not covered at all:** a failure before the loop starts -- a setup OOM, a
-    bad config -- because ``_start_run`` is called from ``patched_loop``. There
-    is no run to mark, and no run appears in the experiment.
+    **Not covered:** a failure before the loop starts, since ``_start_run`` is
+    called from ``patched_loop`` -- there is no run to mark, and none appears.
     """
     try:
         from nemo_automodel.components.loggers.mlflow_utils import (
@@ -1126,27 +1076,25 @@ _MAX_PARAM_CHARS = 2000
 def _publishable(params: Mapping[str, Any]) -> Dict[str, str]:
     """Screen and bound everything on its way to the tracking server.
 
-    The single exit, so a source added later is screened without anyone
-    wiring it up. Per-source screening cannot offer that: a credential reaches
-    the server through whichever source nobody remembered, and
+    The single exit, so a source added later is screened without anyone wiring
+    it up. Per-source screening cannot offer that -- a credential reaches the
+    server through whichever source nobody remembered, and
     ``--overrides mlflow.tracking_uri=https://user:<token>@host`` is redacted
     in the config blob and dropped from ``env__*`` only to be published whole
     as ``run__argv``.
 
-    ``collect_env_params`` keeps its own filtering -- it is public, and the
-    allow-list plus backstop is what it promises any caller. Screening twice is
-    idempotent; this gate only guarantees nothing is screened zero times.
+    ``collect_env_params`` keeps its own filtering, which is what it promises
+    any caller; screening twice is idempotent, and this gate only guarantees
+    nothing is screened zero times.
 
-    Tags go through here too, and are not derived constants, whatever they
-    look like: ``precision_detail`` embeds the TE recipe name verbatim, and
+    Tags go through here too, and are not derived constants whatever they look
+    like: ``precision_detail`` embeds the TE recipe name verbatim, and
     ``precision`` is ``compute_dtype`` passed through unmapped for any dtype
-    the map does not name. Both carry a config value straight to the server.
-    An exemption argued from a property the values do not have is how a
-    single-exit invariant stops being one.
+    the map does not name. An exemption argued from a property the values do
+    not have is how a single-exit invariant stops being one.
 
-    Not covered, so the guarantee is not overread: the resolved config, which
-    AutoModel logs itself rather than through this dict (``redact_sensitive``
-    handles that one).
+    Not covered: the resolved config, which AutoModel logs itself rather than
+    through this dict (``redact_sensitive`` handles that one).
     """
     out: Dict[str, str] = {}
     for key, value in params.items():
@@ -1186,22 +1134,16 @@ def _serialise_config(cfg: Any) -> Optional[Dict[str, Any]]:
     """The run's config, as AutoModel's own MLflow path serialises it.
 
     ``to_yaml_dict`` rather than ``to_dict``, matching upstream's call in
-    ``mlflow_utils``. Two reasons, both of which ``to_dict`` gets wrong:
+    ``mlflow_utils``, for two things ``to_dict`` gets wrong. It renders
+    ``_target_`` and ``*_fn`` as dotted paths where ``to_dict`` leaves the live
+    object for the flattener to stringify -- a FUNCTION gives
+    ``<function ... at 0x7f...>``, which differs between two byte-identical
+    runs and breaks the comparison view. And ``redact_sensitive`` covers this
+    blob, which matters because ``build()`` logs it without passing through
+    ``looks_like_secret`` and it contains ``mlflow.tracking_uri``.
 
-    * It renders ``_target_`` and ``*_fn`` as dotted path strings. ``to_dict``
-      leaves the live object, so the flattener stringifies it -- a class gives
-      a stable but unreadable ``<class 'torch.optim.adamw.AdamW'>``, and a
-      FUNCTION gives ``<function ... at 0x7f...>``, which differs between two
-      byte-identical runs and breaks the comparison view that is most of the
-      reason to log a config at all.
-
-    * ``redact_sensitive`` covers this blob. It is handed to ``build()``, which
-      logs it without passing through ``looks_like_secret`` -- and it contains
-      ``mlflow.tracking_uri``, exactly the credential-bearing-URI shape the
-      value-side filter exists for.
-
-    Falls back to ``to_dict`` on an AutoModel too old to have it, because a
-    config logged imperfectly beats a run logged without one.
+    Falls back to ``to_dict`` on an AutoModel too old to have it: a config
+    logged imperfectly beats a run logged without one.
     """
     if hasattr(cfg, "to_yaml_dict"):
         try:
@@ -1214,18 +1156,16 @@ def _serialise_config(cfg: Any) -> Optional[Dict[str, Any]]:
 def _loggable_params(params: Dict[str, str], run: Any, config: Any) -> Dict[str, str]:
     """Drop params the run already carries. Only matters on a resumed run.
 
-    MLflow params are write-once and ``log_params`` is ONE batch: a single
-    rejected key fails the whole call, so on a resume the launch-specific
-    values that always differ -- MASTER_PORT, SLURM_JOB_ID, run__argv, the
-    patch lists -- would cost every other param too. The run would resume with
-    no provenance for the launch that resumed it, reported as one warning.
+    MLflow params are write-once and ``log_params`` is ONE batch, so a single
+    rejected key fails the whole call: on a resume the launch-specific values
+    that always differ -- MASTER_PORT, SLURM_JOB_ID, run__argv, the patch lists
+    -- would cost every other param too, and the launch would record no
+    provenance at all behind one warning.
 
-    Not asked on a fresh run: the run was just created, so nothing can clash,
-    and this would be a network round trip on the startup path that rank 0 pays
-    while every other rank waits at the first collective.
-
-    If the lookup fails, send everything. A rejected batch loses provenance;
-    refusing to send anything loses the same provenance and the diagnosis.
+    Not asked on a fresh run, where nothing can clash and this would be a
+    network round trip rank 0 pays while every other rank waits at the first
+    collective. If the lookup fails, send everything: a rejected batch loses
+    provenance, refusing to send loses the same provenance and the diagnosis.
     """
     if not getattr(config, "resume", False):
         return params
@@ -1394,17 +1334,16 @@ def _start_run(recipe: Any) -> Any:
 def _finish_run(status: str) -> None:
     """End the active run with an explicit status.
 
-    MLflow's atexit handler defaults to FINISHED, so a run that ended badly is
-    indistinguishable from one that did not unless the status is set here. That
-    distinction is the whole point of tracking: evidence that says a crashed run
-    succeeded is worse than no evidence.
+    MLflow's atexit handler defaults to FINISHED, so a badly ended run is
+    indistinguishable from a clean one unless the status is set here. Evidence
+    that says a crashed run succeeded is worse than no evidence.
 
-    The SIGTERM handler comes down with the run, on every path, which is why
-    that happens here rather than in ``_finalize``. ``_tracked_loop``'s
-    setup-failure branch ends the run FAILED and then trains UNTRACKED, never
-    reaching ``_finalize`` -- and a handler left installed there would, on a
-    later SIGTERM, clamp MLflow's HTTP timeouts, read the dead run's exp_root
-    and clear the peer-failure markers of a run that is still going.
+    The SIGTERM handler comes down with the run on every path, which is why
+    that happens here rather than in ``_finalize``: ``_tracked_loop``'s
+    setup-failure branch ends the run FAILED and then trains UNTRACKED without
+    reaching ``_finalize``, and a handler left installed there would, on a
+    later SIGTERM, clamp MLflow's timeouts, read the dead run's exp_root and
+    clear the markers of a run that is still going.
     """
     try:
         try:
@@ -1476,13 +1415,12 @@ def _sizes_of_logs(
 ) -> Dict[tuple, int]:
     """Current length of each log, keyed by ``(device, inode)``.
 
-    By identity, not name, because the name does not survive the run: Primus's
-    file sinks rotate at 10 MB (``add_file_sink``'s default) and loguru rotates
-    by RENAMING the full file to ``info.<timestamp>.log``, opening a fresh
-    ``info.log``. The inode follows the content across that rename.
+    By identity, not name: Primus's file sinks rotate at 10 MB and loguru
+    rotates by RENAMING the full file to ``info.<timestamp>.log``, so the name
+    does not survive the run but the inode follows the content.
 
-    A file that appears later is absent here and reads from offset 0, which is
-    correct: all of it belongs to this run.
+    A file appearing later is absent here and reads from offset 0, correctly --
+    all of it belongs to this run.
     """
     sizes: Dict[tuple, int] = {}
     if not exp_root:
@@ -1502,20 +1440,17 @@ def _sizes_of_logs(
 def _offset_for(path: str, offsets: Mapping[tuple, int]) -> int:
     """This run's start offset in ``path``, tolerating rotation.
 
-    Two guards, both for the same failure: a stale offset that seeks past EOF
-    reads nothing and publishes NO metrics at all, with no warning -- and it is
-    the long runs, the ones worth measuring, that rotate. So the lookup is by
-    inode (which survives loguru's rename), and an offset beyond the file's
-    current end is discarded rather than used.
+    Two guards against one failure: a stale offset seeking past EOF reads
+    nothing and publishes NO metrics, silently -- and it is the long runs, the
+    ones worth measuring, that rotate. So the lookup is by inode (which
+    survives loguru's rename), and an offset beyond the current end is
+    DISCARDED, not clamped to ``st_size`` -- clamping seeks to EOF, the very
+    outcome the guard exists to prevent.
 
-    DISCARDED, not clamped to the size. Clamping to ``st_size`` seeks to EOF,
-    which is the very outcome the guard exists to prevent -- it reads nothing
-    and publishes an empty summary, silently. The case is a file that shrank
-    while keeping its inode: logrotate with ``copytruncate``, or a ``: >
-    info.log`` mid-run. loguru's own rotation renames, which gives the fresh
-    file a NEW inode and a 0 offset by the lookup above, so this branch is not
-    the one that handles loguru -- it handles truncation in place, and the
-    whole file then belongs to this run.
+    That branch handles truncation in place (logrotate ``copytruncate``, or
+    ``: > info.log`` mid-run), where the whole file belongs to this run.
+    loguru's own rotation renames, so the fresh file gets a new inode and a 0
+    offset from the lookup above.
     """
     try:
         stat = os.stat(path)
@@ -1555,16 +1490,15 @@ def _summarise_from_logs(
 
     A log parse rather than a per-step hook: nothing here may add a sync to the
     step, and it reads the same source ``auto_benchmark`` parses, so the two
-    cannot disagree. Inherits that parser's precision floor: a
-    ``samples_per_sec_per_gpu`` logged at ``%.2f`` quantises to a relative error
-    that grows as throughput falls, which bounds how tight a regression
-    threshold on this number can be. Work it out for the run in hand.
+    cannot disagree. It inherits that parser's precision floor -- a
+    ``samples_per_sec_per_gpu`` logged at ``%.2f`` quantises to a relative
+    error that grows as throughput falls, bounding how tight a regression
+    threshold can be.
 
-    TFLOP/s per GPU is READ from the ``[PERF]`` line the trainer emits
-    (``primus_perf.emit_model_tflops``, on by default); this module never emits
-    one itself, so it reports what the trainer measured or nothing. With the
-    option off, or no FLOPs formula for the model, there is no line to read and
-    the metric is omitted rather than guessed.
+    TFLOP/s per GPU is READ from the trainer's ``[PERF]`` line
+    (``primus_perf.emit_model_tflops``, on by default); this module emits none
+    itself. With the option off, or no FLOPs formula for the model, the metric
+    is omitted rather than guessed.
     """
     offsets = offsets or {}
     perf_offsets = perf_offsets or {}
@@ -1651,14 +1585,14 @@ def _summarise_from_logs(
 def _finite_only(summary: Dict[str, float]) -> Dict[str, float]:
     """Drop non-finite metrics, naming them.
 
-    MLflow rejects a whole batch containing one nan, so a single diverged window
+    MLflow rejects a whole batch containing one nan, so one diverged window
     would cost every perf/* metric rather than the one it spoiled. The shared
-    aggregates return None where they can, but the mean step time and the peak
-    memory are straight arithmetic over the windows and carry nan through.
+    aggregates return None where they can, but mean step time and peak memory
+    are straight arithmetic over the windows and carry nan through.
 
     Dropped rather than recomputed over the finite windows: which to exclude is
-    ``compute_averages``' decision, and a second opinion here is how two
-    publishers start disagreeing about one run.
+    ``compute_averages``' call, and a second opinion here is how two publishers
+    start disagreeing about one run.
     """
     bad = [key for key, value in summary.items() if not math.isfinite(value)]
     if not bad:
@@ -1733,43 +1667,30 @@ def install(exp_root: Optional[str] = None) -> bool:
     """Wrap the diffusion train loop so the run is tracked end to end.
 
     ``exp_root`` is the experiment directory; the run's logs are found relative
-    to it at teardown. Idempotent: a second call with the wrapper already in
-    place is a no-op, so two jobs in one process do not nest wrappers.
+    to it at teardown. Idempotent: a second call with the wrapper in place is a
+    no-op.
 
-    The wrapper outlives the job that installed it -- it is on the CLASS, and
-    nothing unwraps it -- so being installed does not mean the NEXT job wanted
-    tracking. ``patched_loop`` re-reads the gate for that; see the comment
-    there. install() itself only runs with tracking on, because ``_enabled`` is
-    the patch condition.
+    The wrapper is on the CLASS and nothing unwraps it, so being installed does
+    not mean the NEXT job wanted tracking -- ``patched_loop`` re-reads the gate.
+    install() itself only runs with tracking on, ``_enabled`` being the
+    patch condition.
 
-    Has two side effects besides wrapping, and both are per JOB rather than
-    per process: it records the log offsets the ``perf/*`` summary reads from,
-    and on rank 0 it empties the peer-failure marker directory so this run
-    cannot inherit an earlier one's verdict.
+    Two side effects besides wrapping, both per JOB: it records the log offsets
+    the ``perf/*`` summary reads from, and on rank 0 empties the peer-failure
+    marker directory so this run cannot inherit an earlier verdict. Both are
+    keyed on ``_job_in_progress``, set here and cleared in ``patched_loop``'s
+    ``finally``, so a job's two ``before_train`` dispatches land inside one job.
 
-    Keyed on ``_job_in_progress``, which is set here and cleared in
-    ``patched_loop``'s ``finally``. The boundary is the loop, so both of a
-    job's two ``before_train`` dispatches land inside one job.
+    Neither alternative key works: the wrapper flag is per PROCESS and never
+    cleared, and ``exp_root`` is backwards for the marker clear -- two jobs
+    share ``exp_root/logs/.primus_mlflow_failed/<run id>`` exactly when they
+    share an exp_root.
 
-    Neither the wrapper flag nor ``exp_root`` can stand in for it. The wrapper
-    flag is per PROCESS and never cleared, so a second job reads it as "already
-    done". ``exp_root`` is backwards for the marker clear: the directory is
-    ``exp_root/logs/.primus_mlflow_failed/<run id>``, so two jobs share it
-    exactly when they share an exp_root -- the case where a key on exp_root
-    says to skip.
-
-    **Residual: a job that dies before the loop never clears the flag.** The
-    order is install() -> ``recipe.setup()`` -> the loop, and setup builds the
-    model and the dataloader, so a setup OOM skips ``patched_loop`` entirely
-    and the flag stays set. A later job in the SAME process would then skip
-    both side effects.
-
-    Not reachable under primus-cli, which is why it is documented rather than
-    engineered around: ``primus/cli/main.py`` catches the exception and raises
-    ``SystemExit(1)``, so the process ends and there is no later job. It is
-    reachable from a harness that swallows a setup failure and starts another
-    job in-process. If one appears, give it a reset rather than widening the
-    key -- both of the keys above failed by trying to infer the boundary.
+    **Residual:** a job dying in ``recipe.setup()``, before the loop, never
+    clears the flag, so a later job in the same process skips both side
+    effects. Not reachable under primus-cli, where ``SystemExit(1)`` ends the
+    process; a harness that swallows setup failures calls
+    ``reset_job_state()``.
     """
     global _exp_root, _job_in_progress
     from nemo_automodel.recipes.diffusion.train import TrainDiffusionRecipe
@@ -1916,14 +1837,13 @@ def install(exp_root: Optional[str] = None) -> bool:
 def reset_job_state() -> None:
     """Forget that a job is in progress.
 
-    ``install()`` does its per-job setup once and ``patched_loop``'s ``finally``
-    clears the flag, so a job that dies in ``recipe.setup()`` -- before the loop
-    -- never clears it, and the next job in the same process would skip the
-    perf-offset snapshot and the marker clear.
+    ``install()`` does its per-job setup once and ``patched_loop``'s
+    ``finally`` clears the flag, so a job dying in ``recipe.setup()`` never
+    clears it and the next job in the same process skips the perf-offset
+    snapshot and the marker clear.
 
-    Not reachable under primus-cli, where ``primus/cli/main.py`` raises
-    ``SystemExit(1)`` and the process ends. A harness that swallows a setup
-    failure and starts another job in-process should call this between jobs.
+    Not reachable under primus-cli, where ``SystemExit(1)`` ends the process;
+    a harness that swallows setup failures calls this between jobs.
     """
     global _job_in_progress
 
@@ -1971,12 +1891,11 @@ def _finalize(exp_root: Optional[str], status: str) -> None:
 def _tracking_on() -> bool:
     """Whether tracking is on RIGHT NOW. Never raises, however bad the value is.
 
-    Read at two different times and both matter: once as the patch condition,
-    deciding whether to install, and again inside the installed wrapper, where
-    it decides whether this job is tracked. The second read exists because the
-    wrapper outlives the job that installed it -- see ``patched_loop``.
+    Read twice, and both matter: as the patch condition, deciding whether to
+    install, and inside the installed wrapper, deciding whether THIS job is
+    tracked -- the wrapper outlives the job that installed it.
 
-    Takes no context so the wrapper can call it. ``_enabled`` is the
+    Takes no context so the wrapper can call it; ``_enabled`` is the
     condition-shaped adapter and the only reason the two are separate.
     """
     try:
@@ -1991,19 +1910,16 @@ def _tracking_on() -> bool:
 def _enabled(ctx: PatchContext) -> bool:
     """Whether to install. Never raises, however bad the value is.
 
-    A patch CONDITION is not an ordinary call site. ``Patch.applies_to`` calls
-    it unguarded, and ``run_patches`` evaluates applies_to OUTSIDE its
-    per-patch try -- so an exception here does not skip this patch, it aborts
-    the whole backend's sweep, with a traceback that never mentions patches.
-    ``primus_mlflow.enable: maybe`` would take FP8, attention and host-sync
-    with it.
+    A patch CONDITION is not an ordinary call site: ``run_patches`` evaluates
+    ``applies_to`` OUTSIDE its per-patch try, so an exception here does not
+    skip this patch, it aborts the whole backend's sweep with a traceback that
+    never mentions patches -- ``primus_mlflow.enable: maybe`` taking FP8,
+    attention and host-sync with it. Failing loudly on a bad value is right;
+    failing loudly over there is not, so the value is reported and read as off,
+    the safe reading for a feature that contacts a server when on.
 
-    Failing loudly on a bad value is right; failing loudly over there is not.
-    So the value is reported here and read as off, which is the safe reading
-    for a feature that is off by default and contacts a server when on.
-
-    The reading itself is ``_tracking_on``, shared with the wrapper so the two
-    cannot drift into disagreeing about what "enabled" means.
+    The reading is ``_tracking_on``, shared with the wrapper so the two cannot
+    disagree about what "enabled" means.
     """
     return _tracking_on()
 
@@ -2026,17 +1942,15 @@ def apply(ctx: PatchContext) -> None:
     """Install the wrapper. The missing-config check is NOT here, deliberately.
 
     This dispatch runs before ``recipe.setup()``, so a check here would fail
-    minutes of model and dataloader construction earlier than ``_start_run``
-    does. What makes that unworkable is the patch-runner contract:
-    ``run_patches`` catches ``Exception`` from ``apply`` and re-raises only
-    under ``stop_on_error``, which ``AutoModelPretrainTrainer`` does not pass.
-    A raise here is therefore logged as a failed patch and the launch carries
-    on untracked -- the outcome MLflowConfigError exists to prevent -- and the
-    only way to change that is to make every automodel patch fail the launch,
-    which is not this patch's call to make.
+    minutes of construction earlier than ``_start_run`` does -- but the
+    patch-runner contract makes that unworkable. ``run_patches`` catches
+    ``Exception`` from ``apply`` and re-raises only under ``stop_on_error``,
+    which ``AutoModelPretrainTrainer`` does not pass, so a raise here is logged
+    as a failed patch and the launch carries on untracked: the outcome
+    MLflowConfigError exists to prevent. Changing that would mean making every
+    automodel patch fail the launch, which is not this patch's call.
 
-    So the check stays at ``_start_run``, the first point that can actually
-    stop the job. The cost is the setup time; the alternative is not an earlier
-    failure but no failure at all.
+    So the check stays at ``_start_run``, the first point that can stop the
+    job. The cost is the setup time; the alternative is no failure at all.
     """
     install(exp_root=getattr(ctx.extra.get("primus_config"), "exp_root_path", None))
