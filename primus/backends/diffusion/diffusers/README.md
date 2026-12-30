@@ -74,7 +74,11 @@ diffusers' FLASH backend through `set_attention_backend("flash")`, and diffusers
 package is installed (the kernel that runs is Turbo's); model build then fails, and the hook puts the diffusers
 backends back as they were. With `fp8`, a call whose key length is not a multiple of 64 runs the bf16 Primus-Turbo
 kernel (the FP8 kernel cannot take it; a Wan 2.1 self-attention at 480x832x81 has 32760 keys), and a causal call whose query
-length is not a multiple of 64 runs on torch SDPA; each logs a one-time warning.
+length is not a multiple of 64 runs on torch SDPA; each logs a one-time warning. Under Ulysses context parallelism
+(`sp_size > 1`) the length that counts is the gathered one, the local length times `sp_size`: Turbo's FP8 USP kernel
+block-scales the gathered sequence, so a gathered length that is not a multiple of 64 runs Turbo's bf16 USP kernel
+(`flash_attn_usp_func`) with the same one-time warning, and an FP8 context-parallel call needs both USP functions in
+Primus-Turbo to be served by it at all.
 
 | Profile | What it does |
 |---|---|
