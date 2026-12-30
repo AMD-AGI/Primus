@@ -112,6 +112,13 @@ MODEL_FAMILIES = {
         model_class="glm5_next_model:Glm5NextModel",
         decoder_spec="glm5_next_layer_specs:get_glm5_next_runtime_decoder_spec",
     ),
+    "qwen4_moe": ModelFamily(
+        package="primus.backends.megatron.core.models.qwen4_moe",
+        config_class="qwen4_moe_transformer_config:Qwen4MoeTransformerConfig",
+        model_class="qwen4_moe_model:Qwen4MoeModel",
+        decoder_spec="qwen4_moe_layer_specs:get_qwen4_moe_runtime_decoder_spec",
+        prepare_args="qwen4_moe_builders:prepare_qwen4_moe_args",
+    ),
     "kimi_k3": ModelFamily(
         package="primus.backends.megatron.core.models.kimi_k3",
         config_class="kimi_k3_transformer_config:KimiK3TransformerConfig",

@@ -1,0 +1,89 @@
+###############################################################################
+# Qwen4-MoE (qwen4_moe) base.
+#
+# Qwen3.5-MoE hybrid (gated delta net + gated GQA every 4th layer, gated shared-expert MoE)
+# plus hyper-connection residual streams, an n-gram per-layer embedding, and a QSA sparse
+# indexer on the full-attention layers.
+# Model code: primus/backends/megatron/core/models/qwen4_moe/.
+###############################################################################
+
+extends:
+  - llama_base.yaml
+
+model_type: qwen4_moe
+
+tokenizer_type: HuggingFaceTokenizer
+normalization: RMSNorm
+norm_epsilon: 1.0e-6
+layernorm_epsilon: 1.0e-6         # the TransformerConfig field every Qwen4 module reads (HF rms_norm_eps)
+
+# Primus owns attention, GDN, RoPE and the norms (hc_norm is the pre-block norm);
+# the upstream variants stay off.
+experimental_attention_variant: null
+linear_attention_freq: null
+attention_output_gate: false
+qk_layernorm: false
+apply_layernorm_1p: false
+group_query_attention: true
+position_embedding_type: none
+add_position_embedding: true      # Megatron rejects type "none" with add_position_embedding false
+apply_rope_fusion: false
+swiglu: true
+add_bias_linear: false
+attention_softmax_in_fp32: true
+untie_embeddings_and_output_weights: true
+hidden_dropout: 0.0
+attention_dropout: 0.0
+
+# ---- RoPE (partial neox; HF interleaved mRoPE reduces to it for text) ----
+partial_rotary_factor: 0.25
+rope_theta: 10000000.0
+rotary_base: 10000000             # unused (Qwen4 applies RoPE from rope_theta); kept equal so args match
+
+# ---- gated delta net ----
+linear_conv_kernel_dim: 4
+linear_key_head_dim: 128
+linear_value_head_dim: 128
+linear_output_gate_type: sigmoid
+
+# ---- hyper-connections ----
+hc_count: 4
+hc_lowrank: 256
+
+# ---- n-gram PLE (frozen host table read from the HF checkpoint) ----
+ple_layer_ids: [2]                # 1-based, as in the HF config
+ple_embed_dim: 2048
+ple_conv_kernel_size: 4
+ngram_size: 3
+heads_per_ngram: 8
+split_ngram_parts: 128
+ngram_eos_token_id: 248044
+ple_gather_backend: ${QWEN4_PLE_GATHER:triton}
+
+# ---- QSA indexer (frozen) ----
+indexer_budget: 2048
+indexer_compress_ratio: 4
+indexer_n_heads: 4
+indexer_head_dim: 128
+indexer_kv_heads: 1
+indexer_trainable: false
+
+# ---- MoE (softmax top-k, normalised; gated shared expert) ----
+moe_layer_freq: 1
+moe_router_score_function: softmax
+moe_router_pre_softmax: false
+moe_router_load_balancing_type: global_aux_loss
+moe_aux_loss_coeff: 0.001
+moe_router_dtype: fp32
+moe_shared_expert_gate: true
+moe_shared_expert_overlap: false
+moe_token_dispatcher_type: alltoall
+moe_grouped_gemm: true
+moe_use_legacy_grouped_gemm: false
+moe_permute_fusion: true
+bias_swiglu_fusion: false
+use_te_activation_func: false
+
+mtp_num_layers: null
+expert_model_parallel_size: 1
+expert_tensor_parallel_size: null
