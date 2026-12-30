@@ -105,7 +105,7 @@ def test_dp_times_cp_mesh(tmp_path):
 @pytest.mark.gpu
 @pytest.mark.parametrize("sq, sk", [(100, 128), (128, 100)])
 def test_fp8_unaligned_lengths(sq, sk):
-    """Unaligned queries are padded (exact); unaligned keys fall back to the original kernel."""
+    """Unaligned queries are padded (exact); unaligned keys run the bf16 Primus-Turbo kernel (the FP8 kernel cannot take them)."""
     _turbo()
     from diffusers.models.attention_dispatch import dispatch_attention_fn
 
