@@ -207,7 +207,7 @@ def test_init_weights_redraws_only_when_the_key_is_on(flag, calls):
 
 @pytest.mark.parametrize("flag", [False, True])
 def test_init_weights_log_says_whether_the_draws_are_nemos(monkeypatch, flag):
-    """With the key on the redraw shifts the RNG stream, so the line must not call the init NeMo-matched."""
+    """With the key on the single blocks are redrawn, so the line must not call the whole init NeMo-matched."""
     lines = []
     monkeypatch.setattr("primus.core.utils.module_utils.log_rank_0", lines.append)
 
@@ -215,7 +215,8 @@ def test_init_weights_log_says_whether_the_draws_are_nemos(monkeypatch, flag):
 
     (line,) = [entry for entry in lines if entry.startswith("Applied custom weight initialization")]
     if flag:
-        assert "NeMo RNG-matched" not in line
-        assert "RNG draws differ from NeMo's" in line and "single_block_reference_init" in line
+        assert "NeMo RNG-matched except the single blocks, which single_block_reference_init redraws" in line
     else:
         assert "NeMo RNG-matched" in line
+        # the redraw wording belongs to the key being on
+        assert "except" not in line and "redraw" not in line and "single_block_reference_init" not in line

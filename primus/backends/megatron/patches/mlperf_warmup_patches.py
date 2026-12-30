@@ -42,12 +42,14 @@ logger = logging.getLogger(__name__)
 class _NoopScheduler:
     """Stands in for the LR scheduler in the warmup's ``train_step`` calls.
 
-    ``train_step`` calls ``opt_param_scheduler.step`` after the optimizer step, which would write the
-    schedule's lr and weight decay back into the param groups ``_neuter_optimizer`` just zeroed. Nothing
-    else of the scheduler is read during a step; any other access raises.
+    ``train_step`` calls ``opt_param_scheduler.step`` after the optimizer step, which would advance the
+    schedule and write its lr and weight decay into every param group, replacing the weight decay of 0
+    that ``_neuter_optimizer`` set (it also sets the betas and bias correction, and leaves the lr
+    alone). ``step`` accepts any arguments and does nothing. Nothing else of the scheduler is read
+    during a step; any other access raises.
     """
 
-    def step(self, increment):
+    def step(self, *args, **kwargs):
         pass
 
 
@@ -248,6 +250,12 @@ def _restore_lr_scheduler(opt_param_scheduler, num_steps):
     not advance it, so the first real step starts from the schedule's values whatever touched the
     param groups during the warmup.
     """
+    if opt_param_scheduler.num_steps != num_steps:
+        warning_rank_0(
+            f"[MLPerf_WARMUP] LR scheduler num_steps is {opt_param_scheduler.num_steps} after the warmup "
+            f"but was {num_steps} before it: something stepped the scheduler during the warmup. "
+            f"Restoring it to {num_steps}."
+        )
     opt_param_scheduler.num_steps = num_steps
     opt_param_scheduler.step(0)
 
@@ -521,6 +529,7 @@ def patch_mlperf_warmup(ctx: PatchContext):
 
         # ---- 4. Run warmup steps with synthetic data ----
         # The scheduler is not stepped (see _NoopScheduler); the real one only sees the first real step.
+        noop_scheduler = _NoopScheduler()
         for step_idx in range(warmup_steps):
             _log(f"Warmup step {step_idx + 1}/{warmup_steps}")
             _wrapped_chain(
@@ -528,7 +537,7 @@ def patch_mlperf_warmup(ctx: PatchContext):
                 synthetic_iter,
                 model,
                 optimizer,
-                _NoopScheduler(),
+                noop_scheduler,
                 config,
                 forward_backward_func,
                 iteration=iteration,

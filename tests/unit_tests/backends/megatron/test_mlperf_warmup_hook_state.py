@@ -163,6 +163,7 @@ def _run_hook(monkeypatch, groups=(), model=None, init_lr=0.0):
                 "lr": group["lr"],
                 "weight_decay": group["weight_decay"],
                 "scheduler_num_steps": scheduler.num_steps,  # the real scheduler's, wherever the step's goes
+                "scheduler": sched,
                 "bucket_state": [
                     (g.is_first_batch, dict(g.golden_per_param_grad_ready_counts)) for g in groups
                 ],
@@ -236,7 +237,7 @@ def test_warmup_steps_keep_weight_decay_zero_and_the_pre_warmup_lr(monkeypatch):
     from warmup step 2 on, and an optimizer whose master params ``reload_model_params`` does not restore
     (the precision-aware one) would keep it. The schedule starts at a nonzero lr, as the nemo-aligned
     warmup does, so that "lr unchanged" differs from "lr forced to zero"."""
-    init_lr = 0.1
+    init_lr = 0.05  # not the schedule's weight decay (0.1), so a swap of the two is seen
     _, seen, _, _, _ = _run_hook(monkeypatch, init_lr=init_lr)
 
     warmup, real = seen[:2], seen[2]
@@ -247,6 +248,7 @@ def test_warmup_steps_keep_weight_decay_zero_and_the_pre_warmup_lr(monkeypatch):
     # the first real step then runs at that lr and with the schedule's weight decay, as an unwarmed run does
     assert real["lr"] == init_lr
     assert real["weight_decay"] == 0.1
+    assert real["lr"] != real["weight_decay"]
 
 
 def test_the_warmup_steps_do_not_advance_the_scheduler(monkeypatch):
@@ -255,6 +257,24 @@ def test_the_warmup_steps_do_not_advance_the_scheduler(monkeypatch):
 
     assert [s["scheduler_num_steps"] for s in seen] == [0, 0, 0]
     assert scheduler.num_steps == SAMPLES_PER_STEP
+
+
+def test_every_warmup_step_gets_the_same_noop_scheduler_and_the_real_step_the_real_one(monkeypatch):
+    _, seen, scheduler, _, _ = _run_hook(monkeypatch)
+
+    assert isinstance(seen[0]["scheduler"], wp._NoopScheduler)
+    assert seen[0]["scheduler"] is seen[1]["scheduler"]
+    assert seen[2]["scheduler"] is scheduler
+
+
+def test_the_noop_scheduler_takes_any_step_call_and_refuses_any_other_access():
+    noop = wp._NoopScheduler()
+    assert noop.step(8) is None
+    assert noop.step() is None
+    assert noop.step(8, 1, increment=2) is None
+    for name in ("num_steps", "get_lr", "optimizer"):
+        with pytest.raises(AttributeError):
+            getattr(noop, name)
 
 
 def test_the_reset_log_line_reports_the_lr_the_first_real_step_runs_at(monkeypatch):

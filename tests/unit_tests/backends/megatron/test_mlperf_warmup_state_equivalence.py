@@ -122,3 +122,58 @@ class TestLrSchedulerRestoredAfterWarmup:
         assert sched.num_steps == saved
         for group in opt.param_groups:
             assert group["lr"] == sched.get_lr(group) == first_lr
+
+
+def _scheduler_with_optimizer():
+    from megatron.core.optimizer_param_scheduler import OptimizerParamScheduler
+
+    opt = torch.optim.AdamW(torch.nn.Linear(16, 8).parameters(), lr=0.0, weight_decay=0.1)
+    sched = OptimizerParamScheduler(
+        opt,
+        init_lr=0.0,
+        max_lr=2.5e-4,
+        min_lr=2.5e-4,
+        lr_warmup_steps=800 * 1024,
+        lr_decay_steps=100000 * 1024,
+        lr_decay_style="constant",
+        start_wd=0.1,
+        end_wd=0.1,
+        wd_incr_steps=1,
+        wd_incr_style="constant",
+    )
+    return opt, sched
+
+
+class TestLrSchedulerGuardWarning:
+    """The guard is a no-op when the warmup left the count alone, and says so loudly when it did not."""
+
+    def test_warns_when_something_stepped_the_scheduler(self, monkeypatch):
+        from primus.backends.megatron.patches import mlperf_warmup_patches as wp
+
+        warnings = []
+        monkeypatch.setattr(wp, "warning_rank_0", lambda msg, *a, **k: warnings.append(msg))
+        opt, sched = _scheduler_with_optimizer()
+        saved = sched.num_steps
+
+        sched.step(1024)
+        wp._restore_lr_scheduler(sched, saved)
+
+        assert len(warnings) == 1
+        assert "stepped the scheduler during the warmup" in warnings[0]
+        assert f"num_steps is {saved + 1024} after the warmup but was {saved} before it" in warnings[0]
+        # the restore itself is unchanged
+        assert sched.num_steps == saved
+        assert opt.param_groups[0]["lr"] == sched.get_lr(opt.param_groups[0])
+
+    def test_does_not_warn_when_the_count_is_untouched(self, monkeypatch):
+        from primus.backends.megatron.patches import mlperf_warmup_patches as wp
+
+        warnings = []
+        monkeypatch.setattr(wp, "warning_rank_0", lambda msg, *a, **k: warnings.append(msg))
+        opt, sched = _scheduler_with_optimizer()
+        saved = sched.num_steps
+
+        wp._restore_lr_scheduler(sched, saved)
+
+        assert warnings == []
+        assert sched.num_steps == saved

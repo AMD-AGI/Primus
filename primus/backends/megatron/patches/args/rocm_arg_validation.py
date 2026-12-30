@@ -273,12 +273,14 @@ def validate_reference_weight_decay(args) -> None:
 
     missing = bindings_without_wrapper()
     if missing:
+        verb = "is" if len(missing) == 1 else "are"
         raise RuntimeError(
-            f"reference_weight_decay is set, but {', '.join(missing)} is not the reference weight-decay "
-            "wrapper: the patch megatron.optimizer.reference_weight_decay did not install. Patch failures "
-            "are only logged, so the run would keep Megatron's skip of weight decay on biases and 1-D "
-            "parameters, and the wrapper's guard against that would never run: the key would silently do "
-            "nothing. Look for the failure of that patch in the log, or set reference_weight_decay to false."
+            f"reference_weight_decay is set, but {' and '.join(missing)} {verb} not the reference "
+            "weight-decay wrapper: the patch megatron.optimizer.reference_weight_decay did not install. "
+            "Patch failures are only logged, so the run would keep Megatron's skip of weight decay on "
+            "biases and 1-D parameters, and the wrapper's guard against that would never run: the key "
+            "would silently do nothing. Look for the failure of that patch in the log, or set "
+            "reference_weight_decay to false."
         )
 
 

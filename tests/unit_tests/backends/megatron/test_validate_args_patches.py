@@ -706,6 +706,8 @@ class TestReferenceWeightDecayGuard:
         # both places Megatron reads the function through are named
         assert "megatron.training.training.get_standard_config_overrides" in str(err.value)
         assert "megatron.core.optimizer.get_standard_config_overrides" in str(err.value)
+        # two bindings: "are", and each is not the wrapper
+        assert "are not the reference weight-decay wrapper" in str(err.value)
 
     @staticmethod
     def _validate_directly():
@@ -726,15 +728,24 @@ class TestReferenceWeightDecayGuard:
             self._validate_directly()
         assert "megatron.core.optimizer.get_standard_config_overrides" in str(err.value)
         assert "megatron.training.training.get_standard_config_overrides" not in str(err.value)
+        # one binding: "is"
+        assert "get_standard_config_overrides is not the reference weight-decay wrapper" in str(err.value)
 
     def test_refused_when_megatron_renamed_the_function_and_the_patch_failed(self, monkeypatch):
-        """The patch body raises (``run_patches`` logs that and goes on); the validator stops the run."""
+        """A binding that is gone counts as one without the wrapper; the validator stops the run.
+
+        The patch is installed first, so the validator accepts the run: it is the rename that makes
+        it refuse, not a stock function in place. The patch body then raises on the renamed
+        modules (``run_patches`` logs that and goes on).
+        """
         from primus.backends.megatron.patches import (
             reference_weight_decay_patches as rwd,
         )
 
         _install_fake_megatron(monkeypatch)
-        targets = _install_reference_patch_targets(monkeypatch, wd_patched=False)
+        targets = _install_reference_patch_targets(monkeypatch, wd_patched=True)
+        self._validate_directly()  # the wrapper is on both bindings: accepted
+
         del targets.optimizer.get_standard_config_overrides
         del targets.training.get_standard_config_overrides
         ctx = PatchContext(
@@ -742,11 +753,13 @@ class TestReferenceWeightDecayGuard:
             phase="before_train",
             extra={"module_config": SimpleNamespace(params=SimpleNamespace(reference_weight_decay=True))},
         )
-        with pytest.raises(AttributeError):
+        with pytest.raises(AttributeError, match="get_standard_config_overrides"):
             rwd.patch_reference_weight_decay(ctx)
 
-        with pytest.raises(RuntimeError, match="did not install"):
+        with pytest.raises(RuntimeError, match="did not install") as err:
             self._validate_directly()
+        assert "megatron.training.training.get_standard_config_overrides" in str(err.value)
+        assert "megatron.core.optimizer.get_standard_config_overrides" in str(err.value)
 
     def test_accepted_once_its_patch_has_installed(self, monkeypatch):
         args = _validate_through_the_wrapper(monkeypatch, wd_patched=True, reference_weight_decay=True)
