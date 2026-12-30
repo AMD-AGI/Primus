@@ -54,6 +54,21 @@ common:
     consumer: primus/core/base_module.py
 
 torchtitan:
+  - key: loop.prelude_layers
+    reason: Physical layers before the fixed loop.
+    consumer: primus/backends/torchtitan/fixed_loop.py
+  - key: loop.core_layers
+    reason: Physical layers shared across core visits.
+    consumer: primus/backends/torchtitan/fixed_loop.py
+  - key: loop.coda_layers
+    reason: Physical layers after the fixed loop.
+    consumer: primus/backends/torchtitan/fixed_loop.py
+  - key: loop.num_core_visits
+    reason: Number of forward calls through the shared core.
+    consumer: primus/backends/torchtitan/fixed_loop.py
+  - key: optimizer.use_triton_fused_adam
+    reason: Selects the Primus Triton AdamW patch or the stock TorchTitan optimizer.
+    consumer: primus/backends/torchtitan/patches/triton_fused_adamw_patches.py
   - key: model.*
     reason: >-
       Everything under `model` that is not a JobConfig.Model field is a model-arg

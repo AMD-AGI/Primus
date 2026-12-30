@@ -1,0 +1,56 @@
+# Fixed-loop smoke recipe using mock data and the standard Primus pretrain launcher.
+# Keep the same loop settings for a full resume. To resume with a different
+# traversal or a stock backbone, start a new run with a model-only warm start.
+# TorchTitan's stock FLOP estimate counts physical depth, so it undercounts extra visits.
+work_group: ${PRIMUS_TEAM:amd}
+user_name: ${PRIMUS_USER:root}
+exp_name: ${PRIMUS_EXP_NAME:qwen3_0.6b-fixed-loop-pretrain}
+workspace: ./output
+
+modules:
+  pre_trainer:
+    framework: torchtitan
+    config: pre_trainer.yaml
+    model: qwen3_0.6b.yaml
+    overrides:
+      loop:
+        prelude_layers: 7
+        core_layers: 14
+        coda_layers: 7
+        num_core_visits: 2
+
+      model:
+        converters: []
+
+      primus_turbo:
+        enable_primus_turbo: false
+
+      compile:
+        enable: false
+
+      optimizer:
+        use_triton_fused_adam: false
+
+      lr_scheduler:
+        warmup_steps: 1
+
+      training:
+        mock_data: true
+        dtype: float32
+        mixed_precision_param: bfloat16
+        mixed_precision_reduce: float32
+        local_batch_size: 1
+        seq_len: 256
+        steps: 4
+
+      parallelism:
+        data_parallel_shard_degree: -1
+        fsdp_reshard_after_forward: default
+
+      checkpoint:
+        enable: true
+        interval: 2
+        last_save_model_only: false
+
+      metrics:
+        log_freq: 1

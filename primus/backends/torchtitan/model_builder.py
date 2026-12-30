@@ -30,6 +30,8 @@ optimizer must be built after parallelism so it sees the sharded parameters.
 
 from typing import Any, List, Tuple
 
+from primus.backends.torchtitan.fixed_loop import configure_fixed_loop
+
 _PIPELINE_UNSUPPORTED = (
     "Projection benchmarks build a single pipeline stage, but this config asks "
     "for pipeline_parallel_degree={pp}. The projection driver normally flattens "
@@ -54,6 +56,9 @@ def build_model_only(job_config: Any) -> Tuple[List[Any], Any, Any]:
     from torchtitan.protocols.model_converter import build_model_converters
     from torchtitan.tools import utils
 
+    job_config, loop_contract = configure_fixed_loop(
+        job_config, apply_model_args_overrides=_apply_model_args_overrides
+    )
     parallelism = job_config.parallelism
     if getattr(parallelism, "pipeline_parallel_degree", 1) > 1:
         raise NotImplementedError(_PIPELINE_UNSUPPORTED.format(pp=parallelism.pipeline_parallel_degree))
@@ -98,7 +103,8 @@ def build_model_only(job_config: Any) -> Tuple[List[Any], Any, Any]:
 
     model_args = train_spec.model_args[job_config.model.flavor]
     model_args.update_from_config(job_config)
-    _apply_model_args_overrides(model_args, job_config)
+    if loop_contract is None:
+        _apply_model_args_overrides(model_args, job_config)
 
     # Meta init: the model is described but not allocated, so parallelism can
     # shard it before any real memory is touched.

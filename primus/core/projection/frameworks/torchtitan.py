@@ -467,6 +467,12 @@ def torchtitan_apply_bench_overrides(args) -> None:
     :func:`primus.backends.torchtitan.model_builder.build_model_only` to apply
     after ``update_from_config``.
     """
+    if getattr(args, "loop", None) is not None:
+        raise ValueError(
+            "TorchTitan layer projection does not support fixed loops: "
+            "its reduced backbone and cost model do not preserve core visits."
+        )
+
     num_layers = int(getattr(args, "num_layers", 0) or 0)
     moe_layer_freq = getattr(args, "moe_layer_freq", None)
 

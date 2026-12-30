@@ -369,3 +369,23 @@ modules:
 - TorchTitan repository and documentation: [https://github.com/pytorch/torchtitan](https://github.com/pytorch/torchtitan)
 - Primus TorchTitan presets: `primus/configs/modules/torchtitan/`
 - Primus TorchTitan model presets: `primus/configs/models/torchtitan/`
+
+## 16. Fixed loops
+
+Add a `loop` section under the TorchTitan pretrainer overrides to reuse a contiguous block of decoder layers. The prelude and coda run once. Each core visit takes the previous visit's final hidden state, and gradients flow through every visit.
+
+```yaml
+loop:
+  prelude_layers: 7
+  core_layers: 14
+  coda_layers: 7
+  num_core_visits: 2
+```
+
+The three layer counts must sum to the backbone's physical depth. The prelude and coda may be empty. The core and visit counts must be positive. One visit runs the original layer order.
+
+Supported backbones are Llama3, dense Qwen3, Llama4, DeepSeek V3, and GPT-OSS. Use `training.dtype: float32` and `training.mixed_precision_param: bfloat16`. Set pipeline, tensor, context, expert and expert-tensor parallel degrees to one. Use activation checkpointing mode `none` or `full`. Disable model compile, CPU offload, optimizer stepping during backward, and quantization converters.
+
+Keep the same backbone, flavor, and loop split when resuming training. To switch the schedule, start a new run and load model weights only. TFLOPS and MFU use the physical-depth estimate and omit extra visits. Layer-based performance projection does not support fixed loops.
+
+See the [Qwen3 0.6B mock-data recipe](../../examples/torchtitan/configs/qwen3_0.6b-fixed-loop-pretrain.yaml).
