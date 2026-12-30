@@ -65,6 +65,37 @@ def test_fp32_weight_kernels_against_fp64(tokens, hidden, experts):
 
 
 @needs_gfx1250
+@pytest.mark.parametrize("tokens", [4096, 777])
+def test_tiled_forward_is_bitwise_one_tile_of_all_experts(monkeypatch, tokens):
+    # the expert-tiled forward (256 experts) sums every logit's k-steps in the order of one tile of all experts
+    from primus.backends.megatron.core.extensions._triton import router_gemm
+
+    x, w, _ = _inputs(tokens, 8192, 256, seed=2)
+    p = router_gemm.split3(w)
+    assert router_gemm._fwd_w3_tile(8192, 256)[1] < 256
+    tiled = router_gemm.forward_fp32_weight(x, p)
+    monkeypatch.setattr(router_gemm, "_FWD_W3_TILES", {})
+    assert router_gemm._fwd_w3_tile(8192, 256)[:2] == (router_gemm._FWD_BLOCK_M, 256)
+    one_tile = router_gemm.forward_fp32_weight(x, p)
+    assert torch.equal(tiled.view(torch.int32), one_tile.view(torch.int32))
+
+
+@needs_gfx1250
+@pytest.mark.parametrize("tokens", [4096, 777])
+def test_wide_dw_column_block_is_bitwise_the_default(monkeypatch, tokens):
+    # the dW partials' column block (256 experts) changes no sum: the row block and the splits fix them
+    from primus.backends.megatron.core.extensions._triton import router_gemm
+
+    x, w, g = _inputs(tokens, 8192, 256, seed=3)
+    p = router_gemm.split3(w)
+    assert router_gemm._DW_G3_BLOCK_H[256] != router_gemm._dw_config(256)[1]
+    dx, dw = router_gemm.backward_fp32_weight(g, x, p)
+    monkeypatch.setattr(router_gemm, "_DW_G3_BLOCK_H", {})
+    dx0, dw0 = router_gemm.backward_fp32_weight(g, x, p)
+    assert torch.equal(dx, dx0) and torch.equal(dw.view(torch.int32), dw0.view(torch.int32))
+
+
+@needs_gfx1250
 def test_fp32_weight_kernels_are_deterministic_and_accumulate():
     from primus.backends.megatron.core.extensions._triton import router_gemm
 
