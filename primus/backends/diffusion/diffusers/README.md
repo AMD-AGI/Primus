@@ -14,6 +14,10 @@ same container finds them there.
   this impl (`pip install --no-deps -c requirements.txt`). It never installs torchao: it stops with a message when the image's
   torchao is older than the pin. `PRIMUS_SKIP_PIP=1` skips the install and that check, but not the check in a fresh process
   that follows: an installed package that misses its pin (an old torchao, say) still stops the run.
+* Image: every released `rocm/primus` image (v26.8 to v26.11) ships torchao 0.15, below the pin, so a `model.impl: diffusers`
+  run on any of them stops at that check, before anything is installed. The image that passes is one built from
+  `.github/workflows/docker/Dockerfile`: it builds torchao from source for ROCm and installs the pinned diffusers, torchao and
+  peft on top of the base image (see `docs/04-technical-guides/diffusion-models/diffusers/dependencies.md`).
 * Everything is imported through registries and protocols, so a package never edits another one.
 
 ## Configuration: what each section does
