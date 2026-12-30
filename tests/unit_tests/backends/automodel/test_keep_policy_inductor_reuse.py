@@ -26,25 +26,43 @@ WHY THIS TEST EXISTS:
   logs once), that keeps declared safe and plain full and selective AC leave Inductor's settings alone, and that
   the instance compile survives a deep copy.
 
-Needs torch and AutoModel's activation-checkpointing module; the gradient tests need a GPU, the Wan block test
-diffusers too, and its fused FFN-down case Primus-Turbo.
+Needs torch. AutoModel only for the tests of its own paths (its per-layer compile, plain full and selective AC); the
+others use a stand-in for the two AutoModel hooks the keep policy calls, so they also run in an image without it.
+The gradient tests need a GPU, the Wan block test diffusers too, and its fused FFN-down case Primus-Turbo.
 """
 
 import copy
 import math
 import operator
 import re
+import types
 
 import pytest
 
 torch = pytest.importorskip("torch")
-helpers = pytest.importorskip("nemo_automodel.components.distributed.activation_checkpointing")
+try:
+    from nemo_automodel.components.distributed import (
+        activation_checkpointing as helpers,
+    )
+except ImportError:
+    helpers = None
 
 import torch._inductor.config as inductor_config  # noqa: E402
 from torch import nn  # noqa: E402
 
 from primus.backends.automodel.distributed import (  # noqa: E402
     activation_checkpointing as ac,
+)
+
+requires_automodel = pytest.mark.skipif(helpers is None, reason="AutoModel is not installed")
+# What apply_keeping_self_attention takes from AutoModel: two hooks that add profiler and FSDP ops to SAC's ignore
+# list. Neither kind of op runs in these tests, so without AutoModel a stand-in does.
+KEEP_HELPERS = (
+    helpers
+    if helpers is not None
+    else types.SimpleNamespace(
+        ensure_profiler_ops_sac_ignored=lambda: None, ensure_fsdp_ops_sac_ignored=lambda: None
+    )
 )
 
 KEPT_OPS = ("primus_ac_reuse_test::two_output_linear.default",)  # torch's name form, as Turbo exports
@@ -146,7 +164,7 @@ def _keep_safe(model):
 def test_a_kept_op_not_declared_safe_compiles_the_wrapped_blocks_without_reuse(reuse_on, monkeypatch):
     """Fails closed: a kept op nobody declared safe is protected."""
     model = _Model()
-    ac.apply_keeping_self_attention(helpers, model, ("blocks",), log_prefix="[test]", extra_ops=KEPT_OPS)
+    ac.apply_keeping_self_attention(KEEP_HELPERS, model, ("blocks",), log_prefix="[test]", extra_ops=KEPT_OPS)
     # the process-wide config is left alone
     assert inductor_config.inplace_buffers and inductor_config.allow_buffer_reuse
     assert _keep_safe(model) == [True, True]
@@ -160,7 +178,7 @@ def test_keeps_declared_safe_leave_inductor_alone(reuse_on, monkeypatch, extra_o
     returns), compile with Inductor's settings."""
     model = _Model()
     ac.apply_keeping_self_attention(
-        helpers, model, ("blocks",), log_prefix="[test]", extra_ops=extra_ops, reuse_safe_ops=SAFE
+        KEEP_HELPERS, model, ("blocks",), log_prefix="[test]", extra_ops=extra_ops, reuse_safe_ops=SAFE
     )
     assert _keep_safe(model) == [False, False]
     for block in model.blocks:
@@ -170,7 +188,7 @@ def test_keeps_declared_safe_leave_inductor_alone(reuse_on, monkeypatch, extra_o
 def test_one_undeclared_kept_op_is_enough():
     model = _Model()
     ac.apply_keeping_self_attention(
-        helpers,
+        KEEP_HELPERS,
         model,
         ("blocks",),
         log_prefix="[test]",
@@ -189,12 +207,12 @@ def test_safe_declarations_match_by_op_in_either_name_form():
     ):
         model = _Model()
         ac.apply_keeping_self_attention(
-            helpers, model, ("blocks",), log_prefix="[test]", extra_ops=kept, reuse_safe_ops=safe
+            KEEP_HELPERS, model, ("blocks",), log_prefix="[test]", extra_ops=kept, reuse_safe_ops=safe
         )
         assert _keep_safe(model) == [False, False]
     model = _Model()
     ac.apply_keeping_self_attention(
-        helpers, model, ("blocks",), log_prefix="[test]", reuse_safe_ops=SAFE + ("aten::mm",)
+        KEEP_HELPERS, model, ("blocks",), log_prefix="[test]", reuse_safe_ops=SAFE + ("aten::mm",)
     )
     assert _keep_safe(model) == [False, False]
 
@@ -244,7 +262,7 @@ def test_automodels_per_layer_compile_passes_the_keep_safe_options(monkeypatch, 
     monkeypatch.setattr(ac, "_keep_safe_compile_logged", False)
     model = _Model()
     ac.apply_keeping_self_attention(
-        helpers,
+        KEEP_HELPERS,
         model,
         ("blocks",),
         log_prefix="[test]",
@@ -262,6 +280,7 @@ def test_automodels_per_layer_compile_passes_the_keep_safe_options(monkeypatch, 
     assert len(logged) == (0 if declared else 1)
 
 
+@requires_automodel
 @pytest.mark.parametrize("value", ["full", "selective"])
 def test_plain_full_and_selective_ac_leave_inductor_alone(reuse_on, monkeypatch, value):
     model = _Model()
@@ -315,7 +334,7 @@ def test_a_compiled_block_hands_back_the_kept_output_it_computed(monkeypatch, va
                 block.compile()
         else:
             ac.apply_keeping_self_attention(
-                helpers,
+                KEEP_HELPERS,
                 model,
                 ("blocks",),
                 log_prefix="[test]",
@@ -602,7 +621,12 @@ def test_a_wan_block_with_reuse_on_hands_back_the_kept_outputs(monkeypatch, kept
                 _biasless_up(block)
         if checkpointed:
             ac.apply_keeping_self_attention(
-                helpers, model, ("blocks",), log_prefix="[test]", extra_ops=extra_ops, reuse_safe_ops=safe
+                KEEP_HELPERS,
+                model,
+                ("blocks",),
+                log_prefix="[test]",
+                extra_ops=extra_ops,
+                reuse_safe_ops=safe,
             )
         elif kept == "undeclared_biasless_up" and keep_safe:
             # the reference compiles with the keep-safe options too
