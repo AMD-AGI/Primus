@@ -59,7 +59,7 @@ from __future__ import annotations
 import logging
 import re
 from dataclasses import dataclass
-from typing import Dict, Optional, Tuple
+from typing import Any, Dict, Optional, Tuple
 
 from primus.backends.diffusion.diffusers import options
 
@@ -326,8 +326,12 @@ class Precision:
 
         return torch.bfloat16 if self.autocast_dtype == "bf16" else None
 
-    def validate_autocast_compat(self) -> None:
+    def validate_autocast_compat(self, model: Any = None) -> None:
         """``autocast_dtype: fp32`` runs the model without autocast: refuse, at setup, what needs bf16 autocast.
+
+        ``model`` (the registered class, or an instance) is the model the run trains: with the attention key unset the
+        backend it runs depends on it (``sdpa`` for a model that does not use diffusers' attention dispatch, Mochi), so
+        the check asks for that backend, not for the default of a model that is not the run's.
 
         Run after the perf policy: under ``performance`` it pins the bf16 all-gather off for ``fp32`` (an explicit
         ``bf16_all_gather`` stays and is refused here). MLPerf mode knows the key (``mlperf/logging.py``
@@ -342,9 +346,9 @@ class Precision:
         )
 
         what = f"{SECTION}.autocast_dtype={self.autocast_dtype}"
-        backend = (
-            attention_turbo.installed_backend().lower()
-        )  # the key unset: the default, if Turbo can serve it
+        backend = attention_turbo.installed_backend(
+            model
+        ).lower()  # the key unset: the default, if Turbo can serve it and the model dispatches through it
         if backend != "sdpa":
             raise ValueError(
                 f"{what} with primus_diffusion_attention.backend={backend}: the fp8 / custom attention kernels take "
