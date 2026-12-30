@@ -29,6 +29,13 @@ INFO="${CYAN}ℹ${RESET}"
 # ------------------------------------------
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PRIMUS_ROOT="${PRIMUS_ROOT:-$(cd "${SCRIPT_DIR}/../.." && pwd)}"
+
+# Shared with the container launcher: one function, no trap.
+# shellcheck disable=SC1091
+source "${PRIMUS_ROOT}/runner/lib/image_identity.sh" || {
+    echo "[ERROR] Failed to load image identity library: ${PRIMUS_ROOT}/runner/lib/image_identity.sh" >&2
+    exit 1
+}
 MEGATRON_BASE_DIR="${PRIMUS_ROOT}/examples/megatron/configs"
 MEGATRON_BRIDGE_BASE_DIR="${PRIMUS_ROOT}/examples/megatron_bridge/configs"
 TORCHTITAN_BASE_DIR="${PRIMUS_ROOT}/examples/torchtitan/configs"
@@ -897,7 +904,11 @@ collect_setup_identity() {
 
     SUITE_ROCM="unavailable"
     SUITE_FRAMEWORK="unavailable"
-    SUITE_IMAGE_DIGEST="${DOCKER_IMAGE:-none}"
+    # Marked from the start. With neither runtime on PATH -- a bare-metal run
+    # still naming a reference image -- nothing below reassigns this, and an
+    # unmarked tag would reach the image_digest column.
+    SUITE_IMAGE_DIGEST="${DOCKER_IMAGE:+unresolved:${DOCKER_IMAGE}}"
+    SUITE_IMAGE_DIGEST="${SUITE_IMAGE_DIGEST:-none}"
 
     cli=""
     if command -v docker >/dev/null 2>&1; then
@@ -907,7 +918,19 @@ collect_setup_identity() {
     fi
 
     if [[ -n "$cli" && -n "${DOCKER_IMAGE:-}" ]]; then
-        SUITE_IMAGE_DIGEST="$(one_line "$("$cli" image inspect --format '{{if .RepoDigests}}{{index .RepoDigests 0}}{{else}}{{.Id}}{{end}}' "$DOCKER_IMAGE" 2>/dev/null || echo "$DOCKER_IMAGE")")"
+        # Shared with runner/primus-cli-container.sh, so a container-mode run
+        # records the same digest here and in MLflow.
+        #
+        # Resolved HERE, on the host. In container mode the launcher resolves
+        # again after its own pull, so under `--pull always` against a tag
+        # re-pushed inside that window this manifest holds the pre-pull digest
+        # and the tracked run the post-pull one. Both are recorded, so the two
+        # are reconcilable.
+        SUITE_IMAGE_DIGEST="$(one_line "$(resolve_image_digest "$DOCKER_IMAGE" "$cli")")"
+        # Marked, not bare: image_digest is its own provenance column, where a
+        # tag would read as an identity two builds could share. Same marker the
+        # launcher uses.
+        [[ -n "$SUITE_IMAGE_DIGEST" ]] || SUITE_IMAGE_DIGEST="unresolved:${DOCKER_IMAGE}"
     fi
 
     # Both modes read the "ROCm version" field from amd-smi inside the image

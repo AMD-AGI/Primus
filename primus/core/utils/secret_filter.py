@@ -179,10 +179,12 @@ DIGEST = re.compile(r"^[0-9a-fA-F]{7,128}$")
 # to SHA(1|224|256|384|512)? loses SHA256SUM, SHA3_256 and FILE_HASHES, the
 # names a benchmark record uses. Hence the enumerated suffixes.
 #
-# PINS and REV are END-anchored: a word anchor would match PIN_MEMORY (a
-# dataloader setting) and REV_COUNT (a counter), while a field that really
-# holds one names it last (SUBMODULE_PINS, IMAGE_REV). The leading (^|_) lets
-# a bare "pins" or "rev" vouch like a bare "variant" does.
+# PINS, REV and IMAGE are END-anchored: a word anchor would match PIN_MEMORY
+# (a dataloader setting), REV_COUNT (a counter) and IMAGE_SESSION (a token
+# under a name that merely starts with it), while a field that really holds
+# one names it last (SUBMODULE_PINS, IMAGE_REV, PRIMUS_RUN_IMAGE). The leading
+# (^|_) lets a bare "pins", "rev" or "image" vouch like a bare "variant" does.
+# SUITE_IMAGE_DIGEST is covered by DIGEST, not by IMAGE.
 #
 # The SHA digit alternatives are longest-first on purpose: with 1|2|3 ahead of
 # 224|256|512 the engine takes the single digit, fails the lookahead and
@@ -198,7 +200,7 @@ DIGEST_NAME = re.compile(
             | BUILD_ID
             | VARIANT
         )(?=$|_)
-        | (^|_)(REV|PINS?)$                       # END-anchored: not PIN_MEMORY, not REV_COUNT
+        | (^|_)(REV|PINS?|IMAGE)$                 # END-anchored: not PIN_MEMORY, not IMAGE_SESSION
     )""",
     re.IGNORECASE | re.VERBOSE,
 )

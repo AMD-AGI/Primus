@@ -96,6 +96,14 @@ source "$RUNNER_DIR/lib/common.sh" || {
 # Now we can use common.sh functions
 PRIMUS_PATH="$(get_absolute_path "$RUNNER_DIR/..")"
 
+# Separate from common.sh so tools/perf and tools/auto_benchmark can source it:
+# one function, no trap.
+# shellcheck disable=SC1091
+source "$RUNNER_DIR/lib/image_identity.sh" || {
+    echo "[ERROR] Failed to load image identity library: $RUNNER_DIR/lib/image_identity.sh" >&2
+    exit 1
+}
+
 # Load config library (required)
 # shellcheck disable=SC1091
 source "$RUNNER_DIR/lib/config.sh" || {
@@ -347,11 +355,28 @@ if [[ -n "${container_config[options.env]:-}" ]]; then
     done <<< "${container_config[options.env]}"
 fi
 
+# Both names are COMPUTED below and passed with -e. Reserve them so the
+# auto-forward loop cannot also forward a host export: that becomes an inner
+# `--env`, which primus-cli-direct.sh exports after -e, so a stale digest
+# would replace the real one and nothing would warn.
+#
+# Only the digest is reserved out of SUITE_*; the rest of auto_benchmark's
+# record forwards through the loop below, which is why SUITE_ is in its prefix
+# list. The launcher's digest wins because it is computed last, after the
+# pull. On a direct run auto_benchmark's own value is inherited.
+#
+# PRIMUS_IMAGE is a user INPUT here, so it keeps forwarding. Reserving rather
+# than special-casing leaves an explicit `container.options.env` entry winning.
+for _generated_env in PRIMUS_RUN_IMAGE SUITE_IMAGE_DIGEST; do
+    env_keys_seen["$_generated_env"]=1
+done
+unset _generated_env
+
 # Auto-pass through common runtime/perf/network env vars into container when present.
 # This keeps container runs closer to direct-mode behavior without requiring users
 # to manually list every env var in config/CLI.
 while IFS= read -r env_key; do
-    [[ "$env_key" =~ ^(PRIMUS_|NCCL_|RCCL_|GLOO_|IONIC_|HIPBLASLT_) ]] || continue
+    [[ "$env_key" =~ ^(PRIMUS_|NCCL_|RCCL_|GLOO_|IONIC_|HIPBLASLT_|SUITE_) ]] || continue
     [[ -n "${env_keys_seen[$env_key]:-}" ]] && continue
 
     env_val="${!env_key-}"
@@ -518,6 +543,170 @@ CONTAINER_SCRIPT="\
     cd $PRIMUS_PATH && bash runner/primus-cli-direct.sh \"\$@\" 2>&1 && \
     echo [container ${NODE_RANK:-0}][INFO]: finished at \$(date +%Y.%m.%d) \$(date +%H:%M:%S)"
 
+# ---------------------------------------------------------------------------
+# Optional: authenticate to the container registry before the implicit pull.
+# On clusters whose compute nodes are not pre-logged-in, a private image
+# (e.g. docker.io/tasimage/primus:*) cannot be pulled and `docker run` fails
+# with "Unable to find image '<image>' locally" followed by a pull-access
+# error. Export DOCKER_LOGIN_USER and DOCKER_LOGIN_KEY (e.g. a Docker Hub PAT)
+# and the scheduler propagates them to every node (spur sbatch --export=ALL),
+# so the login+pull happens automatically at launch. DOCKER_LOGIN_REGISTRY is
+# optional and defaults to Docker Hub.
+# ---------------------------------------------------------------------------
+if [[ -n "${DOCKER_LOGIN_KEY:-}" && "$DRY_RUN_MODE" != "true" ]]; then
+    if [[ -z "${DOCKER_LOGIN_USER:-}" ]]; then
+        LOG_ERROR "[container] DOCKER_LOGIN_KEY is set but DOCKER_LOGIN_USER is empty."
+        exit 1
+    fi
+    LOG_INFO_RANK0 "[container] Logging in to registry ${DOCKER_LOGIN_REGISTRY:-docker.io} as ${DOCKER_LOGIN_USER}..."
+    if ! printf '%s' "${DOCKER_LOGIN_KEY}" | \
+        "$CONTAINER_RUNTIME" login ${DOCKER_LOGIN_REGISTRY:+"$DOCKER_LOGIN_REGISTRY"} -u "${DOCKER_LOGIN_USER}" --password-stdin; then
+        LOG_ERROR "[container] Registry login failed for user ${DOCKER_LOGIN_USER}."
+        exit 1
+    fi
+fi
+
+# The image has to be LOCAL before its digest can be read: otherwise an
+# inspect finds nothing on a fresh node, in CI, or on any new tag.
+#
+# The user's own --pull decides what `docker run` does below, so the launcher
+# must reach the same decision: pull differently and the recorded digest
+# describes another image. Both spellings reach CONTAINER_OPTS, last wins.
+PULL_POLICY=""
+for opt_i in "${!CONTAINER_OPTS[@]}"; do
+    case "${CONTAINER_OPTS[$opt_i]}" in
+        --pull=*)
+            PULL_POLICY="${CONTAINER_OPTS[$opt_i]#--pull=}"
+            ;;
+        --pull)
+            next_opt="${CONTAINER_OPTS[$((opt_i + 1))]:-}"
+            # A bare --pull carries no value, so it LEAVES what came before
+            # rather than overwriting it. Defensive: the config layer collapses
+            # duplicate keys first, so there is at most one --pull here today.
+            # `-*` not `--*`, so nothing flag-shaped is read as a value.
+            if [[ -n "$next_opt" && "$next_opt" != -* ]]; then
+                PULL_POLICY="$next_opt"
+            fi
+            ;;
+    esac
+done
+case "$PULL_POLICY" in
+    "") PULL_WHEN="missing" ;;  # no --pull given: the runtime's own default
+    always | newer) PULL_WHEN="always" ;;  # newer is podman's
+    never) PULL_WHEN="never" ;;
+    missing) PULL_WHEN="missing" ;;
+    # A spelling this does not model; the runtimes disagree on the full set.
+    # Defaulting would pull for a value that may mean "do not", then strip the
+    # flag so the runtime never sees it either. Hands off: the runtime decides.
+    *) PULL_WHEN="unmodelled" ;;
+esac
+
+# `missing` pulls only when ABSENT, as `docker run` does implicitly. Pulling
+# every time would re-point a locally built tag sharing a registry name, and
+# hit the registry from every node on every launch; a stale local tag should
+# record the local digest, since that is what runs.
+#
+# A failed pull does not stop the launch and is not rank-gated. Skipped under
+# --dry-run, which must not reach the network.
+IMAGE_DIGEST="$(resolve_image_digest "$DOCKER_IMAGE" "$CONTAINER_RUNTIME")"
+PULL_FAILED=""
+PULL_OK=""
+SHOULD_PULL=""
+if [[ "$DRY_RUN_MODE" != "true" ]]; then
+    case "$PULL_WHEN" in
+        always) SHOULD_PULL=1 ;;
+        missing)
+            if [[ -z "$IMAGE_DIGEST" ]]; then
+                # UNREADABLE, not absent: an unreachable daemon or a rejected
+                # format string leaves the image sitting locally, and pulling
+                # would re-point a local tag. So presence is asked directly --
+                # one call, only here, pairing nothing.
+                if ! "$CONTAINER_RUNTIME" image inspect "$DOCKER_IMAGE" >/dev/null 2>&1; then
+                    SHOULD_PULL=1
+                fi
+            fi
+            ;;
+        never | unmodelled) ;;  # the user's call
+    esac
+fi
+if [[ -n "$SHOULD_PULL" ]]; then
+    LOG_INFO_RANK0 "[container] pulling ${DOCKER_IMAGE} (--pull ${PULL_WHEN})..."
+    if "$CONTAINER_RUNTIME" pull "$DOCKER_IMAGE"; then
+        PULL_OK=1
+        IMAGE_DIGEST="$(resolve_image_digest "$DOCKER_IMAGE" "$CONTAINER_RUNTIME")"
+    else
+        # Reachable only under `always`/`newer`: the user asked for a fresh
+        # image, its --pull stays, so the runtime will retry and fail the
+        # launch. Claiming the local image runs would promise what cannot
+        # happen; downgrading would override an explicit --pull.
+        if [[ -n "$IMAGE_DIGEST" ]]; then
+            LOG_WARN "[container] pull failed for ${DOCKER_IMAGE}, and --pull ${PULL_WHEN} still applies; the runtime will retry it and the launch will likely fail"
+        else
+            PULL_FAILED=1
+            LOG_WARN "[container] pull failed for ${DOCKER_IMAGE}; the run will record the reference, unresolved"
+        fi
+    fi
+fi
+
+# The launcher has just pulled, so the runtime must not pull again: a second
+# round-trip per node, and a tag re-pushed between the two would leave the
+# recorded digest describing an image other than the one that runs.
+#
+# Only after a SUCCESSFUL pull. If ours failed, the runtime's --pull is the
+# remaining chance to get the image, so it stays and the retry survives.
+if [[ -n "$PULL_OK" ]]; then
+    filtered_opts=()
+    flt_i=0
+    flt_count=${#OPTION_ARGS[@]}
+    while [[ $flt_i -lt $flt_count ]]; do
+        flt_opt="${OPTION_ARGS[$flt_i]}"
+        flt_i=$((flt_i + 1))
+        case "$flt_opt" in
+            --pull=*)
+                continue
+                ;;
+            --pull)
+                # Drop its VALUE too -- but only if there is one. A bare
+                # `--pull` carries none, and skipping blindly would swallow
+                # whatever follows: `--pull --device /dev/kfd` would lose the
+                # --device and leave /dev/kfd as a positional, which the
+                # runtime reads as the image name. Same guard as the policy
+                # scanner above.
+                if [[ $flt_i -lt $flt_count && "${OPTION_ARGS[$flt_i]}" != -* ]]; then
+                    flt_i=$((flt_i + 1))
+                fi
+                continue
+                ;;
+        esac
+        filtered_opts+=("$flt_opt")
+    done
+    OPTION_ARGS=(${filtered_opts[@]+"${filtered_opts[@]}"})
+fi
+
+# The run records `unresolved:<ref>` either way, which says the digest is
+# missing but not why, so say which this is here -- except when the pull
+# already said so, or under --dry-run, which would warn about a run that is
+# not going to happen.
+if [[ -z "$IMAGE_DIGEST" && -z "$PULL_FAILED" && "${NODE_RANK:-0}" == "0" && "$DRY_RUN_MODE" != "true" ]]; then
+    LOG_WARN "[container] could not read an image digest for ${DOCKER_IMAGE}; the run will record the reference, unresolved"
+fi
+
+# PRIMUS_RUN_IMAGE, not PRIMUS_IMAGE: that name is already a user INPUT here --
+# tools/hybrid/run_hylo_1b_4mla12gdn.sh reads it and the hybrid guides tell
+# people to export it -- while this is an output describing what actually ran.
+# One name for both meanings puts a documented workflow and this record in
+# contradiction.
+OPTION_ARGS+=(-e "PRIMUS_RUN_IMAGE=${DOCKER_IMAGE}")
+# Always supplied, because the name is always RESERVED: a conditional -e would
+# leave the container with no digest at all when it cannot be resolved, while
+# every other SUITE_* still forwards and the reservation suppresses the host
+# value.
+#
+# The fallback is MARKED. docker_image and image_digest are separate
+# provenance columns downstream (tools/perf/extract_results), so a bare tag
+# there would read as an identity two builds of a tag could share.
+OPTION_ARGS+=(-e "SUITE_IMAGE_DIGEST=${IMAGE_DIGEST:-unresolved:$DOCKER_IMAGE}")
+
 # Build complete command array
 CMD=(
     "${CONTAINER_RUNTIME}"
@@ -558,29 +747,6 @@ LOG_INFO_RANK0 "[container] Would execute: ${CMD[*]}"
 if [[ "$DRY_RUN_MODE" == "true" ]]; then
     LOG_INFO "[container] Dry-run mode: command not executed"
     exit 0
-fi
-
-# ---------------------------------------------------------------------------
-# Optional: authenticate to the container registry before the implicit pull.
-# On clusters whose compute nodes are not pre-logged-in, a private image
-# (e.g. docker.io/tasimage/primus:*) cannot be pulled and `docker run` fails
-# with "Unable to find image '<image>' locally" followed by a pull-access
-# error. Export DOCKER_LOGIN_USER and DOCKER_LOGIN_KEY (e.g. a Docker Hub PAT)
-# and the scheduler propagates them to every node (spur sbatch --export=ALL),
-# so the login+pull happens automatically at launch. DOCKER_LOGIN_REGISTRY is
-# optional and defaults to Docker Hub.
-# ---------------------------------------------------------------------------
-if [[ -n "${DOCKER_LOGIN_KEY:-}" ]]; then
-    if [[ -z "${DOCKER_LOGIN_USER:-}" ]]; then
-        LOG_ERROR "[container] DOCKER_LOGIN_KEY is set but DOCKER_LOGIN_USER is empty."
-        exit 1
-    fi
-    LOG_INFO_RANK0 "[container] Logging in to registry ${DOCKER_LOGIN_REGISTRY:-docker.io} as ${DOCKER_LOGIN_USER}..."
-    if ! printf '%s' "${DOCKER_LOGIN_KEY}" | \
-        "$CONTAINER_RUNTIME" login ${DOCKER_LOGIN_REGISTRY:+"$DOCKER_LOGIN_REGISTRY"} -u "${DOCKER_LOGIN_USER}" --password-stdin; then
-        LOG_ERROR "[container] Registry login failed for user ${DOCKER_LOGIN_USER}."
-        exit 1
-    fi
 fi
 
 LOG_INFO "[container] Executing command..."
