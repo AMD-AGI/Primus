@@ -469,15 +469,26 @@ def test_grad_accumulation_equals_one_big_step():
         res = obj.compute_loss(outputs.model, batch, generator=torch.Generator().manual_seed(0))
         return res.loss, {}
 
+    def grads(engine):
+        return {n: p.grad.detach().clone() for n, p in engine.module.named_parameters() if p.grad is not None}
+
     a, b = build(lr=1e-3), build(lr=1e-3)
     batch = make_batch(0)
     a.optimizer_zero_grad()
     a.forward_backward_batch(batch, fixed_loss, loss_scale=1.0)
+    grads_a = grads(a)
     a.optimizer_step()
     b.optimizer_zero_grad()
     for _ in range(2):  # two identical micro-batches, each scaled 1/2
         b.forward_backward_batch(batch, fixed_loss, loss_scale=0.5)
+    grads_b = grads(b)
     b.optimizer_step()
+    # the gradients themselves, before the step: Adam divides the scale out of every update whose gradient is well above
+    # its epsilon and the clip rescales the rest, so the parameters after the step show a wrong loss scale only through
+    # the elements with the tiniest gradients
+    assert grads_a and grads_a.keys() == grads_b.keys()
+    for n in grads_a:
+        torch.testing.assert_close(grads_b[n], grads_a[n], rtol=1e-4, atol=1e-9)
     for pa, pb in zip(a.module.parameters(), b.module.parameters()):
         torch.testing.assert_close(pa, pb, rtol=1e-5, atol=1e-6)
 
