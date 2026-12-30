@@ -1,0 +1,12 @@
+# wan2_1_t2v_14b_480p29f-FP8-pretrain with MLflow run tracking ON.
+#
+# Everything comes from the base config; this file changes two things, so the
+# two stay in step rather than drifting as copies would.
+extends:
+  - wan2_1_t2v_14b_480p29f-FP8-pretrain.yaml
+
+exp_name: ${PRIMUS_EXP_NAME:wan2_1_t2v_14b_480p29f-FP8-pretrain-mlflow}
+
+modules:
+  pre_trainer:
+    config: wan_synthetic_pre_trainer_mlflow.yaml

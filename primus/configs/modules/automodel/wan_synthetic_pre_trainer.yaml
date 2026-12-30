@@ -7,6 +7,8 @@
 # builder to choke on. Everything else here is the same shape as pre_trainer.yaml.
 extends:
   - ../module_base.yaml
+  # No `mlflow:` block: this config does not track. For a tracked run
+  # use wan_synthetic_pre_trainer_mlflow.yaml, which composes this with mlflow.yaml.
 
 seed: 42
 
