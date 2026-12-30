@@ -8,7 +8,7 @@
 Tests for the import-free validation-timestep constants.
 
 The generic evaluation guard in ``eval_budget`` reads them, so they must not live
-in the diffusion forward step (torch and the Flux model utilities) or in the
+in the diffusion forward step (the Flux model utilities) or in the
 Energon task encoder, and the old import locations must keep working.
 """
 
@@ -75,12 +75,27 @@ def test_the_old_locations_re_export_rather_than_redefine():
 
 
 def test_the_evaluation_guard_does_not_import_the_forward_step_or_energon():
-    """In a fresh interpreter: another test importing them first would mask a regression."""
+    """In a fresh interpreter: another test importing them first would mask a regression.
+
+    Runs both branches of the guard, the accepting one and the rejecting one, so a heavy import
+    that only the rejection branch makes is caught as well.
+    """
     code = (
         "import sys\n"
         "from types import SimpleNamespace\n"
-        "from primus.backends.megatron.training.eval_budget import assert_mlperf_timestep_source\n"
+        "from primus.backends.megatron.training.eval_budget import (\n"
+        "    EvalCoverageError,\n"
+        "    assert_mlperf_timestep_source,\n"
+        ")\n"
         "assert_mlperf_timestep_source(SimpleNamespace(mlperf_mode=True, eval_timestep_source='dataset'))\n"
+        "try:\n"
+        "    assert_mlperf_timestep_source(\n"
+        "        SimpleNamespace(mlperf_mode=True, eval_timestep_source='equidistant')\n"
+        "    )\n"
+        "except EvalCoverageError:\n"
+        "    pass\n"
+        "else:\n"
+        "    sys.exit('the guard accepted equidistant timesteps under mlperf_mode')\n"
         "heavy = [m for m in sys.modules if m == 'megatron.energon'"
         " or m.endswith('training.diffusion.forward_step')"
         " or m.endswith('task_encoders.image')]\n"
@@ -88,5 +103,7 @@ def test_the_evaluation_guard_does_not_import_the_forward_step_or_energon():
         "sys.exit(1 if heavy else 0)\n"
     )
     env = dict(os.environ, PYTHONPATH=os.pathsep.join(p for p in sys.path if p))
-    result = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True)
+    result = subprocess.run(
+        [sys.executable, "-c", code], env=env, capture_output=True, text=True, timeout=300
+    )
     assert result.returncode == 0, result.stdout + result.stderr

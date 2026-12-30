@@ -150,14 +150,17 @@ def test_a_well_formed_split_reads_both_microbatches_in_order(validation_loader)
 @pytest.mark.parametrize(
     "bad_batch,message",
     [
+        # Every case but `absent` is refused in the cooker (the sidecar helper), before the sample
+        # reaches collate; the patterns for the range cases are the cooker's wording ("sample 'k7'
+        # carries 9"), which collate's own message does not match. Collate's checks are covered
+        # directly in test_task_encoders.py.
         pytest.param([1, _ABSENT, 2, 6], "1 of 4 samples lack a 'timestep' field.*k5", id="absent"),
-        pytest.param([1, 5, 2, 9], r"must be in \[0, 7\].*k7", id="out-of-range"),
-        pytest.param([1, 5, -1, 6], r"must be in \[0, 7\].*k6", id="negative"),
-        pytest.param([1, 5, 2.5, 6], "one integer per sample.*k6", id="float"),
-        pytest.param([1, 5, 2, True], "one integer per sample.*k7", id="bool"),
-        pytest.param([1, 5, [2, 3], 6], "one integer per sample.*k6", id="not-a-scalar"),
-        # all but `absent` are refused in the cooker (the sidecar helper); collate's own checks are
-        # covered directly in test_task_encoders.py
+        pytest.param([1, 5, 2, 9], r"must be in \[0, 7\]; sample 'k7' carries 9", id="out-of-range"),
+        pytest.param([1, 5, -1, 6], r"must be in \[0, 7\]; sample 'k6' carries -1", id="negative"),
+        pytest.param([1, 5, 2, 2**70], r"must be in \[0, 7\]; sample 'k7' carries", id="beyond-int64"),
+        pytest.param([1, 5, 2.5, 6], r"one integer per sample.*'k6' carries 2\.5", id="float"),
+        pytest.param([1, 5, 2, True], r"one integer per sample.*'k7' carries True", id="bool"),
+        pytest.param([1, 5, [2, 3], 6], r"one integer per sample.*'k6' carries \[2, 3\]", id="not-a-scalar"),
         pytest.param([1, 5, None, 6], "one integer per sample.*'k6' carries None", id="null"),
         pytest.param([1, "5", 2, 6], "one integer per sample.*'k5' carries '5'", id="string"),
         pytest.param([1, 5, 2, {"t": 7}], "one integer per sample.*'k7' carries", id="object"),
