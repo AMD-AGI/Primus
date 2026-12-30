@@ -305,6 +305,12 @@ def _split(g: torch.Tensor):
     return hi, lo
 
 
+def split2(t: torch.Tensor):
+    """The BF16 hi + lo pair of the contiguous FP32 tensor ``t`` (fewer than 2**31 elements):
+    hi = bf16(t), lo = bf16(t - hi), so hi + lo == t to 16 significant bits. One launch."""
+    return _split(t)
+
+
 def _dx_split(hi: torch.Tensor, lo: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
     dx = torch.empty(hi.shape[0], w.shape[1], dtype=torch.bfloat16, device=hi.device)
     block_m, block_h, launch = _DX_SPLIT_LAUNCH

@@ -91,6 +91,13 @@ muse_spark_router_bf16x3_gemm: false
 muse_spark_fused_qk_norm_rope: false
 # the logit soft-cap as Triton kernels (bitwise eager); inside the cross entropy with deferred_cross_entropy
 muse_spark_triton_softcap: false
+# routed experts as Primus-Turbo Mega MoE (fused dispatch / combine with the grouped GEMMs, post-norm
+# stage2; gfx1250, bf16, Turbo grouped GEMM experts, expert parallelism within one node)
+muse_spark_mega_moe: false
+# with it: the post-norm stage2 hides its communication in fused launches (false: one after another)
+muse_spark_mega_moe_post_norm_overlap: true
+# with it: at most this many micro-batches per merged expert wgrad (caps PRIMUS_TURBO_WGRAD_ACCUM_MERGE; null: no cap)
+muse_spark_mega_moe_wgrad_accum_merge: null
 
 mtp_num_layers: null
 expert_model_parallel_size: 1
@@ -106,6 +113,11 @@ muse_spark_vision: false
 muse_spark_vision_num_layers: null       # a depth cut of the tower (its first layers); null: all
 muse_spark_vision_trainable: false      # train the tower and projector (SFT image_qa); false: frozen
 muse_spark_vision_fp32: false        # keep the tower fp32 in a bf16 model (its bf16 gradients are noise)
+muse_spark_vision_flydsl_attention: false # the attention on Primus-Turbo's gfx1250 FlyDSL varlen kernels (bf16 operands; one call per layer)
+muse_spark_vision_fused_attention: false # with flydsl_attention: QKV split + RoPE as one launch around the FlyDSL kernels
+muse_spark_vision_bf16x3_gemm: false     # an fp32 tower's linear GEMMs as three bf16 GEMMs with fp32 accumulation (gfx1250)
+muse_spark_vision_bf16x1_backward: false # with bf16x3_gemm: the backward GEMMs from the leading bf16 pieces alone (1 GEMM instead of 3; gradients at bf16-operand precision)
+muse_spark_vision_lean_layers: false     # with fused_attention: the layers' operations as one loop (same bits, no module calls between them)
 muse_spark_vision_linear_backend: local  # local (Megatron's parallel linears, torch LayerNorm) or te
 muse_spark_vision_fields: null           # the tower's sizes; null: the loaded checkpoint's record (required then)
 muse_spark_image_token_id: 200092        # image placeholder (forward_with_images merges features there)

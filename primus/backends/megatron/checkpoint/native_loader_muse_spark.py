@@ -855,6 +855,48 @@ def build_model(margs):
     return model
 
 
+# The Primus fields PrimusTurboAttention reads from the global args (their Primus config
+# defaults: primus_turbo.yaml, primus_pipeline.yaml); the converter's args lack them.
+_TURBO_ATTENTION_ARGS = {
+    "use_sink_attention": False,
+    "sink_sliding_window": 0,
+    "sink_window_even_layers_only": True,
+    "enable_turbo_attention_float8": False,
+    "offload": False,
+    "offload_ops": "",
+}
+
+
+@contextlib.contextmanager
+def turbo_attention_build(margs):
+    """Build the decoder's core attention as Primus-Turbo's ``PrimusTurboAttention``, the module a
+    fine-tune with ``enable_primus_turbo`` and ``use_turbo_attention`` builds, so the checkpoint
+    holds that module's entries (its ``_extra_state``) and loads into the fine-tune unchanged.
+    Only the attention changes: the other modules' entries are the same with either provider.
+    The layer spec reads Megatron's ``TESpecProvider`` when it is built (``_spec_provider``);
+    it is swapped for the build and restored after."""
+    from megatron.core.extensions import transformer_engine_spec_provider as te_spec
+
+    from primus.backends.megatron.core.extensions.primus_turbo import (
+        PrimusTurboAttention,
+    )
+
+    for name, value in _TURBO_ATTENTION_ARGS.items():
+        if not hasattr(margs, name):
+            setattr(margs, name, value)
+    base = te_spec.TESpecProvider
+
+    class TurboAttentionSpecProvider(base):
+        def core_attention(self):
+            return PrimusTurboAttention
+
+    te_spec.TESpecProvider = TurboAttentionSpecProvider
+    try:
+        yield
+    finally:
+        te_spec.TESpecProvider = base
+
+
 @contextlib.contextmanager
 def deterministic_algorithms():
     """Torch's deterministic algorithms for the block, then the caller's setting (mode and
@@ -2032,8 +2074,12 @@ class MuseSparkConverter:
     # (29563) and deepseek (29561) loaders
     master_port = 29571
 
-    def __init__(self, log=None, num_layers=None, vision=False, vision_num_layers=None):
+    def __init__(
+        self, log=None, num_layers=None, vision=False, vision_num_layers=None, turbo_attention=False
+    ):
         self.log = log or (lambda *a: print(LOG_TAG, *a, flush=True))
+        # the decoder's attention as Primus-Turbo's (turbo_attention_build); False: TE's
+        self.turbo_attention = bool_flag(turbo_attention, "turbo_attention", False)
         self.num_layers = num_layers  # a depth cut (cut_to_layers); None: every layer
         # the vision tower (and its depth cut): the one choice the build (fields) and the
         # store (open_store) both follow
@@ -2108,8 +2154,10 @@ class MuseSparkConverter:
             margs = build_margs(fields, args, cfg)
             margs = common.init_megatron_single_process(margs, master_port or self.master_port, log=self.log)
             t_build = time.monotonic()
-            model = build_model(margs)
-            self.log(f"model built in {time.monotonic() - t_build:.1f} s")
+            with turbo_attention_build(margs) if self.turbo_attention else contextlib.nullcontext():
+                model = build_model(margs)
+            attention = "Primus-Turbo" if self.turbo_attention else "Transformer Engine"
+            self.log(f"model built in {time.monotonic() - t_build:.1f} s ({attention} attention)")
             # stream_into_model copies (copy_) into the model's own tensors, keeping their
             # dtypes, so these are the saved dtypes
             check_fp32_tensors(model.state_dict(), margs.num_layers)
@@ -2162,6 +2210,7 @@ def convert(
     vision=False,
     vision_num_layers=None,
     ckpt_format=common.DEFAULT_CKPT_FORMAT,
+    turbo_attention=False,
 ):
     """Full conversion, called by the posttrain conversion hook as
     ``convert(hf_dir, save_dir, dtype=..., tensor_parallel_size=..., pipeline_parallel_size=...,
@@ -2175,7 +2224,9 @@ def convert(
     text decoder only; True also maps the vision tower, adapter and projection (the
     checkpoint must have a ``vision_config``), cut to their first ``vision_num_layers``
     layers when set. The posttrain hook passes ``vision=True`` (and the cut) when the
-    fine-tune sets ``muse_spark_vision`` (:func:`hook_prepare`).
+    fine-tune sets ``muse_spark_vision`` (:func:`hook_prepare`). ``turbo_attention``: the
+    decoder's attention built as Primus-Turbo's (:func:`turbo_attention_build`); the hook passes
+    it when the fine-tune sets ``enable_primus_turbo`` and ``use_turbo_attention``.
 
     Any failure of this conversion (including a refusal before the claim, e.g. the size cap
     or a finished checkpoint) is written to ``failure_record_path(save_dir)``
@@ -2197,7 +2248,11 @@ def convert(
         except FileNotFoundError:
             pass  # no previous run's failure record to remove
         return MuseSparkConverter(
-            log=log, num_layers=num_layers, vision=vision, vision_num_layers=vision_num_layers
+            log=log,
+            num_layers=num_layers,
+            vision=vision,
+            vision_num_layers=vision_num_layers,
+            turbo_attention=turbo_attention,
         ).convert(
             hf_dir,
             save_dir,
@@ -2271,6 +2326,11 @@ def hook_prepare(ctx):
     if vision:
         kwargs.update(vision=True, vision_num_layers=vision_layers)
         suffix += "_" + _vision_tag(vision_layers)
+    # a fine-tune on Primus-Turbo's attention gets a checkpoint built with it (its own entries),
+    # in its own directory: a Transformer Engine attention conversion does not load into it
+    if planned_turbo_attention(a):
+        kwargs["turbo_attention"] = True
+        suffix += "_turboattn"
     return registry.ConvertPlan(
         convert_kwargs=kwargs,
         path_suffix=suffix,
@@ -2281,6 +2341,15 @@ def hook_prepare(ctx):
             planned_fields=getattr(a, "muse_spark_planned_vision", None) if vision else None,
         ),
         before_convert=_before_convert_with_cut(layers, vision=vision, vision_layers=vision_layers),
+    )
+
+
+def planned_turbo_attention(a):
+    """Whether the fine-tune's decoder attention is Primus-Turbo's: ``enable_primus_turbo`` and
+    ``use_turbo_attention`` (the command line first, then the config), as the training build's
+    spec provider decides."""
+    return bool_flag(a.enable_primus_turbo, "enable_primus_turbo", False) and bool_flag(
+        a.use_turbo_attention, "use_turbo_attention", False
     )
 
 
@@ -2382,6 +2451,8 @@ _TRAINING_KEYS = (
     "muse_spark_vision",
     "muse_spark_vision_num_layers",
     "muse_spark_vision_fields",
+    "enable_primus_turbo",
+    "use_turbo_attention",
 )
 
 

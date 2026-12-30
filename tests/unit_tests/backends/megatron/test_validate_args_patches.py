@@ -462,3 +462,106 @@ def test_validate_args_on_rocm_checks_mxfp8_on_gfx1250(monkeypatch):
     monkeypatch.setenv("NVTE_ROCM_ENABLE_MXFP8", "1")
     with pytest.raises(ValueError, match="fp8_recipe=mxfp8 on gfx1250"):
         validate_args_on_rocm(_make_args(fp8="e4m3", fp8_recipe="mxfp8"))
+
+
+class TestReferenceLrWarmupGuard:
+    """``reference_lr_warmup`` refusals must stop the run, which only the argument validation can.
+
+    ``run_patches`` logs a patch's exception and goes on, so a refusal raised inside the
+    warmup patch left the run training on the other formula. These tests go through the
+    wrapped ``validate_args``, the path a real launch takes.
+    """
+
+    def _validate(self, monkeypatch, **overrides):
+        # a run that has a warmup, unless the test says otherwise
+        overrides = {"lr_warmup_iters": 10, **overrides}
+        _install_fake_megatron(monkeypatch)
+        _silence_logging(monkeypatch)
+
+        import megatron.training.arguments as megatron_args
+
+        from primus.backends.megatron.patches.args.validate_args_patches import (
+            patch_validate_args,
+        )
+
+        patch_validate_args(_make_ctx())
+        return megatron_args.validate_args(_make_args(**overrides))
+
+    def test_refused_together_with_the_nemo_warmup(self, monkeypatch):
+        with pytest.raises(ValueError, match="mutually exclusive"):
+            self._validate(monkeypatch, reference_lr_warmup=True, nemo_aligned_lr_warmup=True)
+
+    def test_refused_with_batch_size_rampup(self, monkeypatch):
+        with pytest.raises(ValueError, match="rampup_batch_size"):
+            self._validate(monkeypatch, reference_lr_warmup=True, rampup_batch_size=["64", "64", "1000"])
+
+    @pytest.mark.parametrize("lr_warmup_init", [1e-6, 0.1])
+    def test_refused_with_a_warmup_that_does_not_start_at_zero(self, monkeypatch, lr_warmup_init):
+        with pytest.raises(ValueError, match="lr_warmup_init"):
+            self._validate(monkeypatch, reference_lr_warmup=True, lr_warmup_init=lr_warmup_init)
+
+    @pytest.mark.parametrize(
+        "settings",
+        [
+            {},
+            {"lr_warmup_fraction": None},
+            {"lr_warmup_fraction": 0.0},
+            {"lr_warmup_fraction": 0},
+            {"lr_warmup_iters": 0, "lr_warmup_samples": 0, "lr_warmup_fraction": None},
+            # Megatron does not reject a negative count; the scheduler's warmup is then empty as well
+            {"lr_warmup_iters": -5},
+            {"lr_warmup_samples": -8},
+            {"lr_warmup_fraction": -0.1},
+        ],
+        ids=[
+            "defaults",
+            "null fraction",
+            "zero fraction",
+            "zero int fraction",
+            "all zero",
+            "negative iterations",
+            "negative samples",
+            "negative fraction",
+        ],
+    )
+    def test_refused_when_no_warmup_is_configured(self, monkeypatch, settings):
+        """Nothing for the patch to replace: the scheduler's warmup branch would never run."""
+        with pytest.raises(ValueError, match="needs a warmup"):
+            self._validate(monkeypatch, reference_lr_warmup=True, **{"lr_warmup_iters": 0, **settings})
+
+    @pytest.mark.parametrize(
+        "settings",
+        [
+            {"lr_warmup_iters": 800},
+            {"lr_warmup_iters": 0, "lr_warmup_samples": 8192},
+            {"lr_warmup_iters": 0, "lr_warmup_fraction": 0.05},
+            {"lr_warmup_iters": 0, "lr_warmup_samples": 0, "lr_warmup_fraction": 0.05},
+        ],
+        ids=["iterations", "samples", "fraction", "fraction with zeros"],
+    )
+    def test_accepted_with_any_one_warmup_setting(self, monkeypatch, settings):
+        args = self._validate(monkeypatch, reference_lr_warmup=True, **settings)
+        assert args._validate_args_called is True
+
+    def test_accepted_on_its_own(self, monkeypatch):
+        args = self._validate(
+            monkeypatch,
+            reference_lr_warmup=True,
+            nemo_aligned_lr_warmup=False,
+            rampup_batch_size=None,
+            lr_warmup_init=0.0,
+        )
+        assert args._validate_args_called is True
+
+    @pytest.mark.parametrize(
+        "overrides",
+        [
+            {"nemo_aligned_lr_warmup": True},
+            {"rampup_batch_size": ["64", "64", "1000"]},
+            {"lr_warmup_init": 0.1},
+            {"lr_warmup_iters": 0},
+        ],
+    )
+    def test_the_other_warmups_are_untouched_when_the_key_is_off(self, monkeypatch, overrides):
+        args = self._validate(monkeypatch, reference_lr_warmup=False, **overrides)
+        assert args._validate_args_called is True

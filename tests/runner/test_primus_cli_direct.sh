@@ -386,9 +386,11 @@ test_slurm_env_derivation() {
     local_print_section "Test 12: SLURM env derivation (R2)"
 
     # Sub-test 12a: SLURM_JOB_ID + SLURM_NNODES + SLURM_NODEID -> NNODES /
-    # NODE_RANK derived.
+    # NODE_RANK derived. Clear any NNODES / NODE_RANK / MASTER_ADDR inherited
+    # from the caller (CI harnesses export them), since pre-set values win.
     local out_slurm
-    out_slurm=$(SLURM_JOB_ID=999 SLURM_NNODES=4 SLURM_NODEID=0 SLURM_NODELIST=node001 \
+    out_slurm=$(env -u NNODES -u NODE_RANK -u MASTER_ADDR \
+        SLURM_JOB_ID=999 SLURM_NNODES=4 SLURM_NODEID=0 SLURM_NODELIST=node001 \
         timeout 30 bash "$RUNNER_DIR/primus-cli-direct.sh" --dry-run -- benchmark gemm 2>&1 || true)
     assert_contains "$out_slurm" "SLURM detected" "SLURM detection log fires"
     assert_contains "$out_slurm" "NNODES=4" "NNODES derived from SLURM_NNODES"
@@ -419,7 +421,7 @@ test_slurm_env_derivation() {
     # variable" under set -u. The launcher must fall back to MASTER_ADDR=localhost
     # and the dry-run must reach the torchrun command line.
     local out_no_nodelist
-    out_no_nodelist=$(env -u SLURM_NODELIST SLURM_JOB_ID=999 SLURM_NNODES=4 SLURM_NODEID=0 \
+    out_no_nodelist=$(env -u SLURM_NODELIST -u NNODES -u NODE_RANK -u MASTER_ADDR SLURM_JOB_ID=999 SLURM_NNODES=4 SLURM_NODEID=0 \
         timeout 30 bash "$RUNNER_DIR/primus-cli-direct.sh" --dry-run -- benchmark gemm 2>&1 || true)
     assert_not_contains "$out_no_nodelist" "unbound variable" \
         "SLURM context with no SLURM_NODELIST does not crash on unbound MASTER_ADDR"

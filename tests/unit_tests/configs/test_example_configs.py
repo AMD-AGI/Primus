@@ -18,11 +18,14 @@ without importing megatron / torchtitan / jax (backends are only imported later,
 by `PrimusRuntime._initialize_adapter`).
 """
 
+import os
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from primus.core.config.primus_config import load_primus_config
+from primus.core.runtime.train_runtime import PrimusRuntime
 from primus.core.utils import file_utils
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -99,3 +102,34 @@ def test_example_config_loads(rel_path):
             f"{rel_path}: declares framework '{module.framework}' " f"but lives under examples/{backend}/"
         )
         assert hasattr(module, "params"), f"{rel_path}: module '{module.name}' resolved no params"
+
+
+_HIP_ADAM_SWITCHES = (
+    "PRIMUS_FUSED_ADAM_CLIP",
+    "PRIMUS_FUSED_ADAM_MCORE_MASTER",
+    "PRIMUS_FUSED_ADAM_BF16_GRAD",
+    "PRIMUS_FUSED_ADAM_BF16_WRITEBACK",
+    "PRIMUS_STATIC_BF16_LOSS_SCALE_CPU",
+)
+
+
+@pytest.mark.parametrize(
+    "name, hip_adam",
+    [
+        ("minimax_m3_1_flash-BF16-pretrain", True),
+        ("minimax_m3_1_flash-MXFP8-pretrain", True),  # through `extends`
+        ("minimax_m3-BF16-pretrain", False),  # the experiment both extend
+    ],
+)
+def test_minimax_m3_hip_adam_switches(monkeypatch, capsys, name, hip_adam):
+    """The M3.1-Flash experiments turn Primus's HIP Adam on in their `env:` block, whatever the shell has; the
+    M3 experiment leaves the environment as it is."""
+    monkeypatch.setattr("primus.core.backend.env_registry.mark_config_owned", lambda *keys: None)
+    with pytest.MonkeyPatch.context() as mp:  # restores os.environ, which the runtime writes directly
+        for key in _HIP_ADAM_SWITCHES:
+            mp.setenv(key, "0")
+        runtime = PrimusRuntime(args=None)
+        runtime.ctx = SimpleNamespace(config_path=EXAMPLES / "megatron/configs/MI455X" / f"{name}.yaml")
+        runtime._apply_config_env()
+        assert {os.environ[key] for key in _HIP_ADAM_SWITCHES} == {"1" if hip_adam else "0"}
+    assert "WARNING" not in capsys.readouterr().out

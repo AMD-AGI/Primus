@@ -310,6 +310,26 @@ def _np2(x: int) -> int:
     return 1 << max(0, (int(x) - 1).bit_length())
 
 
+# Only switch to smaller chunks when both padded Triton tiles fit this per-program budget.
+# The original launch remains the fallback, including for the wide path.
+_PLAN_HOT = 16384
+_PLAN_DEFAULT = (_SUB, 16)
+_PLAN_SMALL_CHUNK = (_SUB // 2, 32)
+
+
+def _plan_chunking(S: int, n_rows: int, K: int, NB: int):
+    """``(tokens per program, tokens per step)`` of :func:`_post_kernel` and :func:`_place_kernel`.
+
+    The outputs do not depend on it: entries are placed in token order and the chunk table comes from the row
+    totals. Smaller chunks expose more programs and larger steps reduce the work per program."""
+    tc, step = _PLAN_SMALL_CHUNK
+    nc = -(-S // tc)
+    # Match runs[RP, NCP] in _place_kernel and the one-hot [TT, KP, NBP] in both kernels.
+    if _np2(n_rows) * _np2(nc) <= _PLAN_HOT and step * _np2(K) * _np2(NB) <= _PLAN_HOT:
+        return _PLAN_SMALL_CHUNK
+    return _PLAN_DEFAULT
+
+
 def supported(B: int, H: int, S: int, n_blocks: int, topk: int) -> bool:
     """Shapes the fused path handles; anything else takes the original path. ``S`` is bounded
     through ``n_blocks`` (``S <= n_blocks * block_size``); the kernels take any ``S`` below that."""
@@ -423,15 +443,15 @@ def select_post_and_plan(
     NB = argmax.shape[-1]
     dev = topk_idx.device
     BG = B * H
-    tc = _SUB
-    nc = -(-S // tc)
     n_rows = BG * NB
+    tc, TT = _PLAN_DEFAULT if wide else _plan_chunking(S, n_rows, K, NB)
+    nc = -(-S // tc)
     bi = torch.empty((B, H, S, K), dtype=torch.int64, device=dev)
     keys = torch.empty((B, H, S, K), dtype=torch.int32, device=dev)
     keys_c = torch.empty_like(keys)
     dead = torch.empty((B, H, S, K), dtype=torch.bool, device=dev)
     table = torch.empty((B, H, S, K), dtype=torch.int32, device=dev)
-    NBP, KP, TT = _np2(NB), _np2(K), 16
+    NBP, KP = _np2(NB), _np2(K)
     if wide:
         NBP = 2  # no one-hot over the blocks: the counting part is compiled out
         runs = table  # placeholder, not written (COUNT off)

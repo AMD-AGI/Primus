@@ -17,8 +17,9 @@
 # so nothing here has to mutate the vendored third_party/maxdiffusion checkout.
 #
 # requirements-maxdiffusion.txt is deliberately separate from requirements-jax.txt
-# (which MaxText installs): it pins transformers 4.x for MaxDiffusion's Flax code,
-# and that pin must not be forced onto MaxText runs.
+# (which MaxText installs): its transformers pin is the version MaxDiffusion's Flax
+# compat shim (primus/backends/maxdiffusion/_shims) was validated against, and that
+# pin must not be forced onto MaxText runs.
 #
 # torch is installed here from a ROCm wheel source, which needs
 # --index-url/--find-links and therefore cannot live in the PyPI resolve of
@@ -248,10 +249,10 @@ else
   LOG_SUCCESS "torch/torchvision installed"
 fi
 
-# Apply the two site-package compatibility fixes required by the JAX 0.11
-# MaxDiffusion stack. Some AMD MaxText images already contain these changes,
-# while generic/TheRock JAX images do not. Keep this idempotent so the same
-# hook works in either environment.
+# Apply the site-package compatibility fix required by the JAX 0.11
+# MaxDiffusion stack. Some AMD MaxText images already contain it, while
+# generic/TheRock JAX images do not. Keep this idempotent so the same hook
+# works in either environment.
 LOG_INFO "Checking MaxDiffusion site-package compatibility..."
 python3 - <<'PY'
 from __future__ import annotations
@@ -261,26 +262,6 @@ from pathlib import Path
 
 
 site_packages = Path(sysconfig.get_paths()["purelib"])
-
-
-def patch_flax_t5() -> str:
-    """Use the JAX 0.11 names for jnp.clip keyword arguments."""
-    path = site_packages / "transformers/models/t5/modeling_flax_t5.py"
-    if not path.is_file():
-        raise RuntimeError(f"required Flax T5 module not found: {path}")
-
-    source = path.read_text()
-    patched = source.replace("a_min=", "min=").replace("a_max=", "max=")
-    if patched == source:
-        if "a_min=" in source or "a_max=" in source:
-            raise RuntimeError(f"failed to patch deprecated jnp.clip keywords in {path}")
-        return f"already compatible: {path}"
-
-    path.write_text(patched)
-    verify = path.read_text()
-    if "a_min=" in verify or "a_max=" in verify:
-        raise RuntimeError(f"deprecated jnp.clip keywords remain in {path}")
-    return f"patched JAX clip keywords: {path}"
 
 
 def patch_te_empty_axis() -> str:
@@ -324,7 +305,6 @@ def patch_te_empty_axis() -> str:
     return f"patched empty mesh axis handling: {path}"
 
 
-for result in (patch_flax_t5(), patch_te_empty_axis()):
-    print(f"[MaxDiffusion compatibility] {result}")
+print(f"[MaxDiffusion compatibility] {patch_te_empty_axis()}")
 PY
 LOG_SUCCESS "MaxDiffusion site-package compatibility checks passed"

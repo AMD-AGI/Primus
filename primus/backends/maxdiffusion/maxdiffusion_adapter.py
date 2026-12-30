@@ -35,6 +35,30 @@ from primus.core.utils.module_utils import log_rank_0, warning_rank_0
 # Where the Dockerfile clones/installs MaxDiffusion (`git clone ... /workspace/maxdiffusion`).
 _DEFAULT_MAXDIFFUSION_PATH = "/workspace/maxdiffusion"
 
+# Parent of the top-level `transformers_flax_compat` package (kept off the
+# `primus` import path so images can activate the same copy from a .pth file).
+_SHIMS_DIR = str(Path(__file__).resolve().parent / "_shims")
+
+
+def install_transformers_flax_compat() -> bool:
+    """Give MaxDiffusion back the Flax CLIP/T5 classes transformers 5 removed.
+
+    Must run before anything imports ``maxdiffusion``. No-op on transformers < 5.
+    """
+    # First on the path, so this checkout's copy wins over one an image installed. (If a .pth
+    # file already activated that one it stays; the log line below says which copy is in use.)
+    if _SHIMS_DIR not in sys.path:
+        sys.path.insert(0, _SHIMS_DIR)
+    import transformers_flax_compat
+
+    active = transformers_flax_compat.install()
+    if active:
+        log_rank_0(
+            "[Primus:maxdiffusion] transformers>=5: Flax CLIP/T5 compat shim active "
+            f"({os.path.dirname(transformers_flax_compat.__file__)})"
+        )
+    return active
+
 
 class MaxDiffusionAdapter(BackendAdapter):
     """BackendAdapter implementation for MaxDiffusion (JAX)."""
@@ -85,6 +109,8 @@ class MaxDiffusionAdapter(BackendAdapter):
                 if os.path.exists(ap) and ap not in sys.path:
                     sys.path.insert(0, ap)
                     log_rank_0(f"[Primus:maxdiffusion] sys.path.insert -> {ap}")
+
+        install_transformers_flax_compat()
 
         # Verify importability without importing heavy deps eagerly.
         import importlib.util
