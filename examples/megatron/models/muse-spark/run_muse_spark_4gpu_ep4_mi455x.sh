@@ -20,7 +20,7 @@
 #   deepep   -- Primus-Turbo DeepEP dispatcher + Turbo grouped GEMM experts (the yaml's default)
 #   megamoe  -- Primus-Turbo Mega MoE with the post-norm stage2 (muse_spark_mega_moe); needs a
 #               Primus-Turbo whose fused_mega_moe_stage2 takes post_norm_weight (AMD-AGI/Primus-Turbo#819)
-# DTYPE selects the recipe: BF16 (default) or MXFP8 (Mega MoE's experts stay bf16 with it).
+# DTYPE selects the recipe: BF16 (default) or MXFP8 (Mega MoE's experts run MXFP8 too).
 # Primus-Turbo: megamoe's merged expert wgrads need AMD-AGI/Primus-Turbo#895; the FlyDSL norm / SwiGLU backward
 # kernels come with AMD-AGI/Primus-Turbo#896 (without them the compiled backward runs); deepep's faster notify and
 # sync-free permute come with AMD-AGI/Primus-Turbo#897 / #898. See README.md.
