@@ -34,6 +34,9 @@ from primus.backends.diffusion.diffusers.models.wan.model import (  # noqa: E402
 from primus.backends.diffusion.diffusers.objectives.timesteps import (  # noqa: E402
     TimestepSampler,
 )
+from tests.unit_tests.backends.diffusion.diffusers.models import (  # noqa: E402
+    checkpoint_edit as ckpt,
+)
 
 CFG = dict(
     patch_size=(1, 2, 2),
@@ -73,6 +76,22 @@ def write_pipeline(root, boundary=B, with_index=True):
             json.dumps({"_class_name": "WanPipeline", "boundary_ratio": boundary})
         )
     return high, low
+
+
+@pytest.mark.parametrize("layout", ["single", "sharded"])
+def test_load_refuses_a_missing_or_an_unexpected_key(tmp_path, layout):
+    """A tiny expert saved by stock diffusers under ``transformer/``: the untouched copy loads, a copy with one key
+    dropped, one added, or both, is refused with the key names."""
+    stock = WanTransformer3DModel(**CFG)
+    ckpt.check_strict_load(
+        lambda path: PrimusWan22A14BTransformer.load(
+            {"load_from_pretrained_path": path, "stage": HIGH_NOISE, "boundary_ratio": B}
+        ),
+        stock,
+        tmp_path,
+        layout,
+        sub="transformer",
+    )
 
 
 # ---------------------------------------------------------------------------------------------- registration

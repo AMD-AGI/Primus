@@ -53,6 +53,7 @@ from typing import Mapping, Optional, Tuple
 from diffusers import WanTransformer3DModel
 
 from primus.backends.diffusion.diffusers.interface import Capabilities
+from primus.backends.diffusion.diffusers.models._loading import load_pretrained_strict
 from primus.backends.diffusion.diffusers.models._subfolder import resolve_subfolder
 from primus.backends.diffusion.diffusers.models.wan.model import (
     NUM_TRAIN_TIMESTEPS,
@@ -194,7 +195,8 @@ class PrimusWan22A14BTransformer(PrimusWanTransformer):
     # ---- loading -------------------------------------------------------------------------------------
     @classmethod
     def load(cls, config, torch_dtype=None) -> "PrimusWan22A14BTransformer":
-        """``from_pretrained`` of the chosen expert.
+        """``from_pretrained`` of the chosen expert. A checkpoint whose keys differ from the model's (missing or
+        unexpected) is refused, see :func:`load_pretrained_strict`.
 
         ``config``: ``load_from_pretrained_path`` (a Wan 2.2 A14B diffusers pipeline directory or hub id, or a bare
         expert directory such as a previous run's ``final/``), ``stage`` (required), ``boundary_ratio`` (explicit,
@@ -247,7 +249,7 @@ class PrimusWan22A14BTransformer(PrimusWanTransformer):
             ):
                 raise ValueError(f"{path} has no {subfolder}/config.json (the {stage} expert)")
         kwargs = {"torch_dtype": torch_dtype} if torch_dtype is not None else {}
-        model = cls.from_pretrained(path, subfolder=subfolder, **kwargs)
+        model = load_pretrained_strict(cls, path, subfolder=subfolder, **kwargs)
         directory = os.path.join(str(path), subfolder or "")
         sidecar = os.path.join(directory, SIDECAR)
         if os.path.isfile(sidecar):  # a checkpoint saved by this path
