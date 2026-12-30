@@ -5,7 +5,7 @@
 ###############################################################################
 
 """Flux on the diffusers path without the native model: hooks, packing, converter, stock-diffusers loading, QK-norm
-epsilon, init rules, load(), FLOPs (CPU, tiny). Native-vs-hf parity is in ``parity/test_flux_parity.py``."""
+epsilon, init rules, load(), FLOPs (CPU, tiny)."""
 
 import pytest
 

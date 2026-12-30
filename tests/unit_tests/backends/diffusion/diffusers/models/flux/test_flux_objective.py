@@ -4,8 +4,7 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""``flux_mlperf`` objective without the native model: inputs it needs, RNG use, eval timesteps, gradients (CPU, tiny).
-Native-vs-hf loss parity is in ``parity/test_flux_loss_parity.py``."""
+"""``flux_mlperf`` objective without the native model: inputs it needs, RNG use, eval timesteps, gradients (CPU, tiny)."""
 
 import pytest
 
