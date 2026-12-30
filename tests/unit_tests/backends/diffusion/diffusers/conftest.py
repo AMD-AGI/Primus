@@ -24,6 +24,9 @@ _HERE = Path(__file__).resolve().parent
 _REQUIREMENTS = _HERE.parents[4] / "primus" / "backends" / "diffusion" / "diffusers" / "requirements.txt"
 _REQUIRES_DIFFUSERS = re.compile(r"^# requires-diffusers", re.MULTILINE)
 _HAVE_DIFFUSERS = importlib.util.find_spec("diffusers") is not None
+# The install the skip and error messages name: the three pinned packages, as constraints and without their
+# dependencies, so torch and torchao stay as the image has them (``-r requirements.txt`` would replace torchao).
+_INSTALL = "pip install --no-deps -c primus/backends/diffusion/diffusers/requirements.txt diffusers transformers peft"
 
 
 def unmet_pins(requirements_path=_REQUIREMENTS, version_of=metadata.version):
@@ -66,7 +69,7 @@ def pytest_ignore_collect(collection_path, config):
         "installed packages do not satisfy primus/backends/diffusion/diffusers/requirements.txt: "
         + "; ".join(_UNMET)
         if _UNMET
-        else "diffusers is not installed (pip install -r primus/backends/diffusion/diffusers/requirements.txt)"
+        else f"diffusers is not installed ({_INSTALL})"
     )
     if config.getoption("--require-diffusers", default=False):
         raise pytest.Collector.CollectError(
