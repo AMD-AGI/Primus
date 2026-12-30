@@ -337,7 +337,7 @@ policy and flash attention as the Wan 2.1 14B preset; low-noise expert via `over
 synthetic 16 x 8 x 60 x 104 latents, 2 samples per GPU; `conservative` base variant like the other measurement recipes). Both presets set
 `primus_diffusion_parallel.activation_checkpointing: true`. AC is expected to be needed for Wan 2.2 A14B on one 288 GB
 GPU (no run with AC off has been made); it costs some step time. The Wan 2.1 14B pretrain preset (32,760 tokens/sample)
-sets it too, on the same estimate.
+sets it too: a run of that preset with it off ran out of memory in the first forward.
 
 ## Flux (MLPerf recipe on the diffusers layout)
 
