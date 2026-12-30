@@ -681,14 +681,25 @@ def _records(mllogger):
 
 
 def _count_evaluations(mt):
-    """Replace the fake ``evaluate`` with one that records each call; returns the record list."""
+    """Replace the fake ``evaluate`` with one that records each call; returns the record list.
+
+    It returns what Megatron's ``evaluate`` and the other fakes here return: a tuple whose first
+    item is the loss dict.
+    """
     calls = []
-    mt.evaluate = lambda *a, **k: (calls.append(1), {"loss": 0.500})[1]
+    mt.evaluate = lambda *a, **k: (calls.append(1), ({"loss": 0.500},))[1]
     return calls
 
 
 class _DoValidCannotBeCleared(SimpleNamespace):
-    """Megatron args whose ``do_valid`` stays set: the early stop's clearing of it raises."""
+    """Megatron args whose ``do_valid`` stays set: the early stop's clearing of it raises.
+
+    ``clear_attempts`` records the value of each attempt to set it.
+    """
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.clear_attempts = []
 
     @property
     def do_valid(self):
@@ -696,6 +707,7 @@ class _DoValidCannotBeCleared(SimpleNamespace):
 
     @do_valid.setter
     def do_valid(self, value):
+        self.clear_attempts.append(value)
         raise RuntimeError("do_valid is read-only")
 
 
@@ -706,6 +718,10 @@ class TestEvaluationAfterRunStop:
     validates once more whenever do_valid is set. That evaluation's records, and
     a second run_stop if it also meets the target, would follow the run_stop that
     ended the run.
+
+    Flux does not skip a repeated iteration, so every call after run_stop reaches
+    the run_stop guard whatever its iteration; test_a_skipped_evaluation_is_logged
+    pins that the guard is what returns.
     """
 
     def test_convergence_clears_do_valid(self, monkeypatch):
@@ -731,16 +747,28 @@ class TestEvaluationAfterRunStop:
         assert _run_stops(mllogger) == ["success"]
         emitted = _records(mllogger)
 
-        _evaluate_at(mt, 512)
+        _evaluate_at(mt, 1024)
 
         assert _records(mllogger) == emitted
+
+    def test_a_skipped_evaluation_is_logged(self, monkeypatch):
+        import primus.backends.megatron.patches.mlperf_logging_patches as patches_module
+
+        mt, _, _ = _flux_run_with_eval_loss(monkeypatch, 0.500)
+        _evaluate_at(mt, 512)
+        messages = []
+        monkeypatch.setattr(patches_module, "log_rank_0", lambda message, *a, **k: messages.append(message))
+
+        _evaluate_at(mt, 1024)
+
+        assert messages == ["[MLPerf] run_stop already logged; skipping the evaluation at step 1024"]
 
     def test_a_second_run_stop_is_never_emitted(self, monkeypatch):
         """run_stop is EXACTLY_ONE, and the repeat evaluation also converges."""
         mt, _, mllogger = _flux_run_with_eval_loss(monkeypatch, 0.500)
 
         _evaluate_at(mt, 512)
-        _evaluate_at(mt, 512)
+        _evaluate_at(mt, 1024)
 
         assert _run_stops(mllogger) == ["success"]
 
@@ -750,25 +778,38 @@ class TestEvaluationAfterRunStop:
         _evaluate_at(mt, 512)
 
         calls = _count_evaluations(mt)
-        result = mt.evaluate_and_print_results("p", lambda: None, None, [MagicMock()], 512, None, MagicMock())
+        result = mt.evaluate_and_print_results(
+            "p", lambda: None, None, [MagicMock()], 1024, None, MagicMock()
+        )
 
         assert calls == [] and result is None
 
-    def test_no_evaluation_runs_when_clearing_do_valid_failed(self, monkeypatch):
-        """Clearing do_valid only logs a warning when it fails; the guard still holds."""
+    @pytest.mark.parametrize("post_stop_iteration", [512, 1024])
+    def test_no_evaluation_runs_when_clearing_do_valid_failed(self, monkeypatch, post_stop_iteration):
+        """Clearing do_valid only logs a warning when it fails; the guard still holds.
+
+        512 is the call Megatron makes after the loop, at the iteration that stopped the run.
+        """
         import sys
+
+        import primus.backends.megatron.patches.mlperf_logging_patches as patches_module
 
         mt, megatron_args, mllogger = _flux_run_with_eval_loss(monkeypatch, 0.500)
         stuck = _DoValidCannotBeCleared(**{k: v for k, v in vars(megatron_args).items() if k != "do_valid"})
         monkeypatch.setattr(sys.modules["megatron.training"], "get_args", lambda: stuck)
+        logged = []
+        monkeypatch.setattr(patches_module.logger, "warning", lambda message, *a, **k: logged.append(message))
 
         _evaluate_at(mt, 512)
         assert _run_stops(mllogger) == ["success"] and stuck.do_valid is True
+        assert stuck.clear_attempts == [False]
+        assert logged == ["Could not set args.train_iters/do_valid for early stop"]
         emitted = _records(mllogger)
         calls = _count_evaluations(mt)
-        _evaluate_at(mt, 512)
+        _evaluate_at(mt, post_stop_iteration)
 
         assert calls == [] and _records(mllogger) == emitted
+        assert stuck.clear_attempts == [False]  # still the one attempt: the guard does not retry
 
     def test_an_aborted_run_also_closes_the_log(self, monkeypatch):
         """``converged`` would miss this; the guard keys on run_stop having fired."""
@@ -779,7 +820,7 @@ class TestEvaluationAfterRunStop:
         emitted = _records(mllogger)
         calls = _count_evaluations(mt)
 
-        _evaluate_at(mt, 300)
+        _evaluate_at(mt, 600)
 
         assert _records(mllogger) == emitted and calls == []
 

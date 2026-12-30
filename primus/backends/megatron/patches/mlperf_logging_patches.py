@@ -464,8 +464,10 @@ def patch_mlperf_logging(ctx: PatchContext):
         # run_stop (the test-set evaluation, an aborted run, a failed
         # clearing), so "no evaluation after run_stop" holds structurally
         # rather than by call ordering. Neither the evaluation nor its records
-        # happen; pretrain() ignores the return value.
+        # happen; Megatron's callers (train() in the loop, pretrain() after it)
+        # ignore the return value.
         if mlperf_logger.run_stopped:
+            log_rank_0(f"[MLPerf] run_stop already logged; skipping the evaluation at step {iteration}")
             return None
 
         mlperf_logger.on_validation_start(iteration)
@@ -582,8 +584,8 @@ def patch_mlperf_logging(ctx: PatchContext):
                     megatron_args.train_iters = iteration
                     # Breaking the loop returns into pretrain(), which runs one
                     # more validation whenever do_valid is set. That evaluation
-                    # is past run_stop, which is EXACTLY_ONE: the run_stop guard
-                    # at the top of the wrapper would skip it, and clearing
+                    # is past run_stop, which is EXACTLY_ONE: one of the two early
+                    # returns at the top of the wrapper would skip it, and clearing
                     # do_valid saves the call.
                     megatron_args.do_valid = False
                 except Exception:
