@@ -29,8 +29,13 @@ from megatron.energon import (
     basic_sample_keys,
     stateless,
 )
+from megatron.energon.errors import FatalSampleError
 
 logger = logging.getLogger(__name__)
+
+# MLPerf Flux validation evaluates each sample at a fixed timestep drawn from
+# {0/8, ..., 7/8}; forward_step turns the stored integer into sigma = t / 8.
+NUM_VALIDATION_TIMESTEPS = 8
 
 
 # ============================================================================
@@ -66,6 +71,99 @@ class DiffusionSample(Sample):
     logvar: Optional[torch.Tensor] = None
     caption: str = ""
     timestep: Optional[torch.Tensor] = None
+
+
+def _sidecar_timestep(sample: dict) -> Optional[torch.Tensor]:
+    """The ``timestep`` of a sample's JSON sidecar as an int64 scalar, or None without the field.
+
+    Both cookers read it here. The only accepted value is an integer that is not a bool: a null,
+    a string, a float, a list or an object raises ``FatalSampleError`` naming the sample. Energon's
+    error handler logs any other exception raised while cooking, skips the sample and reads on
+    (see ``_collate_timesteps``), so ``torch.tensor(value)`` failing on such a value would drop the
+    sample from an evaluation without a trace beyond a traceback on stdout.
+    """
+    if "json" not in sample:
+        return None
+    import json as json_mod
+
+    raw = sample["json"]
+    if isinstance(raw, dict):
+        decoded = raw
+    elif isinstance(raw, bytes):
+        decoded = json_mod.loads(raw.decode("utf-8"))
+    else:
+        decoded = json_mod.loads(raw)
+    if "timestep" not in decoded:
+        return None
+    value = decoded["timestep"]
+    if isinstance(value, bool) or not isinstance(value, (int, np.integer)):
+        raise FatalSampleError(
+            f"'timestep' must be one integer per sample (not null, a bool, a float, a string, a list or "
+            f"an object); sample {sample.get('__key__')!r} carries {value!r} ({type(value).__name__})."
+        )
+    return torch.tensor(int(value))
+
+
+def _collate_timesteps(samples) -> Optional[torch.Tensor]:
+    """Stack per-sample validation timesteps, validating every sample.
+
+    Checking only ``samples[0]`` would let a partially-ingested shard drop the
+    field for a whole batch, silently downgrading evaluation to the positional
+    fallback in forward_step, or crash inside ``torch.stack`` with no
+    indication of which sample was at fault.
+
+    Every failure raises ``FatalSampleError``. Energon's error handler logs any
+    other exception raised by ``task_encoder.batch``, skips the batch and reads
+    on, giving up only after 100 failures in a row, so a plain ``ValueError``
+    would turn an evaluation over a malformed split into one over a different,
+    partly repeated set of samples, with a traceback on stdout as the only trace.
+
+    Returns None when no sample carries a timestep (the training split).
+    """
+    present = [s.timestep is not None for s in samples]
+    if not any(present):
+        return None
+
+    if not all(present):
+        missing = [s.__key__ for s, ok in zip(samples, present) if not ok]
+        raise FatalSampleError(
+            f"{len(missing)} of {len(samples)} samples lack a 'timestep' field: "
+            f"{missing[:8]}{' ...' if len(missing) > 8 else ''}. The batch mixes "
+            f"samples from shards ingested with and without the timestep column; "
+            f"re-ingest the validation split so every sidecar carries it."
+        )
+
+    # Per sample, before stacking: torch.stack promotes a mix of dtypes, which would hide a bool
+    # or a float among integers, and a mix of shapes fails with a bare RuntimeError.
+    malformed = [
+        (s.__key__, str(s.timestep.dtype), tuple(s.timestep.shape))
+        for s in samples
+        if s.timestep.dtype.is_floating_point
+        or s.timestep.dtype.is_complex
+        or s.timestep.dtype == torch.bool
+        or s.timestep.ndim != 0
+    ]
+    if malformed:
+        raise FatalSampleError(
+            f"'timestep' must be one integer per sample (not a bool or a float); "
+            f"{len(malformed)} sample(s) carry something else, as (key, dtype, shape): "
+            f"{malformed[:8]}{' ...' if len(malformed) > 8 else ''}."
+        )
+
+    stacked = torch.stack([s.timestep for s in samples])
+
+    out_of_range = (stacked < 0) | (stacked >= NUM_VALIDATION_TIMESTEPS)
+    if bool(out_of_range.any()):
+        offenders = [
+            (s.__key__, int(t)) for s, bad, t in zip(samples, out_of_range.tolist(), stacked.tolist()) if bad
+        ]
+        raise FatalSampleError(
+            f"'timestep' must be in [0, {NUM_VALIDATION_TIMESTEPS - 1}]; "
+            f"{len(offenders)} sample(s) out of range: {offenders[:8]}"
+            f"{' ...' if len(offenders) > 8 else ''}."
+        )
+
+    return stacked
 
 
 # ============================================================================
@@ -143,19 +241,7 @@ def cook_preencoded_diffusion(sample: dict) -> DiffusionSample:
         caption = str(caption) if caption else ""
 
     # Extract timestep from JSON sidecar (MLPerf validation datasets)
-    timestep = None
-    if "json" in sample:
-        import json as json_mod
-
-        raw = sample["json"]
-        if isinstance(raw, dict):
-            decoded = raw
-        elif isinstance(raw, bytes):
-            decoded = json_mod.loads(raw.decode("utf-8"))
-        else:
-            decoded = json_mod.loads(raw)
-        if "timestep" in decoded:
-            timestep = torch.tensor(decoded["timestep"])
+    timestep = _sidecar_timestep(sample)
 
     return DiffusionSample(
         **basic_sample_keys(sample),
@@ -238,19 +324,7 @@ def cook_preencoded_numpy_diffusion(sample: dict) -> DiffusionSample:
     if mean is None:
         raise ValueError(f"Sample missing 'mean.bytes'. Got: {list(sample.keys())}")
 
-    timestep = None
-    if "json" in sample:
-        import json as json_mod
-
-        raw = sample["json"]
-        if isinstance(raw, dict):
-            decoded = raw
-        elif isinstance(raw, bytes):
-            decoded = json_mod.loads(raw.decode("utf-8"))
-        else:
-            decoded = json_mod.loads(raw)
-        if "timestep" in decoded:
-            timestep = torch.tensor(decoded["timestep"])
+    timestep = _sidecar_timestep(sample)
 
     return DiffusionSample(
         **basic_sample_keys(sample),
@@ -328,8 +402,9 @@ class EncodedDiffusionTaskEncoder(DefaultTaskEncoder[DiffusionSample, DiffusionS
             batch["mean"] = torch.stack([s.mean for s in samples])
             batch["logvar"] = torch.stack([s.logvar for s in samples])
 
-        if samples[0].timestep is not None:
-            batch["timestep"] = torch.stack([s.timestep for s in samples])
+        timesteps = _collate_timesteps(samples)
+        if timesteps is not None:
+            batch["timestep"] = timesteps
 
         return batch
 

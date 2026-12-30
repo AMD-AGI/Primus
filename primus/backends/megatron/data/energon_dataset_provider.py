@@ -43,6 +43,7 @@ from primus.backends.megatron.training.eval_batch import (
 )
 from primus.backends.megatron.training.eval_budget import (
     assert_eval_budget_samples_applied,
+    assert_mlperf_timestep_source,
     assert_val_worker_divisibility,
     get_val_num_workers,
 )
@@ -258,10 +259,15 @@ class EnergonDatasetProvider(DatasetProvider):
                 ]
                 log_rank_0(f"Created {len(valid_dataloaders)} validation dataloaders")
             except Exception as e:
-                # An evaluation-only run has nothing else to do, and a recipe that sized the
-                # evaluation in samples asked for that evaluation: for either, a broken
-                # validation split is an error, not a reason to finish having done nothing.
-                if skip_train or getattr(args, "eval_budget_samples", None) is not None:
+                # An evaluation-only run has nothing else to do, a recipe that sized the
+                # evaluation in samples asked for that evaluation, and an MLPerf run is
+                # stopped by its evaluation: for any of them a broken validation split is an
+                # error, not a reason to finish having done nothing (no evaluation, no run_stop).
+                if (
+                    skip_train
+                    or getattr(args, "eval_budget_samples", None) is not None
+                    or getattr(args, "mlperf_mode", False)
+                ):
                     raise
                 log_rank_0("=" * 80)
                 log_rank_0("WARNING: Could not create validation dataloaders")
@@ -288,14 +294,19 @@ class EnergonDatasetProvider(DatasetProvider):
     def _check_evaluation_config(args: Any) -> None:
         """Refuse an evaluation shape that would not read what it reports.
 
-        Both checks are pure functions of the arguments, and both run before
+        The checks are pure functions of the arguments, and all run before
         anything is built and outside the block in ``create_dataloaders`` that
         turns validation construction errors into "evaluation disabled". The
-        worker check is skipped when evaluation is off, as no loader is built.
+        worker and timestep checks are skipped when evaluation is off, as no
+        loader is built.
+
+        Reading every sample is not enough if they are read at timesteps the
+        split never paired them with, hence the timestep check.
         """
         assert_eval_budget_samples_applied(args)
         if args.eval_iters > 0:
             assert_val_worker_divisibility(args)
+            assert_mlperf_timestep_source(args)
 
     @staticmethod
     def _require_dataloader_restore(args: Any) -> bool:

@@ -34,6 +34,7 @@ __all__ = [
     "DEFAULT_VAL_NUM_WORKERS",
     "EvalCoverageError",
     "assert_eval_budget_samples_applied",
+    "assert_mlperf_timestep_source",
     "assert_val_worker_divisibility",
     "get_val_num_workers",
     "resolve_eval_iters",
@@ -111,6 +112,58 @@ def assert_val_worker_divisibility(args) -> None:
         f"short leave the tail of their slice unread, so the reported sample count would exceed "
         f"the count actually evaluated.\n"
         f"Valid val_num_workers for this shape: {suggestions}"
+    )
+
+
+def assert_mlperf_timestep_source(args) -> None:
+    """Refuse injected validation timesteps in an MLPerf run.
+
+    ``resolve_validation_timesteps`` takes the dataset's ``timestep`` column
+    whenever the batch carries one, so a split ingested with that column is
+    evaluated correctly under either source setting. One combination is left
+    unsafe: shards ingested without the column, read under
+    ``eval_timestep_source='equidistant'``. There the positional fallback
+    injects ``t = index % 8``, which does not reproduce the pairing of image
+    to timestep the published split defines, and the run reports a val_loss
+    indistinguishable in the logs from a correct one.
+
+    The MLPerf recipes set ``dataset`` and close that cell for themselves, but
+    ``trainer_base.yaml`` defaults to ``equidistant`` for the diffusion recipes
+    that have no annotated split, so the protection would otherwise rest on
+    every future submission recipe remembering to override it. A submission
+    has no legitimate use for injected timesteps, so make the combination
+    unreachable rather than merely avoidable.
+
+    Runs with ``mlperf_mode`` off are left alone. Called where the validation
+    loaders are built, ahead of the handler there that turns a construction
+    failure into "evaluation disabled"; ``eval_timestep_source`` is also a
+    Primus-only key, which reaches ``args`` only after the ``build_args`` phase
+    has run, so a ``build_args`` patch could not read it.
+    """
+    if not getattr(args, "mlperf_mode", False):
+        return
+
+    # Imported here to keep this module free of the diffusion forward step, which
+    # pulls in torch and the Flux model utilities; the evaluation budget is also
+    # resolved from a build_args patch.
+    from primus.backends.megatron.training.diffusion.forward_step import (
+        DATASET_TIMESTEPS,
+    )
+
+    source = getattr(args, "eval_timestep_source", None)
+    if source == DATASET_TIMESTEPS:
+        return
+
+    raise EvalCoverageError(
+        f"mlperf_mode is set but eval_timestep_source is {source!r}, which lets "
+        f"validation fall back to injecting t = index % 8 when the shards carry "
+        f"no per-sample 'timestep' column. That reproduces neither the timesteps "
+        f"nor the image-to-timestep pairing of the published val split, and it "
+        f"fails silently: the loss it reports looks exactly like a correct one. "
+        f"Set eval_timestep_source: {DATASET_TIMESTEPS} in the recipe, and point "
+        f"the run at a val split ingested with the timestep column "
+        f"(primus/configs/data/megatron/diffusion/preprocessing/mlperf_flux1_val.yaml) "
+        f"so the requirement is met rather than merely asserted."
     )
 
 

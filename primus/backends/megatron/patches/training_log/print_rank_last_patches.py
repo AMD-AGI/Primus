@@ -34,6 +34,7 @@ from typing import Any, List, Optional
 
 import torch
 
+from primus.backends.megatron.training import token_count
 from primus.core.patches import PatchContext, get_args, register_patch
 from primus.core.utils import logger as primus_logger
 from primus.core.utils.module_utils import log_rank_0, warning_rank_0
@@ -473,6 +474,20 @@ class ThroughputAverageExtension:
                         f"compute per GPU (TFLOP/s/GPU): {tflops_value:.1f} (avg {avg_tflops:.1f})"
                     )
 
+    def _unpadded_tokens(self, counted, elapsed_s: float) -> str:
+        """`` | unpadded tokens/s/GPU: <rate> (<share> % of the computed tokens)`` when the data
+        path counts the tokens it really runs (``token_count``: variable-length SFT batches), else
+        an empty string. ``counted`` is ``token_count.take`` for the line's iterations. The rate is
+        the samples' own tokens of this rank's replica in them, scaled to every replica, per GPU
+        and per second of the line's own step time; the tokens/s/GPU before it counts
+        ``seq_length`` per sample."""
+        if counted is None or not self._world_size:
+            return ""
+        computed, unpadded, iterations = counted
+        replicas = int(getattr(self._args, "data_parallel_size", 1) or 1)
+        rate = unpadded * replicas / int(self._world_size) / max(elapsed_s * iterations, 1e-6)
+        return f" | unpadded tokens/s/GPU: {rate:.1f} ({100.0 * unpadded / computed:.0f} % of the computed tokens)"
+
     def inject(self, log_string: str, parsed: Optional[TrainingLogInfo] = None) -> str:
         """
         Update ``parsed`` with running-average TFLOP and token throughput.
@@ -489,6 +504,9 @@ class ThroughputAverageExtension:
                 return log_string
 
             iteration = parsed.iteration
+            # Taken on every line, also one that prints no token throughput: a later line then
+            # holds its own iterations only.
+            counted = token_count.take(parsed.consumed_samples)
 
             # ---------------- TFLOPs ----------------
             self._inject_tflops(parsed)
@@ -550,6 +568,7 @@ class ThroughputAverageExtension:
                 parsed.segments[idx] = (
                     f"{parsed.segments[idx]} "
                     f" | tokens/s/GPU inst/harmonic mean: {token_value:.1f}/{avg_tokens:.1f}"
+                    f"{self._unpadded_tokens(counted, elapsed_s)}"
                 )
 
             # String result is ignored by the main patch when parsed is provided.
