@@ -40,9 +40,10 @@ def _note(reason: str, detail: str) -> None:
 
     Logging cannot run inside a compiled graph, so this call is left out of it, and at the first call
     Dynamo breaks the graph here in every frame it is tracing. Callers test ``reason in _seen`` first,
-    which Dynamo guards on, so the processor recompiles once without the call. The frames that call the
-    processor, such as a compiled FLUX block's forward, keep the break they compiled first, so the block
-    runs as several graphs on every step.
+    which Dynamo guards on, so the processor recompiles once without the call. The frames traced during
+    that first call, such as the forward of the first compiled FLUX block to reach it, keep the break, so
+    every block that shares that forward runs as several graphs on every step. In a FLUX model these are
+    the dual-stream blocks. Blocks whose forward is first traced later compile without the break.
     """
     if reason in _seen:
         return

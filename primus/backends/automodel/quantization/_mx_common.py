@@ -260,8 +260,8 @@ def build_gemm_config(settings: MXSettings):
     layout, which FlyDSL refuses, so neither is a setting: both are fixed off here. ``mx_scale_rounding_mode``
     reaches the MXFP4 quantizers of the backward, and the MXFP8 quantizer takes no such mode. The library
     named by ``mx_gemm_backend`` is the default of the forward GEMM through the outer configuration and of
-    both backward GEMMs through ``fp4_backward``. It is a default only:
-    Primus-Turbo's own GEMM backend setting still takes precedence, and the swap warns when it does
+    both backward GEMMs through ``fp4_backward``. It is a default only: Primus-Turbo's own GEMM backend
+    setting and its auto-tune both take precedence, and the swap warns when either does
     (``warn_if_backend_overridden``).
     """
     from primus_turbo.pytorch.core.backend import BackendType

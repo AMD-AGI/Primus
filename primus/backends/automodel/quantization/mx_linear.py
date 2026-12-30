@@ -117,6 +117,8 @@ def replace_linears(module, module_name: str, *, fp8_safe_only: bool = False) ->
     The settings are checked here first, then the Primus-Turbo operation and the fields of its configuration,
     all before the walk, because an exception here stops the run. Whether the device supports MX is
     Primus-Turbo's to check: an unsupported GPU fails at the first forward, with the operation's own reason.
+    After the walk, and only if a layer was converted, the swap warns when Primus-Turbo's own GEMM backend
+    setting or its auto-tune moves the GEMMs off ``mx_gemm_backend``. A malformed setting raises there.
     """
     settings = _mx_common.resolve_settings()
     _mx_common.require_turbo()

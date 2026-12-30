@@ -6,8 +6,9 @@
 """Turn on Inductor options from ``primus_perf`` keys, before any model is compiled.
 
 Two Inductor options were reachable only through ``TORCHINDUCTOR_*`` environment variables, and some
-PyTorch builds read no variable for ``combo_kernels`` at all. They become keys of this backend, named
-after the Inductor options as the Megatron backend's ``torch_compile`` keys are, both false by default:
+PyTorch builds read no variable for ``combo_kernels`` at all. The Megatron backend sets them from
+``torch_compile`` keys named after the options. Here they become ``primus_perf`` keys named ``inductor_``
+followed by the option's name, both false by default:
 
 - ``primus_perf.inductor_combo_kernels``: launch independent kernels of a compiled graph (small
   reductions, casts, copies) as one combined kernel. Not bit-identical to separate kernels: a combined

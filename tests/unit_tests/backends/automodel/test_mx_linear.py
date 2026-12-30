@@ -459,8 +459,9 @@ class TestWithoutTorch:
 
 def _install_fake_turbo(monkeypatch, *, float8_fields=None, with_gemm_fp8=True):
     """Stand-ins for the parts of Primus-Turbo that the layer touches: the two configuration classes, the
-    enums they take, ``BackendType`` and ``gemm_fp8``, which computes a plain matmul (so autograd works) and
-    records every call. ``float8_fields`` replaces the fields of the fake ``Float8QuantConfig`` and
+    enums they take, ``BackendType``, ``PrecisionType``, a backend manager that pins and tunes nothing, and
+    ``gemm_fp8``, which computes a plain matmul (so autograd works) and records every call.
+    ``float8_fields`` replaces the fields of the fake ``Float8QuantConfig`` and
     ``with_gemm_fp8=False`` leaves ``gemm_fp8`` out, to stand in for a Primus-Turbo without #800 and #826.
 
     Every real ``primus_turbo`` module is removed from ``sys.modules`` first (``monkeypatch`` restores them):

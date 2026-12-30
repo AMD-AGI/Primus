@@ -63,8 +63,9 @@ modules:
 
     overrides:
       model:
-        # The Hugging Face Hub id instead of the preset's local path: fetched automatically wherever the hub is
-        # reachable (pretrain mode reads only the transformer config). Set a local directory to run offline.
+        # The Hugging Face Hub id instead of the preset's local path: fetched automatically wherever the hub
+        # is reachable (pretrain mode reads only the transformer config). Set a local directory to run
+        # offline.
         pretrained_model_name_or_path: black-forest-labs/FLUX.1-schnell
         # The q/k RMSNorm + RoPE op reads the fused QKV projection's output.
         fuse_qkv_projections: true
