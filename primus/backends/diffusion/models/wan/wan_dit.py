@@ -370,10 +370,7 @@ class WanAttentionBlock(nn.Module):
         context_lens,
         sp_group: Optional[dist.ProcessGroup] = None,
     ):
-        # Memory-critical:
-        # `e` can be very large ([B, seq_len, 6, dim]). Keeping it in fp32 and
-        # doing broadcast add in fp32 easily OOMs for Wan2.1 (more tokens).
-        # Align to x.dtype (bf16/fp16) like `wan_new` implementation.
+        # e is [B, 1 or local_tokens, 6, dim]. A singleton broadcasts over the token axis.
         e = e.to(dtype=x.dtype)
         modulation = self.modulation.to(dtype=x.dtype)
         e = (modulation.unsqueeze(0) + e).chunk(6, dim=2)
@@ -425,12 +422,27 @@ class Head(nn.Module):
         self.modulation = nn.Parameter(torch.randn(1, 2, dim) / dim**0.5)
 
     def forward(self, x, e):
-        # Align modulation embedding dtype to x (saves memory vs fp32 broadcast).
+        # e is [B, 1 or local_tokens, dim], as in the blocks above.
         e = e.to(dtype=x.dtype)
         modulation = self.modulation.to(dtype=x.dtype)
         e = (modulation.unsqueeze(0) + e.unsqueeze(2)).chunk(2, dim=2)
         x = self.head(self.norm(x) * (1 + e[1].squeeze(2)) + e[0].squeeze(2))
         return x
+
+
+def _local_time_conditioning(embedding, x, valid_tokens):
+    """Broadcast one FP32 conditioning row to the valid tokens on this rank."""
+    padding = x.size(1) - valid_tokens
+    # Expand before the cast so backward sums token gradients in FP32. Reducing
+    # into a singleton in FP16 can overflow even without sequence parallelism.
+    if padding or (embedding.requires_grad and embedding.dtype != x.dtype):
+        embedding = embedding.expand(-1, valid_tokens, *embedding.shape[2:])
+    embedding = embedding.to(dtype=x.dtype)
+    if padding:
+        # Only Ulysses padding gets zeros. Ordinary video padding keeps its timestep.
+        zeros = embedding.new_zeros(embedding.size(0), padding, *embedding.shape[2:])
+        embedding = torch.cat((embedding, zeros), dim=1)
+    return embedding
 
 
 class WanModel(nn.Module):
@@ -555,29 +567,39 @@ class WanModel(nn.Module):
         assert seq_lens.max() <= seq_len
         x = torch.cat([torch.cat([u, u.new_zeros(1, seq_len - u.size(1), u.size(2))], dim=1) for u in x])
 
-        # time embeddings
-        if t.dim() == 1:
-            # [B] -> [B, seq_len]: per-sample timestep broadcast across the sequence.
-            # Must unsqueeze before expand, otherwise the batch dim (B) is wrongly
-            # aligned with seq_len and breaks for batch_size > 1.
-            t = t.unsqueeze(1).expand(t.size(0), seq_len)
+        # A [B] timestep is shared across the video. A [B, S] input can vary by token.
+        project_once = t.dim() == 1
+        time_len = 1 if project_once else seq_len
         with torch.amp.autocast("cuda", dtype=torch.float32):
             bt = t.size(0)
             t_flat = t.flatten()
             e = self.time_embedding(
-                sinusoidal_embedding_1d(self.freq_dim, t_flat).unflatten(0, (bt, seq_len)).float()
+                sinusoidal_embedding_1d(self.freq_dim, t_flat).unflatten(0, (bt, time_len)).float()
             )
             e0 = self.time_projection(e).unflatten(2, (6, self.dim))
             assert e.dtype == torch.float32 and e0.dtype == torch.float32
 
-        # Cast large modulation tensors back to model dtype early to reduce peak memory.
-        e = e.to(dtype=x.dtype)
-        e0 = e0.to(dtype=x.dtype)
+        if not project_once:
+            # Convert full per-token tensors before splitting to limit peak memory.
+            e = e.to(dtype=x.dtype)
+            e0 = e0.to(dtype=x.dtype)
 
-        # --- Ulysses SP: split sequence-dim tensors across SP ranks ---
         original_seq_len = None
+        valid_tokens = seq_len
         if sp_group is not None:
+            if project_once:
+                # Keep the scaled backward gather in sp_split, with one FP32 row per rank.
+                sp_size = dist.get_world_size(sp_group)
+                e = e.expand(-1, sp_size, -1)
+                e0 = e0.expand(-1, sp_size, -1, -1)
             (x, e, e0), original_seq_len = sp_split([x, e, e0], dim=1, group=sp_group)
+            if project_once:
+                start = dist.get_rank(sp_group) * x.size(1)
+                valid_tokens = max(0, min(x.size(1), seq_len - start))
+
+        if project_once:
+            e = _local_time_conditioning(e, x, valid_tokens)
+            e0 = _local_time_conditioning(e0, x, valid_tokens)
 
         # context (text embeddings — NOT sliced, full text on every SP rank)
         context_lens = None
