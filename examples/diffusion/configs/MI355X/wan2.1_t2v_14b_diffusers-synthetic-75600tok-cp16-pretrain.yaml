@@ -57,7 +57,7 @@ modules:
         profile: wan_reference
 
       # backend: flash selects the Primus-Turbo flash attention kernel (bf16); sdpa leaves the hook off and runs torch SDPA.
-      # An explicit flash needs Primus-Turbo; setup fails (nothing is silently downgraded) without it.
+      # An explicit flash needs Primus-Turbo; the model build fails (after the weights load; nothing is silently downgraded) without it.
       primus_diffusion_attention:
         backend: flash
 
