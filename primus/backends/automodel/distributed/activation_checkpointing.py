@@ -480,8 +480,10 @@ def apply_keeping_self_attention(
     them is not declared safe, each wrapped block compiles with both reuses off
     (``compile_keeping_outputs_intact``), so a kept op nobody vouched for is protected by default; when every
     one is, the blocks compile with Inductor's settings. Declarations for ops that are not kept are ignored. The
-    self-attention outputs need no declaration: the attention backward saves them. Other compiled code keeps
-    Inductor's settings either way.
+    self-attention outputs need no declaration: the attention backward saves them, as long as the compiler's
+    ``activation_memory_budget`` stays at its default, which nothing in Primus changes (below it the partitioner
+    may recompute an attention output instead of saving it, which leaves the kept one exposed). Other compiled code
+    keeps Inductor's settings either way.
 
     Upstream issue: https://github.com/pytorch/pytorch/issues/201158. Remove the keep-safe compile once the torch
     version in use has the fix.
