@@ -1,0 +1,188 @@
+work_group: ${PRIMUS_TEAM:amd}
+user_name: ${PRIMUS_USER:root}
+exp_name: ${PRIMUS_EXP_NAME:muse_spark_816B_A42B-sft-image-qa-1gpu-proxy}
+workspace: ${PRIMUS_WORKSPACE:./output}
+
+# Muse-Spark-Open-816B-A42B image question answering SFT proxy on ONE MI455X (gfx1250, 432 GB):
+# the fine-tune of examples/mlperf/muse_spark_open (trainable vision tower and projector, the loss
+# on the answer tokens, each question's mean) at a size one GPU holds and without the gated model or
+# the dataset: the first 4 released text layers with 64 experts top-8 (the BF16 pretraining proxy's
+# text model, muse_spark_816B_A42B-BF16-pretrain-1gpu-proxy.yaml), the whole vision tower (50
+# layers), and synthetic rows (mock_data: random weights, images with the size mix of a photo
+# dataset whose longest side is 1024, capped at 1600 image tokens, ~70 text tokens). A benchmark
+# of the step, not a fine-tune: nothing is loaded and nothing converges.
+#
+# The MI455X settings are the pretraining proxy's (see its header for each): FlyDSL attention,
+# FlyDSL grouped GEMM with the merged expert wgrad, the compiled norm / gate regions, the fused QK
+# norm + RoPE, the HIP Adam with the clip in its kernel, the batched small gradients, no host waits.
+# One switch more than there: PRIMUS_FUSED_ADAM_TOKEN_GRAD_SCALE=1 leaves the per-token loss's
+# gradient scale (1 / num_tokens over every gradient buffer after the backward) to that Adam kernel:
+# the buffers hold unscaled gradients until the optimizer step. Unset: the buffers are scaled.
+# The vision tower's switches are described where they are set below.
+#
+# Batches: sft_image_qa_pad_multiple 64 pads a micro-batch to its longest sample rounded up to a
+# multiple of 64 (the FlyDSL attention's block) instead of to seq_length, and sends the patches
+# without padding. PRIMUS_SFT_PAD_MULTIPLE=0 gives the fixed layout (every sample padded to 2048
+# tokens). The log's tokens/s/GPU counts seq_length per sample in both layouts; the field after
+# it, unpadded tokens/s/GPU, counts the samples' own tokens: compare that one, or the step times.
+# The LM head and the loss run on the answer tokens only (sft_supervised_rows_head;
+# PRIMUS_SFT_ROWS_HEAD=false runs the head on every position, the trainer's default).
+# The batch is copied to the GPU without waiting for it and the image merge reads the token ids on
+# the host (sft_nonblocking_batch): the next step's forward is launched while the optimizer runs.
+# PRIMUS_SFT_NONBLOCKING_BATCH=false gives the trainer's default, blocking copies.
+# One GPU is one data-parallel rank: the gradient reduce-scatter and the parameter all-gather of every
+# bucket are identities and are skipped (ddp_skip_single_rank_grad_reduce; ~120 collective calls a step
+# on the host). PRIMUS_DDP_SKIP_SINGLE_RANK=false issues them. Groups of two or more ranks are unchanged.
+#
+# Memory: 403-412 GB of the 432 GB at 64 experts and MBS 1. MBS 2 needs PRIMUS_NUM_EXPERTS=32
+# (peak 350 GB) and takes 4-8% less time per sample there; PRIMUS_SFT_LENGTH_BUCKET then puts
+# samples of similar length into one micro-batch.
+#
+# Run (one GPU):
+#   GPUS_PER_NODE=1 bash ./runner/primus-cli direct -- train posttrain \
+#     --config examples/megatron/configs/MI455X/muse_spark_816B_A42B-BF16-sft-image-qa-1gpu-proxy.yaml
+
+env:
+  PRIMUS_FUSED_ADAM_CLIP: "1"
+  PRIMUS_FUSED_ADAM_BF16_WRITEBACK: "1"
+  PRIMUS_FUSED_ADAM_TOKEN_GRAD_SCALE: "1"
+  PRIMUS_STATIC_BF16_LOSS_SCALE_CPU: "1"
+  PRIMUS_TURBO_GRAD_OWNERSHIP: "1"
+  PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT: "1"
+  PRIMUS_TURBO_WGRAD_ACCUM_MERGE: "2"
+
+modules:
+  post_trainer:
+    framework: megatron
+    config: sft_trainer.yaml
+
+    model: ${PRIMUS_MODEL:muse_Spark_Open_816B_A42B}.yaml
+    overrides:
+      stage: sft
+      # log
+      stderr_sink_level: DEBUG
+      log_interval: 1
+      log_avg_skip_iterations: 2
+      log_avg_reset_interval: 50
+      disable_wandb: true
+      disable_tensorboard: true
+
+      # proxy shape: first 4 released layers, one EP-4 rank's 64 experts, the whole vision tower
+      num_layers: 4
+      num_experts: ${PRIMUS_NUM_EXPERTS:64}
+      moe_router_topk: 8
+      muse_spark_vision: true
+      muse_spark_vision_trainable: true
+      # the recipe's fp32 tower; false: a bf16 tower (about half the tower's time on gfx1250)
+      muse_spark_vision_fp32: ${PRIMUS_VISION_FP32:true}
+      # the tower's attention on Primus-Turbo's gfx1250 FlyDSL varlen kernels (bf16 operands,
+      # fp32 accumulation; one call per layer)
+      muse_spark_vision_flydsl_attention: ${PRIMUS_VISION_FLYDSL_ATTENTION:true}
+      # needs the switch above: the QKV split and the RoPE around those kernels as one Triton
+      # launch (the tower's step is bound by the host's launch rate once its attention is fast)
+      muse_spark_vision_fused_attention: ${PRIMUS_VISION_FUSED_ATTENTION:true}
+      # the fp32 tower's linear GEMMs as three bf16 GEMMs with fp32 accumulation (16 significant
+      # bits of both operands; no effect on a bf16 tower)
+      muse_spark_vision_bf16x3_gemm: ${PRIMUS_VISION_BF16X3_GEMM:true}
+      # a tier of the fp32 tower, off by default (needs the bf16x3 GEMM): the backward GEMMs of
+      # those linears from the leading bf16 pieces alone (one GEMM instead of three). The forward,
+      # and so the features and the loss, stay fp32-level; the gradients carry bf16 operand rounding
+      muse_spark_vision_bf16x1_backward: ${PRIMUS_VISION_BF16X1_BACKWARD:false}
+      # needs the fused attention: the layers' operations as one loop instead of through Megatron's
+      # layer modules: the same kernels and bits, without the host time between them (the tower's
+      # forward is host-bound)
+      muse_spark_vision_lean_layers: ${PRIMUS_VISION_LEAN_LAYERS:true}
+      hidden_dropout: 0.0
+      attention_dropout: 0.0
+
+      # data: synthetic image-QA rows (sft/image_qa_dataset.py, MockImageQADataset), read in order
+      mock_data: true
+      sft_conversation_format: image_qa
+      sft_mock_image_qa_rows: 4096
+      sft_image_max_tokens: 1600
+      sft_max_image_patches: 8192
+      sft_image_qa_pad_multiple: ${PRIMUS_SFT_PAD_MULTIPLE:64}
+      sft_image_qa_length_bucket: ${PRIMUS_SFT_LENGTH_BUCKET:0}
+      sft_supervised_rows_head: ${PRIMUS_SFT_ROWS_HEAD:true}
+      sft_nonblocking_batch: ${PRIMUS_SFT_NONBLOCKING_BATCH:true}
+      dataloader_type: single
+      seq_length: ${PRIMUS_SEQ_LENGTH:2048}
+      max_position_embeddings: ${PRIMUS_MAX_POSITION_EMBEDDINGS:4096}
+
+      # hyper parameters; the loss: each question's mean answer-token loss, averaged over questions
+      train_iters: ${TRAIN_ITERS:20}
+      micro_batch_size: ${MBS:1}
+      global_batch_size: ${GBS:2}
+      calculate_per_token_loss: true
+      sft_loss_average: sample
+      optimizer: adam
+      lr: 1.25e-6
+      min_lr: 0.0
+      lr_warmup_iters: ${PRIMUS_LR_WARMUP_ITERS:2}
+      lr_decay_style: cosine
+      weight_decay: 0.1
+      adam_beta1: 0.9
+      adam_beta2: 0.95
+      clip_grad: 1.0
+
+      # parallel: one GPU
+      tensor_model_parallel_size: 1
+      pipeline_model_parallel_size: 1
+      expert_model_parallel_size: 1
+      expert_tensor_parallel_size: 1
+      context_parallel_size: 1
+      sequence_parallel: false
+      overlap_grad_reduce: true
+      overlap_param_gather: true
+      gradient_accumulation_fusion: false
+      grad_accum_group: 2
+      grad_accum_first_write: true
+      # one rank: the buckets' reduce-scatter / all-gather are identities (see the header)
+      ddp_skip_single_rank_grad_reduce: ${PRIMUS_DDP_SKIP_SINGLE_RANK:true}
+
+      # benchmark only (as the pretraining proxy): no NaN check, no host waits
+      check_for_nan_in_loss_and_grad: false
+      moe_skip_idle_dtoh_sync: true
+      light_log_sync: true
+      light_log_sync_events: true
+
+      # optimizer: FP32 master weights and moments
+      use_distributed_optimizer: true
+      use_precision_aware_optimizer: false
+
+      # no checkpoint (random weights), no evaluation
+      finetune: false
+      auto_continue_train: false
+      load: null
+      pretrained_checkpoint: null
+      save: null
+      save_interval: 1000000
+      disable_last_saving: true
+      ckpt_format: torch_dist
+      eval_iters: 0
+      eval_interval: 1000000
+      sft_eval_generation: false
+      mlperf_mode: false
+
+      # Muse Spark on MI455X
+      muse_spark_compile_norms: true
+      muse_spark_fused_qk_norm_rope: true
+      muse_spark_triton_softcap: true
+      muse_spark_norm_wgrad_accum: true
+      grad_accum_batch_small: true
+      muse_spark_router_bf16x3_gemm: true
+
+      # Primus-Turbo: grouped GEMM experts and FlyDSL sliding-window attention
+      enable_primus_turbo: true
+      use_turbo_attention: true
+      use_turbo_grouped_gemm: true
+      turbo_grouped_gemm_backend: bf16:flydsl
+      turbo_grouped_gemm_wgrad_accum_fusion: true
+      use_turbo_deepep: false
+      moe_token_dispatcher_type: alltoall
+      moe_permute_fusion: true
+
+      # Fused CE (TE) on the soft-capped logits, its gradient built in backward
+      cross_entropy_loss_fusion: true
+      cross_entropy_fusion_impl: te
+      deferred_cross_entropy: true

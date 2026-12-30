@@ -92,6 +92,32 @@ def test_gated_residual_backward_math_matches_autograd(dtype, tol, with_post_wei
 # ---- CPU: eligibility and the switch ----
 
 
+def test_a_compiled_region_has_room_for_its_variants_at_changing_shapes(monkeypatch):
+    """A region compiles once per variant of its argument types and again, dynamic, once a shape
+    changes (variable-length batches): five variants at changing lengths are ten graphs, above
+    Dynamo's default limit of 8, which ``fullgraph=True`` turns into a hard failure."""
+    import torch._dynamo
+
+    real = torch.compile
+    monkeypatch.setattr(cn.torch, "compile", lambda fn, **kw: real(fn, backend="eager", **kw))  # no codegen
+    monkeypatch.setattr(cn, "_COMPILED", {})
+    monkeypatch.setattr(torch._dynamo.config, "recompile_limit", 8)
+
+    def region(x, a=None, b=None, c=None):
+        for extra in (a, b, c):
+            if extra is not None:
+                x = x * extra
+        return x + 1.0
+
+    t = torch.full((4,), 2.0)
+    variants = [(), (t,), (None, t), (t, t), (None, None, t)]
+    for seq in (6, 9, 12):
+        for extra in variants:
+            out = cn.compiled(region)(torch.ones(seq, 4), *extra)
+            assert out.shape == (seq, 4) and out[0, 0] == 1.0 + 2.0 ** sum(e is not None for e in extra)
+    assert torch._dynamo.config.recompile_limit == cn.RECOMPILE_LIMIT
+
+
 def _param(shape=(8,), device="cpu", dtype=torch.bfloat16, main_dtype=torch.float32, main_shape=None):
     p = torch.nn.Parameter(torch.zeros(shape, device=device, dtype=dtype))
     p.main_grad = torch.zeros(main_shape or shape, device=device, dtype=main_dtype)

@@ -219,6 +219,25 @@ def test_the_record_comes_from_a_checkpoint_megatron_loads(tmp_path, warned):
         vision_fields_from_hf(cfg)
 
 
+def test_mock_data_runs_the_tower_without_a_checkpoint(tmp_path, warned):
+    # a benchmark on synthetic data loads nothing: said once, the fields left to the config
+    for flag in (True, "true"):
+        warned.clear()
+        a = run_patch(mock_data=flag, muse_spark_vision_fields=dict(SMALL))
+        assert a.muse_spark_vision_fields == SMALL
+        assert len(warned) == 1 and "RANDOM weights" in warned[0]
+    assert run_patch(mock_data=True).muse_spark_vision_fields is None  # the released sizes
+    # every other run that loads nothing is still refused
+    for flag in (False, "false", None):
+        with pytest.raises(SystemExit, match="loads no checkpoint"):
+            run_patch(mock_data=flag)
+    # a mock run that loads a checkpoint is checked as any other
+    converted = ckpt_dir(tmp_path / "converted", SMALL)
+    warned.clear()
+    a = run_patch(mock_data=True, pretrained_checkpoint=str(converted))
+    assert a.muse_spark_vision_fields == SMALL and not any("RANDOM" in w for w in warned)
+
+
 def test_the_log_names_the_cut_depth(tmp_path, warned, monkeypatch):
     logged = []
     monkeypatch.setattr(rec, "log_rank_0", lambda m, *a, **k: logged.append(m))

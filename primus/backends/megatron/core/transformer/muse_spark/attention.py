@@ -171,7 +171,9 @@ class MuseSparkSelfAttention(SelfAttention):
                 f"[Primus:muse_spark] layer {self.layer_number}: fused gated QKV + Q/K norm "
                 f"{'+ RoPE ' if rope else '(NoPE) '}shape={tuple(mixed_qkv.shape)}"
             )
-        return query, key, value, gate.reshape(*gate.shape[:2], -1, hn)
+        # [sq, b, ng, np / ng * hn], a view of mixed_qkv: _apply_output_gate takes it as is (the o_norm gate kernel
+        # reads it in place, the other paths make it contiguous)
+        return query, key, value, gate
 
     def _split_norm_rope(self, mixed_qkv, freqs, rope, heads, hn):
         """Megatron's unfused split, Q / K norms and RoPE, for an input the fused kernel does not take."""

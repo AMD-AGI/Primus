@@ -100,7 +100,8 @@ def _primus_router_args_present():
 
 # The expert indices / probs the dispatchers take, attached to the routing map by the fused top-k routing
 # (``extensions/_triton/router_topk.py``): (ascending experts [T, k] — DeepEP's ``token_indices``; the experts in
-# the order ``topk`` of the map gives them [T, k] — Mega MoE's ``topk_idx``; their probs [T, k]).
+# the order ``topk`` of the map gives them [T, k] — Mega MoE's ``topk_idx``; their probs [T, k]; the probs of the
+# ascending experts [T, k] — DeepEP's token probs; the dense probs [T, E] they were taken from).
 DISPATCH_TOPK_ATTR = "_primus_dispatch_topk"
 
 
@@ -297,10 +298,10 @@ class MuseSparkTopKRouter(_FSDP2LayoutBase, _RouterBase):
             if bias is None or bias.device != z.device:
                 bias = self.__dict__["_zero_expert_bias"] = torch.zeros(z.shape[1], device=z.device)
         count = self.local_tokens_per_expert if self.enable_expert_bias and torch.is_grad_enabled() else None
-        probs, routing_map, asc, order, weights = router_topk.fused_sigmoid_topk(
+        probs, routing_map, asc, order, weights, asc_weights = router_topk.fused_sigmoid_topk(
             z, bias.float(), mult, c.moe_router_topk_scaling_factor or 1.0, self.topk, count
         )
-        setattr(routing_map, DISPATCH_TOPK_ATTR, (asc, order, weights))
+        setattr(routing_map, DISPATCH_TOPK_ATTR, (asc, order, weights, asc_weights, probs))
         return probs, routing_map
 
     def _router_dtype(self):
@@ -374,6 +375,9 @@ class _SwiGLUFlyDSLBackward(torch.autograd.Function):
         return ctx.kernels.muse_swiglu_bwd(x, g.contiguous()), None
 
 
+_UNIT = {}
+
+
 class _PostExpertNormMixin:
     """Run the experts with unit probs, then ``post_expert_norm`` and the routing prob."""
 
@@ -381,22 +385,47 @@ class _PostExpertNormMixin:
         # Set by MuseSparkMoELayer (not registered here: the weight belongs to the MoE layer).
         object.__setattr__(self, "_muse_post_expert_norm", None)
 
-    def bias_act_func(self, intermediate_parallel, bias_parallel, permuted_probs):
-        # forward() passes unit probs (the routing prob is applied after post_expert_norm), so
-        # the eager glu's "* probs" is the identity: compile silu(a) * b alone.
+    def _compiled_swiglu(self) -> bool:
+        """The configuration under which ``bias_act_func`` (on GPU, without a bias) runs the compiled SwiGLU, which
+        does not read the probs."""
         c = self.config
-        if (
+        return (
             config_flag(c, "muse_spark_compile_norms", False)
             and self.training
-            and intermediate_parallel.is_cuda
-            and bias_parallel is None
             and c.gated_linear_unit
             and self.activation_func is F.silu
             and not c.use_te_activation_func
             and not c.bias_activation_fusion
             and c.activation_func_clamp_value is None
             and not c.glu_linear_offset
+        )
+
+    def _unit_probs(self, x, permuted_probs):
+        """Unit probs for the experts: a broadcast 1 when only the compiled SwiGLU reads them (no fill launched),
+        else ``ones_like``."""
+        c = self.config
+        if (
+            self._compiled_swiglu()
+            and x.is_cuda
+            and not getattr(self, "use_turbo_fused_act_with_probs", False)
+            and not getattr(c, "moe_apply_probs_on_input", False)
+            and not getattr(self, "turbo_fused_grouped_gemm", False)
+            and not (
+                hasattr(self, "_use_explicit_quantization_padding")
+                and self._use_explicit_quantization_padding()
+            )
         ):
+            key = (permuted_probs.device, permuted_probs.dtype)
+            one = _UNIT.get(key)
+            if one is None:
+                one = _UNIT[key] = torch.ones((), dtype=permuted_probs.dtype, device=permuted_probs.device)
+            return one.expand_as(permuted_probs)
+        return torch.ones_like(permuted_probs)
+
+    def bias_act_func(self, intermediate_parallel, bias_parallel, permuted_probs):
+        # forward() passes unit probs (the routing prob is applied after post_expert_norm), so
+        # the eager glu's "* probs" is the identity: compile silu(a) * b alone.
+        if self._compiled_swiglu() and intermediate_parallel.is_cuda and bias_parallel is None:
             kernels = _flydsl_swiglu_bwd(intermediate_parallel)
             if kernels is not None and torch.is_grad_enabled() and intermediate_parallel.requires_grad:
                 return _SwiGLUFlyDSLBackward.apply(intermediate_parallel, kernels)
@@ -407,7 +436,9 @@ class _PostExpertNormMixin:
         # Expert TP is rejected by MuseSparkTransformerConfig (ETP must be 1), so the
         # expert output rows here are complete and the norm sees the full row.
         output, output_bias = super().forward(
-            permuted_local_hidden_states, tokens_per_expert, torch.ones_like(permuted_probs)
+            permuted_local_hidden_states,
+            tokens_per_expert,
+            self._unit_probs(permuted_local_hidden_states, permuted_probs),
         )
         if output_bias is not None:
             raise RuntimeError("Muse Spark experts have no bias (add_bias_linear must be False)")
@@ -683,6 +714,11 @@ _mega_dispatch_prologue = False
 class MuseSparkMoELayer(MoELayer):
     """MoELayer with Muse Spark latent norms."""
 
+    # Expert replication (moe_replica_planner): preprocess hands the latent tokens to the dispatcher's
+    # dispatch_preprocess, which remaps the routes to the replica slots, and the Turbo grouped experts compute
+    # the slots. post_expert_norm is one weight shared by every expert, so a replica needs no copy of it.
+    supports_moe_replica = True
+
     def __init__(self, config, submodules=None, layer_number: Optional[int] = None, *args, **kwargs):
         latent_cls = _turbo_latent_linear_cls()
         if latent_cls is None:
@@ -789,7 +825,7 @@ class MuseSparkMoELayer(MoELayer):
         # derived from the routing map
         fused = getattr(routing_map, DISPATCH_TOPK_ATTR, None)
         if fused is not None:
-            _, topk_idx, topk_weights = fused
+            topk_idx, topk_weights = fused[1], fused[2]
         else:
             topk_idx = (
                 routing_map.reshape(probs.shape)

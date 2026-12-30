@@ -50,9 +50,10 @@ def test_centered_norm_fwd(shape):
     x = (torch.randn(*shape, device="cuda", generator=gen) * 2).bfloat16()
     w = (torch.randn(shape[-1], device="cuda", generator=gen) * 0.1).bfloat16()
     gain = (1.0 + w).float()
-    got = k.centered_norm_fwd(x, gain, 1e-5)
+    got, got_gain = k.centered_norm_fwd(x, w, 1e-5)
     assert got.shape == x.shape and got.dtype == x.dtype
-    assert torch.equal(got, k.centered_norm_fwd(x, gain, 1e-5))
+    assert torch.equal(got_gain, gain)
+    assert torch.equal(got, k.centered_norm_fwd(x, w, 1e-5)[0])
     x64 = x.double()
     ref = x64 * torch.rsqrt(x64.pow(2).mean(-1, keepdim=True) + 1e-5) * gain.double()
     _not_worse(got, cn.centered_norm_math(x, gain, 1e-5), ref)
@@ -68,12 +69,12 @@ def test_gated_residual_fwd(rows, h, with_post, gate_init):
     branch = (torch.randn(rows, h, device="cuda", generator=gen) * 3).bfloat16()
     residual = (torch.randn(rows, h, device="cuda", generator=gen) * 10).bfloat16()
     gate = gate_init + 0.3 * torch.randn(h, device="cuda", generator=gen)  # fp32, as the module keeps it
-    pg = (
-        (1.0 + (torch.randn(h, device="cuda", generator=gen) * 0.1).bfloat16()).float() if with_post else None
-    )
-    got = k.gated_residual_fwd(branch, residual, gate, pg, 0.3, 1e-8)
+    pw = (torch.randn(h, device="cuda", generator=gen) * 0.1).bfloat16() if with_post else None
+    pg = (1.0 + pw).float() if with_post else None
+    got, got_pg = k.gated_residual_fwd(branch, residual, gate, pw, 0.3, 1e-8)
     assert got.shape == residual.shape and got.dtype == residual.dtype
-    assert torch.equal(got, k.gated_residual_fwd(branch, residual, gate, pg, 0.3, 1e-8))
+    assert (got_pg is None) if pg is None else torch.equal(got_pg, pg)
+    assert torch.equal(got, k.gated_residual_fwd(branch, residual, gate, pw, 0.3, 1e-8)[0])
     u = branch.double() if pg is None else _r16(branch.double() * pg.double())
     post = _r16(u * torch.rsqrt(u.pow(2).mean(-1, keepdim=True) + 1e-8))
     wt = gate.double() / 0.3
@@ -116,6 +117,33 @@ def test_o_norm_gate_forward_and_backward(tokens, heads, head_dim):
     _not_worse(got[0], eager[0], (y * s).view(x.shape))
     _not_worse(got[1], eager[1], dx.view(x.shape), (r * (dy.abs() + (n * m).abs())).view(x.shape))
     _not_worse(got[2], eager[2], dg)
+
+
+@needs_gpu
+@pytest.mark.parametrize("groups, per_group, head_dim", [(8, 8, 128), (4, 2, 64)])
+def test_o_norm_gate_reads_the_gate_slice_of_a_packed_qkv(groups, per_group, head_dim):
+    """The gate as the fused QKV split returns it (a [S, B, groups, per_group * head_dim] view of the packed QKV):
+    read in place, bitwise the results and gradients of a contiguous gate."""
+    k = _kernels()
+    gen = torch.Generator(device="cuda").manual_seed(4)
+    tokens, w = 96, per_group * head_dim
+    x = (torch.randn(tokens, 1, groups * w, device="cuda", generator=gen) * 2).bfloat16()
+    packed = (
+        torch.randn(tokens, 1, groups, 2 * w + 2 * head_dim, device="cuda", generator=gen) * 2
+    ).bfloat16()
+    go = torch.randn(tokens, 1, groups * w, device="cuda", generator=gen).bfloat16()
+
+    def run(view):
+        xx, pp = x.clone().requires_grad_(), packed.clone().requires_grad_()
+        gate = pp[..., w : 2 * w]
+        if not view:
+            gate = gate.reshape(tokens, 1, -1, head_dim)
+        out = k.o_norm_gate(xx, gate, head_dim, 1e-5)
+        out.backward(go)
+        return out.detach(), xx.grad, pp.grad
+
+    for a, b in zip(run(False), run(True)):
+        assert torch.equal(a, b)
 
 
 @needs_gpu

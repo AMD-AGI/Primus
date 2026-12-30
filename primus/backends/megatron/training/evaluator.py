@@ -23,6 +23,7 @@ from primus.backends.megatron.training.eval_batch import (
 from primus.backends.megatron.training.eval_budget import (
     assert_eval_budget_samples_applied,
 )
+from primus.backends.megatron.training.eval_session import begin_eval_session
 from primus.backends.megatron.training.global_vars import get_train_start_time
 from primus.backends.megatron.training.utils import is_pipeline_stage_containing_loss
 from primus.core.utils.module_utils import log_rank_0
@@ -175,6 +176,10 @@ def primus_evaluate(
         schedule_kwargs["p2p_communicator"] = p2p_communicator
     step_start_event = "on_test_step_start" if is_test else "on_eval_step_start"
     step_end_event = "on_test_step_end" if is_test else "on_eval_step_end"
+
+    # Before any forward step, so consumers deriving per-microbatch state can
+    # tell this evaluation apart from the previous one even at the same step.
+    begin_eval_session()
 
     timers("evaluate", log_level=0).start(barrier=True)
 

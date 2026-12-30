@@ -30,6 +30,64 @@ def _supports_kwarg(sig: inspect.Signature, name: str) -> bool:
     return any(parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in sig.parameters.values())
 
 
+def _mock_image_qa_kwargs(args) -> dict:
+    """The model side of ``MockImageQADataset`` (``mock_data: true`` with ``image_qa``): the image
+    placeholder and the patch layout of the model's vision tower. Muse Spark is the model whose
+    training forward takes images."""
+    image_id = getattr(args, "muse_spark_image_token_id", None)
+    if image_id is None:
+        raise ValueError(
+            "mock_data with sft_conversation_format: image_qa needs a model with an image "
+            "placeholder (Muse Spark: muse_spark_image_token_id)"
+        )
+    from primus.backends.megatron.core.models.muse_spark.vision_fields import (
+        RELEASED_VISION,
+        VISION_IN_CHANNELS,
+        check_vision_fields,
+        vision_fields_set,
+    )
+
+    fields = getattr(args, "muse_spark_vision_fields", None)
+    fields = check_vision_fields(fields) if vision_fields_set(fields) else RELEASED_VISION
+    reserved = [
+        int(v)
+        for v in (getattr(args, f"muse_spark_{kind}_token_id", None) for kind in ("video", "audio"))
+        if v is not None
+    ]
+    vocab = int(getattr(args, "vocab_size", 0) or 0)
+    return {
+        "image_token_id": int(image_id),
+        "patch_dim": int(fields["patch_temporal"]) * VISION_IN_CHANNELS * int(fields["patch_size"]) ** 2,
+        "patch_size": int(fields["patch_size"]),
+        "merge_size": int(fields["merge_size"]),
+        "reserved_ids": reserved,
+        # plain text ids: below the special tokens at the top of the vocabulary
+        "text_ids": (1000, min(100000, vocab) if vocab > 1000 else 100000),
+        "rows": int(getattr(args, "sft_mock_image_qa_rows", 4096) or 4096),
+        "seed": int(getattr(args, "seed", 1234) or 1234),
+    }
+
+
+def _image_qa_length_buckets(args, pad_multiple: int):
+    """``(window, chunk, micro_batch)`` in samples for ``sft_image_qa_length_bucket`` (a window in
+    global batches), or None when it is off."""
+    window = int(getattr(args, "sft_image_qa_length_bucket", 0) or 0)
+    if window <= 0:
+        return None
+    if not pad_multiple:
+        raise ValueError(
+            "sft_image_qa_length_bucket needs the variable-length layout (sft_image_qa_pad_multiple > 0): "
+            "with every sample padded to seq_length the order changes nothing"
+        )
+    if getattr(args, "dataloader_type", None) != "single":
+        raise ValueError(
+            "sft_image_qa_length_bucket needs dataloader_type: single (the samples read in the "
+            f"dataset's order), got {getattr(args, 'dataloader_type', None)!r}"
+        )
+    micro = int(args.micro_batch_size)
+    return window * int(args.global_batch_size), micro * int(args.data_parallel_size), micro
+
+
 def create_sft_datasets_provider() -> Callable:
     """Create Megatron-compatible SFT dataset provider."""
 
@@ -88,6 +146,8 @@ def create_sft_datasets_provider() -> Callable:
 
             if enable_packed_sequences:
                 raise ValueError("sft_conversation_format: image_qa does not support enable_packed_sequences")
+            pad_multiple = int(getattr(args, "sft_image_qa_pad_multiple", 0) or 0)
+            mock = _mock_image_qa_kwargs(args) if getattr(args, "mock_data", False) else None
             return build_image_qa_datasets(
                 dataset_name=dataset_name,
                 processor_path=getattr(args, "sft_image_processor_path", None)
@@ -100,6 +160,9 @@ def create_sft_datasets_provider() -> Callable:
                 shuffle_seed=getattr(args, "seed", None),
                 max_image_tokens=getattr(args, "sft_image_max_tokens", None),
                 question_suffix=getattr(args, "sft_image_qa_question_suffix", None) or "",
+                pad_to_multiple=pad_multiple,
+                length_buckets=_image_qa_length_buckets(args, pad_multiple),
+                mock=mock,
             )
 
         return build_train_valid_test_datasets(

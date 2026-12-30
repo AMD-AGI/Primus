@@ -171,3 +171,45 @@ class TestPerStepReseedFormula:
 
         expected_seed = ((7 + 100 * 3) * 10000 + 42) % (2**63)
         mock_seed.assert_called_once_with(expected_seed)
+
+    def test_eval_reseed_uses_the_eval_stream_in_formula(self):
+        """The same wiring for a validation microbatch: ``eval_step_index`` selects the offset stream.
+
+        ``per_step_cuda_seed`` is tested on its own in ``test_diffusion_trainer_eval_rng.py``; this
+        is the call in ``flux_forward_step_func`` that has to pass the index on to it.
+        """
+        from primus.backends.megatron.training.diffusion import forward_step as fwd_mod
+
+        fake_args = Mock()
+        fake_args.seed = 7
+
+        eval_model = Mock()
+        eval_model.training = False
+
+        seeds = []
+        for eval_step_index in (5, 6):
+            with patch.object(torch.cuda, "manual_seed") as mock_seed, patch(
+                "megatron.training.get_args", return_value=fake_args
+            ), patch("megatron.core.parallel_state.get_data_parallel_rank", return_value=3):
+                try:
+                    fwd_mod.flux_forward_step_func(
+                        data_iterator=None,
+                        model=eval_model,
+                        scheduler=Mock(),
+                        per_step_rng_reseed=True,
+                        step_count=42,
+                        eval_step_index=eval_step_index,
+                    )
+                except Exception:
+                    # The reseed precedes the downstream failure, as in the training test above.
+                    pass
+            mock_seed.assert_called_once()
+            seeds.append(mock_seed.call_args.args[0])
+
+        per_rank_seed = 7 + 100 * 3
+        assert seeds == [
+            (fwd_mod.EVAL_RNG_OFFSET + per_rank_seed * 10000 + 5) % (2**63),
+            (fwd_mod.EVAL_RNG_OFFSET + per_rank_seed * 10000 + 6) % (2**63),
+        ]
+        # and not the training stream's seed for the same step_count
+        assert (per_rank_seed * 10000 + 42) % (2**63) not in seeds
