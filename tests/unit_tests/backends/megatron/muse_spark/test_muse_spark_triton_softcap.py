@@ -76,6 +76,18 @@ def test_fused_softcap_is_bitwise_the_eager_ops(vocab):
         assert torch.equal(a.grad, b.grad)
 
 
+def test_tz_table_holds_the_kernels_t3_and_z():
+    v = torch.arange(65536, dtype=torch.int32, device=DEV).to(torch.int16).view(torch.bfloat16)
+    tz = sk.softcap_tz_table(MULT, CAP, DEV)
+    assert tz.dtype == torch.int32 and tz.shape == (65536,) and sk.softcap_tz_table(MULT, CAP, DEV) is tz
+    t3 = (tz >> 16).to(torch.int16).view(torch.bfloat16)
+    z = (tz & 0xFFFF).to(torch.int16).view(torch.bfloat16)
+    ok = ~v.isnan()
+    # every pattern: z is the forward kernel's, and z = round(t3 * cap)
+    assert torch.equal(z[ok].view(torch.int16), sk.fused_softcap(v, MULT, CAP)[ok].view(torch.int16))
+    assert torch.equal(z[ok].view(torch.int16), (t3[ok].float() * CAP).bfloat16().view(torch.int16))
+
+
 @pytest.mark.parametrize("round_once", [False, True])
 @pytest.mark.parametrize("vocab", [5000, 50257])
 def test_softcap_cross_entropy_is_bitwise_softcap_then_deferred_ce(vocab, round_once):
