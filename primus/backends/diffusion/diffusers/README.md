@@ -469,9 +469,9 @@ context parallelism, a missing `fused_single_mlp`, `fused_qkv`, `fused_qk_norm_r
 `proj_mlp`'s config, and a Primus-Turbo without `linear_act_fp6`. It composes with `fused_single_act_pack`, `fused_gated_residual`, `fused_bias_colsum` (passed to
 the producer), `joint_single_stream` and `fused_ln_modulate_bwd` (the block's modulated stream has one consumer then,
 so it is handed over as one alias, not as `ln_modulate_split`'s two; the residual halves belong to the split, so the residual stays one joined tensor
-and the joined-residual cost given for `fused_ln_modulate_bwd` above applies to the combination). Not bit-identical to the unfused block in
-the backward: the input gradient of the whole `3H + F` width and the contraction over the whole `proj_out` are single accumulations where the unfused
-block sums two bf16-rounded GEMM outputs, so the precision gate applies before any default flip. CPU tests (fake ops with the op contracts) cover the build, the export and
+and the joined-residual cost given for `fused_ln_modulate_bwd` above applies to the combination). Not bit-identical to the unfused block, in the forward and
+in the backward: the contraction over the whole `proj_out` (forward, so the block's output differs too) and the input gradient of the whole `3H + F` width
+(backward) are single accumulations where the unfused block sums two bf16-rounded GEMM outputs, so the precision gate applies before any default flip. CPU tests (fake ops with the op contracts) cover the build, the export and
 resume, the forward and backward against the unfused block, the refusals, the fallbacks, a BF16-autocast call, a fullgraph per-block compile and a 2-process gloo run
 under DDP and under FSDP2 against the unfused model; Turbo's own kernels are not run there, and no GPU run of this key is part of this change.
 
