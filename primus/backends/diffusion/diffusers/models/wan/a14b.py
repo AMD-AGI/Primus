@@ -203,8 +203,9 @@ class PrimusWan22A14BTransformer(PrimusWanTransformer):
         else the sidecar of a bare expert directory, else the pipeline's ``model_index.json``), ``subfolder``
         (explicit wins; by default ``transformer`` for ``high_noise`` and ``transformer_2`` for ``low_noise``; the
         stock name of the other expert is refused), ``sigma_window_mode``. Any other key is refused. A bare stock
-        expert folder (``.../transformer`` or ``.../transformer_2`` under a ``model_index.json``, without a
-        ``primus_wan.json``) is the expert its name says; a ``stage`` of the other expert is refused.
+        expert folder (``.../transformer`` or ``.../transformer_2`` under a ``model_index.json`` that lists
+        ``transformer_2``, without a ``primus_wan.json``) is the expert its name says; a ``stage`` of the other expert
+        is refused.
         """
         unknown = sorted(set(config) - set(CONFIG_KEYS))
         if unknown:
@@ -284,13 +285,26 @@ class PrimusWan22A14BTransformer(PrimusWanTransformer):
 
 def _stock_expert_stage(path: str) -> Optional[str]:
     """The expert a bare expert directory holds by its name: ``transformer`` is ``high_noise`` and ``transformer_2``
-    ``low_noise`` when the directory sits under a pipeline's ``model_index.json`` and has no ``primus_wan.json``
-    (a stock folder: nothing but its name says which expert it is). ``None`` for any other directory."""
+    ``low_noise`` when the directory sits under a Wan 2.2 A14B pipeline's ``model_index.json`` (one that lists
+    ``transformer_2``) and has no ``primus_wan.json`` (a stock folder: nothing but its name says which expert it is).
+    ``None`` for any other directory, a single-expert pipeline's ``transformer`` included."""
     folder = os.path.abspath(path)
     stage = {name: stage for stage, name in SUBFOLDER.items()}.get(os.path.basename(folder))
     if stage is None or os.path.isfile(os.path.join(folder, SIDECAR)):
         return None
-    return stage if os.path.isfile(os.path.join(os.path.dirname(folder), "model_index.json")) else None
+    return stage if _lists_two_experts(os.path.join(os.path.dirname(folder), "model_index.json")) else None
+
+
+def _lists_two_experts(index: str) -> bool:
+    """Whether a pipeline's ``model_index.json`` names a second expert: a Wan 2.2 A14B pipeline lists
+    ``transformer_2`` with a class, a Wan 2.1 pipeline has no such entry and a single-expert Wan 2.2 one lists it
+    as ``[null, null]``. ``False`` for a missing or unreadable file."""
+    try:
+        with open(index) as f:
+            entry = json.load(f).get("transformer_2")
+    except (OSError, ValueError, AttributeError):
+        return False
+    return isinstance(entry, (list, tuple)) and bool(entry) and entry[0] is not None
 
 
 def _pipeline_boundary_ratio(path: str) -> Optional[float]:

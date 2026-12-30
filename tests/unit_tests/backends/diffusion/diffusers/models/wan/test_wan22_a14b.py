@@ -73,7 +73,14 @@ def write_pipeline(root, boundary=B, with_index=True):
     low.save_pretrained(root / "transformer_2")
     if with_index:
         (root / "model_index.json").write_text(
-            json.dumps({"_class_name": "WanPipeline", "boundary_ratio": boundary})
+            json.dumps(
+                {
+                    "_class_name": "WanPipeline",
+                    "boundary_ratio": boundary,
+                    "transformer": ["diffusers", "WanTransformer3DModel"],
+                    "transformer_2": ["diffusers", "WanTransformer3DModel"],
+                }
+            )
         )
     return high, low
 
@@ -335,6 +342,34 @@ def test_a_bare_folder_that_is_not_a_stock_expert_is_left_to_the_stage(tmp_path)
     write_pipeline(other)  # sidecars kept: the saved stage decides, and says so in its own words
     with pytest.raises(ValueError, match="is the high_noise expert but model.config.stage is low_noise"):
         PrimusWan22A14BTransformer.load({**_bare(other / "transformer"), "stage": LOW_NOISE})
+
+
+@pytest.mark.parametrize(
+    "index",
+    [
+        {"_class_name": "WanPipeline", "transformer": ["diffusers", "WanTransformer3DModel"]},  # Wan 2.1
+        {
+            "_class_name": "WanPipeline",
+            "transformer": ["diffusers", "WanTransformer3DModel"],
+            "transformer_2": [None, None],
+        },
+    ],
+    ids=["wan21", "single_expert"],
+)
+def test_the_name_rule_is_for_a_pipeline_with_two_experts_only(tmp_path, index):
+    """A ``transformer`` folder under the ``model_index.json`` of a pipeline that has one expert is not an A14B expert
+    folder: it is not refused for a ``stage``, and no message calls it an A14B pipeline."""
+    _stock_pipeline(tmp_path)
+    (tmp_path / "model_index.json").write_text(json.dumps(index))
+    for stage in (LOW_NOISE, HIGH_NOISE):
+        model = PrimusWan22A14BTransformer.load({**_bare(tmp_path / "transformer"), "stage": stage})
+        assert model.stage == stage
+    # the same folders under the index of an A14B pipeline are the ones the name rule judges
+    (tmp_path / "model_index.json").write_text(
+        json.dumps({**index, "transformer_2": ["diffusers", "WanTransformer3DModel"]})
+    )
+    with pytest.raises(ValueError, match="stock 'transformer' folder of a Wan 2.2 A14B pipeline"):
+        PrimusWan22A14BTransformer.load({**_bare(tmp_path / "transformer"), "stage": LOW_NOISE})
 
 
 def test_an_explicit_subfolder_that_agrees_with_the_stage_or_names_no_stock_expert_loads(tmp_path):
