@@ -114,8 +114,17 @@ def _gated_residual_row(
     u = b.to(tl.float32)
     if HAS_POST:
         u = (u * pg).to(OUT).to(tl.float32)
-    r = tl.rsqrt(tl.sum(u * u, axis=0) / H + eps)
-    post = (u * r).to(OUT).to(tl.float32)
+    # the post-norm in fp64, rounded ONCE to OUT (round-to-nearest-even on the fp64 bits for bf16): an fp32 scale
+    # (reduction order, approximate rsqrt) or an fp64 -> fp32 -> bf16 double rounding flips the post-norm at bf16
+    # boundaries, and beta (~1) carries that flip straight into the output
+    u64 = u.to(tl.float64)
+    p64 = u64 * (1.0 / tl.sqrt(tl.sum(u64 * u64, axis=0) / H + eps))
+    if OUT == tl.bfloat16:
+        bits = p64.to(tl.int64, bitcast=True)
+        bits = (bits + ((1 << 44) - 1) + ((bits >> 45) & 1)) & (-(1 << 45))
+        post = bits.to(tl.float64, bitcast=True).to(tl.float32)
+    else:
+        post = p64.to(OUT).to(tl.float32)
     return (alpha * res.to(tl.float32) + beta * post).to(OUT)
 
 
