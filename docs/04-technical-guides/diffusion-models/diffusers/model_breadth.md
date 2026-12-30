@@ -11,12 +11,19 @@ checkpoints that load in stock diffusers.
 
 Asking for an undeclared capability fails at config validation with the capability named.
 
-Everything below was tested on CPU with tiny random-init configs and synthetic data. Nothing here has run on a GPU or with
+Most of what follows was tested on CPU with tiny random-init configs and synthetic data. On MI355X GPUs both models have
+run from random init on synthetic latents: a short smoke run each with every step finite, and a 200-step overfit run on one
+fixed batch in which the loss falls; FLUX.2 Klein also ran with Ulysses context parallelism of 2. Neither has run with
 released weights, and there is no performance claim.
 
 **`fp8` is not declared for either model.** Both models select the block linears for the FP8 swap (`quant_filters`), and
-that selection is CPU-tested with a fake backend. No gradient check against the real Primus-Turbo FP8 linear has been
-run, so `linear: fp8` and `attention.backend: fp8` are refused at config validation until one passes.
+that selection is CPU-tested with a fake backend. A gradient and loss check against the real Primus-Turbo FP8 linear on
+MI355X GPUs (tiny models, tensorwise and MXFP8) passed for FLUX.2 Klein. For Mochi-1 the gradient cosines passed and the
+loss check failed: the BF16 reference itself diverges on the tiny Mochi-1 at the check's learning rate, so that check
+cannot be read for it at that rate. At a lower learning rate, where the reference is stable, the tensorwise FP8 loss gap
+was above the check's tolerance (the BF16 run was not repeated, so no noise floor was measured), so Mochi-1 does not meet
+the loss check. The capability is not declared for either model yet, so `linear: fp8` and `attention.backend: fp8`
+are refused at config validation.
 
 ## FLUX.2 / Klein
 
@@ -35,8 +42,9 @@ config decides. Preset: `primus/configs/models/diffusion/flux2_klein_diffusers.y
   same gap), and the dev shape is about 32B parameters (inferred from the diffusers defaults), which does not fit a
   1-GPU AdamW run. Use the Klein shape for single-GPU runs.
 * Context parallelism uses the stock `_cp_plan` (splits image, text and both id tensors along dim 1: lengths must divide
-  by the CP degree). Tested on CPU only: gloo Ulysses 2 and 4 against one process, forward output and parameter gradients
-  (`test_cp_flux2.py`). Not validated: ring CP, real shapes, any GPU run.
+  by the CP degree). Tested on CPU: gloo Ulysses 2 and 4 against one process, forward output and parameter gradients
+  (`test_cp_flux2.py`). On GPUs there is a short smoke run with Ulysses 2 (every step finite), not compared with one GPU.
+  Not validated: ring CP, a GPU comparison with one process.
 * Context parallelism with fp32 block parameters under bf16 autocast needs `primus_diffusion_attention.backend: flash`.
   With the native `sdpa` backend, diffusers' `_native_attention_backward_op` (0.43.0) re-runs
   `scaled_dot_product_attention` on the saved q, k, v in the backward pass, outside the forward's autocast, and the fp32
@@ -86,5 +94,6 @@ Preset: `primus/configs/models/diffusion/mochi_diffusers.yaml` (`model.name: moc
 
 ## Not validated
 
-Released weights; any GPU run (smoke, context parallelism, FP8, diffusers 0.43.0); ring CP; real shapes and
-memory (Klein 4B, Mochi-1 10B); the sync-free limit and any performance.
+Released weights; ring CP; context parallelism of FLUX.2 on GPUs compared with one process; Mochi-1 at its full
+shape (the GPU smoke run used 8 of its blocks); an FP8 capability for either model; the sync-free limit and any
+performance.
