@@ -16,6 +16,9 @@ torch = pytest.importorskip("torch")
 from diffusers import WanTransformer3DModel  # noqa: E402
 from safetensors.torch import load_file, save_file  # noqa: E402
 
+from primus.backends.diffusion.diffusers.interface import (  # noqa: E402
+    PrimusDiffusionModel,
+)
 from primus.backends.diffusion.diffusers.models import _loading  # noqa: E402
 from primus.backends.diffusion.diffusers.models._loading import (  # noqa: E402
     load_pretrained_strict,
@@ -62,3 +65,22 @@ def test_a_shape_mismatch_is_still_refused(tmp_path):
     save_file(tensors, path, metadata={"format": "pt"})
     with pytest.raises((RuntimeError, ValueError), match="size mismatch|expected shape"):
         load_pretrained_strict(WanTransformer3DModel, str(tmp_path))
+
+
+@pytest.mark.parametrize("sub", ["", "transformer"])
+@pytest.mark.parametrize("layout", ["single", "sharded"])
+def test_the_default_load_of_a_registered_model_refuses_bad_keys(isolated_registry, tmp_path, layout, sub):
+    """A model registered with ``register_model`` and no ``load`` of its own gets ``PrimusDiffusionModel.load``: it
+    refuses a checkpoint with a missing or an extra key, naming it, and loads a clean one."""
+
+    class ToyWan(PrimusDiffusionModel, WanTransformer3DModel):
+        pass
+
+    isolated_registry.register_model(WanTransformer3DModel, name="toy-default-load")(ToyWan)
+    cls = isolated_registry.get_by_name("toy-default-load").primus_cls
+    assert "load" not in vars(cls)  # the inherited default, not an override
+
+    def load(path):
+        return cls.load({"load_from_pretrained_path": path, "subfolder": sub or None})
+
+    ckpt.check_strict_load(load, WanTransformer3DModel(**CFG), tmp_path, layout, sub=sub)

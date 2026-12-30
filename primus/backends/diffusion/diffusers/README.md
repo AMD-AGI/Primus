@@ -76,6 +76,10 @@ files under `models/<name>/`, a preset, an example config and tests.
 4. Tests go under `tests/unit_tests/backends/diffusion/diffusers/models/<name>/`; start from `test_fixtures.py`
    and the tiny self-contained models in `fixtures/tiny_models.py`.
 5. Verify what you declared: `registry.validate_requests(model, {"cp": 2, "fp8": True, ...})`.
+6. Loading: the default `PrimusDiffusionModel.load` reads `model.config.load_from_pretrained_path` (and `subfolder`) with
+   `from_pretrained` and refuses a checkpoint whose keys differ from the model's, naming the keys: stock diffusers only
+   warns, so a missing key leaves a parameter on the meta device and an extra key is dropped. A model that has to load
+   such a checkpoint on purpose (dropped keys, a weight conversion) overrides `load`.
 
 ## Tests
 
