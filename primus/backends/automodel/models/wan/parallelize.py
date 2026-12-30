@@ -193,6 +193,7 @@ def _build(base):
                         extra_ops=extra_ops,
                         wrap_blocks=wrap_blocks,
                         setting=_WRAP_BLOCKS,
+                        enable_compile=bool(kwargs.get("enable_compile", False)),
                     )
                     value = False
             else:

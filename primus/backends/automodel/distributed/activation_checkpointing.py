@@ -316,8 +316,10 @@ def make_keep_self_attention_context_fn(
     once: the run is then plain full activation checkpointing.
 
     With ``carry_compile_config``, the recompute runs with the compile config overrides the training thread had
-    when the region was entered, and the first recompute that needed them says so once in the log.
+    when the region was entered, and the first recompute that needed them says so once in the log. A region entered
+    with grad off has no recompute, so nothing is read there (torch calls ``context_fn`` before its grad check).
     """
+    import torch
     from torch.utils.checkpoint import (
         CheckpointPolicy,
         create_selective_checkpoint_contexts,
@@ -352,7 +354,7 @@ def make_keep_self_attention_context_fn(
             return CheckpointPolicy.PREFER_RECOMPUTE
 
         forward_ctx, recompute_ctx = create_selective_checkpoint_contexts(policy)
-        if not carry_compile_config:
+        if not carry_compile_config or not torch.is_grad_enabled():
             return forward_ctx, recompute_ctx
         return forward_ctx, _with_config_overrides(
             recompute_ctx, _compile_config_overrides(), on_carry=_report_first_carry(state)
@@ -383,35 +385,54 @@ def _report_first_carry(state: dict):
 # recompiles there, and under the policy above the new kernels' autotuning adds ops the forward did not run, which
 # SAC rejects.
 #
-# Private PyTorch API, checked on torch 2.16.0a0 (ROCm builds): each config module's ``_config`` maps a name to an
-# entry whose ``user_override`` is a ContextVar holding ``torch.utils._config_module._UNSET_SENTINEL`` until set, and
-# ``alias`` names the entry an alias stores its value in. On a build whose overrides are plain attributes (shared by
-# every thread) nothing needs carrying, and nothing is.
+# Every override set on the thread is carried, including one equal to the entry's default: guards compare the raw
+# override (an unset entry and one set to its default are different guard values), and torch leaves an entry set
+# after a ``patch()`` exits (Inductor's pattern tracing patches ``compile_on_one_rank``, for one).
+#
+# Private PyTorch API, checked on torch 2.15 and 2.16.0a0 (ROCm builds): each config module's ``_config`` maps a name
+# to an entry whose ``user_override`` is a ContextVar holding ``torch.utils._config_module._UNSET_SENTINEL`` until set,
+# and ``alias`` names the entry an alias stores its value in. On a build whose overrides are plain attributes (shared
+# by every thread) nothing needs carrying, and nothing is.
 #
 # Upstream: https://github.com/pytorch/pytorch/issues/186537. Remove once torch passes the config to the checkpoint
 # recompute.
 _COMPILE_CONFIG_MODULES = ("torch.compiler.config", "torch._dynamo.config", "torch._inductor.config")
 
 
-def _compile_config_overrides() -> Dict[str, Dict[str, Any]]:
-    """``{module name: {key: value}}`` for every compile config entry overridden on this thread."""
+@functools.lru_cache(maxsize=None)
+def _compile_config_vars() -> Tuple[Tuple[str, Tuple[Tuple[str, Any], ...]], ...]:
+    """``((module name, ((key, ContextVar), ...)), ...)`` for the compile config entries with a per-thread override.
+
+    Built once: the entries are fixed when a config module is imported.
+    """
     import contextvars
     import importlib
 
-    from torch.utils._config_module import _UNSET_SENTINEL
-
-    out = {}
+    out = []
     for name in _COMPILE_CONFIG_MODULES:
         try:
             module = importlib.import_module(name)
         except ImportError:
             continue
-        values = {}
+        entries = []
         for key, entry in getattr(module, "_config", {}).items():
             var = getattr(entry, "user_override", None)
             # An alias stores its value in the entry it points to, which is read there.
-            if not isinstance(var, contextvars.ContextVar) or getattr(entry, "alias", None) is not None:
-                continue
+            if isinstance(var, contextvars.ContextVar) and getattr(entry, "alias", None) is None:
+                entries.append((key, var))
+        if entries:
+            out.append((name, tuple(entries)))
+    return tuple(out)
+
+
+def _compile_config_overrides() -> Dict[str, Dict[str, Any]]:
+    """``{module name: {key: value}}`` for every compile config entry overridden on this thread."""
+    from torch.utils._config_module import _UNSET_SENTINEL
+
+    out = {}
+    for name, entries in _compile_config_vars():
+        values = {}
+        for key, var in entries:
             value = var.get()
             if value is not _UNSET_SENTINEL:
                 values[key] = value
@@ -420,14 +441,26 @@ def _compile_config_overrides() -> Dict[str, Dict[str, Any]]:
     return out
 
 
+def _differs(current: Any, value: Any) -> bool:
+    """Whether ``current`` (this thread's override) differs from ``value``; a comparison that fails counts as
+    different, so the value is patched in."""
+    if current is value:
+        return False
+    try:
+        return bool(current != value)
+    except Exception:  # noqa: BLE001 -- e.g. a value whose != has no truth value
+        return True
+
+
 class _with_config_overrides:
     """Enter ``inner`` with compile config overrides applied through each config module's ``patch()``.
 
-    Entered on the thread that runs the recompute. Only entries whose value differs on that thread are patched, so on
-    the training thread itself (a backward that runs there) this is just ``inner``. The patches and ``inner`` share
-    one ``ExitStack``: if ``inner.__enter__`` raises, the patches are undone before the error propagates, and on exit
-    ``inner`` exits first, then the patches, even if ``inner.__exit__`` raises. ``on_carry(count)`` is called once
-    ``inner`` is entered, when ``count`` entries were patched; if it raises, ``inner`` and the patches are undone too.
+    Entered on the thread that runs the recompute. Only entries whose value differs (``!=``) on that thread are
+    patched, so on the training thread itself (a backward that runs there) this is just ``inner``, and an equal list
+    or dict that is another object is not patched again. The patches and ``inner`` share one ``ExitStack``: if
+    ``inner.__enter__`` raises, the patches are undone before the error propagates, and on exit ``inner`` exits
+    first, then the patches, even if ``inner.__exit__`` raises. ``on_carry(count)`` is called once ``inner`` is
+    entered, when ``count`` entries were patched; if it raises, ``inner`` and the patches are undone too.
     """
 
     def __init__(self, inner: Any, overrides: Dict[str, Dict[str, Any]], on_carry=None) -> None:
@@ -444,7 +477,7 @@ class _with_config_overrides:
                 changes = {
                     key: value
                     for key, value in values.items()
-                    if module._config[key].user_override.get() is not value
+                    if _differs(module._config[key].user_override.get(), value)
                 }
                 if changes:
                     stack.enter_context(module.patch(changes))
@@ -469,9 +502,10 @@ class _with_config_overrides:
 # raises "<op> encountered during backward but not found in storage" on one rank, which the other ranks see as a
 # collective timeout. Tuning is scratch work whose results are discarded, so while a selective-checkpoint mode is
 # active it runs with the dispatch modes switched off. That hides it from every mode on the stack, a FLOP counter or
-# memory tracker below SAC's included; with no selective-checkpoint mode active, tuning runs as before.
+# memory tracker below SAC's included; with no selective-checkpoint mode active, tuning runs as before. The wrapper is
+# installed on the class, so once a model has set it up it applies to every model in the process.
 #
-# Private PyTorch API, checked on torch 2.16.0a0 (ROCm builds): the CachingAutotuner methods below,
+# Private PyTorch API, checked on torch 2.15 and 2.16.0a0 (ROCm builds): the CachingAutotuner methods below,
 # ``torch.utils._python_dispatch._disable_current_modes`` and ``_get_current_dispatch_mode_stack``, and SAC's modes
 # ``torch.utils.checkpoint._CachingTorchDispatchMode`` (forward) and ``_CachedTorchDispatchMode`` (recompute). A
 # method missing from the running build is left alone; if none can be wrapped, apply_keeping_self_attention warns.
@@ -565,6 +599,7 @@ def apply_keeping_self_attention(
     extra_ops: Sequence[str] = (),
     wrap_blocks: Optional[int] = None,
     setting: str = "wrap_blocks",
+    enable_compile: bool = False,
 ) -> Tuple[str, int]:
     """Full activation checkpointing of every block (or of the first ``wrap_blocks`` blocks), keeping the
     self-attention outputs (see the module docstring) and those of ``extra_ops``.
@@ -582,10 +617,11 @@ def apply_keeping_self_attention(
     Marking the wrappers for compile-outside instead (AutoModel's selective-AC marker) runs the Wan blocks
     uncompiled: the checkpointed region does not trace as one graph.
 
-    Under context parallelism (the model has a ``_parallel_config.context_parallel_config``), each recompute also
-    runs with the training thread's compile config overrides, and Inductor's runtime kernel tuning is moved outside
-    the selective checkpoint (see the comments above ``_COMPILE_CONFIG_MODULES`` and ``_TUNING_METHODS``). Both are
-    logged once.
+    Under context parallelism (the model has a ``_parallel_config.context_parallel_config``) with ``enable_compile``
+    (the blocks are compiled), each recompute also runs with the training thread's compile config overrides, and
+    Inductor's runtime kernel tuning is moved outside the selective checkpoint, for the whole process (see the
+    comments above ``_COMPILE_CONFIG_MODULES`` and ``_TUNING_METHODS``). Both are logged once. Without compile
+    neither is needed: what they serve exists only in compiled blocks.
     """
     from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import (
         CheckpointImpl,
@@ -609,10 +645,11 @@ def apply_keeping_self_attention(
     targets = [(block_list, index) for block_list in block_lists for index in range(len(block_list))]
     if wrap_blocks is not None:
         targets = targets[:wrap_blocks]
-    # Only under context parallelism (diffusers has set the model's context-parallel config by now): there the CP
-    # kernel's traced collectives put guards on the compile config into the blocks; elsewhere nothing reads it.
+    # Only for compiled blocks under context parallelism (diffusers has set the model's context-parallel config by
+    # now): there the CP kernel's traced collectives put guards on the compile config into the blocks, and a
+    # recompile in the recompute tunes new kernels inside it. Uncompiled blocks have no guards and tune nothing.
     parallel_config = getattr(model, "_parallel_config", None)
-    carry = getattr(parallel_config, "context_parallel_config", None) is not None
+    carry = bool(enable_compile) and getattr(parallel_config, "context_parallel_config", None) is not None
     context_fn = make_keep_self_attention_context_fn(helpers, extra_ops, carry_compile_config=carry)
     if carry:
         _install_for_context_parallelism(log_prefix)

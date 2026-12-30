@@ -16,10 +16,11 @@ WHY THIS TEST EXISTS:
   function -- the shape of Primus-Turbo's flash attention -- and compare the
   gradients with an unchecked run.
 
-Under context parallelism the recompute must also run with the training
-thread's compile config overrides. The context-parallel tests give the toy
-model a stand-in ``_parallel_config.context_parallel_config`` (or none) and
-run the backward on another thread, as autograd's device threads do.
+Under context parallelism with compiled blocks the recompute must also run
+with the training thread's compile config overrides. The context-parallel
+tests give the toy model a stand-in ``_parallel_config.context_parallel_config``
+(or none), say whether the blocks are compiled, and run the backward on another
+thread, as autograd's device threads do.
 
 CPU only; needs torch. The tests marked ``requires_automodel`` also need
 AutoModel's activation-checkpointing module; the ``wrap_blocks`` and
@@ -358,16 +359,20 @@ def _context_fn(wrapper):
 
 
 CP = types.SimpleNamespace(context_parallel_config=object())
+# (parallel config, enable_compile, whether the CP workarounds are on)
 PARALLEL_CONFIGS = [
-    pytest.param(None, False, id="no-parallel-config"),
-    pytest.param(types.SimpleNamespace(context_parallel_config=None), False, id="no-context-parallelism"),
-    pytest.param(CP, True, id="context-parallelism"),
+    pytest.param(None, True, False, id="no-parallel-config"),
+    pytest.param(
+        types.SimpleNamespace(context_parallel_config=None), True, False, id="no-context-parallelism"
+    ),
+    pytest.param(CP, False, False, id="context-parallelism-uncompiled"),
+    pytest.param(CP, True, True, id="context-parallelism-compiled"),
 ]
 
 
-@pytest.mark.parametrize("parallel_config, carry", PARALLEL_CONFIGS)
+@pytest.mark.parametrize("parallel_config, enable_compile, carry", PARALLEL_CONFIGS)
 def test_the_recompute_carries_the_compile_config_only_under_context_parallelism(
-    monkeypatch, caplog, parallel_config, carry
+    monkeypatch, caplog, parallel_config, enable_compile, carry
 ):
     from torch.utils.checkpoint import (
         CheckpointPolicy,
@@ -384,7 +389,7 @@ def test_the_recompute_carries_the_compile_config_only_under_context_parallelism
     monkeypatch.setattr(ac, "make_keep_self_attention_context_fn", spy)
     model = _with_parallel_config(_Model(n=2), parallel_config)
     with caplog.at_level("INFO"):
-        assert _keep(model) == (ac.MODE_KEEP_SELF_ATTENTION, 2)
+        assert _keep(model, enable_compile=enable_compile) == (ac.MODE_KEEP_SELF_ATTENTION, 2)
     assert requested == [carry]
     assert (
         sum(
@@ -404,14 +409,29 @@ def test_the_recompute_carries_the_compile_config_only_under_context_parallelism
         assert type(recompute_ctx.inner if carry else recompute_ctx) is plain_recompute
 
 
-@pytest.mark.parametrize("parallel_config, carry", PARALLEL_CONFIGS)
-def test_the_tuning_patch_is_installed_only_under_context_parallelism(parallel_config, carry):
+def test_a_region_entered_without_grad_reads_no_compile_config(monkeypatch):
+    """torch calls ``context_fn`` before it checks grad; a region with grad off has no recompute to carry to."""
+    model = _with_parallel_config(_Model(n=2), CP)
+    _keep(model, enable_compile=True)
+    read = []
+    snapshot = ac._compile_config_overrides
+    monkeypatch.setattr(ac, "_compile_config_overrides", lambda: read.append(1) or snapshot())
+    context_fn = _context_fn(model.blocks[0])
+    with torch.no_grad():
+        _, recompute_ctx = context_fn()
+    assert not isinstance(recompute_ctx, ac._with_config_overrides) and read == []
+    _, recompute_ctx = context_fn()
+    assert isinstance(recompute_ctx, ac._with_config_overrides) and read == [1]
+
+
+@pytest.mark.parametrize("parallel_config, enable_compile, carry", PARALLEL_CONFIGS)
+def test_the_tuning_patch_is_installed_only_under_context_parallelism(parallel_config, enable_compile, carry):
     pytest.importorskip("torch._inductor.runtime.triton_heuristics")
     from torch._inductor.runtime.triton_heuristics import CachingAutotuner
 
     ac.uninstall_tuning_outside_checkpoint()
     before = {name: CachingAutotuner.__dict__.get(name) for name in ac._TUNING_METHODS}
-    _keep(_with_parallel_config(_Model(n=2), parallel_config))
+    _keep(_with_parallel_config(_Model(n=2), parallel_config), enable_compile=enable_compile)
     after = {name: CachingAutotuner.__dict__.get(name) for name in ac._TUNING_METHODS}
     for name, original in before.items():
         if original is None:
@@ -426,26 +446,27 @@ def test_a_tuning_patch_that_cannot_install_is_reported_once(monkeypatch, caplog
     monkeypatch.setattr(ac, "install_tuning_outside_checkpoint", lambda: False)
     monkeypatch.setattr(ac, "_TUNING_WARNED", False)
     with caplog.at_level("INFO"):
-        _keep(_with_parallel_config(_Model(n=2), CP))
-        _keep(_with_parallel_config(_Model(n=2), CP))
+        _keep(_with_parallel_config(_Model(n=2), CP), enable_compile=True)
+        _keep(_with_parallel_config(_Model(n=2), CP), enable_compile=True)
     warnings = [
         r for r in caplog.records if r.levelname == "WARNING" and "could not be moved" in r.getMessage()
     ]
     assert len(warnings) == 1
 
 
-@pytest.mark.parametrize("parallel_config, carry", PARALLEL_CONFIGS)
-def test_overrides_reach_a_recompute_on_another_thread(caplog, parallel_config, carry):
+@pytest.mark.parametrize("parallel_config, enable_compile, carry", PARALLEL_CONFIGS)
+def test_overrides_reach_a_recompute_on_another_thread(caplog, parallel_config, enable_compile, carry):
     """The forward runs with an override on this thread; the backward (and so the recompute) runs on another thread
-    that has none, as on autograd's device threads. The recompute sees the override only under context parallelism,
-    the other thread is left without it afterwards, and the gradients are those of the unchecked model."""
+    that has none, as on autograd's device threads. The recompute sees the override only under context parallelism
+    with compiled blocks, the other thread is left without it afterwards, and the gradients are those of the
+    unchecked model."""
     import threading
 
     compiler_config = torch.compiler.config
     if "compile_on_one_rank" not in compiler_config._config:
         pytest.skip("this PyTorch build has no torch.compiler.config.compile_on_one_rank")
     reference, keep = _pair(n=2)
-    _keep(_with_parallel_config(keep, parallel_config))
+    _keep(_with_parallel_config(keep, parallel_config), enable_compile=enable_compile)
     training_thread = threading.get_ident()
     seen = []
     keep.blocks[0]._checkpoint_wrapped_module.q.register_forward_pre_hook(

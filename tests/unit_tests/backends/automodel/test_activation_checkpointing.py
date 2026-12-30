@@ -603,6 +603,33 @@ class TestCarriedCompileConfig:
             assert compiler_config.compile_on_one_rank is True
         assert carried == []
 
+    def test_an_equal_value_that_is_another_object_is_not_patched_again(self):
+        """Reading a list, dict or set entry stores a copy as the thread's override, so the recompute thread's value
+        is never the training thread's object; an equal one must not be patched (and counted) at every recompute.
+        """
+        import contextlib
+        import copy
+        import importlib
+
+        _compiler_config()
+        name, key, default = next(
+            (name, key, entry.default)
+            for name, entries in ac._compile_config_vars()
+            for key, entry in importlib.import_module(name)._config.items()
+            if any(k == key for k, _ in entries) and isinstance(entry.default, (list, dict, set))
+        )
+        module = importlib.import_module(name)
+        overrides = {name: {key: copy.deepcopy(default)}}
+
+        def worker():
+            carried = []
+            with module.patch({key: copy.deepcopy(default)}):
+                with ac._with_config_overrides(contextlib.nullcontext(), overrides, on_carry=carried.append):
+                    pass
+            return carried
+
+        assert _in_thread(worker) == []
+
     def test_an_inner_context_that_fails_to_enter_leaves_no_override_set(self):
         compiler_config = _compiler_config()
         overrides = {"torch.compiler.config": {"compile_on_one_rank": True}}
