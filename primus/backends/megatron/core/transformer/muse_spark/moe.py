@@ -29,6 +29,7 @@ Megatron's ``MoELayer`` with ``moe_latent_size`` already has
   rows, so ``MuseSparkTransformerConfig`` requires ``expert_tensor_parallel_size == 1``.
 """
 
+import functools
 import inspect
 from dataclasses import replace
 from typing import Optional
@@ -380,6 +381,18 @@ _UNIT = {}
 _UNIT_ROWS = {}
 
 
+@functools.lru_cache(maxsize=None)
+def _turbo_mlp_takes_unit_probs() -> bool:
+    """Whether Primus-Turbo's fused MXFP8 grouped MLP takes ``probs=None`` (unit probs: its GLU epilogue runs
+    unweighted and skips the routing-weight gradient)."""
+    try:
+        from primus_turbo.pytorch.ops.grouped_mlp_fp8 import grouped_mlp_fp8
+    except ImportError:
+        return False
+    probs = inspect.signature(grouped_mlp_fp8).parameters.get("probs")
+    return probs is not None and probs.default is None
+
+
 def _unit_rows(like: torch.Tensor) -> torch.Tensor:
     """``torch.ones_like(like)`` for a contiguous ``like``: the first ``like.numel()`` ones of a buffer kept per
     device and dtype (grown to the most asked for), so no allocation and no fill is launched per call. Nothing
@@ -392,6 +405,24 @@ def _unit_rows(like: torch.Tensor) -> torch.Tensor:
         size = n if ones is None else max(n, 2 * ones.numel())
         ones = _UNIT_ROWS[key] = torch.ones(size, dtype=like.dtype, device=like.device)
     return ones[:n].view(like.shape)
+
+
+def _fused_mlp_takes_unit_probs() -> bool:
+    """Whether the experts' Primus-Turbo fused grouped MLP runs, in MXFP8, and takes ``probs=None``: the parent's
+    other paths (FP4, the fallback without the fused MLP) read the probs."""
+    if not _turbo_mlp_takes_unit_probs():
+        return False
+    from primus.backends.megatron.core.extensions.primus_turbo import (
+        PrimusTurboLowPrecisionGlobalStateManager,
+    )
+    from primus.backends.megatron.core.transformer.experts import (
+        is_turbo_fused_grouped_mlp_supported,
+    )
+
+    return (
+        PrimusTurboLowPrecisionGlobalStateManager.is_turbo_fp8_enabled()
+        and is_turbo_fused_grouped_mlp_supported()[0]
+    )
 
 
 class _PostExpertNormMixin:
@@ -417,9 +448,12 @@ class _PostExpertNormMixin:
         )
 
     def _unit_probs(self, x, permuted_probs):
-        """Unit probs for the experts: a broadcast 1 when only the compiled SwiGLU reads them, else materialized ones
-        (``_unit_rows``); neither launches a fill."""
+        """Unit probs for the experts: none for Primus-Turbo's fused MXFP8 grouped MLP when it takes ``probs=None``,
+        a broadcast 1 when only the compiled SwiGLU reads them, else materialized ones (``_unit_rows``); none
+        launches a fill."""
         c = self.config
+        if getattr(self, "turbo_fused_grouped_gemm", False) and _fused_mlp_takes_unit_probs():
+            return None
         if (
             self._compiled_swiglu()
             and x.is_cuda

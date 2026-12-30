@@ -104,6 +104,22 @@ def test_the_parent_gets_unit_probs(fused):
     assert torch.equal(seen, torch.ones_like(probs))
 
 
+@pytest.mark.parametrize("fused_gemm, takes_none", [(True, True), (True, False), (False, True)])
+def test_fused_mxfp8_mlp_gets_no_probs(monkeypatch, fused_gemm, takes_none):
+    # Primus-Turbo's fused MXFP8 grouped MLP takes probs=None (unit probs, no routing-weight gradient); otherwise (no
+    # fused MLP, an older Turbo, FP4, the parent's fallback) the parent still gets materialized ones
+    monkeypatch.setattr(moe, "_fused_mlp_takes_unit_probs", lambda: takes_none)
+    out, probs = _inputs()
+    e = _Experts(out, True)
+    e.turbo_fused_grouped_gemm = fused_gemm
+    _run(e, probs)
+    (seen,) = e.seen
+    if fused_gemm and takes_none:
+        assert seen is None
+    else:
+        assert torch.equal(seen, torch.ones_like(probs))
+
+
 def test_unit_probs_share_one_ones_buffer(monkeypatch):
     # the materialized unit probs: ones of the asked shape and dtype, sliced from one buffer per device and dtype
     monkeypatch.setattr(moe, "_UNIT_ROWS", {})
