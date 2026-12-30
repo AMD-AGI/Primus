@@ -126,7 +126,8 @@ class _DirectLaunch:
 
 def direct_launch(fn):
     """``fn`` (a ``@triton.jit`` kernel) launched as described in this module; ``fn[grid](...)`` keeps its meaning.
-    Under Triton's interpreter (``TRITON_INTERPRET=1``) the kernel is no ``JITFunction`` and is returned as it is."""
+    Under Triton's interpreter (``TRITON_INTERPRET=1``) the kernel is no ``JITFunction`` and is returned as it is.
+    """
     if not isinstance(fn, triton.runtime.JITFunction):
         return fn
     return _DirectLaunch(fn)
