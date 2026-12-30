@@ -40,7 +40,9 @@ Capabilities a mode needs: ``fp8`` -> ``fp8``; ``mxfp8`` and ``mxfp4`` -> ``mx``
 
 A key that no linear of the recipe reads is accepted and has no effect: the ``mxfp4_*`` keys without an MXFP4 linear, the
 band keys with ``mxfp4_sensitive_layers`` off, ``mxfp4_gradient_sr`` unless ``mxfp4_backward`` is ``mxfp4``, and
-``fp8_format`` without an FP8 or MXFP8 linear. Setting one to a non-default value logs one warning naming the keys.
+``fp8_format`` without an FP8 or MXFP8 linear (the tensorwise FP8 of an MXFP4 recipe's sensitive band and FP8 backward
+has a fixed recipe, so ``fp8_format`` does not reach it either). Setting one to a non-default value logs one warning
+naming the keys and why.
 
 Which linears are eligible is the model's call (``quant_filters()``); the alignment each GEMM needs is
 checked on top of that (:meth:`Precision.feature_multiple`).
@@ -235,7 +237,21 @@ class Precision:
             if not self.band:
                 inert += [(key, "mxfp4_sensitive_layers is off") for key in _BAND_KEYS]
         if not {"fp8", "mxfp8"} & set(modes):
-            inert.append(("fp8_format", "no linear runs fp8 or mxfp8"))
+            # the FP8 of an MXFP4 recipe (the sensitive band, the fp8 backward) is tensorwise hybrid, whatever fp8_format says
+            fixed = [
+                name
+                for name, on in (
+                    ("the sensitive band", self.band and self.band_precision == "tw_fp8"),
+                    ("the fp8 backward", self.mxfp4_backward == "fp8"),
+                )
+                if on
+            ]
+            why = (
+                f"no fp8 or mxfp8 linear; the FP8 of {' and '.join(fixed)} is tensorwise hybrid, not this format"
+                if fixed
+                else "no linear runs fp8 or mxfp8"
+            )
+            inert.append(("fp8_format", why))
         defaults = type(self).__dataclass_fields__
         return tuple(
             (key, why)
