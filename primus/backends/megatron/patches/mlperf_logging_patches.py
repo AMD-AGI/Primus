@@ -403,6 +403,9 @@ def patch_mlperf_logging(ctx: PatchContext):
     mlperf_logger.log_init(seed=seed)
     mlperf_logger.log_hyperparams(args)
 
+    # Reachable from the after_train phase, which closes out a run that ends without converging.
+    megatron_training._primus_mlperf_logger = mlperf_logger
+
     # --- Suppress Megatron's built-in logging ---
     megatron_training.print_rank_last = lambda *a, **k: None
 
@@ -623,3 +626,45 @@ def patch_mlperf_logging(ctx: PatchContext):
         f"[Patch:mlperf_logging] Installed MLPerf logging (gbs={gbs}, "
         f"target_val_loss={target_val_loss}, target_accuracy={target_accuracy}, log_interval={log_interval})"
     )
+
+
+@register_patch(
+    "megatron.training.mlperf_run_stop",
+    backend="megatron",
+    phase="after_train",
+    description="Close out a run that ended without reaching the quality target",
+    condition=_mlperf_logging_enabled,
+    priority=15,
+)
+def patch_mlperf_terminal_run_stop(ctx: PatchContext):
+    """Emit run_stop for a run that exhausted its step budget.
+
+    Only convergence (and, for the accuracy and image-QA loss targets, the last evaluation) emitted
+    run_stop, so a Flux run that never hit the target produced a log with run_start and no run_stop.
+    The ruleset requires exactly one, and a run that missed the target is still evidence: it belongs
+    in the comparison as a run that did not make it, not as an unparseable file. ``log_run_stop`` is
+    once-only, so a run that already stopped falls through here. A run that raised never reaches this
+    phase and so logs no run_stop.
+    """
+    import megatron.training.training as megatron_training
+
+    mlperf_logger = getattr(megatron_training, "_primus_mlperf_logger", None)
+    if mlperf_logger is None or mlperf_logger.run_stopped:
+        return
+
+    # The steps that ran: Megatron adds a step's samples as it completes, so the consumed samples over
+    # the global batch size is the last step. args.curr_iteration is not: it is the 0-based index of
+    # the step that was about to run, one short when the loop ends.
+    consumed_samples = mlperf_logger.timer.consumed_samples
+    try:
+        from megatron.training import get_args as megatron_get_args
+
+        consumed_samples = int(megatron_get_args().consumed_train_samples)
+    except Exception:
+        logger.warning(
+            "Could not read consumed_train_samples for the terminal run_stop; using the logger's own count"
+        )
+    iteration = consumed_samples // mlperf_logger.gbs
+
+    mlperf_logger.log_run_stop(success=False, global_step=iteration)
+    log_rank_0(f"[Patch:mlperf_run_stop] Run ended without converging at iteration {iteration}")

@@ -9,8 +9,8 @@ The records the v6.1 ruleset reads, and what keeps them valid.
 
 The logger runs against a recording stand-in for ``mlperf_logging.mllog``; the checker-valid test hands
 a log written through the real one to the real checker. Here: block and evaluation records carry
-samples_count, run_stop is emitted once, and a block closed for an evaluation reopens when training
-carries on.
+samples_count, run_stop is emitted once, a block closed for an evaluation reopens when training
+carries on, and a run that exhausts its step budget ends with run_stop.
 """
 
 from unittest.mock import MagicMock
@@ -130,3 +130,73 @@ class TestBlockAcrossEvaluations:
 
         assert mllog.values("run_stop") == ["success"]
         assert mllog.keys().count("block_start") == 1
+
+
+class TestTerminalRunStop:
+    def test_a_run_that_never_converged_ends_with_run_stop_aborted(self, mllog, monkeypatch):
+        mt, megatron_args = _run_logger(monkeypatch, loss=0.9)
+        _start_the_run(mt)
+        # Megatron's state when the loop of 5000 steps has ended: every step's samples are consumed,
+        # and curr_iteration is the index of the last step to have started
+        megatron_args.curr_iteration = 4999
+        megatron_args.consumed_train_samples = 5000 * 512
+
+        patches.patch_mlperf_terminal_run_stop(_make_ctx(mlperf_mode=True))
+
+        assert mllog.values("run_stop") == ["aborted"]
+        assert mllog.metadata("run_stop")[0]["step"] == 5000
+        assert mllog.metadata("run_stop")[0]["samples_count"] == 5000 * 512
+
+    def test_the_step_is_not_read_from_the_index_of_the_step_about_to_run(self, mllog, monkeypatch):
+        mt, megatron_args = _run_logger(monkeypatch)
+        _start_the_run(mt)
+        megatron_args.curr_iteration = 0  # what Megatron holds while the first step runs
+        megatron_args.consumed_train_samples = 0
+
+        patches.patch_mlperf_terminal_run_stop(_make_ctx(mlperf_mode=True))
+
+        assert mllog.metadata("run_stop")[0]["step"] == 0
+
+    def test_the_loggers_own_count_stands_in_when_the_consumed_samples_cannot_be_read(
+        self, mllog, monkeypatch
+    ):
+        mt, megatron_args = _run_logger(monkeypatch)
+        _training_log(mt, 3)
+        del megatron_args.consumed_train_samples
+
+        patches.patch_mlperf_terminal_run_stop(_make_ctx(mlperf_mode=True))
+
+        assert mllog.metadata("run_stop")[0]["step"] == 3
+
+    def test_a_converged_run_gets_no_second_run_stop(self, mllog, monkeypatch):
+        mt, _ = _run_logger(monkeypatch, loss=0.5)
+        _start_the_run(mt)
+        _evaluate_at(mt, 512)
+
+        patches.patch_mlperf_terminal_run_stop(_make_ctx(mlperf_mode=True))
+
+        assert mllog.values("run_stop") == ["success"]
+
+    def test_a_run_that_already_aborted_is_not_closed_twice(self, mllog, monkeypatch):
+        mt, _ = _run_logger(monkeypatch)
+        mt._primus_mlperf_logger.log_run_stop(success=False, global_step=5000)
+
+        patches.patch_mlperf_terminal_run_stop(_make_ctx(mlperf_mode=True))
+
+        assert mllog.values("run_stop") == ["aborted"]
+
+    def test_nothing_happens_when_the_logging_patch_never_ran(self, mllog, monkeypatch):
+        _install_fake_megatron(monkeypatch)
+
+        patches.patch_mlperf_terminal_run_stop(_make_ctx(mlperf_mode=True))
+
+        assert mllog.records == []
+
+    def test_the_patch_runs_after_training_and_only_with_mlperf_mode(self):
+        from primus.core.patches.patch_registry import PatchRegistry
+
+        entry = PatchRegistry.get("megatron.training.mlperf_run_stop")
+
+        assert entry is not None and entry.backend == "megatron" and entry.phase == "after_train"
+        assert entry.condition(_make_ctx(mlperf_mode=True)) is True
+        assert not entry.condition(_make_ctx(mlperf_mode=False))
