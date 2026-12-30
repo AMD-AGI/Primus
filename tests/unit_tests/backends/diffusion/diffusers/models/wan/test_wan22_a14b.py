@@ -272,6 +272,52 @@ def test_a_subfolder_that_is_the_other_experts_is_refused(tmp_path, stage, sub):
         )
 
 
+def _bare(path):
+    """A bare expert directory as the loader config gets it: the model YAML sets ``boundary_ratio`` (a bare folder
+    has no ``model_index.json`` of its own to read it from)."""
+    return {"load_from_pretrained_path": str(path), "boundary_ratio": B}
+
+
+@pytest.mark.parametrize("stage,folder", [(LOW_NOISE, "transformer"), (HIGH_NOISE, "transformer_2")])
+def test_a_bare_stock_expert_folder_of_the_other_expert_is_refused(tmp_path, stage, folder):
+    """``load_from_pretrained_path`` that is the stock expert folder itself resolves to no subfolder, so the check on
+    an explicit ``subfolder`` never ran and the weights of the other expert trained under this stage, in silence.
+    """
+    _stock_pipeline(tmp_path)
+    named = HIGH_NOISE if folder == "transformer" else LOW_NOISE
+    with pytest.raises(ValueError, match=rf"stock '{folder}' folder.*the {named} expert.*stage is {stage}"):
+        PrimusWan22A14BTransformer.load({**_bare(tmp_path / folder), "stage": stage})
+    with pytest.raises(ValueError, match=f"the {named} expert"):  # a trailing slash names the same folder
+        PrimusWan22A14BTransformer.load({**_bare(str(tmp_path / folder) + "/"), "stage": stage})
+
+
+def test_a_bare_stock_expert_folder_loads_as_the_expert_its_name_says(tmp_path):
+    high, low = _stock_pipeline(tmp_path)
+    x, t, text = inputs()
+    cond = {"encoder_hidden_states": text}
+    with torch.no_grad():
+        for stage, folder, expected in ((HIGH_NOISE, "transformer", high), (LOW_NOISE, "transformer_2", low)):
+            model = PrimusWan22A14BTransformer.load({**_bare(tmp_path / folder), "stage": stage})
+            torch.testing.assert_close(model.predict(x, t, cond), expected.predict(x, t, cond))
+            assert model.stage == stage
+
+
+def test_a_bare_folder_that_is_not_a_stock_expert_is_left_to_the_stage(tmp_path):
+    """The name rule is for stock folders only: a folder with a sidecar is judged by the sidecar, a folder without
+    a ``model_index.json`` beside it or with another name has nothing that says which expert it holds."""
+    _stock_pipeline(tmp_path)
+    (tmp_path / "copy").symlink_to(tmp_path / "transformer_2")
+    PrimusWan22A14BTransformer.load({**_bare(tmp_path / "copy"), "stage": HIGH_NOISE})
+    (tmp_path / "model_index.json").unlink()
+    for folder, stage in (("transformer", LOW_NOISE), ("transformer_2", HIGH_NOISE)):
+        PrimusWan22A14BTransformer.load({**_bare(tmp_path / folder), "stage": stage})
+    other = tmp_path / "with_sidecar"
+    other.mkdir()
+    write_pipeline(other)  # sidecars kept: the saved stage decides, and says so in its own words
+    with pytest.raises(ValueError, match="is the high_noise expert but model.config.stage is low_noise"):
+        PrimusWan22A14BTransformer.load({**_bare(other / "transformer"), "stage": LOW_NOISE})
+
+
 def test_an_explicit_subfolder_that_agrees_with_the_stage_or_names_no_stock_expert_loads(tmp_path):
     high, low = _stock_pipeline(tmp_path)
     x, t, text = inputs()
