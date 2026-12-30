@@ -38,9 +38,11 @@ _seen: set = set()
 def _note(reason: str, detail: str) -> None:
     """Log the first fallback for each ``reason``, or (reason ``"fused"``) the first fused call.
 
-    Kept out of the compiled graph: Dynamo would drop a logger call, so the line would never print.
-    Callers test ``reason in _seen`` first, which Dynamo guards on, so the graph break exists only until
-    the first call has run, after which the block recompiles without it.
+    Logging cannot run inside a compiled graph, so this call is left out of it, and at the first call
+    Dynamo breaks the graph here in every frame it is tracing. Callers test ``reason in _seen`` first,
+    which Dynamo guards on, so the processor recompiles once without the call. The frames that call the
+    processor, such as a compiled FLUX block's forward, keep the break they compiled first, so the block
+    runs as several graphs on every step.
     """
     if reason in _seen:
         return

@@ -317,6 +317,59 @@ def test_fp32_rotary_tables(block_cls, bf16_tables, patches, calls, op_tables, s
     assert op_tables["cos"] == [BF16 if bf16_tables else torch.float32]
 
 
+def test_the_processors_log_call_is_a_compiled_blocks_only_graph_break(patches, monkeypatch, gen):
+    """The processor's log call runs outside the compiled graph, so the first call of a compiled block
+    breaks the graph there in every frame that is being traced: the block's forward, the attention
+    module's forward and the processor's ``__call__``. Dynamo guards on the set of reasons already
+    logged, so the next call recompiles the processor's frame without the log call. The frames above it
+    keep the break they compiled on the first call, so the block keeps running as several graphs.
+
+    Dynamo counts graph breaks only while it traces, so the test also counts compiled graphs. Run 1 must
+    break at the log call. Run 2 must compile again, which shows that the changed ``_seen`` made the
+    processor retrace, and that trace must have no break. Run 3 must neither compile nor break. A fresh
+    trace with the reason already logged must then give one graph and no break, which shows that the log
+    call is the block's only break."""
+    import torch._dynamo.testing
+    from torch._dynamo.utils import counters
+
+    from primus.backends.automodel.models.flux import attn_processor
+
+    monkeypatch.setattr(attn_processor, "_seen", set())
+    assert patches.qk_norm_rope.install()
+    block = _installed_processor(_block(transformer_flux.FluxSingleTransformerBlock)).to(BF16)
+    inputs, _, rope = _inputs(256, gen)
+    torch._dynamo.reset()
+    try:
+        cnt = torch._dynamo.testing.CompileCounterWithBackend("inductor")
+        compiled = torch.compile(block, backend=cnt)
+
+        def run():
+            with torch.no_grad():
+                compiled(*inputs, image_rotary_emb=rope)
+
+        counters.clear()
+        run()
+        assert "fused" in attn_processor._seen
+        assert sum(counters["graph_break"].values()) >= 1
+        n1 = cnt.frame_count
+        assert n1 >= 1
+        counters.clear()
+        run()
+        n2 = cnt.frame_count
+        assert n2 > n1
+        assert dict(counters["graph_break"]) == {}
+        run()
+        assert cnt.frame_count == n2
+        assert dict(counters["graph_break"]) == {}
+        with torch.no_grad():
+            explanation = torch._dynamo.explain(block)(*inputs, image_rotary_emb=rope)
+        assert explanation.graph_break_count == 0, explanation.break_reasons
+        assert explanation.graph_count == 1
+    finally:
+        torch._dynamo.reset()
+        counters.clear()
+
+
 # --- MX QKV projections with the bias in the q/k op (primus_perf.flux_qkv_bias_in_op) ----------------------
 #
 # MX linears cannot be compared with an FP32 block, since their GEMMs are quantized. The fused block is
@@ -355,8 +408,10 @@ MX_OUT_TOL, MX_GRAD_TOL = 2e-2, 5e-2
 
 @pytest.fixture
 def mx_env(request, set_option):
-    """The MX linear recipe of the forward format ``request.param`` with the library fixed, as the training
-    runs it. Yields the format's MX_FORWARDS entry; skips where the format is not supported."""
+    """The MX linear recipe of the forward format ``request.param``. The fixture pins the library, so that
+    each block test does not depend on the layer's default; test_mx_linear.py's
+    test_the_record_shows_flydsl_serving_every_gemm covers the default path. Yields the format's MX_FORWARDS
+    entry; skips where the format is not supported."""
     import os
 
     entry = MX_FORWARDS[request.param]
