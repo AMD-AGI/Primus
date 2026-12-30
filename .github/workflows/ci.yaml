@@ -51,7 +51,10 @@ env:
   # the Ulysses GQA / MLA ops on them that MegaUlysses runs (#669, #671, #673, #674,
   # #677, #678, #679), MXFP6 (E2M3) precision with gemm_fp6 and the public check_mxfp6_support
   # (#749, #827) and the FLYDSL_HYBRID MXFP6 backend with the MXFP4 backward directions (#842).
-  # Same aiter release as before: PRIMUS_TURBO_AITER_COMMIT stays.
+  # Same aiter release as before: PRIMUS_TURBO_AITER_COMMIT stays for this Turbo commit (AITER_VERSION 0.1.24.post1).
+  # Primus-Turbo asks for aiter 0.1.31.post1 from its compile-once FlyDSL change (#636, faf261724) on: move
+  # PRIMUS_TURBO_AITER_COMMIT in the same change as PRIMUS_TURBO_COMMIT once that moves to a commit at or after it
+  # (Turbo's own check only warns on a mismatch).
   PRIMUS_TURBO_COMMIT: 05bc1cb89bf832c4e94a31866ef32b7fee3baa0b
   PRIMUS_TURBO_AITER_COMMIT: 04896172e283ecc389f0dfff6479c3379ed63fa1 # AITER v0.1.24.post1 (tag commit) — required by Primus-Turbo main aiter_utils.py
   #ROCSHMEM_COMMIT: 17ff985c026f9f97f85068647e863ab541dd5645 # Update version to 3.2.0 for 7.2.0 rocm release (#351) (#355)
