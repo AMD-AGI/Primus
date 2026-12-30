@@ -13,7 +13,7 @@ gradient of the returned alias, NOT autograd of the forward). What this file def
 calls one forward makes, that the op gets ``1 + scale`` formed in the dtype of ``scale`` as diffusers forms it (so the forward is
 the stock block's arithmetic, with y rounded to BF16), the per-call fallbacks and refusals, that it composes with
 ``fused_adaln_dual`` and ``fused_single_mlp``, and that the compiled blocks trace the op without a graph break. The real Triton
-kernel is tested in Primus-Turbo (``tests/pytorch/ops/test_ln_modulate_bwd.py``), not here.
+kernel is tested in Primus-Turbo (``tests/pytorch/ops/test_adaln_ln_modulate_bwd_bsh_rows.py``), not here.
 """
 
 import sys
