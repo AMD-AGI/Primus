@@ -87,7 +87,7 @@ class TestOptimizerStateCleanAfterWarmup:
 
 
 class TestLrSchedulerRestoredAfterWarmup:
-    """The first real step must use the lr of the restored scheduler step, not the warmup's."""
+    """``_restore_lr_scheduler`` puts the lr back at the restored step's value after anything stepped the scheduler."""
 
     def test_param_group_lr_matches_restored_step(self):
         from megatron.core.optimizer_param_scheduler import OptimizerParamScheduler
@@ -114,7 +114,7 @@ class TestLrSchedulerRestoredAfterWarmup:
         first_lr = opt.param_groups[0]["lr"]
         saved = sched.num_steps
 
-        for _ in range(2):  # the warmup's train_step calls
+        for _ in range(2):  # something steps the scheduler and moves the lr away from the restored step's
             sched.step(1024)
         assert opt.param_groups[0]["lr"] != first_lr
 
