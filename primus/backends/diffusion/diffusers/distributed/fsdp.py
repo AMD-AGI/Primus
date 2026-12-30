@@ -80,8 +80,9 @@ _FSDP_ONLY_KEYS = (
 FSDP_KEYS_READ_BY_LAYOUT: dict[str, tuple[str, ...]] = {
     "zero1": (),
     "ddp": (),
-    # validate_flat: reduce_dtype is bfloat16 or unset (the flat gradient buckets reduce-scatter in bf16)
-    "zero1_flat": ("reduce_dtype",),
+    # validate_flat: reduce_dtype is bfloat16 or unset (the flat gradient buckets reduce-scatter in bf16); the copy-engine
+    # all-gather of the flat buckets (sdma_all_gather.attach_flat) takes the two keys that select it
+    "zero1_flat": ("reduce_dtype", "all_gather_backend", "sdma_modules"),
     # (a layout that is not listed reads none of the keys)
 }
 

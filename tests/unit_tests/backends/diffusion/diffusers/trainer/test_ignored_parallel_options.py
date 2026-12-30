@@ -191,6 +191,30 @@ def test_the_flat_hook_says_nothing_under_another_sharding(fresh_options, caplog
     assert not [m for m in messages if "zero1_flat" in m]
 
 
+def test_zero1_flat_reads_the_copy_engine_keys_so_they_are_not_called_ignored(fresh_options, caplog):
+    """``zero1_flat`` takes ``all_gather_backend: rccl_sdma`` and ``sdma_modules`` (the copy-engine all-gather of the
+    flat buckets, ``sdma_all_gather.attach_flat``): the A6W6 recipe sets both, next to ``reduce_dtype``."""
+    components.load_all()
+    fresh_options.load(
+        {
+            "primus_diffusion_parallel": {
+                "sharding": "zero1_flat",
+                "reduce_dtype": "bfloat16",
+                "all_gather_backend": "rccl_sdma",
+                "sdma_modules": ["flat"],
+                "bf16_all_gather": "blocks",
+            }
+        }
+    )
+    fresh_options.validate()
+    with caplog.at_level(logging.WARNING, logger=fsdp.__name__):
+        assert not fsdp.FsdpBuildHook().applies(None, None)
+    messages = _warned(caplog, "ignored")
+    assert len(messages) == 1 and "bf16_all_gather ignored" in messages[0]
+    for key in ("reduce_dtype", "all_gather_backend", "sdma_modules"):
+        assert key not in messages[0], key
+
+
 @pytest.mark.parametrize("sharding", ["ddp", "zero1"])
 def test_a_layout_without_fsdp_says_nothing_when_no_fsdp_option_is_set(fresh_options, caplog, sharding):
     components.load_all()
