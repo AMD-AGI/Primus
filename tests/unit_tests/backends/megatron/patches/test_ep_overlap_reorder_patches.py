@@ -5,8 +5,11 @@ from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
+import torch
 
+from primus.backends.megatron.patches.parallelism import ep_overlap_reorder_patches
 from primus.backends.megatron.patches.parallelism.ep_overlap_reorder_patches import (
+    post_process_after_dispatch_event,
     run_post_process_after_dispatch,
 )
 
@@ -73,3 +76,58 @@ def test_last_layer_in_backward_keeps_its_wgrad():
     f_layer, b_layer = _layer(log, "f", False), _layer(log, "b", False)
     run_post_process_after_dispatch(f_layer, b_layer, lambda g: g, [], [], True)
     assert "b.pre_dispatch_computation.backward_dw" not in log
+
+
+class _Event:
+    def __init__(self, log):
+        self.log = log
+
+    def record(self, stream):
+        self.log.append(("record", stream))
+
+
+class _Stream:
+    def __init__(self, log):
+        self.log = log
+
+    def wait_event(self, event):
+        self.log.append(("wait", event))
+
+
+def test_output_layer_dgrad_waits_for_the_dispatch(monkeypatch):
+    log = []
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: _Stream(log))
+    layer = torch.nn.Linear(8, 16)
+    layer.register_forward_hook(ep_overlap_reorder_patches._hook_logits)
+    x = torch.randn(4, 8, requires_grad=True)
+    loss = layer(x).square().sum()
+    event = _Event(log)
+
+    def post_process(grad):
+        log.append("post_process.backward")
+        loss.backward(grad)
+        log.append("post_process.done")
+        return x.grad
+
+    backward = post_process_after_dispatch_event(post_process, "comm", event)
+    dx = backward(torch.ones(()))
+    assert log == [("record", "comm"), "post_process.backward", ("wait", event), "post_process.done"]
+
+    # the wait changes no value
+    ref = torch.nn.Linear(8, 16)
+    ref.load_state_dict(layer.state_dict())
+    x_ref = x.detach().clone().requires_grad_()
+    ref(x_ref).square().sum().backward()
+    assert torch.equal(dx, x_ref.grad)
+    assert torch.equal(layer.weight.grad, ref.weight.grad)
+
+
+def test_output_layer_backward_outside_the_post_process_does_not_wait(monkeypatch):
+    log = []
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: _Stream(log))
+    layer = torch.nn.Linear(8, 16)
+    layer.register_forward_hook(ep_overlap_reorder_patches._hook_logits)
+    post_process_after_dispatch_event(lambda g: g, "comm", _Event(log))(None)
+    log.clear()
+    layer(torch.randn(4, 8)).sum().backward()
+    assert log == []

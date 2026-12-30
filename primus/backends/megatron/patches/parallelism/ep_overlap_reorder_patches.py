@@ -10,10 +10,46 @@ queue behind it, and so does the host's wait, in the MLP forward, for the dispat
 (DeepEP with worst-case receive). Here the first layer pair launches the forward's pre-dispatch and dispatch
 first, then the post-process backward, then the pair's usual backward and forward stages. Only the launch order
 of independent work changes: the results are bit-identical.
+
+The output layer's dgrad (a persistent GEMM with one workgroup per CU) then waits for that dispatch on the
+compute stream. Without the wait it starts while the dispatch kernel holds CUs: its workgroups on those CUs start
+only when the dispatch ends, and the dispatch, waiting for peers in the same state, ends late. The loss and logit
+backward before the dgrad still overlap the dispatch.
 """
+
+import torch
 
 from primus.core.patches import PatchContext, get_args, register_patch
 from primus.core.utils.module_utils import log_rank_0
+
+# event of the forward's first dispatch, set while the backward's post-process runs
+_dispatch_done = []
+
+
+def _wait_for_dispatch(grad):
+    if _dispatch_done:
+        torch.cuda.current_stream().wait_event(_dispatch_done[0])
+
+
+def _hook_logits(module, args, output):
+    logits = output[0] if isinstance(output, tuple) else output
+    if isinstance(logits, torch.Tensor) and logits.requires_grad and not torch.compiler.is_compiling():
+        logits.register_hook(_wait_for_dispatch)
+
+
+def post_process_after_dispatch_event(post_process_backward, comm_stream, event):
+    """``post_process_backward`` with ``event`` recorded on ``comm_stream`` (the dispatch just launched there):
+    the output layer's dgrad waits for it (``_hook_logits``)."""
+
+    def backward(grad):
+        event.record(comm_stream)
+        _dispatch_done.append(event)
+        try:
+            return post_process_backward(grad)
+        finally:
+            _dispatch_done.clear()
+
+    return backward
 
 
 def run_post_process_after_dispatch(f_layer, b_layer, b_post_process, f_input, b_grad, is_last_layer_in_bwd):
@@ -58,6 +94,7 @@ def run_post_process_after_dispatch(f_layer, b_layer, b_post_process, f_input, b
 )
 def patch_ep_overlap_post_process_after_dispatch(ctx: PatchContext):
     from megatron.core.models.common import model_chunk_schedule_plan as plan
+    from megatron.core.pipeline_parallel.utils import get_comm_stream
 
     model_plan = plan.TransformerModelChunkSchedulePlan
     layer_plan = plan.TransformerLayerSchedulePlan
@@ -65,6 +102,7 @@ def patch_ep_overlap_post_process_after_dispatch(ctx: PatchContext):
         return
     model_run = model_plan.run
     layer_run = layer_plan.run
+    dispatch_event = []
 
     def run(f_schedule_plan, b_schedule_plan, b_grad=None, *args, **kwargs):
         post_process = getattr(b_schedule_plan, "post_process", None) if b_schedule_plan else None
@@ -76,7 +114,15 @@ def patch_ep_overlap_post_process_after_dispatch(ctx: PatchContext):
             return model_run(f_schedule_plan, b_schedule_plan, b_grad, *args, **kwargs)
         # the model-level run calls post_process.backward before the layers: let the grad through there and
         # run the real one inside the first layer pair
-        pending = [post_process.backward]
+        output_layer = getattr(post_process.model, "output_layer", None)
+        if output_layer is not None and not getattr(output_layer, "_primus_dispatch_wait_hook", False):
+            output_layer.register_forward_hook(_hook_logits)
+            output_layer._primus_dispatch_wait_hook = True
+        if not dispatch_event:
+            dispatch_event.append(torch.cuda.Event())
+        pending = [
+            post_process_after_dispatch_event(post_process.backward, get_comm_stream(), dispatch_event[0])
+        ]
         post_process.backward = lambda grad: grad
 
         def first_pair_run(f_layer, b_layer, f_input=None, b_grad=None, is_last_layer_in_bwd=False):
@@ -101,5 +147,5 @@ def patch_ep_overlap_post_process_after_dispatch(ctx: PatchContext):
     model_plan.run = staticmethod(run)
     log_rank_0(
         "[Patch:megatron.pp.ep_overlap_post_process_after_dispatch] a2a overlap: the backward's post-process "
-        "runs after the forward's first dispatch"
+        "runs after the forward's first dispatch, its output-layer dgrad waits for that dispatch"
     )
