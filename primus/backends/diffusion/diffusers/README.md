@@ -375,7 +375,11 @@ single-block `proj_mlp` / `proj_out` (the MXFP6 or MXFP4 backward, the GEMM back
 `Float6QuantConfig`) and refuses, at build, any other precision or a `groups` entry in another mode, a forward-precision
 switch (`heal_config` / `fprop_override`), Primus-Turbo without `mlp_proj_fp6`, LoRA, a frozen, hooked or DTensor linear, an existing instance
 `forward`, and context, tensor or pipeline parallelism. Per call, a non-CUDA or non-BF16 activation, tokens below `min_tokens`
-and `eval()` mode with `eval_precision: bf16` keep the stock expression. The double blocks are `fused_mlp`'s. Confirm in a
+and `eval()` mode with `eval_precision: bf16` do not run the op: they run the K-split sum `proj_out_attn(attn_output) +
+proj_out_mlp(act)` through each half's own `Float6Linear` path. That sum rounds the two halves separately, where the block
+without the key runs one `proj_out` GEMM over the joint width, so such a call is not bit-identical to the model without the
+key (it is the stock expression of the split block, not of the original one). `fused_mlp`'s fallbacks keep the original
+`Float6Linear` path and are bit-identical. The double blocks are `fused_mlp`'s. Confirm in a
 trace that the op ran: the single block's `add_cat_gelu_quantize` and `gelu_backward_slice` kernels and its full-width
 (`K = 15360`) pack are gone, and the fused packers (`quantize_mxfp6_kernel` with the BIAS_GELU and BIAS_GELU_BACKWARD
 prologues) appear once per single block and pass.
