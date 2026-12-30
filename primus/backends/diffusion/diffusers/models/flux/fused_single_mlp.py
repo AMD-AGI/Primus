@@ -822,7 +822,12 @@ def enable(model: nn.Module) -> Dict[str, int]:
             else ""
         )
         + (
-            "; the attention output is packed with the activation (fused_single_act_pack)"
+            (
+                "; fused_single_act_pack is set and has no effect with fused_linear1 under A6W6 (Turbo's joined pack of the "
+                "attention output and the activation is one launch already)"
+                if linear1
+                else "; the attention output is packed with the activation (fused_single_act_pack)"
+            )
             if merged_pack
             else ""
         )

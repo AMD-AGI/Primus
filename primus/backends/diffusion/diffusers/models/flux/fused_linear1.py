@@ -32,9 +32,11 @@ and a recipe with no weight gradient into ``main_grad`` (A6W4, also a later chan
 Requires (each a ``ValueError`` naming the missing key, at setup and again at build): ``fused_single_mlp`` (the key replaces the call
 that key's forward makes), ``fused_qkv`` and ``fused_qk_norm_rope`` (the attention reads the projection output in place) and
 ``primus_diffusion_precision.linear: mxfp6``. Refused as for the other fused keys: LoRA and tensor / pipeline / context parallelism. The
-other single-block keys compose: ``fused_single_act_pack``, ``fused_gated_residual``, ``fused_bias_colsum`` (passed to the producer),
+other single-block keys compose: ``fused_gated_residual``, ``fused_bias_colsum`` (passed to the producer),
 ``joint_single_stream`` and ``fused_ln_modulate_bwd`` (whose two-alias split of the modulated stream is not used here: one consumer
-of ``x`` is left, handed over as one alias).
+of ``x`` is left, handed over as one alias). ``fused_single_act_pack`` is accepted (the A6W6 recipe sets both keys) but has no
+effect here under A6W6: Turbo's ``mlp_proj_fp6`` ignores ``merged_act_pack`` on the unsplit path, whose joined pack of
+``[o | activation]`` is one launch already, so the output and the op calls are the same with and without the key.
 
 Checkpoints: the parameters are renamed (``single_transformer_blocks.N.linear1.{weight,bias}`` replaces the q/k/v projections' and
 ``proj_mlp``'s), so weight exports and diffusers checkpoints (``save_pretrained``) write the stock names back from :func:`split_table`
