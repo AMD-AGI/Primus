@@ -464,11 +464,13 @@ def test_validate_args_on_rocm_checks_mxfp8_on_gfx1250(monkeypatch):
         validate_args_on_rocm(_make_args(fp8="e4m3", fp8_recipe="mxfp8"))
 
 
-def _install_reference_patch_targets(monkeypatch, *, lr_patched=True, wd_patched=True):
-    """Fake the Megatron modules the two reference patches rewrite, then run the real patches on them.
+def _install_reference_patch_targets(monkeypatch, *, lr_patched=True, wd_patched=True, nemo_patched=False):
+    """Fake the Megatron modules the warmup and weight-decay patches rewrite, then run the real patches.
 
     A patch left out (``*_patched=False``) leaves Megatron's own function in place, which is what a
-    patch that failed to install leaves behind: ``run_patches`` only logs its exception.
+    patch that failed to install leaves behind: ``run_patches`` only logs its exception. The nemo
+    warmup replaces the same ``get_lr`` as the reference warmup and is never installed with it, so it
+    is off unless asked for.
     """
     import sys
 
@@ -504,16 +506,22 @@ def _install_reference_patch_targets(monkeypatch, *, lr_patched=True, wd_patched
     monkeypatch.setattr(rwd, "log_rank_0", lambda *a, **k: None)
     if lr_patched:
         lsp.patch_reference_lr_warmup(ctx)
+    if nemo_patched:
+        lsp.patch_nemo_aligned_lr_warmup(ctx)
     if wd_patched:
         rwd.patch_reference_weight_decay(ctx)
     return SimpleNamespace(scheduler=scheduler_mod, optimizer=optimizer_mod, training=training_mod)
 
 
-def _validate_through_the_wrapper(monkeypatch, *, lr_patched=True, wd_patched=True, **overrides):
-    """Megatron's ``validate_args`` as a launch calls it, after the reference patches ran (or did not)."""
+def _validate_through_the_wrapper(
+    monkeypatch, *, lr_patched=True, wd_patched=True, nemo_patched=False, **overrides
+):
+    """Megatron's ``validate_args`` as a launch calls it, after the patches ran (or did not)."""
     _install_fake_megatron(monkeypatch)
     _silence_logging(monkeypatch)
-    _install_reference_patch_targets(monkeypatch, lr_patched=lr_patched, wd_patched=wd_patched)
+    _install_reference_patch_targets(
+        monkeypatch, lr_patched=lr_patched, wd_patched=wd_patched, nemo_patched=nemo_patched
+    )
 
     import megatron.training.arguments as megatron_args
 
@@ -614,7 +622,11 @@ class TestReferenceLrWarmupGuard:
         ],
     )
     def test_the_other_warmups_are_untouched_when_the_key_is_off(self, monkeypatch, overrides):
-        args = self._validate(monkeypatch, reference_lr_warmup=False, **overrides)
+        # a run with the nemo warmup has that patch installed, not the reference one
+        nemo = overrides.get("nemo_aligned_lr_warmup", False)
+        args = self._validate(
+            monkeypatch, lr_patched=not nemo, nemo_patched=nemo, reference_lr_warmup=False, **overrides
+        )
         assert args._validate_args_called is True
 
     def test_refused_when_its_patch_did_not_install(self, monkeypatch):
@@ -638,6 +650,48 @@ class TestReferenceLrWarmupGuard:
                 lr_patched=False,
                 reference_lr_warmup=True,
                 rampup_batch_size=["64", "64", "1000"],
+            )
+
+
+class TestNemoAlignedLrWarmupGuard:
+    """``nemo_aligned_lr_warmup`` must not run on without its patch: a failed install is only logged."""
+
+    def test_refused_when_its_patch_did_not_install(self, monkeypatch):
+        """Without this the run would train on Megatron's stock warmup and the key would do nothing."""
+        with pytest.raises(RuntimeError, match="megatron.lr_schedule.nemo_aligned did not install"):
+            _validate_through_the_wrapper(
+                monkeypatch, lr_patched=False, nemo_patched=False, nemo_aligned_lr_warmup=True
+            )
+
+    def test_refused_when_get_lr_is_the_reference_warmup_instead(self, monkeypatch):
+        """Another warmup's get_lr in place is not the nemo patch's install."""
+        with pytest.raises(RuntimeError, match="megatron.lr_schedule.nemo_aligned did not install"):
+            _validate_through_the_wrapper(
+                monkeypatch, lr_patched=True, nemo_patched=False, nemo_aligned_lr_warmup=True
+            )
+
+    def test_accepted_once_its_patch_has_installed(self, monkeypatch):
+        args = _validate_through_the_wrapper(
+            monkeypatch, lr_patched=False, nemo_patched=True, nemo_aligned_lr_warmup=True
+        )
+        assert args._validate_args_called is True
+
+    @pytest.mark.parametrize("overrides", [{"nemo_aligned_lr_warmup": False}, {}], ids=["false", "unset"])
+    def test_the_install_check_is_off_with_the_key_off(self, monkeypatch, overrides):
+        args = _validate_through_the_wrapper(monkeypatch, lr_patched=False, nemo_patched=False, **overrides)
+        assert args._validate_args_called is True
+
+    @pytest.mark.parametrize("nemo_patched", [False, True], ids=["nemo not installed", "nemo installed"])
+    def test_both_keys_are_still_refused_together_whatever_installed(self, monkeypatch, nemo_patched):
+        """A config error is reported as one, not as a failed install."""
+        with pytest.raises(ValueError, match="mutually exclusive"):
+            _validate_through_the_wrapper(
+                monkeypatch,
+                lr_patched=False,
+                nemo_patched=nemo_patched,
+                lr_warmup_iters=10,
+                reference_lr_warmup=True,
+                nemo_aligned_lr_warmup=True,
             )
 
 

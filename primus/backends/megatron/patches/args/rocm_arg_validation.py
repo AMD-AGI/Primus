@@ -231,6 +231,31 @@ def validate_reference_lr_warmup(args) -> None:
         )
 
 
+def validate_nemo_aligned_lr_warmup(args) -> None:
+    """Refuse ``nemo_aligned_lr_warmup`` when its patch did not install.
+
+    The patch (``lr_schedule_patches``) replaces ``OptimizerParamScheduler.get_lr``, and patch
+    failures are only logged (the runtime does not stop on them), so if a Megatron change makes the
+    patch body fail, the run would train on Megatron's stock warmup and the key would silently do
+    nothing. The patches of phase ``before_train`` are installed before the wrapped ``validate_args``
+    calls this, and a raise here stops the run. Setting it together with ``reference_lr_warmup`` is
+    refused by ``validate_reference_lr_warmup``, which runs first.
+    """
+    if not getattr(args, "nemo_aligned_lr_warmup", False):
+        return
+    from primus.backends.megatron.patches.lr_schedule_patches import (
+        nemo_aligned_lr_warmup_installed,
+    )
+
+    if not nemo_aligned_lr_warmup_installed():
+        raise RuntimeError(
+            "nemo_aligned_lr_warmup is set, but OptimizerParamScheduler.get_lr is not the NeMo-aligned "
+            "warmup: the patch megatron.lr_schedule.nemo_aligned did not install. Patch failures are only "
+            "logged, so the run would train on Megatron's stock warmup and the key would silently do "
+            "nothing. Look for the failure of that patch in the log, or set nemo_aligned_lr_warmup to false."
+        )
+
+
 def validate_reference_weight_decay(args) -> None:
     """Refuse ``reference_weight_decay`` when its patch did not install.
 
@@ -740,6 +765,7 @@ def validate_args_on_rocm(args):
     validate_cross_entropy_exclusivity(args)
     validate_eval_micro_batch_size(args)
     validate_reference_lr_warmup(args)
+    validate_nemo_aligned_lr_warmup(args)
     validate_reference_weight_decay(args)
 
     use_turbo_gemm = getattr(args, "use_turbo_gemm", False)

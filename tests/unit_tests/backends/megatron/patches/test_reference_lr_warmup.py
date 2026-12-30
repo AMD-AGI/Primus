@@ -243,3 +243,33 @@ def test_the_nemo_warmup_is_not_taken_for_the_reference_one(scheduler_class):
 
     lsp.patch_nemo_aligned_lr_warmup(_ctx(nemo_aligned_lr_warmup=True))
     assert lsp.reference_lr_warmup_installed() is False
+
+
+def test_the_nemo_install_is_recognised_only_after_its_patch_ran(scheduler_class):
+    """The validator refuses nemo_aligned_lr_warmup unless get_lr is this patch's: a failed install leaves Megatron's."""
+    import functools
+
+    from primus.backends.megatron.patches import lr_schedule_patches as lsp
+
+    assert lsp.nemo_aligned_lr_warmup_installed() is False  # Megatron's own get_lr
+
+    lsp.patch_nemo_aligned_lr_warmup(_ctx(nemo_aligned_lr_warmup=True))
+    assert lsp.nemo_aligned_lr_warmup_installed() is True
+
+    # another patch wrapping ours with functools.wraps keeps the install recognisable
+    installed = scheduler_class.get_lr
+
+    @functools.wraps(installed)
+    def wrapped(self, param_group):
+        return installed(self, param_group)
+
+    scheduler_class.get_lr = wrapped
+    assert lsp.nemo_aligned_lr_warmup_installed() is True
+
+
+def test_the_reference_warmup_is_not_taken_for_the_nemo_one(monkeypatch, scheduler_class):
+    from primus.backends.megatron.patches import lr_schedule_patches as lsp
+
+    _fake_global_batch_size(monkeypatch, 8)
+    lsp.patch_reference_lr_warmup(_ctx(reference_lr_warmup=True))
+    assert lsp.nemo_aligned_lr_warmup_installed() is False

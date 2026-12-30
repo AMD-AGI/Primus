@@ -22,7 +22,9 @@ lr_warmup_steps = warmup_iters * GBS), the NeMo-equivalent formula is:
     lr = init_lr + (max_lr - init_lr) * (num_steps + GBS) / (lr_warmup_steps + GBS)
 
 This patch replaces the warmup branch of get_lr with the NeMo formula.
-Enabled by setting nemo_aligned_lr_warmup: true in the YAML config.
+Enabled by setting nemo_aligned_lr_warmup: true in the YAML config. Patch failures are only
+logged, so validate_nemo_aligned_lr_warmup in rocm_arg_validation refuses the key when
+OptimizerParamScheduler.get_lr is not the function installed here.
 
 A second patch, enabled by reference_lr_warmup: true, installs the MLPerf Flux reference's own
 warmup, lr = peak * (step + 1) / warmup_steps; see the comment above it. The two are mutually
@@ -36,6 +38,19 @@ from primus.core.utils.module_utils import log_rank_0
 def _nemo_lr_enabled(ctx: PatchContext) -> bool:
     args = get_args(ctx)
     return args is not None and getattr(args, "nemo_aligned_lr_warmup", False)
+
+
+# Attribute set on the get_lr this patch installs, as for the reference warmup below.
+# ``functools.wraps`` copies it onto a wrapper put around ours, so a name comparison is not needed
+# to recognise the install.
+_NEMO_WRAPPER_MARKER = "_primus_nemo_aligned_lr_warmup"
+
+
+def nemo_aligned_lr_warmup_installed() -> bool:
+    """Whether ``OptimizerParamScheduler.get_lr`` is the NeMo-aligned warmup this patch installs."""
+    from megatron.core.optimizer_param_scheduler import OptimizerParamScheduler
+
+    return bool(getattr(OptimizerParamScheduler.get_lr, _NEMO_WRAPPER_MARKER, False))
 
 
 @register_patch(
@@ -65,6 +80,7 @@ def patch_nemo_aligned_lr_warmup(ctx: PatchContext):
             )
         return _original_get_lr(self, param_group)
 
+    setattr(_nemo_get_lr, _NEMO_WRAPPER_MARKER, True)
     OptimizerParamScheduler.get_lr = _nemo_get_lr
     log_rank_0(
         "[Patch:nemo_aligned_lr] Patched get_lr warmup: "
