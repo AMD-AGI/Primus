@@ -6,6 +6,8 @@
 
 """Loss-spike guard: detector and the loop's skip / rollback seam."""
 
+from statistics import median
+
 import pytest
 
 torch = pytest.importorskip("torch")
@@ -379,3 +381,30 @@ def test_a_rollbacks_state_load_restores_the_window_and_keeps_the_retry_count():
     g.load_state_dict(saved)  # the loop restores the checkpoint, then tells the guard
     assert [s for s, _ in g.history] == [1]  # the window is the checkpoint's
     assert (g.consecutive_rollbacks, g._rolled_back_from, g.spikes) == (1, 3, 1)  # the bound still counts
+
+
+def test_a_rollback_keeps_the_configured_window_when_the_checkpoint_holds_a_larger_one():
+    """A run resumed with a smaller ``spike_window`` than the one a checkpoint was written with cuts the window at
+    ``begin_run``; a rollback to that checkpoint, in the same run, must not bring the saved size back."""
+    big = LossSpikeGuard(factor=2.0, action="rollback", window=40, min_steps=1)
+    big.begin_run(40)
+    for step in range(1, 41):
+        big.check(None, step, 100.0 / step)  # a falling loss
+    saved = big.state_dict()
+    assert len(saved["history"]) == 40
+
+    g = LossSpikeGuard(factor=2.0, action="rollback", window=5, min_steps=1)
+    g.load_state_dict(saved)  # a resume: before ``begin_run``
+    g.begin_run(5)
+    assert g.history.maxlen == 5 and [s for s, _ in g.history] == [36, 37, 38, 39, 40]
+
+    g.load_state_dict(saved)  # a rollback to the same checkpoint, during the run
+    g.on_rollback(40)
+    assert g.history.maxlen == 5 and [s for s, _ in g.history] == [36, 37, 38, 39, 40]
+    for step in range(41, 100):
+        g.check(None, step, 100.0 / step)
+    assert g.history.maxlen == 5 and len(g.history) == 5
+    # the median is over the newest 5 losses; a loss just above ``factor`` times it is a spike, while the median
+    # over the saved 40 (a higher level on a falling loss) would let it pass
+    newest = median(v for _, v in g.history)
+    assert g.is_spike(1.1 * 2.0 * newest)

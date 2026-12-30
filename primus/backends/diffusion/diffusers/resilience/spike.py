@@ -140,11 +140,15 @@ class LossSpikeGuard:
 
     def load_state_dict(self, state: Mapping[str, Any]) -> None:
         """Restore a saved state. Before the run begins (a resume) everything comes back. During a run it is a
-        rollback restoring its checkpoint: only the window does, because the counters of the rollbacks since then
-        are what bound the retries (restoring them would let a persistent spike roll back for ever)."""
+        rollback restoring its checkpoint: only the window does (at the run's configured size), because the
+        counters of the rollbacks since then are what bound the retries (restoring them would let a persistent
+        spike roll back for ever)."""
         saved = [(int(s), float(v)) for s, v in state["history"]]
-        # not cut to the current size: ``begin_run`` sets the configured one, keeping the newest losses
-        self.history = deque(saved, maxlen=max(self.history.maxlen or 1, len(saved)))
+        # A resume does not cut to the current size: ``begin_run`` sets the configured one, keeping the newest
+        # losses. A rollback runs after that, so it keeps the size the run uses (a checkpoint written with a larger
+        # window would otherwise bring that window back for the rest of the run).
+        keep = self.history.maxlen if self._in_run else max(self.history.maxlen or 1, len(saved))
+        self.history = deque(saved, maxlen=keep)
         if self._in_run:
             return
         self.spikes = int(state["spikes"])
