@@ -42,6 +42,8 @@ from primus.backends.diffusion.diffusers.models.flux.model import (  # noqa: E40
 from primus.backends.diffusion.diffusers.models.wan.model import (  # noqa: E402
     PrimusWanTransformer,
 )
+from primus.core.utils import logger as primus_logger  # noqa: E402
+from primus.core.utils.module_utils import log_rank_0  # noqa: E402
 from tests.unit_tests.backends.diffusion.diffusers.fixtures import (  # noqa: E402
     tiny_models as tm,
 )
@@ -286,6 +288,31 @@ def test_cli_end_to_end_with_overrides(tmp_path, monkeypatch, fresh_options, cap
     first = torch.load(printed[1])
     cli.main(["--config", str(conf), "--set", "seed=9", "--set", "save_latents=true"])
     assert torch.equal(first, torch.load(printed[1]))  # same seed, same latents
+
+
+def test_cli_prints_only_the_paths_when_a_loader_logs(tmp_path, monkeypatch, fresh_options, capsys):
+    """Before the Primus logger is set up it writes to standard output; the CLI must keep that off the path list."""
+    export = _save_export(tmp_path)
+    conf = tmp_path / "gen.yaml"
+    conf.write_text(
+        yaml.safe_dump(
+            {SECTION: dict(model="flux", model_path=export, pipeline_path="p", output_dir=str(tmp_path / "o"),
+                           prompt="a fox", height=32, width=32, num_steps=2, dtype="float32", device="cpu")}
+        )
+    )  # fmt: skip
+    real_load_model = core.load_model
+
+    def loud_load_model(cfg):
+        log_rank_0("loading the model")
+        return real_load_model(cfg)
+
+    monkeypatch.setattr(primus_logger, "_logger", None)
+    monkeypatch.setattr(core, "load_model", loud_load_model)
+    monkeypatch.setattr(core, "load_pipeline", lambda cfg: FakeFluxPipe())
+    assert cli.main(["--config", str(conf)]) == 0
+    out, err = capsys.readouterr()
+    assert [os.path.basename(p) for p in out.split()] == ["sample_0000.png"]
+    assert "loading the model" in err
 
 
 # ---------------------------------------------------------------------------------------- wan
