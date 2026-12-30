@@ -752,12 +752,13 @@ class TestEvaluationAfterRunStop:
         assert _records(mllogger) == emitted
 
     def test_a_skipped_evaluation_is_logged(self, monkeypatch):
-        import primus.backends.megatron.patches.mlperf_logging_patches as patches_module
-
         mt, _, _ = _flux_run_with_eval_loss(monkeypatch, 0.500)
         _evaluate_at(mt, 512)
         messages = []
-        monkeypatch.setattr(patches_module, "log_rank_0", lambda message, *a, **k: messages.append(message))
+        monkeypatch.setattr(
+            "primus.backends.megatron.patches.mlperf_logging_patches.log_rank_0",
+            lambda message, *a, **k: messages.append(message),
+        )
 
         _evaluate_at(mt, 1024)
 
@@ -792,13 +793,14 @@ class TestEvaluationAfterRunStop:
         """
         import sys
 
-        import primus.backends.megatron.patches.mlperf_logging_patches as patches_module
-
         mt, megatron_args, mllogger = _flux_run_with_eval_loss(monkeypatch, 0.500)
         stuck = _DoValidCannotBeCleared(**{k: v for k, v in vars(megatron_args).items() if k != "do_valid"})
         monkeypatch.setattr(sys.modules["megatron.training"], "get_args", lambda: stuck)
         logged = []
-        monkeypatch.setattr(patches_module.logger, "warning", lambda message, *a, **k: logged.append(message))
+        monkeypatch.setattr(
+            "primus.backends.megatron.patches.mlperf_logging_patches.logger.warning",
+            lambda message, *a, **k: logged.append(message),
+        )
 
         _evaluate_at(mt, 512)
         assert _run_stops(mllogger) == ["success"] and stuck.do_valid is True
