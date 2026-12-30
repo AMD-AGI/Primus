@@ -194,6 +194,8 @@ def _spec(ep_size):
         k3_mlp_activation_func=lambda: None,
         k3_norm_module=lambda: _UnitNorm,
     )
+    # no groups listed: every K3 linear group is the provider itself
+    provider.k3_linears = lambda group: provider
     config = _config()
     config.moe_grouped_gemm = True
     config.expert_model_parallel_size = ep_size

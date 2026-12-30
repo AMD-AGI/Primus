@@ -41,6 +41,18 @@ def turbo_quantizes_mxfp8(args) -> bool:
     )
 
 
+def turbo_mxfp8_on_gfx1250(args) -> bool:
+    """Whether a run is MXFP8 that Primus-Turbo's GEMMs quantize (``turbo_quantizes_mxfp8``) on gfx1250.
+
+    TransformerEngine's MXFP8 recipe does not run on gfx1250, so its FP8 autocast stays off there
+    (``fp8_utils.get_fp8_context``): a TransformerEngine module computes BF16, and a Primus-Turbo linear, which
+    quantizes inside its GEMM, returns BF16. The patches that rely on that ask here. The arch is probed last.
+    """
+    from primus.core.utils.gpu_arch import is_gfx1250
+
+    return turbo_quantizes_mxfp8(args) and is_gfx1250()
+
+
 def is_primus_turbo_can_patch(ctx: PatchContext) -> bool:
     """
     Check if PrimusTurbo is enabled and can be used.

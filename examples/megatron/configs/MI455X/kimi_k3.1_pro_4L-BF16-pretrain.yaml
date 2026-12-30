@@ -4,7 +4,9 @@ exp_name: ${PRIMUS_EXP_NAME:kimi_k3.1_pro_4L-mi455-pretrain}
 workspace: ${PRIMUS_WORKSPACE:./output}
 
 # FlyDSL MLA, the hipBLASLt tuning table for this recipe's 62 GEMM shapes
-# (examples/megatron/models/kimi-k3.1-pro/hipblaslt_tuning/README.md), and
+# (examples/megatron/models/kimi-k3.1-pro/hipblaslt_tuning/README.md; on another
+# hipBLASLt build Primus takes that build's table from the same directory, if it
+# has one), and
 # Triton's expert scheduling off, which fla's Triton kernels need on gfx1250
 # (on a Triton whose is_expert_scheduling_enabled() honours the variable), and
 # Primus's HIP Adam as the GPT-OSS MLPerf config runs it
