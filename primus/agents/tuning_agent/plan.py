@@ -341,8 +341,8 @@ def build_seed_plan(arch: ArchitectureRecord, agent_cfg: AgentConfig, max_candid
                 )
                 if _full():
                     break
-            # Selective recompute (saves attention activations only — ~45%
-            # cheaper than full) — common winner when HBM has headroom.
+            # Selective recompute (re-runs only core attention, much cheaper than full;
+            # saves little memory with flash attention) — common winner when HBM has headroom.
             _push(_make(btp, cand_pp, bep, bcp, bmbs, cand_vpp, recompute="selective"))
 
     # ── 3. Tier-A MoE communication (DeepEP + SyncFree) ───────────────────

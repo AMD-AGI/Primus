@@ -201,11 +201,10 @@ def main(argv: list[str] | None = None) -> int:
         tag = f"seed_{idx:03d}_tp{cfg.tp}_pp{cfg.pp}_ep{cfg.ep}_cp{cfg.cp}_mbs{cfg.mbs}"
         if eval_mode == "full" and args.profiling_mode == "benchmark":
             # Benchmark mode: skip the strict simulate-mode memory pre-filter
-            # and let `evaluate_benchmark` apply its advisory check (which
-            # accounts for Primus's analytic memory model NOT honouring
-            # selective recompute — see evaluator.py for details). The actual
-            # GPU run is the ground truth: real OOM => FAIL, real success
-            # => trustworthy tps even if the analytic model said no.
+            # and let `evaluate_benchmark` check the bench-anchored memory
+            # instead. The actual GPU run is the ground truth: real OOM =>
+            # FAIL, real success => trustworthy tps even if the analytic
+            # model said no.
             r = evaluator.evaluate_benchmark(cfg, tag)
             note = "seed[benchmark]"
         else:

@@ -382,10 +382,10 @@ class DenseTransformerLayerProfiler(BaseModuleProfiler):
             + self.sub_profilers["mlp"].estimated_activation_memory(batch_size, seq_len)
             + self.sub_profilers["residual_add"].estimated_activation_memory(batch_size, seq_len) * 2
         )
-        # Selective recompute (core_attn): self-attention activations are recomputed
-        # in backward, so they are NOT retained -> subtract the attention activation.
         if getattr(self.config.model_parallel_config, "recompute_granularity", None) == "selective":
-            total -= self.sub_profilers["self_attention"].estimated_activation_memory(batch_size, seq_len)
+            total -= self.sub_profilers["self_attention"].selective_recompute_freed_memory(
+                batch_size, seq_len
+            )
         return total
 
     def _get_simulated_results(self, batch_size: int, seq_len: int) -> tuple[float, float, int]:
@@ -521,10 +521,10 @@ class MoETransformerLayerProfiler(BaseModuleProfiler):
             + self.sub_profilers["router"].estimated_activation_memory(batch_size, seq_len)
             + self.sub_profilers["residual_add"].estimated_activation_memory(batch_size, seq_len) * 2
         )
-        # Selective recompute (core_attn): self-attention activations are recomputed
-        # in backward, so they are NOT retained -> subtract the attention activation.
         if getattr(self.config.model_parallel_config, "recompute_granularity", None) == "selective":
-            total -= self.sub_profilers["self_attention"].estimated_activation_memory(batch_size, seq_len)
+            total -= self.sub_profilers["self_attention"].selective_recompute_freed_memory(
+                batch_size, seq_len
+            )
         return total
 
     def _get_simulated_results(self, batch_size: int, seq_len: int) -> tuple[float, float, int]:
