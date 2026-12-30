@@ -44,6 +44,14 @@ def _rank() -> int:
     )
 
 
+def _global_rank(trainer: Any = None) -> int:
+    """The global rank: the process group's once there is one. Setup runs before the group exists, when ``_rank``
+    would answer 0 on every rank; then it is the rank the launcher gave the trainer (``module_rank``)."""
+    if torch.distributed.is_available() and torch.distributed.is_initialized():
+        return torch.distributed.get_rank()
+    return int(getattr(trainer, "module_rank", 0) or 0)
+
+
 def _barrier() -> None:
     if torch.distributed.is_available() and torch.distributed.is_initialized():
         torch.distributed.barrier()
@@ -112,26 +120,36 @@ class MLPerfCallback(BaseStepCallback):
         mllog, constants = mllog_utils.import_mllog()  # on every rank: a missing package fails everywhere
         if _rank() != 0:
             return mllog_utils.MLLog(_NullLogger(), constants)
-        return mllog_utils.open_logger(MLPerfCallback._log_path(cfg, trainer.output_dir), mllog, constants)
+        return mllog_utils.open_logger(
+            MLPerfCallback._log_path(cfg, trainer.output_dir, trainer), mllog, constants
+        )
 
     @staticmethod
-    def _log_path(cfg: MlperfConfig, output_dir: Optional[str]) -> str:
-        """The mllog file, from ``output_file`` or the default under ``training.output_dir``. It must be named and must
-        not hold a log already: mllog appends, so a relaunch that starts at step 0 would add a second header and
-        ``RUN_START`` to the first run's log, and the checker rejects a log with two. Checked at setup (on every rank,
-        before any rank writes the log) and again where rank 0 opens it."""
+    def _log_path(cfg: MlperfConfig, output_dir: Optional[str], trainer: Any = None) -> str:
+        """The mllog file, from ``output_file`` or the default under ``training.output_dir``. It must be named. With
+        ``log_exists: refuse`` (the default) it must also not hold a log already: mllog appends, so a relaunch that
+        starts at step 0 would add a second header and ``RUN_START`` to the first run's log, and the checker rejects a
+        log with two. Global rank 0 is the only writer, so only it checks: at setup, and again where it opens the file
+        (the other ranks never open it). ``log_exists: append`` skips the check, for a launcher that records the file's
+        size before each trial and cuts the trial's part out afterwards."""
         path = cfg.output_file or (f"{output_dir}/mlperf_compliance.log" if output_dir else None)
         if not path:
             raise ValueError(
                 "MLPerf mode needs primus_diffusion_mlperf.output_file (or training.output_dir for the default "
                 "<output_dir>/mlperf_compliance.log)"
             )
-        if os.path.exists(path) and os.path.getsize(path) > 0:
+        if (
+            cfg.log_exists == "refuse"
+            and _global_rank(trainer) == 0
+            and os.path.exists(path)
+            and os.path.getsize(path) > 0
+        ):
             raise ValueError(
                 f"the MLPerf log {path} already holds a log: a second run would append its header and RUN_START to "
                 "it, and the checker rejects a log with two. Remove the file, or set "
                 "primus_diffusion_mlperf.output_file to a new path (the default <output_dir>/mlperf_compliance.log "
-                "follows training.output_dir)"
+                "follows training.output_dir). primus_diffusion_mlperf.log_exists: append lets the run append, for "
+                "a launcher that cuts each trial's part out of the file by its size before the trial"
             )
         return path
 
@@ -191,7 +209,7 @@ class MLPerfCallback(BaseStepCallback):
         output_dir = (sections.get("training") or {}).get("output_dir")
         if self._logger_factory is MLPerfCallback._open_logger:  # the default logger needs the package
             mllog_utils.import_mllog()  # on every rank: a missing package fails everywhere
-        self._log_path(cfg, output_dir)
+        self._log_path(cfg, output_dir, trainer)
         if bool((sections.get("checkpoint") or {}).get("resume", True)) and output_dir:
             from primus.backends.diffusion.diffusers.trainer.loop import (
                 latest_checkpoint,

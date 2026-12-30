@@ -248,6 +248,97 @@ def test_a_hangup_to_the_wrappers_process_group_ends_the_launched_job(tmp_path):
             os.kill(pid, signal.SIGKILL)
 
 
+def test_a_quit_signal_to_the_wrappers_process_group_ends_the_launched_job(tmp_path):
+    """``Ctrl-\\`` sends SIGQUIT to the foreground job's group, which reaches only the wrapper (the command has a
+    session of its own); torchrun stops its job on SIGQUIT, so before the command got its own session the key
+    stopped the job. The wrapper has to pass it on (as SIGTERM: the next test): without that it died of the signal and
+    left the launcher's process holding the GPUs."""
+    import resource
+    import signal
+    import subprocess
+    import time
+
+    launcher, out = _shell_launcher(tmp_path)
+    p = subprocess.Popen(
+        [sys.executable, "-m", "primus.backends.diffusion.diffusers.resilience.restart", "--output-dir", str(out),
+         "--max-restarts", "5", "--", str(launcher)],
+        start_new_session=True,
+        preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_CORE, (0, 0)),  # SIGQUIT's default action dumps core
+    )  # fmt: skip
+    pid = None
+    try:
+        pid = _wait_for_pid(tmp_path / "grand.pid")
+        os.killpg(p.pid, signal.SIGQUIT)
+        status = p.wait(timeout=30)
+        assert status == 128 + signal.SIGQUIT  # forwarded, then no relaunch: not killed by the signal itself
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline and _alive(pid):
+            time.sleep(0.05)
+        assert not _alive(pid), "the process the launcher script started is still running after the quit"
+    finally:
+        if p.poll() is None:
+            p.kill()
+        if pid is not None and _alive(pid):
+            os.kill(pid, signal.SIGKILL)
+
+
+def test_a_quit_signal_reaches_the_command_as_sigterm_and_ends_the_chain(tmp_path):
+    """torchrun stops its ranks with the signal it received, and SIGQUIT's default action in a rank writes a core
+    file, so the wrapper sends the command SIGTERM for the SIGQUIT it received. Its own status still records the
+    SIGQUIT, and the chain ends: a child that exits with a failure is otherwise launched again."""
+    import resource
+    import signal
+    import subprocess
+
+    child = tmp_path / "child.py"
+    seen, count = tmp_path / "seen", tmp_path / "count"
+    child.write_text(
+        "import signal,sys,time\n"
+        f"open({str(count)!r},'a').write('x')\n"
+        "def record(signum, frame):\n"
+        f"    open({str(seen)!r},'a').write(signal.Signals(signum).name + ' ')\n"
+        "    sys.exit(5)\n"
+        "signal.signal(signal.SIGTERM, record)\n"
+        "signal.signal(signal.SIGQUIT, record)\n"
+        "print('READY',flush=True)\n"
+        "time.sleep(60)\n"
+    )
+    out = tmp_path / "ckpt"
+    out.mkdir()
+    p = subprocess.Popen(
+        [sys.executable, "-m", "primus.backends.diffusion.diffusers.resilience.restart", "--output-dir", str(out),
+         "--max-restarts", "5", "--", sys.executable, str(child)],
+        stdout=subprocess.PIPE, text=True,
+        start_new_session=True,  # a job of its own, as under a shell: Ctrl-\\ signals its whole group
+        preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_CORE, (0, 0)),  # no core file even if it goes wrong
+    )  # fmt: skip
+    try:
+        assert p.stdout.readline().strip() == "READY"
+        os.killpg(p.pid, signal.SIGQUIT)
+        assert p.wait(timeout=30) == 128 + signal.SIGQUIT  # the signal the wrapper received
+        assert seen.read_text().split() == ["SIGTERM"]  # what the command got
+        assert count.read_text() == "x"  # not launched again
+    finally:
+        if p.poll() is None:
+            p.kill()
+
+
+def test_a_quit_signal_that_arrived_while_the_child_started_is_delivered_as_sigterm(tmp_path):
+    import resource
+    import signal
+
+    launcher = restart._Launcher([sys.executable, "-c", "import time; time.sleep(60)"])
+    launcher.signal = signal.SIGQUIT  # recorded by the handler before the child existed
+    soft, hard = resource.getrlimit(resource.RLIMIT_CORE)
+    # inherited by the child: no core file if it goes wrong
+    resource.setrlimit(resource.RLIMIT_CORE, (0, hard))
+    try:
+        status = restart.normalize_exit_code(launcher(None, 0))
+    finally:
+        resource.setrlimit(resource.RLIMIT_CORE, (soft, hard))
+    assert status == 128 + signal.SIGTERM  # the child (default dispositions) died of SIGTERM, not SIGQUIT
+
+
 def test_a_wrapper_started_with_the_hangup_ignored_keeps_ignoring_it(tmp_path):
     """``nohup`` starts a job with SIGHUP ignored so that it survives the terminal: the wrapper must not turn that
     into a forwarded signal that ends the chain."""
@@ -279,7 +370,7 @@ def test_a_wrapper_started_with_the_hangup_ignored_keeps_ignoring_it(tmp_path):
 
 def test_a_signal_between_two_launches_ends_the_chain(tmp_path):
     calls = []
-    answers = iter([None, 15])  # nothing after the first launch returned; SIGTERM arrives before the second
+    answers = iter([None, None, 15])  # none before the first launch, none after it; SIGTERM before the second
 
     def launch(path, step):
         calls.append(step)

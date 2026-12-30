@@ -22,14 +22,17 @@ step (empty and ``0`` when there is none), for launchers that take a resume path
 The chain ends when the command exits 0, or after ``--max-restarts`` *consecutive* relaunches that did not
 reach a newer checkpoint (a relaunch that does resets the count). Run one wrapper around the whole job launcher
 (the command that starts all nodes), not one per node. The command runs in its own session, so a signal sent to
-the wrapper's process group does not reach it by itself: SIGTERM, SIGINT and SIGHUP (a closing terminal or SSH
-session hangs up the foreground job) sent to the wrapper are forwarded to the command's group, so a shell-script
-launcher, the torchrun it starts and the ranks all get them, and the wrapper then exits with 128 + signal without
-relaunching (also when the signal arrives between two launches). A wrapper started with SIGHUP ignored (``nohup``)
-keeps ignoring it, and so does the command it starts. SIGKILL cannot be forwarded: stopping the wrapper that way
-leaves the command running. ``--target-step N`` ends the chain when the run has finished: a valid checkpoint at or
-beyond step N and the run summary, which the run writes after the final weights and the export. Exit status: 0 on
-success, otherwise the last failing status (a child killed by signal N counts as 128 + N).
+the wrapper's process group does not reach it by itself: SIGTERM, SIGINT, SIGHUP (a closing terminal or SSH
+session hangs up the foreground job) and SIGQUIT (``Ctrl-\\``) sent to the wrapper are forwarded to the command's
+group, so a shell-script launcher, the torchrun it starts and the ranks all get them, and the wrapper then exits
+with 128 + the signal it received without relaunching (also when the signal arrives between two launches). SIGQUIT
+is forwarded as SIGTERM: torchrun stops its ranks with the signal it received, and SIGQUIT's default action in a rank
+writes a core file per rank (the core limit of the image is unlimited); SIGTERM stops torchrun and the ranks all the
+same. A wrapper started with SIGHUP ignored (``nohup``) keeps ignoring it, and so does the command it
+starts. SIGKILL cannot be forwarded: stopping the wrapper that way leaves the command running. ``--target-step N``
+ends the chain when the run has finished: a valid checkpoint at or beyond step N and the run summary, which the run
+writes after the final weights and the export. Exit status: 0 on success, otherwise the last failing status (a
+child killed by signal N counts as 128 + N).
 """
 
 from __future__ import annotations
@@ -133,8 +136,8 @@ def run_with_restarts(
     crash loop stops after ``max_restarts`` tries. ``target_step``: stop once the run has finished (see
     :func:`run_finished`), even after a failed launch: a job killed after its last artefact has finished its work,
     one killed before it is launched again and finishes it. ``interrupted()`` returns the signal number once the
-    wrapper itself was asked to stop (SIGTERM/SIGINT/SIGHUP), checked before every launch and after it; the chain then ends
-    with status 128 + signal, without a relaunch."""
+    wrapper itself was asked to stop (SIGTERM/SIGINT/SIGHUP/SIGQUIT), checked before every launch and after it; the
+    chain then ends with status 128 + signal, without a relaunch."""
     first = True
     no_progress = 0
     last_step = -1
@@ -171,10 +174,16 @@ def run_with_restarts(
             return 0
 
 
+# The signal the command's group is sent for a signal the wrapper received, where the two differ. SIGQUIT's default
+# action writes a core file, and torchrun passes on to its ranks the signal it received.
+_SENT_AS = {signal.SIGQUIT: signal.SIGTERM}
+
+
 class _Launcher:
-    """Runs the command as a child in its own process group and forwards SIGTERM/SIGINT/SIGHUP to the whole group
-    (scheduler preemption, Ctrl-C, a hangup): a launcher script and every process it started get the signal, not only
-    the script's shell."""
+    """Runs the command as a child in its own process group and forwards SIGTERM/SIGINT/SIGHUP/SIGQUIT to the whole
+    group (scheduler preemption, Ctrl-C, a hangup, Ctrl-\\): a launcher script and every process it started get the
+    signal, not only the script's shell. ``signal`` is the signal the wrapper received; the group is sent
+    ``_SENT_AS`` of it (SIGQUIT as SIGTERM, so no rank dumps core)."""
 
     def __init__(self, cmd: Sequence[str]):
         self.cmd = cmd
@@ -184,7 +193,8 @@ class _Launcher:
     def _signal_group(self, signum: int) -> None:
         if self.child is not None and self.child.poll() is None:
             try:
-                os.killpg(self.child.pid, signum)  # the child leads its group (start_new_session)
+                # the child leads its group (start_new_session)
+                os.killpg(self.child.pid, _SENT_AS.get(signum, signum))
             except ProcessLookupError:
                 pass
 
@@ -225,7 +235,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     logging.basicConfig(level=logging.INFO, format="[restart] %(message)s")
     launcher = _Launcher(cmd)
     old = {}
-    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGQUIT):
         if sig == signal.SIGHUP and signal.getsignal(sig) == signal.SIG_IGN:
             continue  # started under nohup: the hangup is meant to be ignored, by the wrapper and by its command
         old[sig] = signal.signal(sig, launcher._forward)

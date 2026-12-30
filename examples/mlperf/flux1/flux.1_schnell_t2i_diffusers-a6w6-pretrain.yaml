@@ -128,6 +128,9 @@ modules:
         clear_caches: ${MLPERF_CACHE_CLEARED:false}
         config_filename: ${MLLOG_CONFIG_FILENAME:config_MI355X_4x8x32_diffusers_a6w6.sh}
         output_file: ${MLLOG_OUTPUT_FILE:/results/mlperf_logging.out}
+        # run_with_docker_slurm.sh runs every trial into this one file and cuts each trial's part out by the file's size
+        # before the trial, so a trial has to append to a file that already holds the earlier ones
+        log_exists: append
         target_eval_loss: ${TARGET_ACCURACY:0.586}
         eval_interval_samples: ${VAL_CHECK_INTERVAL:262144}
         eval_batch_size: ${EVAL_BATCH_SIZE:32}

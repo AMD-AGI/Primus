@@ -20,7 +20,9 @@ on a GPU, Ulysses context parallelism without ``flash_attn_usp_func``, and Ulyss
 the queries when the installed ``flash_attn_usp_func`` takes equal lengths only, see :func:`usp_accepts_kv_length`)
 fall back, with a one-time warning, to torch SDPA: diffusers' native backend, which takes such calls. They do not go to
 the original FLASH function, which raises on any mask. The FP8 mode has one more case: a key length that is not a
-multiple of 64 runs the bf16 Primus-Turbo kernel (the FP8 kernel cannot take it), not torch SDPA.
+multiple of 64 runs the bf16 Primus-Turbo kernel (the FP8 kernel cannot take it), not torch SDPA. Under Ulysses context
+parallelism the length that counts is the gathered one, the local length times the Ulysses degree (the FP8 kernel
+block-scales the gathered sequence), and the bf16 kernel that runs then is Turbo's ``flash_attn_usp_func``.
 Calls SDPA cannot express keep the original kernel: ``return_lse``, a sliding window, and a ring context-parallel
 call (diffusers' native ring path asks for the log-sum-exp). The calls whose answer now comes from a different
 kernel are the ones that ran on flash_attn (diffusers' FLASH backend) and now run on SDPA: a context-parallel call
@@ -596,6 +598,7 @@ def _fp8_kernel(deterministic: bool) -> Callable:
     rows are independent); keys are never padded (a zero key adds exp(0) to the softmax denominator), and the FP8
     kernel cannot take a key length that is not a multiple of 64. A call with such keys (a Wan 2.1 self-attention at
     480x832x81 has 32760 of them) runs the bf16 Primus-Turbo kernel, with a one-time warning, instead of torch SDPA.
+    This is the plain (not context-parallel) call; the context-parallel one is :func:`_usp_kernel`.
     """
 
     def kernel(q, k, v, softmax_scale=None, causal: bool = False):
@@ -626,13 +629,33 @@ def _fp8_kernel(deterministic: bool) -> Callable:
 
 
 def _usp_kernel(fp8: bool, deterministic: bool) -> Callable:
+    """Turbo's Ulysses (and ring) attention. The FP8 one block-scales the sequence the head exchange gathers, so it
+    cannot take a gathered length that is not a multiple of :data:`ATTN_BLOCK` (the local length times the Ulysses
+    degree; Wan 2.1 at 480x832x81 has 32760 tokens): such a call runs Turbo's bf16 ``flash_attn_usp_func`` with a
+    one-time warning, as a plain call with unaligned keys runs the bf16 kernel (see :func:`_fp8_kernel`)."""
+
     def kernel(q, k, v, softmax_scale=None, causal: bool = False, parallel_config=None):
         cp = parallel_config.context_parallel_config
+        use_fp8 = fp8
         if fp8:
             if (getattr(cp, "ring_degree", 1) or 1) > 1:
                 raise NotImplementedError(
                     "Primus-Turbo FP8 attention supports Ulysses context parallelism only"
                 )
+            degree = getattr(cp, "ulysses_degree", 1) or 1
+            gathered = q.shape[1] * degree
+            if gathered % ATTN_BLOCK:
+                _warn_once(
+                    f"fp8-usp:{gathered}",
+                    "[PrimusTurboAttn] FP8 attention runs the bf16 Primus-Turbo kernel for a context-parallel call "
+                    "whose gathered sequence length %d (%d per rank x Ulysses degree %d) is not a multiple of %d.",
+                    gathered,
+                    q.shape[1],
+                    degree,
+                    ATTN_BLOCK,
+                )
+                use_fp8 = False
+        if use_fp8:
             from primus_turbo.pytorch.ops import flash_attn_fp8_usp_func as fn
         else:
             from primus_turbo.pytorch.ops import flash_attn_usp_func as fn
@@ -653,11 +676,13 @@ def _usp_kernel(fp8: bool, deterministic: bool) -> Callable:
 
 
 def _cp_kernel_if_available(fp8: bool, deterministic: bool) -> Optional[Callable]:
-    name = "flash_attn_fp8_usp_func" if fp8 else "flash_attn_usp_func"
+    # the FP8 mode also needs the bf16 one: it runs it for a gathered length the FP8 kernel cannot take
+    names = ("flash_attn_fp8_usp_func", "flash_attn_usp_func") if fp8 else ("flash_attn_usp_func",)
     try:
         import primus_turbo.pytorch.ops as ops
 
-        getattr(ops, name)
+        for name in names:
+            getattr(ops, name)
     except (ImportError, AttributeError):
         return None
     return _usp_kernel(fp8, deterministic)
@@ -710,7 +735,8 @@ def _unsupported_shape(q, k, v, is_causal, fp8: bool = False) -> Optional[str]:
 
 def _unsupported_fp8(q, k, v, is_causal) -> Optional[str]:
     """Calls the FP8 kernel does not serve exactly; they fall back to torch SDPA. A key length that is not a multiple of
-    :data:`ATTN_BLOCK` is not one of them: the FP8 kernel runs the bf16 Turbo kernel for it (see :func:`_fp8_kernel`).
+    :data:`ATTN_BLOCK` is not one of them: the FP8 kernel runs the bf16 Turbo kernel for it (see :func:`_fp8_kernel`;
+    under Ulysses context parallelism the length that counts is the gathered one, see :func:`_usp_kernel`).
     """
     reason = _unsupported_shape(q, k, v, is_causal, fp8=True)
     if reason is not None:

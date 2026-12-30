@@ -781,8 +781,8 @@ def test_mllog_file_and_line_name_the_callback(train_ds, val_ds, tmp_path, fresh
 
 
 # ------------------------------------------------------------------------------------------ refusals at setup, before the model is built
-def _setup_trainer(optimizer=None, checkpoint=None, output_dir="/nonexistent/out"):
-    """What ``on_setup`` reads of the trainer: the objective name and the YAML sections."""
+def _setup_trainer(optimizer=None, checkpoint=None, output_dir="/nonexistent/out", module_rank=0):
+    """What ``on_setup`` reads of the trainer: the objective name, the YAML sections and its global rank."""
     import types
 
     sections = {
@@ -791,7 +791,9 @@ def _setup_trainer(optimizer=None, checkpoint=None, output_dir="/nonexistent/out
         "checkpoint": checkpoint or {},
     }
     return types.SimpleNamespace(
-        objective_name="flux_mlperf", backend_args=types.SimpleNamespace(sections=sections)
+        objective_name="flux_mlperf",
+        backend_args=types.SimpleNamespace(sections=sections),
+        module_rank=module_rank,
     )
 
 
@@ -876,6 +878,117 @@ def test_a_log_that_already_holds_a_run_is_refused_at_setup_and_where_it_is_open
     cfg = MlperfConfig.from_options()
     with pytest.raises(ValueError, match=r"already holds a log"):
         MLPerfCallback._open_logger(cfg, types.SimpleNamespace(output_dir=str(tmp_path / "out")))
+
+
+def test_log_exists_append_lets_a_run_append_to_a_log_that_already_holds_one(tmp_path, fresh_options):
+    pytest.importorskip("mlperf_logging")
+    import types
+
+    log = tmp_path / "mlperf.log"
+    log.write_text(':::MLLOG {"key": "run_start"}\n')
+    options.load({SECTION: {**MLPERF, "output_file": str(log)}})  # the default is refuse
+    with pytest.raises(ValueError, match=r"already holds a log.*log_exists: append"):
+        MLPerfCallback().on_setup(_setup_trainer())
+    options.load({SECTION: {**MLPERF, "output_file": str(log), "log_exists": "refuse"}})
+    with pytest.raises(ValueError, match=r"already holds a log"):
+        MLPerfCallback().on_setup(_setup_trainer())
+    options.load({SECTION: {**MLPERF, "output_file": str(log), "log_exists": "append"}})
+    MLPerfCallback().on_setup(_setup_trainer())  # accepted at setup ...
+    mllog_logger = _mllog_logger()
+    before = list(mllog_logger.handlers)
+    try:
+        MLPerfCallback._open_logger(MlperfConfig.from_options(), types.SimpleNamespace(output_dir=None))
+        assert (
+            len(mllog_logger.handlers) == len(before) + 1
+        )  # ... and where it is opened: mllog is configured
+    finally:
+        _drop_mllog_handlers(keep=before)
+
+
+def test_only_global_rank_zero_looks_at_the_log(tmp_path, fresh_options, monkeypatch):
+    """Rank 0 is the only writer. Another rank that looked would refuse the header rank 0 writes meanwhile."""
+    pytest.importorskip("mlperf_logging")
+    log = tmp_path / "mlperf.log"
+    log.write_text(':::MLLOG {"key": "run_start"}\n')
+    options.load({SECTION: {**MLPERF, "output_file": str(log)}})
+    # setup runs before the process group exists: the rank the launcher gave the trainer says which rank this is
+    MLPerfCallback().on_setup(_setup_trainer(module_rank=3))
+    with pytest.raises(ValueError, match=r"already holds a log"):
+        MLPerfCallback().on_setup(_setup_trainer(module_rank=0))
+    # with a process group, its rank decides
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda *a, **k: 3)
+    MLPerfCallback().on_setup(_setup_trainer(module_rank=0))
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda *a, **k: 0)
+    with pytest.raises(ValueError, match=r"already holds a log"):
+        MLPerfCallback().on_setup(_setup_trainer(module_rank=3))
+
+
+def _mllog_logger():
+    from mlperf_logging import mllog
+
+    return mllog.get_mllogger().logger
+
+
+def _drop_mllog_handlers(keep=()):
+    """``mllog.config(filename=...)`` adds a file handler to the shared logger on every call. The launcher starts a
+    process per trial; a test that runs two trials in one process has to drop the first trial's handler, or the second
+    trial's events would be written twice."""
+    lg = _mllog_logger()
+    for h in list(lg.handlers):
+        if h not in keep:
+            lg.removeHandler(h)
+            h.close()
+
+
+def _launcher_trial(train_ds, val_ds, path, log_exists):
+    """One trial as ``run_with_docker_slurm.sh`` runs it: the log's size before it (0 when there is no file), the real
+    callback's setup and run on the shared file, then the trial's part cut out with ``tail -c +$((offset + 1))``.
+    """
+    offset = path.stat().st_size if path.exists() else 0
+    mlperf = {"output_file": str(path), "log_exists": log_exists, "target_eval_loss": 1e9}
+    loop, cb, *_ = build(train_ds, val_ds, mlperf=mlperf, factory=MLPerfCallback._open_logger)
+    try:
+        cb.on_setup(_setup_trainer())
+        loop.run(resume=False)
+    finally:
+        _drop_mllog_handlers()
+    return path.read_bytes()[offset:]
+
+
+def _log_keys(raw):
+    lines = [ln for ln in raw.decode().splitlines() if ln.startswith(":::MLLOG")]
+    return [json.loads(ln.split(" ", 1)[1])["key"] for ln in lines]
+
+
+def test_two_trials_on_one_log_file_each_slice_holds_one_header_and_one_run_start(
+    train_ds, val_ds, tmp_path, fresh_options
+):
+    """The launcher runs NEXP trials into one MLLOG_OUTPUT_FILE and slices each trial out by byte offset: with
+    ``log_exists: append`` every trial gets through setup, and each slice is a log the checker can read."""
+    pytest.importorskip("mlperf_logging")
+    path = tmp_path / "mlperf_logging.out"
+    slices = [_launcher_trial(train_ds, val_ds, path, "append") for _ in range(2)]
+    for raw in slices:
+        keys = _log_keys(raw)
+        assert keys.count("submission_benchmark") == 1 and keys.count("run_start") == 1, keys
+        assert keys[0] == "cache_clear" and keys[-1] == "run_stop"
+    assert slices[0] + slices[1] == path.read_bytes()
+    assert (
+        _log_keys(path.read_bytes()).count("run_start") == 2
+    )  # the whole file is two runs: why the launcher slices
+
+
+def test_with_the_default_the_second_trial_on_one_log_file_is_refused(
+    train_ds, val_ds, tmp_path, fresh_options
+):
+    pytest.importorskip("mlperf_logging")
+    path = tmp_path / "mlperf_logging.out"
+    first = _launcher_trial(train_ds, val_ds, path, "refuse")
+    assert _log_keys(first).count("run_start") == 1
+    with pytest.raises(ValueError, match=r"already holds a log"):
+        _launcher_trial(train_ds, val_ds, path, "refuse")
+    assert _log_keys(path.read_bytes()).count("run_start") == 1  # the refused trial wrote nothing
 
 
 @pytest.mark.parametrize(

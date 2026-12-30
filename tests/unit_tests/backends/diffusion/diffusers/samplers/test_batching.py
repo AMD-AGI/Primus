@@ -72,3 +72,39 @@ def test_unbatchable_conditioning_raises():
 def test_repeat():
     out = repeat_conditioning({"h": torch.arange(3.0).view(1, 3)}, 3)
     assert out["h"].shape == (3, 3)
+
+
+def test_two_d_flux_position_ids_are_kept_once_not_stacked():
+    """``img_ids [N, 3]`` and ``txt_ids [L, 3]`` belong to the whole batch: stacking them would hand the transformer
+    ids for twice the tokens."""
+    img, txt = torch.rand(16, 3), torch.zeros(6, 3)
+    a = {"h": torch.ones(1, 6, 3), "img_ids": img, "txt_ids": txt}
+    b = {"h": torch.zeros(1, 6, 3), "img_ids": img.clone(), "txt_ids": txt.clone()}
+    out = concat_conditioning(a, b)
+    assert out["h"].shape == (2, 6, 3)
+    assert torch.equal(out["img_ids"], img) and torch.equal(out["txt_ids"], txt)
+    assert out["img_ids"].shape == (16, 3) and out["txt_ids"].shape == (6, 3)
+    again = repeat_conditioning(out, 3)
+    assert again["h"].shape == (6, 6, 3) and again["img_ids"].shape == (16, 3)
+
+
+def test_three_d_position_ids_are_per_sample_and_stacked_like_any_tensor():
+    ids = torch.rand(1, 16, 3)
+    out = concat_conditioning({"img_ids": ids}, {"img_ids": ids.clone()})
+    assert out["img_ids"].shape == (2, 16, 3)
+
+
+def test_two_d_position_ids_that_differ_between_the_sides_raise():
+    img = torch.rand(16, 3)
+    with pytest.raises(ValueError, match="img_ids.*must be equal"):
+        concat_conditioning({"img_ids": img}, {"img_ids": img + 1})
+    with pytest.raises(ValueError, match="txt_ids.*must be equal"):
+        concat_conditioning({"txt_ids": torch.zeros(6, 3)}, {"txt_ids": torch.zeros(4, 3)})
+
+
+def test_a_two_d_tensor_under_another_name_is_still_stacked():
+    """Only the two id tables are shared: ``pooled_projections [B, D]`` has one row per sample."""
+    out = concat_conditioning(
+        {"pooled_projections": torch.ones(1, 4)}, {"pooled_projections": torch.zeros(1, 4)}
+    )
+    assert out["pooled_projections"].shape == (2, 4)

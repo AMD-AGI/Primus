@@ -281,6 +281,24 @@ def test_install_rejects_unknown_mode_and_missing_turbo():
             db.install_turbo_attention("flash")  # probe fails before anything is rebound
 
 
+def _ulysses_config(degree):
+    """What diffusers' ``_parallel_config`` carries for Ulysses context parallelism of ``degree`` ranks."""
+
+    class Mesh:
+        def get_group(self):
+            return self
+
+    cp_config = types.SimpleNamespace(
+        _ulysses_mesh=Mesh(),
+        _ring_mesh=Mesh(),
+        ulysses_degree=degree,
+        ring_degree=1,
+        ulysses_anything=False,
+        ring_anything=False,
+    )
+    return types.SimpleNamespace(context_parallel_config=cp_config)
+
+
 def test_fp8_guards(monkeypatch):
     monkeypatch.setattr(db, "_on_gpu", lambda t: True)  # CPU tensors stand in for device tensors
     bf = lambda s: torch.zeros(1, s, 2, 8, dtype=torch.bfloat16)  # noqa: E731
@@ -288,6 +306,11 @@ def test_fp8_guards(monkeypatch):
     assert db._unsupported_fp8(bf(100), bf(128), bf(128), False) is None  # unaligned queries are padded
     assert db._unsupported_fp8(bf(128), bf(100), bf(100), False) is None  # unaligned keys run the bf16 kernel
     assert "causal" in db._unsupported_fp8(bf(100), bf(128), bf(128), True)
+    # a context-parallel call is judged by its local tensors here and by the gathered sequence in the kernel: an unaligned
+    # local length is accepted (the Ulysses degree can make the gathered one aligned), the kernel picks the bf16 one
+    cfg = _ulysses_config(2)
+    assert db._unsupported_fp8(bf(100), bf(100), bf(100), False) is None
+    assert db.cp_unsupported_reason(bf(100), False, cfg, key=bf(100)) is None
     half = lambda s: torch.zeros(1, s, 2, 8, dtype=torch.float16)  # noqa: E731
     assert db._unsupported_fp8(half(128), half(128), half(128), False) is not None  # fp8 backward needs bf16
     assert db._unsupported_shape(half(128), half(128), half(128), False) is None  # plain flash takes fp16
@@ -317,6 +340,62 @@ def test_fp8_attention_with_unaligned_keys_runs_the_bf16_kernel_not_torch_sdpa(f
         assert ran == ["bf16"] and out.shape == (1, 100, 2, 8)  # unaligned keys: the bf16 kernel
     finally:
         db.uninstall_turbo_attention()
+
+
+@pytest.mark.parametrize(
+    "local,degree,kernel",
+    [
+        (64, 2, "fp8-usp"),  # gathered 128
+        (96, 2, "fp8-usp"),  # gathered 192: aligned although the local length is not
+        (32, 2, "fp8-usp"),  # gathered 64
+        (100, 2, "bf16-usp"),  # gathered 200
+        (100, 1, "bf16-usp"),  # gathered 100
+        (21 * 30 * 52 // 2, 2, "bf16-usp"),  # Wan 2.1 at 480x832x81: 32760 tokens over two ranks
+    ],
+)
+def test_fp8_context_parallel_call_runs_the_bf16_usp_kernel_for_an_unaligned_gathered_length(
+    fake_turbo, monkeypatch, caplog, local, degree, kernel
+):
+    """Turbo's FP8 USP kernel block-scales the sequence the head exchange gathers (the local length times the Ulysses
+    degree) and fails when it is not a multiple of 64. Such a call has to reach the bf16 USP kernel, not the FP8 one.
+    """
+    from diffusers.models.attention_dispatch import AttentionBackendName
+    from diffusers.models.attention_dispatch import _AttentionBackendRegistry as reg
+
+    ran = []
+    fake_turbo.flash_attn_usp_func = lambda q, *a, **kw: ran.append("bf16-usp") or q
+    fake_turbo.flash_attn_fp8_usp_func = lambda q, *a, **kw: ran.append("fp8-usp") or q
+    monkeypatch.setattr(db, "_native_sdpa", lambda *a, **kw: ran.append("sdpa") or "sdpa")
+    monkeypatch.setattr(db, "_on_gpu", lambda t: True)  # CPU tensors stand in for device tensors
+    monkeypatch.setattr(db, "_warned", set())
+    assert db.install_turbo_attention("fp8", configured_backend="flash")
+    try:
+        call = reg._backends[AttentionBackendName.FLASH]
+        x = lambda: torch.zeros(1, local, 4, 8, dtype=torch.bfloat16)  # noqa: E731
+        with caplog.at_level(logging.WARNING, logger=db.logger.name):
+            call(query=x(), key=x(), value=x(), _parallel_config=_ulysses_config(degree))
+            call(query=x(), key=x(), value=x(), _parallel_config=_ulysses_config(degree))
+        assert ran == [kernel] * 2
+        warned = [r.getMessage() for r in caplog.records if "gathered sequence length" in r.getMessage()]
+        assert len(warned) == (
+            1 if kernel == "bf16-usp" else 0
+        )  # once per length, only when it is not the FP8 kernel
+        if warned:
+            assert f"{local * degree}" in warned[0] and f"Ulysses degree {degree}" in warned[0]
+    finally:
+        db.uninstall_turbo_attention()
+
+
+def test_fp8_context_parallel_needs_the_bf16_usp_kernel_too(fake_turbo):
+    """The FP8 mode runs the bf16 USP kernel for an unaligned gathered length, so a Turbo that has only the FP8 one
+    has no CP kernel for it: CP calls fall back to torch SDPA as they do without either."""
+    fake_turbo.flash_attn_fp8_usp_func = lambda q, *a, **kw: q
+    assert db._cp_kernel_if_available(True, False) is None
+    fake_turbo.flash_attn_usp_func = lambda q, *a, **kw: q
+    assert db._cp_kernel_if_available(True, False) is not None
+    del fake_turbo.flash_attn_fp8_usp_func
+    assert db._cp_kernel_if_available(True, False) is None
+    assert db._cp_kernel_if_available(False, False) is not None
 
 
 def test_pad_to_block():
@@ -364,6 +443,43 @@ def test_a_failed_attention_backend_switch_leaves_the_registry_as_it_was(
     finally:
         db.uninstall_turbo_attention()
         turbo.reset_installed()
+
+
+def test_a_failed_attention_backend_switch_puts_an_earlier_builds_install_back(
+    clean_options, fake_turbo, monkeypatch
+):
+    """An earlier model build in the same process installed Turbo (``flash``); the next build asks for ``fp8``, which
+    replaces that install, and ``set_attention_backend`` then raises. Restoring the stock entries would leave the
+    registry with no Turbo while ``installed_backend()`` still says ``flash``: the earlier install comes back.
+    """
+    import diffusers.models.attention_dispatch as dispatch
+
+    clean_options.declare("primus_diffusion_attention", "backend", "deterministic")
+    registry, flash = dispatch._AttentionBackendRegistry, dispatch.AttentionBackendName.FLASH
+    original = registry._backends[flash]
+    turbo.reset_installed()
+    try:
+        clean_options.load({"primus_diffusion_attention": {"backend": "flash"}})
+        turbo.AttentionBuildHook().apply(
+            object(), None
+        )  # a model without set_attention_backend: nothing can fail
+        assert (
+            turbo._installed == "flash" and getattr(registry._backends[flash], db.MARKER) == db.OVERRIDE_FLASH
+        )
+        monkeypatch.setattr(
+            dispatch, "_CAN_USE_FLASH_ATTN", False
+        )  # the real diffusers check, as without the package
+        clean_options.load({"primus_diffusion_attention": {"backend": "fp8"}})
+        with pytest.raises(RuntimeError, match="flash-attn"):
+            turbo.AttentionBuildHook().apply(tm.tiny_wan(), None)
+        assert (
+            getattr(registry._backends[flash], db.MARKER) == db.OVERRIDE_FLASH
+        )  # the earlier install, not the stock one
+        assert turbo._installed == "flash" and turbo.installed_backend() == "flash"
+    finally:
+        db.uninstall_turbo_attention()
+        turbo.reset_installed()
+    assert registry._backends[flash] is original
 
 
 def test_hook_order_convention():

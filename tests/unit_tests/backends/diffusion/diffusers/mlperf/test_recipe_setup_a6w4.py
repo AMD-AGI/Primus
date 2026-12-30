@@ -55,7 +55,8 @@ def _load_recipe(script, monkeypatch, tmp_path):
     assert env["NNODES"] == nodes and env["GPUS_PER_NODE"] == gpus and env["LOCAL_BATCH_SIZE"] == local_batch
     env.update(MLLOG_OUTPUT_FILE=str(tmp_path / "mllog.out"), PRIMUS_WORKSPACE=str(tmp_path / "ws"))
     world = int(nodes) * int(gpus)
-    for key, value in {**env, "WORLD_SIZE": str(world), "RANK": "1"}.items():  # rank 1: no log output
+    # the log check reads trainer.module_rank (set below), not the RANK of the environment
+    for key, value in {**env, "WORLD_SIZE": str(world), "RANK": "1"}.items():
         monkeypatch.setenv(key, value)
 
     from primus.backends.diffusion.diffusers.args import DiffusersArgBuilder
@@ -81,6 +82,7 @@ def test_setup_accepts_every_node_config_of_the_a6w4_recipe(script, monkeypatch,
     from primus.backends.diffusion.diffusers import components, models, options
     from primus.backends.diffusion.diffusers.args import validate_public_keys
     from primus.backends.diffusion.diffusers.mlperf import logging as mllog
+    from primus.backends.diffusion.diffusers.mlperf.config import MlperfConfig
     from primus.backends.diffusion.diffusers.protocols import extension_points
     from primus.backends.diffusion.diffusers.quantization.precision import Precision
     from primus.backends.diffusion.diffusers.trainer import trainer as trainer_mod
@@ -99,6 +101,12 @@ def test_setup_accepts_every_node_config_of_the_a6w4_recipe(script, monkeypatch,
     trainer.perf = trainer._resolve_perf_policy(args)
     trainer._validate_run_options(args)
     trainer._validate_sharding(args)
+    # the recipe's log already holds a line, as the second trial of a launcher that runs every trial into one file
+    # sees it: without ``log_exists: append`` in the recipe the setup refuses it (global rank 0 is the one that checks)
+    log = Path(env["MLLOG_OUTPUT_FILE"])
+    assert MlperfConfig.from_options().output_file == str(log)
+    log.write_text('{"key": "submission_benchmark"}\n')
+    trainer.module_rank = 0
     extension_points.validate_setup(
         trainer
     )  # the callbacks' setup checks: MLPerf mode, the FP8 forward switch

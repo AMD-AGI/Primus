@@ -5,7 +5,7 @@
 ###############################################################################
 
 """Flux on the diffusers path without the native model: hooks, packing, converter, stock-diffusers loading, QK-norm
-epsilon, init rules, load(), FLOPs (CPU, tiny). Native-vs-hf parity is in ``parity/test_flux_parity.py``."""
+epsilon, init rules, load(), FLOPs (CPU, tiny)."""
 
 import pytest
 
@@ -421,3 +421,43 @@ def test_convert_strips_wrapper_prefixes():
         (convert.native_to_diffusers(wrapped)[k] for k in sorted(convert.native_to_diffusers(native))),
         (convert.native_to_diffusers(native)[k] for k in sorted(convert.native_to_diffusers(native))),
     ))  # fmt: skip
+
+
+def test_classifier_free_guidance_runs_with_2d_flux_ids_and_matches_3d_ids_and_none():
+    """A validation conditioning file carries ``flux_ids`` in the 2-D form ``FluxPipeline`` builds. The guided sampler
+    batches the conditional and the negative branch; the ids must stay one table for the batch, so the result is the
+    one the 3-D form and the ids the model builds itself give."""
+    from primus.backends.diffusion.diffusers.samplers.flow_match import (
+        FlowMatchSampler,
+        SamplerConfig,
+    )
+
+    model = tiny().eval()
+    g = torch.Generator().manual_seed(1)
+    noise = torch.randn(1, 16, 16, generator=g)
+    texts = [torch.randn(1, 6, 32, generator=g) for _ in range(2)]
+    pooled = [torch.randn(1, 16, generator=g) for _ in range(2)]
+
+    def conditioning(branch, ids):
+        cond = {"encoder_hidden_states": texts[branch], "pooled_projections": pooled[branch]}
+        if ids != "none":
+            img_ids, txt_ids = flux_ids(4, 4, 6, "cpu")
+            cond["img_ids"], cond["txt_ids"] = (
+                (img_ids, txt_ids) if ids == "2d" else (img_ids[None], txt_ids[None])
+            )
+        return cond
+
+    def sample(ids):
+        return FlowMatchSampler(SamplerConfig()).sample(
+            lambda x, t, c: model.predict(x, t, c),
+            noise,
+            conditioning(0, ids),
+            num_steps=2,
+            negative_conditioning=conditioning(1, ids),
+            guidance_scale=4.0,
+        )
+
+    with torch.no_grad():
+        want = sample("none").latents
+        for ids in ("3d", "2d"):
+            torch.testing.assert_close(sample(ids).latents, want, rtol=1e-5, atol=1e-6)

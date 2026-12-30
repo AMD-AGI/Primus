@@ -208,7 +208,9 @@ class PrimusWan22A14BTransformer(PrimusWanTransformer):
         expert directory such as a previous run's ``final/``), ``stage`` (required), ``boundary_ratio`` (explicit,
         else the sidecar of a bare expert directory, else the pipeline's ``model_index.json``), ``subfolder``
         (explicit wins; by default ``transformer`` for ``high_noise`` and ``transformer_2`` for ``low_noise``; the
-        stock name of the other expert is refused), ``sigma_window_mode``. Any other key is refused.
+        stock name of the other expert is refused), ``sigma_window_mode``. Any other key is refused. A bare stock
+        expert folder (``.../transformer`` or ``.../transformer_2`` under a ``model_index.json``, without a
+        ``primus_wan.json``) is the expert its name says; a ``stage`` of the other expert is refused.
         """
         unknown = sorted(set(config) - set(CONFIG_KEYS))
         if unknown:
@@ -238,6 +240,14 @@ class PrimusWan22A14BTransformer(PrimusWanTransformer):
                     f"Remove subfolder (the stage picks {SUBFOLDER[stage]!r}) or set stage: {other}"
                 )
         subfolder = resolve_subfolder(path, config.get("subfolder"))
+        named = None if subfolder else _stock_expert_stage(str(path))
+        if named is not None and named != stage:
+            raise ValueError(
+                f"{path} is the stock {SUBFOLDER[named]!r} folder of a Wan 2.2 A14B pipeline, the {named} expert, "
+                f"but model.config.stage is {stage}: it would train the {named} weights as the {stage} expert. "
+                f"Set stage: {named}, or point load_from_pretrained_path at the pipeline directory (the stage "
+                f"picks {SUBFOLDER[stage]!r})"
+            )
         if subfolder == "transformer" and config.get("subfolder") is None:
             subfolder = SUBFOLDER[stage]  # a pipeline directory or hub id: the stage picks the expert
             if os.path.isdir(str(path)) and not os.path.isfile(
@@ -276,6 +286,17 @@ class PrimusWan22A14BTransformer(PrimusWanTransformer):
                 f"checkpoint in {directory} was trained with"
             )
         return model.configure_stage(stage, boundary, config.get("sigma_window_mode") or "truncate")
+
+
+def _stock_expert_stage(path: str) -> Optional[str]:
+    """The expert a bare expert directory holds by its name: ``transformer`` is ``high_noise`` and ``transformer_2``
+    ``low_noise`` when the directory sits under a pipeline's ``model_index.json`` and has no ``primus_wan.json``
+    (a stock folder: nothing but its name says which expert it is). ``None`` for any other directory."""
+    folder = os.path.abspath(path)
+    stage = {name: stage for stage, name in SUBFOLDER.items()}.get(os.path.basename(folder))
+    if stage is None or os.path.isfile(os.path.join(folder, SIDECAR)):
+        return None
+    return stage if os.path.isfile(os.path.join(os.path.dirname(folder), "model_index.json")) else None
 
 
 def _pipeline_boundary_ratio(path: str) -> Optional[float]:

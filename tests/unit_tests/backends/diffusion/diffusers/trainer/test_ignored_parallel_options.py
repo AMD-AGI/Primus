@@ -18,7 +18,7 @@ torch = pytest.importorskip("torch")
 
 from primus.backends.diffusion.diffusers import components  # noqa: E402
 from primus.backends.diffusion.diffusers.args import DiffusersArgBuilder  # noqa: E402
-from primus.backends.diffusion.diffusers.distributed import fsdp  # noqa: E402
+from primus.backends.diffusion.diffusers.distributed import ddp, fsdp  # noqa: E402
 from primus.backends.diffusion.diffusers.trainer import DiffusersTrainer  # noqa: E402
 
 TRAINER_LOGGER = "primus.backends.diffusion.diffusers.trainer.trainer"
@@ -84,8 +84,94 @@ def test_fsdp_only_options_warn_under_a_layout_without_fsdp(fresh_options, caplo
         assert not fsdp.FsdpBuildHook().applies(None, None)
     messages = _warned(caplog, "ignored")
     assert len(messages) == 1
-    assert "reduce_dtype, no_reshard_units, bf16_all_gather ignored" in messages[0]
+    assert "no_reshard_units, bf16_all_gather ignored" in messages[0]  # reduce_dtype is read by ddp and zero1
+    assert "reduce_dtype" not in messages[0]
     assert f"sharding: {sharding}" in messages[0]
+
+
+@pytest.mark.parametrize("sharding", ["ddp", "zero1"])
+def test_reduce_dtype_is_read_under_ddp_and_zero1_so_it_is_not_called_ignored(
+    fresh_options, caplog, sharding
+):
+    """``reduce_dtype: bfloat16`` makes ddp and zero1 compress the gradient all-reduce (``bf16_compress_hook``): the
+    FSDP hook, which does not run there, must not say the key is ignored."""
+    components.load_all()
+    fresh_options.load({"primus_diffusion_parallel": {"sharding": sharding, "reduce_dtype": "bfloat16"}})
+    fresh_options.validate()
+    assert ddp.ddp_reduce_dtype() == "bfloat16"  # the key is read
+    with caplog.at_level(logging.WARNING, logger=fsdp.__name__):
+        assert not fsdp.FsdpBuildHook().applies(None, None)
+    assert not caplog.records
+
+
+def test_a_key_the_layout_reads_is_not_called_ignored(fresh_options, caplog, monkeypatch):
+    """The keys each layout without FSDP reads are listed in ``FSDP_KEYS_READ_BY_LAYOUT``; the hook reports only the
+    other explicit FSDP-only keys of that layout, and nothing when it reads every one of them."""
+    monkeypatch.setitem(fsdp.FSDP_KEYS_READ_BY_LAYOUT, "ddp", ("reduce_dtype",))
+    monkeypatch.setitem(fsdp.FSDP_KEYS_READ_BY_LAYOUT, "zero1", ())
+    components.load_all()
+    parallel = {"reduce_dtype": "bfloat16", "no_reshard_units": [0], "bf16_all_gather": "blocks"}
+
+    def warned_for(sharding, **keys):
+        fresh_options.load({"primus_diffusion_parallel": {"sharding": sharding, **keys}})
+        fresh_options.validate()
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger=fsdp.__name__):
+            assert not fsdp.FsdpBuildHook().applies(None, None)
+        return _warned(caplog, "ignored")
+
+    messages = warned_for("ddp", **parallel)
+    assert len(messages) == 1 and "no_reshard_units, bf16_all_gather ignored" in messages[0]
+    assert "reduce_dtype" not in messages[0]
+    assert not warned_for("ddp", reduce_dtype="bfloat16")  # every explicit key is read: nothing to say
+    messages = warned_for("zero1", **parallel)  # a layout that reads none of the keys reports all three
+    assert len(messages) == 1 and "reduce_dtype, no_reshard_units, bf16_all_gather ignored" in messages[0]
+
+
+def test_zero1_flat_reads_reduce_dtype_so_it_is_not_called_ignored(fresh_options, caplog):
+    """``validate_flat`` reads ``reduce_dtype`` (bfloat16 or unset; the flat gradient buckets reduce-scatter in bf16),
+    so the warning for FSDP-only options leaves it out and keeps naming the options this layout does not read.
+    """
+    components.load_all()
+    fresh_options.load(
+        {
+            "primus_diffusion_parallel": {
+                "sharding": "zero1_flat",
+                "reduce_dtype": "bfloat16",
+                "no_reshard_units": [0],
+            }
+        }
+    )
+    fresh_options.validate()
+    with caplog.at_level(logging.WARNING, logger=fsdp.__name__):
+        assert not fsdp.FsdpBuildHook().applies(None, None)
+    messages = _warned(caplog, "ignored")
+    assert len(messages) == 1 and "no_reshard_units ignored" in messages[0]
+    assert "reduce_dtype" not in messages[0] and "sharding: zero1_flat" in messages[0]
+
+
+def test_zero1_flat_reads_the_copy_engine_keys_so_they_are_not_called_ignored(fresh_options, caplog):
+    """``zero1_flat`` takes ``all_gather_backend: rccl_sdma`` and ``sdma_modules`` (the copy-engine all-gather of the
+    flat buckets, ``sdma_all_gather.attach_flat``): the A6W6 recipe sets both, next to ``reduce_dtype``."""
+    components.load_all()
+    fresh_options.load(
+        {
+            "primus_diffusion_parallel": {
+                "sharding": "zero1_flat",
+                "reduce_dtype": "bfloat16",
+                "all_gather_backend": "rccl_sdma",
+                "sdma_modules": ["flat"],
+                "bf16_all_gather": "blocks",
+            }
+        }
+    )
+    fresh_options.validate()
+    with caplog.at_level(logging.WARNING, logger=fsdp.__name__):
+        assert not fsdp.FsdpBuildHook().applies(None, None)
+    messages = _warned(caplog, "ignored")
+    assert len(messages) == 1 and "bf16_all_gather ignored" in messages[0]
+    for key in ("reduce_dtype", "all_gather_backend", "sdma_modules"):
+        assert key not in messages[0], key
 
 
 @pytest.mark.parametrize("sharding", ["ddp", "zero1"])

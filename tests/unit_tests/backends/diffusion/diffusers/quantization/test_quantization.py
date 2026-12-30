@@ -497,6 +497,40 @@ def test_a_key_that_no_linear_reads_warns_once(caplog, monkeypatch):
             prec.Precision.from_options()  # the same recipe again: the warning is not repeated
         warned = [r.getMessage() for r in caplog.records if "has no effect" in r.getMessage()]
         assert len(warned) == 1 and key in warned[0], (opts, warned)
+    # the reason is true of the recipe: an MXFP4 recipe's sensitive band and FP8 backward do run FP8, in a fixed recipe
+    for opts, reason in [
+        ({"linear": "mxfp4", "fp8_format": "hybrid"}, "no linear runs fp8 or mxfp8"),
+        (
+            {"linear": "mxfp4", "fp8_format": "hybrid", "mxfp4_sensitive_layers": True},
+            "the FP8 of the sensitive band is tensorwise hybrid",
+        ),
+        (
+            {"linear": "mxfp4", "fp8_format": "hybrid", "mxfp4_backward": "fp8"},
+            "the FP8 of the fp8 backward is tensorwise hybrid",
+        ),
+        (
+            {
+                "linear": "mxfp4",
+                "fp8_format": "hybrid",
+                "mxfp4_backward": "fp8",
+                "mxfp4_sensitive_layers": True,
+            },
+            "the FP8 of the sensitive band and the fp8 backward is tensorwise hybrid",
+        ),
+        (  # a bf16 band runs no FP8
+            {
+                "linear": "mxfp4",
+                "fp8_format": "hybrid",
+                "mxfp4_sensitive_layers": True,
+                "mxfp4_sensitive_precision": "bf16",
+            },
+            "no linear runs fp8 or mxfp8",
+        ),
+    ]:
+        load(opts)
+        assert dict(prec.Precision.from_options().inert_settings())["fp8_format"] == (
+            reason if reason.startswith("no linear") else f"no fp8 or mxfp8 linear; {reason}, not this format"
+        ), opts
     # keys that are read, defaults written out, and a recipe that is off say nothing
     quiet = [
         {

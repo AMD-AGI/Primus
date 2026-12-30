@@ -18,7 +18,8 @@ How Primus-Turbo attention reaches a model:
 
 Calls Turbo cannot serve (masks, dropout, grouped-query heads, an unsupported dtype) fall back to torch SDPA, so every
 model runs on ``sdpa`` and on Turbo without edits. With ``fp8``, a call whose key length is not a multiple of 64 runs
-the bf16 Turbo kernel instead (the FP8 kernel cannot take it).
+the bf16 Turbo kernel instead (the FP8 kernel cannot take it); under Ulysses context parallelism the length that
+counts is the gathered one (the local length times the Ulysses degree).
 
 Options (``primus_diffusion_attention``): ``backend`` (``sdpa`` | ``flash`` | ``fp8``, default ``flash``),
 ``deterministic`` (default false). ``sdpa`` leaves the Turbo hook off and runs plain torch SDPA. With the key unset,
@@ -231,6 +232,9 @@ class AttentionBuildHook:
                 )
             return model
         deterministic = options.flag("primus_diffusion_attention.deterministic")
+        previous = (
+            _installed  # what an earlier build in this process left; a failed build must leave it as it was
+        )
         if not db.install_turbo_attention(backend, deterministic=deterministic, configured_backend="flash"):
             raise RuntimeError(
                 f"{_BACKEND_KEY}={backend!r} could not be installed: another attention "
@@ -242,8 +246,13 @@ class AttentionBuildHook:
                 set_backend("flash")  # the diffusers name whose function install_turbo_attention rebound
             except Exception:
                 # diffusers checks that flash-attn is installed here and raises when it is not, after the FLASH entry
-                # was rebound: put the registry back, so a failed build does not leave Turbo attention half installed
+                # was rebound: put the registry back, so a failed build does not leave Turbo attention half installed.
+                # Installing replaced an earlier build's install of Turbo, so that one is put back too
                 db.uninstall_turbo_attention()
+                if previous in db.MODES:
+                    db.install_turbo_attention(
+                        previous, deterministic=deterministic, configured_backend="flash"
+                    )
                 raise
         _installed = backend
         for reason in db.static_fallback_reasons(model, backend == "fp8"):

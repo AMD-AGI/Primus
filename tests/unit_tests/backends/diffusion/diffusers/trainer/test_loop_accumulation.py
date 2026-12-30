@@ -42,7 +42,9 @@ def _loop(engine, steps, ga):
 
 def test_a_step_reads_grad_accum_batches_and_averages_their_gradients():
     """The gradient the loop hands to the optimizer is the mean over its micro-batches: what one engine call per
-    micro-batch with ``loss_scale=1/ga`` leaves, and not the sum (a loop that ignored the scale would give 3x).
+    micro-batch with ``loss_scale=1/ga`` leaves, and not the sum (a loop that ignored the scale would give 3x). Both
+    steps are checked: the second one reads the next ``ga`` batches (not the first ones again) and starts from zeroed
+    gradients (not the first step's, which a missing zero-grad would add up).
     """
     ga = 3
     engine = build_engine()
@@ -58,17 +60,25 @@ def test_a_step_reads_grad_accum_batches_and_averages_their_gradients():
     loop.run(resume=False)
     assert source.index == 2 * ga and loop.step == 2 and len(seen) == 2
 
-    # the reference: the first step's micro-batches 0..ga-1 on an identical engine and the loop's noise generator
+    # the reference: micro-batches 0..ga-1, then the optimizer step, then ga..2*ga-1, on an identical engine and the
+    # loop's noise generator (which the loop does not reseed between steps)
     ref = build_engine()
     loss_fn = objective_loss(FlowMatchingObjective(), torch.Generator().manual_seed(SEED))
+    expected = []
     with ref.train_mode():
-        ref.optimizer_zero_grad()
-        for i in range(ga):
-            ref.forward_backward_batch(make_batch(i), loss_fn, loss_scale=1.0 / ga)
-    expected = _grads(ref)
-    assert expected.keys() == seen[0].keys()
-    for n in expected:
-        torch.testing.assert_close(seen[0][n], expected[n], rtol=1e-4, atol=1e-7)
+        for step in range(2):
+            ref.optimizer_zero_grad()
+            for i in range(ga):
+                ref.forward_backward_batch(make_batch(step * ga + i), loss_fn, loss_scale=1.0 / ga)
+            expected.append(_grads(ref))
+            ref.optimizer_step()
+            ref.lr_scheduler_step()
+    for step in range(2):
+        assert expected[step].keys() == seen[step].keys()
+        for n in expected[step]:
+            torch.testing.assert_close(seen[step][n], expected[step][n], rtol=1e-4, atol=1e-7)
+    # the second step's gradients are not a copy of the first step's (other batches, updated weights)
+    assert any(not torch.equal(seen[0][n], seen[1][n]) for n in seen[0])
 
 
 def test_only_the_last_micro_batch_of_a_step_leaves_no_sync():

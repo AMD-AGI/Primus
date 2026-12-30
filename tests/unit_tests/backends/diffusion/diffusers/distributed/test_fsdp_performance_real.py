@@ -5,10 +5,12 @@
 ###############################################################################
 
 """The ``performance`` FSDP defaults on real FSDP2 (one gloo rank, CPU), not on a recording ``fully_shard``: the wrap
-units gather their parameters in bf16 while the root gathers fp32, the last unit and the root stay unsharded after the
-forward, the gradients are finite fp32, and the per-block ``torch.compile`` with ``fullgraph=True`` runs over the FSDP2
-units (dynamo traces them with FSDP2's own hooks skipped). The compile uses the ``eager`` backend: dynamo tracing and
-the fullgraph check are covered, Inductor code generation is not."""
+units hold their unsharded parameters in bf16 while the root holds fp32 (at one rank torch skips the all-gather and
+casts the parameters locally: the dtype of the unsharded parameters is checked, the dtype on the wire is not), the
+last unit and the root stay unsharded after the forward, the gradients are finite fp32, and the per-block
+``torch.compile`` with ``fullgraph=True`` runs over the FSDP2 units (dynamo traces them with FSDP2's own hooks
+skipped). The compile uses the ``eager`` backend: dynamo tracing and the fullgraph check are covered, Inductor code
+generation is not."""
 
 from types import SimpleNamespace
 

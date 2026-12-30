@@ -24,7 +24,10 @@ native diffusion backend is untouched and remains the default; the package is
 
 ## Run something in five minutes
 
-1. Install the pins (see [dependencies.md](dependencies.md)) and Primus-Turbo as in the `rocm/primus` image.
+1. Use an image with torchao >= 0.16 and Primus-Turbo; the prepare hook installs the other pins at launch (see
+   [dependencies.md](dependencies.md)). The released `rocm/primus` images (v26.8 to v26.11) ship torchao 0.15, so the hook
+   stops on each of them. Build the image from `.github/workflows/docker/Dockerfile`: it builds torchao from source for ROCm
+   and installs the pinned diffusers, torchao and peft and Primus-Turbo on top of the base image.
 2. Pick a config: `examples/diffusion/configs/MI355X/wan2.1_t2v_1.3b_diffusers-pretrain.yaml` (Wan 2.1 1.3B, precomputed
    latents) or `.../flux.1_schnell_t2i_diffusers-synthetic-pretrain.yaml` (FLUX.1-schnell on synthetic data, no dataset).
 3. Launch it with the Primus CLI as any other module (`framework: diffusion`, `model.impl: diffusers` comes from the

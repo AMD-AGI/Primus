@@ -64,7 +64,8 @@ def skip_last_blocks_from_options() -> int:
     return value
 
 
-#: the options only FSDP2 reads; set explicitly where FSDP is not applied, they are ignored (the hook says so)
+#: the options FSDP2 reads; set explicitly where FSDP is not applied, they are ignored (the hook says so), except the
+#: ones the layout itself reads (``FSDP_KEYS_READ_BY_LAYOUT``)
 _FSDP_ONLY_KEYS = (
     "reduce_dtype",
     "reshard_after_forward",
@@ -74,6 +75,18 @@ _FSDP_ONLY_KEYS = (
     "all_gather_backend",
     "sdma_modules",
 )
+
+#: per layout without FSDP, the keys of ``_FSDP_ONLY_KEYS`` that the layout reads all the same: the hook does not call
+#: those ignored. A layout that starts to read one of them lists it here; a layout that is not listed reads none.
+FSDP_KEYS_READ_BY_LAYOUT: dict[str, tuple[str, ...]] = {
+    # the DDP gradient all-reduce in bf16 (``bf16_compress_hook``, distributed/ddp.py)
+    "zero1": ("reduce_dtype",),
+    "ddp": ("reduce_dtype",),
+    # validate_flat: reduce_dtype is bfloat16 or unset (the flat gradient buckets reduce-scatter in bf16); the copy-engine
+    # all-gather of the flat buckets (sdma_all_gather.attach_flat) takes the two keys that select it
+    "zero1_flat": ("reduce_dtype", "all_gather_backend", "sdma_modules"),
+    # (a layout that is not listed reads none of the keys)
+}
 
 _REDUCE_DTYPES = ("float32", "bfloat16")
 
@@ -369,7 +382,10 @@ class FsdpBuildHook:
             why = "FSDP is not applied (no device mesh, single process)"
         else:
             return True
-        ignored = [k for k in _FSDP_ONLY_KEYS if options.explicit(f"primus_diffusion_parallel.{k}")]
+        read = FSDP_KEYS_READ_BY_LAYOUT.get(sharding, ())
+        ignored = [
+            k for k in _FSDP_ONLY_KEYS if k not in read and options.explicit(f"primus_diffusion_parallel.{k}")
+        ]
         if ignored:
             _LOG.warning("primus_diffusion_parallel.%s ignored: %s", ", ".join(ignored), why)
         return False
