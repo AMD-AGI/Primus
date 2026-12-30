@@ -342,7 +342,9 @@ weights, both directions), `init.py` (TorchTitan init: the native rules, drawn i
   a dev model (`variant: dev`, or a FLUX.1-dev checkpoint, i.e. a model whose config has `guidance_embeds: true`) needs a
   `guidance` value that no data source or objective supplies. The preset is the schnell variant.
   To start from a stock diffusers checkpoint instead of the TorchTitan init, use a copy of the preset without `init`,
-  `variant` and `qk_norm_eps`: the loader refuses a key that is present, even as null, and an override cannot delete a key.
+  `variant` and `qk_norm_eps`: the loader refuses `init` and `variant` whenever they are present, even as null, and an
+  override cannot delete a key; `qk_norm_eps` is not refused, but `qk_norm_eps: null` would change a stock checkpoint's QK-norm
+  epsilon from 1e-6 to about 1.19e-7.
 * **MLPerf mode** (`primus_diffusion_mlperf.enable: true`, package `diffusers/mlperf/`): the `flux_mlperf` objective, validation,
   the MLPerf log and stop at the target. Not validated on a GPU yet (CPU tests only).
   * *Objective* (`primus_diffusion_objective.name: flux_mlperf`, `models/flux/objective.py`): samples the posterior itself
