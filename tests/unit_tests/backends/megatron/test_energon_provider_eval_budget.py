@@ -13,8 +13,9 @@ nothing and exits 0. The guards run ahead of it, and ahead of the rank gate:
 a refusal only some ranks raise leaves the rest waiting in a collective.
 
 A validation split that cannot be built degrades to "evaluation disabled" only
-for a training run that did not size its evaluation in samples; an
-evaluation-only run, or one that set ``eval_budget_samples``, fails.
+for a training run that did not size its evaluation in samples and is not an
+MLPerf run; an evaluation-only run, one that set ``eval_budget_samples``, or one
+with ``mlperf_mode``, fails.
 
 The last tests build the real validation loaders over a small Energon dataset,
 one simulated data-parallel rank at a time, and count which samples an
@@ -170,6 +171,23 @@ class TestGuardsRunAheadOfTheSwallow:
 
         assert recording_energon.calls["val"] == []
 
+    def test_an_mlperf_run_on_injected_timesteps_is_refused_before_construction(self, recording_energon):
+        args = _args(mlperf_mode=True, eval_timestep_source="equidistant")
+
+        with pytest.raises(EvalCoverageError, match="eval_timestep_source is 'equidistant'"):
+            recording_energon(args)
+
+        assert recording_energon.calls["val"] == []
+        # Zeroing the budget is what the handler around construction does, and it is
+        # what would turn this refusal into a run that evaluates nothing and exits 0.
+        assert args.eval_iters == 3
+
+    def test_an_mlperf_run_on_dataset_timesteps_proceeds_to_construction(self, recording_energon):
+        _, valid, _ = recording_energon(_args(mlperf_mode=True, eval_timestep_source="dataset"))
+
+        assert len(recording_energon.calls["val"]) == 1
+        assert valid is not None
+
     def test_a_construction_failure_is_still_swallowed(
         self, recording_energon, stub_training_loader, monkeypatch
     ):
@@ -203,6 +221,18 @@ class TestGuardsRunAheadOfTheSwallow:
 
         assert args.eval_iters == 3
 
+    def test_an_mlperf_run_fails_on_a_broken_validation_split(
+        self, recording_energon, stub_training_loader, monkeypatch
+    ):
+        """Turning evaluation off would leave the run with no evaluation and so no run_stop."""
+        monkeypatch.setattr(provider_module, "get_val_datasets", _no_validation_split)
+        args = _args(skip_train=False, eval_iters=3, mlperf_mode=True, eval_timestep_source="dataset")
+
+        with pytest.raises(RuntimeError, match="no val split"):
+            recording_energon(args)
+
+        assert args.eval_iters == 3
+
 
 class TestGuardsRunOnEveryRank:
     """Ranks that build no dataloader still refuse a bad shape.
@@ -226,6 +256,12 @@ class TestGuardsRunOnEveryRank:
         with pytest.raises(EvalCoverageError, match="not divisible by eval_global_batch_size"):
             recording_energon(args, dataloader_rank=False)
 
+    def test_a_rank_without_a_dataloader_refuses_injected_mlperf_timesteps(self, recording_energon):
+        args = _args(mlperf_mode=True, eval_timestep_source="equidistant")
+
+        with pytest.raises(EvalCoverageError, match="eval_timestep_source is 'equidistant'"):
+            recording_energon(args, dataloader_rank=False)
+
     def test_a_rank_without_a_dataloader_returns_nothing_for_a_valid_shape(self, recording_energon):
         assert recording_energon(_args(val_num_workers=1), dataloader_rank=False) == (None, None, None)
         assert recording_energon.calls["val"] == []
@@ -233,6 +269,14 @@ class TestGuardsRunOnEveryRank:
     def test_the_worker_check_is_skipped_when_evaluation_is_off(self, recording_energon):
         """No loader is built with eval_iters 0, so val_num_workers decides nothing."""
         _, valid, _ = recording_energon(_args(eval_iters=0, val_num_workers=2))
+
+        assert valid is None
+
+    def test_the_timestep_check_is_skipped_when_evaluation_is_off(self, recording_energon):
+        """With no evaluation there is no validation timestep to inject."""
+        args = _args(eval_iters=0, mlperf_mode=True, eval_timestep_source="equidistant")
+
+        _, valid, _ = recording_energon(args)
 
         assert valid is None
 

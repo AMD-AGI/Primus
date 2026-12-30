@@ -20,7 +20,8 @@ primus/configs/data/megatron/diffusion/
     ├── example_directory.yaml   # Local directory example
     ├── example_webdataset.yaml  # WebDataset input example
     ├── text_to_image_2m_10k.yaml # 10K subset of text-to-image-2M (1024px)
-    └── mlperf_flux1.yaml        # MLPerf Flux1 streaming ingest configuration
+    ├── mlperf_flux1.yaml        # MLPerf Flux1 streaming ingest configuration
+    └── mlperf_flux1_val.yaml    # MLPerf Flux1 validation split only
 ```
 
 ## Quick Reference
@@ -311,6 +312,19 @@ primus-cli direct -- data diffusion-ingest \
   --config primus/configs/data/megatron/diffusion/preprocessing/mlperf_flux1.yaml \
   --max-files 5
 ```
+
+### [`mlperf_flux1_val.yaml`](preprocessing/mlperf_flux1_val.yaml)
+
+**Purpose**: the MLPerf Flux1 validation split only (COCO), without the CC12M train split. The val Arrow files carry a per-sample `timestep` column, and a split ingested without it fails under `eval_timestep_source: dataset`. Ingest just the val split into a fresh output directory, then move its `val/` into place and re-run `energon prepare` over the dataset: ingest skips shards that already exist in its output directory, so pointing it at the old dataset keeps the old sidecars.
+
+**Usage**:
+```bash
+primus-cli direct -- data diffusion-ingest \
+  --config primus/configs/data/megatron/diffusion/preprocessing/mlperf_flux1_val.yaml \
+  --output-dir /path/to/mlperf_flux1_val
+```
+
+The manifest also lists dataset metadata (`dataset_info.json`, `state.json`) beside the Arrow data; ingest keeps only the `.arrow` files.
 
 Note: `--hf-token-file` is only required when downloading gated models from HuggingFace (e.g., the default FLUX.1-dev). If using local encoder paths via `--model-path`, it can be omitted.
 

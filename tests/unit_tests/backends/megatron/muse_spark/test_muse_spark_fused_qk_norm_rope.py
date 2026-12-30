@@ -108,8 +108,10 @@ def test_fused_qkv_matches_megatron_split_norm_rope(rope):
         outs.append((q, k, v, gate))
         grads.append((h.grad, a.linear_qkv.w.grad.clone()))
     (q0, k0, v0, g0), (qr, kr, _, _), (q1, k1, v1, g1) = outs
-    assert q1.shape == q0.shape and k1.shape == k0.shape and g1.shape == g0.shape
-    assert torch.equal(v1, v0) and torch.equal(g1, g0)
+    assert q1.shape == q0.shape and k1.shape == k0.shape
+    # the fused path hands the gate over as the [S, B, groups, heads per group * D] slice of mixed_qkv, uncopied
+    assert g1.shape == (S, B, G, H * D) and g1.numel() == g0.numel()
+    assert torch.equal(v1, v0) and torch.equal(g1.reshape(g0.shape), g0)
     for got, once, megatron in ((q1, qr, q0), (k1, kr, k0)):
         assert float((got != once).float().mean()) <= 1e-4
         assert _snr(got, megatron) >= (45 if rope else 60)

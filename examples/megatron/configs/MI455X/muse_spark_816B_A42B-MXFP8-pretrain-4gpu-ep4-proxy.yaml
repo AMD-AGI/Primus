@@ -1,0 +1,26 @@
+# Muse Spark Open 816B-A42B, 4-layer MXFP8 proxy on 4 GPUs (EP 4): the BF16 4-GPU proxy with the MXFP8 recipe and
+# Primus-Turbo GEMM fusions of the MXFP8 1-GPU proxy. With muse_spark_mega_moe the routed experts run bf16 on Mega MoE.
+extends:
+  - muse_spark_816B_A42B-BF16-pretrain-4gpu-ep4-proxy.yaml
+
+env:
+  PRIMUS_FUSED_ADAM_CLIP: "1"
+  PRIMUS_FUSED_ADAM_BF16_WRITEBACK: "1"
+  PRIMUS_STATIC_BF16_LOSS_SCALE_CPU: "1"
+
+exp_name: ${PRIMUS_EXP_NAME:muse_spark_816B_A42B-MXFP8-4gpu-ep4-proxy}
+
+modules:
+  pre_trainer:
+    overrides:
+      fp8: e4m3
+      fp8_recipe: mxfp8
+      use_turbo_gemm: true
+      turbo_grouped_gemm_wgrad_accum_fusion: true
+      turbo_grouped_gemm_without_padding: true
+      turbo_fused_grouped_gemm: true
+      # off: the permute / quantize fusions serve the EP 1 all-to-all dispatcher only (they need EP 1 and refuse
+      # DeepEP and Mega MoE)
+      moe_permute_quant_fusion: false
+      moe_backward_permute_quant_fusion: false
+      turbo_gemm_wgrad_accum_fusion: true

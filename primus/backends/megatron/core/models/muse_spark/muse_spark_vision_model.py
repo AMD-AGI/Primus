@@ -31,6 +31,8 @@ group is the text model's); the tower has no pipeline, sequence or context paral
 its own (it runs on the first pipeline stage).
 """
 
+import collections
+from types import SimpleNamespace
 from typing import List
 
 import torch
@@ -60,9 +62,11 @@ from primus.backends.megatron.core.models.muse_spark.muse_spark_vision_config im
 )
 from primus.backends.megatron.core.models.muse_spark.vision_grid import (
     check_vision_grid,
+    host_to_device,
     pixel_shuffle,
     vision_cu_seqlens,
     vision_interpolation_indices_and_weights,
+    vision_pixel_shuffle_index,
     vision_position_ids,
     vision_window_index,
 )
@@ -73,6 +77,12 @@ from primus.backends.megatron.core.transformer.muse_spark.norms import (
 from primus.backends.megatron.core.transformer.muse_spark.vision_attention import (
     MuseSparkVisionCoreAttention,
     MuseSparkVisionPackedSeqParams,
+    MuseSparkVisionSelfAttention,
+)
+from primus.backends.megatron.core.transformer.muse_spark.vision_lean import lean_stack
+from primus.backends.megatron.core.transformer.muse_spark.vision_linear import (
+    MuseSparkVisionColumnParallelLinear,
+    MuseSparkVisionRowParallelLinear,
 )
 
 __all__ = [
@@ -108,22 +118,29 @@ def get_muse_spark_vision_layer_spec(config: MuseSparkVisionTransformerConfig) -
     segment core attention, a GELU MLP with biases, plain bias-dropout-add residuals.
 
     The ``local`` backend uses Megatron's ``WrappedTorchNorm`` (torch LayerNorm, any device),
-    not the provider's choice (apex ``FusedLayerNorm`` when apex is installed: CUDA only)."""
+    not the provider's choice (apex ``FusedLayerNorm`` when apex is installed: CUDA only), and
+    with ``vision_bf16x3_gemm`` the linears of ``vision_linear`` (Megatron's, with an fp32
+    GEMM on bf16 matrix cores where that applies). With ``vision_flydsl_attention`` and
+    ``vision_fused_attention`` the attention module is :class:`MuseSparkVisionSelfAttention`
+    (Megatron's, with the part between its linears as one operation where that applies)."""
     provider = _spec_provider(config.vision_linear_backend)
-    norm = (
-        WrappedTorchNorm if config.vision_linear_backend == "local" else provider.layer_norm(rms_norm=False)
-    )
+    local = config.vision_linear_backend == "local"
+    norm = WrappedTorchNorm if local else provider.layer_norm(rms_norm=False)
+    column, row = provider.column_parallel_linear(), provider.row_parallel_linear()
+    if local and config.vision_bf16x3_gemm:
+        column, row = MuseSparkVisionColumnParallelLinear, MuseSparkVisionRowParallelLinear
+    fused = config.vision_flydsl_attention and config.vision_fused_attention
     return ModuleSpec(
         module=MuseSparkVisionTransformerLayer,
         submodules=TransformerLayerSubmodules(
             input_layernorm=norm,
             self_attention=ModuleSpec(
-                module=SelfAttention,
+                module=MuseSparkVisionSelfAttention if fused else SelfAttention,
                 params={"attn_mask_type": AttnMaskType.no_mask},
                 submodules=SelfAttentionSubmodules(
-                    linear_qkv=provider.column_parallel_linear(),
+                    linear_qkv=column,
                     core_attention=MuseSparkVisionCoreAttention,
-                    linear_proj=provider.row_parallel_linear(),
+                    linear_proj=row,
                 ),
             ),
             self_attn_bda=get_bias_dropout_add,
@@ -131,8 +148,8 @@ def get_muse_spark_vision_layer_spec(config: MuseSparkVisionTransformerConfig) -
             mlp=ModuleSpec(
                 module=MLP,
                 submodules=MLPSubmodules(
-                    linear_fc1=provider.column_parallel_linear(),
-                    linear_fc2=provider.row_parallel_linear(),
+                    linear_fc1=column,
+                    linear_fc2=row,
                 ),
             ),
             mlp_bda=get_bias_dropout_add,
@@ -186,13 +203,21 @@ def _cpu_grid(grid_thw: torch.Tensor) -> torch.Tensor:
     return grid.to(torch.long) if grid.dtype == torch.int32 else grid
 
 
+# Grids whose index tensors a tower keeps on the device (MuseSparkVisionModel.grid_plan): about
+# 1.2 kB per patch at the released sizes (the RoPE angles and their cos / sin tables are most of
+# it), 10 MB for a 1 MP image
+GRID_PLANS = 16
+
+
 class MuseSparkVisionModel(MegatronModule):
     """The vision tower (see the module docstring). ``forward(pixel_values, grid_thw)``:
     ``pixel_values`` ``(patches, patch_temporal * in_channels * patch**2)``, ``grid_thw`` ``(n, 3)``
     (frames, rows, columns in patches); returns ``(patches / merge**2, hidden * merge**2)``.
 
     Its layers are Megatron's ``TransformerBlock`` / ``TransformerLayer`` / ``SelfAttention`` /
-    ``MLP`` (TP and recompute come from them).
+    ``MLP`` (TP and recompute come from them). With ``vision_lean_layers`` the same operations
+    of the built layers run as one loop where that applies (``vision_lean.lean_stack``), else
+    through the block.
 
     New math: the NaViT input and output stages, which Megatron's vision models
     (``CLIPViTModel``, RADIO: a class token and one fixed grid) do not have: a linear patch
@@ -221,15 +246,85 @@ class MuseSparkVisionModel(MegatronModule):
         if config.perform_initialization:
             for w in (self.patch_embed.weight, self.position_embeddings.weight):
                 config.init_method(w)
+        # grid_plan's kept grids, most recently used last; not parameters, not saved
+        self._grid_plans = collections.OrderedDict()
 
     def set_input_tensor(self, input_tensor):
         """The tower runs whole on one stage: nothing comes from a previous stage."""
 
-    def embed(self, pixel_values: torch.Tensor, grid_cpu: torch.Tensor) -> torch.Tensor:
+    def _apply(self, fn, *args, **kwargs):
+        self._grid_plans.clear()  # a move to another device: the kept index tensors are built again
+        return super()._apply(fn, *args, **kwargs)
+
+    def grid_plan(self, grid_thw: torch.Tensor, device) -> SimpleNamespace:
+        """What ``forward`` derives from the grid alone, on ``device``: the checked CPU grid
+        (``grid``) and its patch count (``patches``), the position table's taps and weights
+        (``taps``, ``weights``), the window order and its inverse (``window_index``,
+        ``window_inverse``), the RoPE angles (``rotary``), the attention's segments (``params``,
+        which keeps the angles' cos / sin tables) and the pixel-shuffle index (``shuffle``).
+
+        They are built on the CPU and moved without waiting for the GPU (``host_to_device``),
+        and kept for the last ``GRID_PLANS`` grids: a fine-tune meets the same image sizes
+        again and again, and building them is host time in front of the first layer (about
+        4 ms per image at 1 MP) and a handful of small kernels. A kept plan holds the tensors a
+        new one would, so the tower's output and gradients have the same bits. Nothing is kept
+        in inference mode (its tensors cannot enter a later training graph)."""
+        cfg = self.config
+        grid_cpu = _cpu_grid(grid_thw)
+        device = torch.device(device)
+        # the dtype is part of the key: a bool or uint8 grid must reach check_vision_grid
+        key = (str(grid_cpu.dtype), tuple(grid_cpu.shape), tuple(grid_cpu.reshape(-1).tolist()), str(device))
+        keep = GRID_PLANS > 0 and not torch.is_inference_mode_enabled()
+        plan = self._grid_plans.get(key) if keep else None
+        if plan is not None:
+            self._grid_plans.move_to_end(key)
+            return plan
+        check_vision_grid(grid_cpu, cfg.merge_size)  # once; the helpers below take checked=True
+        # the table is read at (w, h): HF passes the grid as (t, w, h)
+        taps, weights = vision_interpolation_indices_and_weights(
+            grid_cpu[:, [0, 2, 1]], cfg.pos_emb_size, checked=True
+        )
+        # window side in patches = position-table side (HF MuseSparkVisionModel.__init__:
+        # self.window_size = config.pos_emb_height * config.patch_size; // patch_size in HF)
+        window_index, cu_window = vision_window_index(grid_cpu, int(cfg.pos_emb_size), checked=True)
+        # HF: positions flipped to (w, h) and offset by 1, then put in window order
+        position_ids = host_to_device(
+            (vision_position_ids(grid_cpu, checked=True).flip(-1) + 1)[window_index], device
+        )
+        plan = SimpleNamespace(
+            grid=grid_cpu,
+            patches=int((grid_cpu[:, 0] * grid_cpu[:, 1] * grid_cpu[:, 2]).sum()),
+            taps=host_to_device(taps, device),
+            weights=host_to_device(weights, device),
+            window_index=host_to_device(window_index, device),
+            # a permutation: its argsort is the same on either device
+            window_inverse=host_to_device(torch.argsort(window_index), device),
+            rotary=vision_rotary_freqs(position_ids, cfg.kv_channels, cfg.vision_rope_theta),
+            params=MuseSparkVisionPackedSeqParams(
+                qkv_format="sbhd",
+                # the boundaries as ints, from the CPU tensors: no device copy or sync in any
+                # layer (the core attention reads only these)
+                frame_bounds=vision_cu_seqlens(grid_cpu, checked=True).tolist(),
+                window_bounds=cu_window.tolist(),
+            ),
+            shuffle=host_to_device(
+                vision_pixel_shuffle_index(grid_cpu, cfg.merge_size, checked=True), device
+            ),
+        )
+        if keep:
+            self._grid_plans[key] = plan
+            while len(self._grid_plans) > GRID_PLANS:
+                self._grid_plans.popitem(last=False)
+        return plan
+
+    def embed(self, pixel_values: torch.Tensor, grid_cpu: torch.Tensor, plan=None) -> torch.Tensor:
         """Patch embedding plus the resampled position table (HF ``MuseSparkVisionPatchEmbedder``).
-        ``grid_cpu``: the ``(t, h, w)`` grid as a CPU long tensor, already checked
-        (``forward`` makes and checks it)."""
-        patches = int((grid_cpu[:, 0] * grid_cpu[:, 1] * grid_cpu[:, 2]).sum())
+        ``grid_cpu``: the ``(t, h, w)`` grid as a CPU long tensor, already checked. ``plan``:
+        the grid's :meth:`grid_plan` (``forward`` passes it), for its taps instead of new ones."""
+        if plan is None:
+            patches = int((grid_cpu[:, 0] * grid_cpu[:, 1] * grid_cpu[:, 2]).sum())
+        else:
+            patches = plan.patches
         in_dim = self.patch_embed.in_features
         if pixel_values.dim() != 2 or pixel_values.shape[0] != patches or pixel_values.shape[1] != in_dim:
             raise ValueError(
@@ -237,50 +332,41 @@ class MuseSparkVisionModel(MegatronModule):
                 f"sum(t*h*w) of image_grid_thw rows, patch_temporal * in_channels * patch_size**2 columns"
             )
         x = self.patch_embed(pixel_values.to(self.patch_embed.weight.dtype))
-        # the table is read at (w, h): HF passes the grid as (t, w, h); the taps are built on
-        # the CPU (no device sync) and moved once
-        idx, weights = vision_interpolation_indices_and_weights(
-            grid_cpu[:, [0, 2, 1]], self.config.pos_emb_size, checked=True
-        )
-        pos = (self.position_embeddings(idx.to(x.device)) * weights.to(x.device)[:, :, None]).sum(1)
+        if plan is None:
+            # the table is read at (w, h): HF passes the grid as (t, w, h); the taps are built on
+            # the CPU (no device sync) and moved without waiting for the GPU (host_to_device)
+            idx, weights = vision_interpolation_indices_and_weights(
+                grid_cpu[:, [0, 2, 1]], self.config.pos_emb_size, checked=True
+            )
+            idx, weights = host_to_device(idx, x.device), host_to_device(weights, x.device)
+        else:
+            idx, weights = plan.taps, plan.weights
+        pos = (self.position_embeddings(idx) * weights[:, :, None]).sum(1)
         return x + pos.to(x.dtype)
 
     def forward(self, pixel_values: torch.Tensor, grid_thw: torch.Tensor) -> torch.Tensor:
         cfg = self.config
-        # the index tensors are built on the CPU (grid_thw may be on either device, e.g. the
-        # HF processor's CPU grid with GPU pixels) and moved to the activations' device
-        grid_cpu = _cpu_grid(grid_thw)
-        check_vision_grid(grid_cpu, cfg.merge_size)  # once; the helpers below take checked=True
-        hidden = self.ln_pre(self.embed(pixel_values, grid_cpu))
-        # window side in patches = position-table side (HF MuseSparkVisionModel.__init__:
-        # self.window_size = config.pos_emb_height * config.patch_size; // patch_size in HF)
-        window_index_cpu, cu_window = vision_window_index(grid_cpu, int(cfg.pos_emb_size), checked=True)
-        window_index = window_index_cpu.to(hidden.device)
-        hidden = hidden[window_index]
-        # HF: positions flipped to (w, h) and offset by 1, then put in window order
-        position_ids = (vision_position_ids(grid_cpu, checked=True).flip(-1) + 1)[window_index_cpu].to(
-            hidden.device
-        )
-        rotary = vision_rotary_freqs(position_ids, cfg.kv_channels, cfg.vision_rope_theta)
-        cu_cpu = vision_cu_seqlens(grid_cpu, checked=True)
-        params = MuseSparkVisionPackedSeqParams(
-            qkv_format="sbhd",
-            # the boundaries as ints, from the CPU tensors: no device copy or sync in any
-            # layer (the core attention reads only these)
-            frame_bounds=cu_cpu.tolist(),
-            window_bounds=cu_window.tolist(),
-        )
-        hidden = self.decoder(
-            hidden_states=hidden.unsqueeze(1),
-            attention_mask=None,
-            rotary_pos_emb=rotary,
-            packed_seq_params=params,
-        )
-        if isinstance(hidden, tuple):
-            hidden = hidden[0]
-        hidden = hidden.squeeze(1)[torch.argsort(window_index)]
+        # the index tensors come from the grid alone (grid_thw may be on either device, e.g. the
+        # HF processor's CPU grid with GPU pixels): built on the CPU, moved to the activations'
+        # device with copies that are queued, not waited for, and kept per grid (grid_plan)
+        plan = self.grid_plan(grid_thw, self.patch_embed.weight.device)
+        hidden = self.ln_pre(self.embed(pixel_values, plan.grid, plan))
+        hidden = hidden[plan.window_index]
+        rotary, params = plan.rotary, plan.params
+        out = lean_stack(self.decoder, hidden, rotary, params) if cfg.vision_lean_layers else None
+        if out is None:
+            out = self.decoder(
+                hidden_states=hidden.unsqueeze(1),
+                attention_mask=None,
+                rotary_pos_emb=rotary,
+                packed_seq_params=params,
+            )
+            if isinstance(out, tuple):
+                out = out[0]
+            out = out.squeeze(1)
+        hidden = out[plan.window_inverse]
         hidden = self.ln_post(hidden)
-        return pixel_shuffle(hidden, grid_cpu, cfg.merge_size, checked=True)
+        return pixel_shuffle(hidden, plan.grid, cfg.merge_size, checked=True, index=plan.shuffle)
 
 
 class MuseSparkVisionProjector(MegatronModule):

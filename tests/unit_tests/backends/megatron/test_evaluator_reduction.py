@@ -23,6 +23,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 
+import primus.backends.megatron.training.eval_session as eval_session
 from primus.backends.megatron.training.evaluator import (
     VAL_LOSS_KEY,
     _record_consumed_valid_samples,
@@ -473,3 +474,44 @@ class TestPrimusEvaluate:
 
         with pytest.raises(Exception, match="did not take effect"):
             self._evaluate(args, process_group, lambda kwargs: [])
+
+    # Every evaluation must announce itself before it reads anything. The diffusion
+    # trainer derives its validation RNG index from this signal, so that two
+    # evaluations at the same training step -- the in-loop one that ends a run and
+    # the one pretrain runs afterwards -- reproduce each other rather than drawing
+    # fresh noise. That only holds if the evaluator opens a session, and the
+    # trainer cannot tell that it failed to.
+
+    @pytest.fixture(autouse=True)
+    def _isolate_eval_session(self):
+        """Driving primus_evaluate advances process-wide state."""
+        saved = eval_session._eval_session
+        yield
+        eval_session._eval_session = saved
+
+    def _sessions_seen(self, process_group):
+        seen = []
+
+        def per_microbatch(kwargs):
+            seen.append(eval_session.current_eval_session())
+            return [{VAL_LOSS_KEY: (torch.tensor(1.0), torch.tensor(4.0))} for _ in range(2)]
+
+        self._evaluate(self._args(), process_group, per_microbatch)
+        return seen
+
+    def test_a_session_is_open_before_the_first_forward_step(self, process_group):
+        before = eval_session.current_eval_session()
+
+        seen = self._sessions_seen(process_group)
+
+        assert seen, "the evaluation ran no forward steps"
+        assert all(session > before for session in seen)
+
+    def test_every_forward_step_of_one_evaluation_sees_the_same_session(self, process_group):
+        assert len(set(self._sessions_seen(process_group))) == 1
+
+    def test_consecutive_evaluations_open_different_sessions(self, process_group):
+        first = self._sessions_seen(process_group)
+        second = self._sessions_seen(process_group)
+
+        assert set(first).isdisjoint(second)

@@ -124,7 +124,8 @@ def harness(monkeypatch):
         model = torch.nn.Linear(4, 4)
         optimizer = torch.optim.SGD(model.parameters(), lr=0.1)
         optimizer.param_groups[0]["step"] = optimizer_step
-        scheduler = SimpleNamespace(num_steps=start_iteration)
+        # The hook rewrites the optimizer's lr from the restored count with step(0).
+        scheduler = SimpleNamespace(num_steps=start_iteration, step=lambda increment: None)
         forward_step_func = _make_trainer().get_forward_step()
 
         for iteration in range(start_iteration, TRAIN_ITERS):
