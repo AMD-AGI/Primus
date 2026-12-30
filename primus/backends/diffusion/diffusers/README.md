@@ -741,8 +741,10 @@ The CI image carries the pins: `.github/workflows/docker/Dockerfile` installs di
 without the pins, such as the stock `rocm/primus:v26.8` image, the conftest skips every module marked `# requires-diffusers`
 (the trainer, engine, loop, model, objective, sampler, export, MLPerf and most resilience and sync-free tests). This change
 has no GPU integration tests.
-To install the pins locally without touching the image's torch: `pip install --no-deps --target <dir> -r
-primus/backends/diffusion/diffusers/requirements.txt` and `PYTHONPATH=<dir> pytest ...`.
+To install the pins locally without touching the image's torch: `pip install --no-deps --target <dir> -c
+primus/backends/diffusion/diffusers/requirements.txt diffusers transformers peft` and `PYTHONPATH=<dir> pytest ...`. Name the
+three packages: with `--target`, pip ignores what is installed, so `-r requirements.txt` would also fetch torchao from PyPI,
+and `PYTHONPATH` would put that wheel (built for CUDA) ahead of the image's ROCm build.
 
 ## Models and data
 

@@ -62,7 +62,10 @@ present) and its Turbo still lacks the `linear_nt` / gated-residual ops, as v26.
   resilience and sync-free tests are skipped there).
 * Locally: `pip install --no-deps -c primus/backends/diffusion/diffusers/requirements.txt diffusers transformers peft` into a
   scratch environment (torchao comes with the environment) or
-  `pip install --no-deps --target <dir>` with `PYTHONPATH=<dir> pytest ...`, to keep the image's torch and triton.
+  `pip install --no-deps --target <dir> -c primus/backends/diffusion/diffusers/requirements.txt diffusers transformers peft`
+  with `PYTHONPATH=<dir> pytest ...`, to keep the image's torch and triton. Name the three packages, never `-r requirements.txt`:
+  with `--target`, pip ignores what is installed and would also fetch torchao from PyPI, a wheel built for CUDA that
+  `PYTHONPATH` would put ahead of the image's ROCm build.
 
 ## Other requirements
 
