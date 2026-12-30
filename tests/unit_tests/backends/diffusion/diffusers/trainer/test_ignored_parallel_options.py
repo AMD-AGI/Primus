@@ -88,6 +88,30 @@ def test_fsdp_only_options_warn_under_a_layout_without_fsdp(fresh_options, caplo
     assert f"sharding: {sharding}" in messages[0]
 
 
+def test_a_key_the_layout_reads_is_not_called_ignored(fresh_options, caplog, monkeypatch):
+    """The keys each layout without FSDP reads are listed in ``FSDP_KEYS_READ_BY_LAYOUT``; the hook reports only the
+    other explicit FSDP-only keys of that layout, and nothing when it reads every one of them."""
+    monkeypatch.setitem(fsdp.FSDP_KEYS_READ_BY_LAYOUT, "ddp", ("reduce_dtype",))
+    monkeypatch.setitem(fsdp.FSDP_KEYS_READ_BY_LAYOUT, "zero1", ())
+    components.load_all()
+    parallel = {"reduce_dtype": "bfloat16", "no_reshard_units": [0], "bf16_all_gather": "blocks"}
+
+    def warned_for(sharding, **keys):
+        fresh_options.load({"primus_diffusion_parallel": {"sharding": sharding, **keys}})
+        fresh_options.validate()
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger=fsdp.__name__):
+            assert not fsdp.FsdpBuildHook().applies(None, None)
+        return _warned(caplog, "ignored")
+
+    messages = warned_for("ddp", **parallel)
+    assert len(messages) == 1 and "no_reshard_units, bf16_all_gather ignored" in messages[0]
+    assert "reduce_dtype" not in messages[0]
+    assert not warned_for("ddp", reduce_dtype="bfloat16")  # every explicit key is read: nothing to say
+    messages = warned_for("zero1", **parallel)  # a layout that reads none of the keys reports all three
+    assert len(messages) == 1 and "reduce_dtype, no_reshard_units, bf16_all_gather ignored" in messages[0]
+
+
 @pytest.mark.parametrize("sharding", ["ddp", "zero1"])
 def test_a_layout_without_fsdp_says_nothing_when_no_fsdp_option_is_set(fresh_options, caplog, sharding):
     components.load_all()

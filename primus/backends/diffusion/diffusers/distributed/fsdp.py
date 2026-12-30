@@ -61,7 +61,8 @@ def skip_last_blocks_from_options() -> int:
     return value
 
 
-#: the options only FSDP2 reads; set explicitly where FSDP is not applied, they are ignored (the hook says so)
+#: the options FSDP2 reads; set explicitly where FSDP is not applied, they are ignored (the hook says so), except the
+#: ones the layout itself reads (``FSDP_KEYS_READ_BY_LAYOUT``)
 _FSDP_ONLY_KEYS = (
     "reduce_dtype",
     "reshard_after_forward",
@@ -69,6 +70,14 @@ _FSDP_ONLY_KEYS = (
     "no_reshard_units",
     "bf16_all_gather",
 )
+
+#: per layout without FSDP, the keys of ``_FSDP_ONLY_KEYS`` that the layout reads all the same: the hook does not call
+#: those ignored. A layout that starts to read one of them lists it here; a layout that is not listed reads none.
+FSDP_KEYS_READ_BY_LAYOUT: dict[str, tuple[str, ...]] = {
+    "zero1": (),
+    "ddp": (),
+    # (a layout that is not listed reads none of the keys)
+}
 
 _REDUCE_DTYPES = ("float32", "bfloat16")
 
@@ -267,7 +276,10 @@ class FsdpBuildHook:
             why = "FSDP is not applied (no device mesh, single process)"
         else:
             return True
-        ignored = [k for k in _FSDP_ONLY_KEYS if options.explicit(f"primus_diffusion_parallel.{k}")]
+        read = FSDP_KEYS_READ_BY_LAYOUT.get(sharding, ())
+        ignored = [
+            k for k in _FSDP_ONLY_KEYS if k not in read and options.explicit(f"primus_diffusion_parallel.{k}")
+        ]
         if ignored:
             _LOG.warning("primus_diffusion_parallel.%s ignored: %s", ", ".join(ignored), why)
         return False
