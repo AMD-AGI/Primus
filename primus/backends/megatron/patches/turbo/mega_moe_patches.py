@@ -59,6 +59,9 @@ def _needs_weight_generation(ctx: PatchContext) -> bool:
     args = get_args(ctx)
     precision = getattr(args, "turbo_mega_moe_precision", "bf16")
     balance = bool(getattr(args, "turbo_mega_moe_balance", False))
+    if precision == "mxfp8" and getattr(args, "muse_spark_mega_moe", False):
+        # the Muse Spark MoE layer runs the Mega MoE itself (not through the MoELayer patch)
+        return is_primus_turbo_can_patch(ctx)
     return (precision == "mxfp8" or balance) and _is_turbo_mega_moe_can_patch(ctx)
 
 

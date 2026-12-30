@@ -23,7 +23,7 @@ Inside an already running container, add `PRIMUS_LAUNCHER=direct`. The log is wr
 | variable | default | meaning |
 |---|---|---|
 | `MOE` | `deepep` | `alltoall` (Megatron alltoall dispatcher), `deepep` (Primus-Turbo DeepEP) or `megamoe` (Primus-Turbo Mega MoE, post-norm stage2) |
-| `DTYPE` | `BF16` | `BF16` or `MXFP8` (the `-MXFP8-pretrain-4gpu-ep4-proxy.yaml` config; Mega MoE's experts stay bf16) |
+| `DTYPE` | `BF16` | `BF16` or `MXFP8` (the `-MXFP8-pretrain-4gpu-ep4-proxy.yaml` config; Mega MoE's experts run MXFP8 too) |
 | `MBS`, `GBS` | `1`, `48` | micro / global batch size; GBS 48 is the MAIDAS projection's Config 1 (4-layer proxy, 4 GPUs, EP 4, ZeRO-1): 12 micro-batches per GPU at MBS 1, 6 at MBS 2 |
 | `TRAIN_ITERS` | `40` | the yaml's cosine LR decay runs over `train_iters`: compare losses only between runs of the same length |
 | `DOCKER_IMAGE` | `amdprimus/amdprimus:tas-20261109-triton-83c9228329` | image used by the container launcher |
