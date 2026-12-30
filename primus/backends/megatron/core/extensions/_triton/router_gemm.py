@@ -392,17 +392,19 @@ def _router_fwd_w3_kernel(
     swn,
     som,
     K: tl.constexpr,
-    N: tl.constexpr,
+    BLOCK_N: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_K: tl.constexpr,
 ):
-    """O[M, N] (fp32) = X[M, K] @ (W1 + W2 + W3)[N, K]^T; N is the whole expert dimension."""
+    """O[M, N] (fp32) = X[M, K] @ (W1 + W2 + W3)[N, K]^T, one BLOCK_M x BLOCK_N tile per program, the programs of
+    one expert block next to each other."""
     pid = tl.program_id(0)
-    rm = pid * BLOCK_M + tl.arange(0, BLOCK_M)
-    rn = tl.arange(0, N)
+    row_blocks = tl.cdiv(M, BLOCK_M)
+    rm = (pid % row_blocks) * BLOCK_M + tl.arange(0, BLOCK_M)
+    rn = (pid // row_blocks) * BLOCK_N + tl.arange(0, BLOCK_N)
     rk = tl.arange(0, BLOCK_K)
     mmask = rm < M
-    acc = tl.zeros((BLOCK_M, N), dtype=tl.float32)
+    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
     for k0 in range(0, K, BLOCK_K):
         x = tl.load(X + rm[:, None] * sxm + (k0 + rk)[None, :], mask=mmask[:, None], other=0.0)
         wo = rn[None, :] * swn + (k0 + rk)[:, None]
@@ -525,13 +527,26 @@ def _fwd_w3_launch(k: int, n: int):
     return _FWD_BLOCK_K, {"num_warps": 4}
 
 
+# The three-piece forward's (BLOCK_M, BLOCK_N, launch kwargs) by expert count, where a tile narrower than all experts
+# was faster (gfx1250, 4096 tokens x 8192 hidden, 256 experts: -42%). BLOCK_K stays _fwd_w3_launch's for the whole
+# expert count, so every logit sums the same k-steps in the same order: the same bits as one tile of all experts.
+_FWD_W3_TILES = {256: (64, 64, {"num_warps": 4, "num_stages": 3})}
+
+
+def _fwd_w3_tile(k: int, n: int):
+    """(BLOCK_M, BLOCK_N, BLOCK_K, launch kwargs) of the three-piece forward for K = ``k`` and ``n`` experts."""
+    block_k, launch = _fwd_w3_launch(k, n)
+    block_m, block_n, tiled = _FWD_W3_TILES.get(n, (_FWD_BLOCK_M, n, launch))
+    return block_m, block_n, block_k, tiled
+
+
 def forward_fp32_weight(x: torch.Tensor, w_pieces: torch.Tensor) -> torch.Tensor:
     """FP32 logits [M, N] = BF16 ``x`` [M, K] @ W^T for the FP32 weight W given as :func:`split3` pieces."""
     assert is_gfx1250(), "the FP32-weight router kernels serve gfx1250 only (see supported_fp32_weight)"
     n, k = w_pieces.shape[1], w_pieces.shape[2]
     out = torch.empty(x.shape[0], n, dtype=torch.float32, device=x.device)
-    block_k, launch = _fwd_w3_launch(k, n)
-    _router_fwd_w3_kernel[(triton.cdiv(x.shape[0], _FWD_BLOCK_M),)](
+    block_m, block_n, block_k, launch = _fwd_w3_tile(k, n)
+    _router_fwd_w3_kernel[(triton.cdiv(x.shape[0], block_m) * (n // block_n),)](
         x,
         w_pieces[0],
         w_pieces[1],
@@ -542,8 +557,8 @@ def forward_fp32_weight(x: torch.Tensor, w_pieces: torch.Tensor) -> torch.Tensor
         w_pieces.stride(1),
         out.stride(0),
         K=k,
-        N=n,
-        BLOCK_M=_FWD_BLOCK_M,
+        BLOCK_N=block_n,
+        BLOCK_M=block_m,
         BLOCK_K=block_k,
         **launch,
     )
