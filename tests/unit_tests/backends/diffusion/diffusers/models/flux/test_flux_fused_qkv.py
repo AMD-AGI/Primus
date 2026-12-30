@@ -102,9 +102,25 @@ def test_fusion_structure():
         a = block.attn
         assert a.fused_projections and a.to_qkv.weight.shape == (3 * inner, inner)
         assert not hasattr(a, "to_added_qkv") and not hasattr(a, "to_q")
-    # the fused module takes the first original's slot
-    names = [n for n, _ in model.transformer_blocks[0].attn.named_children()]
-    assert names.index("to_qkv") < names.index("norm_q") or names[0] in ("norm_q", "norm_k", "to_qkv")
+
+    # each fused module takes the slot of the first original it replaces (parameter order: same place, fewer tensors)
+    def children(attn):
+        return [n for n, _ in attn.named_children()]
+
+    def fused_order(
+        names,
+    ):  # the unfused order with to_q -> to_qkv, add_q_proj -> to_added_qkv, the other halves gone
+        slot = {"to_q": "to_qkv", "add_q_proj": "to_added_qkv"}
+        return [slot.get(n, n) for n in names if n not in ("to_k", "to_v", "add_k_proj", "add_v_proj")]
+
+    double, single = children(model.transformer_blocks[0].attn), children(
+        model.single_transformer_blocks[0].attn
+    )
+    assert double == fused_order(children(plain.transformer_blocks[0].attn))
+    assert single == fused_order(children(plain.single_transformer_blocks[0].attn))
+    assert double[double.index("norm_k") + 1] == "to_qkv"
+    assert double[double.index("norm_added_k") + 1] == "to_added_qkv"
+    assert single[single.index("norm_k") + 1] == "to_qkv"
 
 
 def test_idempotent_and_partial_fusion_refused():

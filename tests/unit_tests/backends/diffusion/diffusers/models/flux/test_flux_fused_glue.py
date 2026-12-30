@@ -14,7 +14,8 @@ refusals of a combination that cannot be honoured (never a silently ignored key)
 (no ``triton_colsum`` argument, the projection's bias added outside), that the single blocks and the double-block
 feed-forwards hand the op the right operands (the projection output without the bias, the gate, the bias, the text length) and
 equal the stock model in output and every gradient, that the folded single block does not clone its outputs a second time, and
-what falls back per call. The real kernels are checked on a GPU (the Turbo tests and the block bench), not here.
+what falls back per call. The real kernels are not run here: Turbo has its own op tests, and the wiring on the real
+kernels needs a GPU run of the model with the key on.
 """
 
 import sys

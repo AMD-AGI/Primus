@@ -18,7 +18,8 @@ weight, bias add, interleaved RoPE from the first copy of each table angle, text
   leaves the model stock, and that what cannot be honoured is refused with a message;
 * tracing: ``torch.compile(fullgraph=True)`` over the processor and a ``register_fake`` custom op on fake tensors.
 
-The real kernel is checked on a GPU (the gradient check and the op-ran gate of the launch plan), not here.
+The real kernel is not run here: on a GPU, compare the outputs and gradients with the unfused model and confirm in a
+trace that the op ran.
 """
 
 import copy

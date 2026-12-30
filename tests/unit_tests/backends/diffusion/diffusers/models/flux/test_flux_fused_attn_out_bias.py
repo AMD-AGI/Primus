@@ -14,7 +14,8 @@ default off; a request that cannot be honoured raises at build (never a silently
 returns the out-projections' outputs without the bias, the op gets the biases as the stream-dtype parameters, and the output
 and every gradient equal the model without the key; with the key off the op gets no bias and the attention is untouched; a call
 the op declines, or an attention processor that does not take ``pre_bias``, runs diffusers' forward (which adds the biases).
-The real kernels are checked on a GPU (Turbo's tests and the block bench), not here.
+The real kernels are not run here: Turbo has its own op tests, and the wiring on the real kernels needs a GPU run of the
+model with the key on.
 """
 
 import sys

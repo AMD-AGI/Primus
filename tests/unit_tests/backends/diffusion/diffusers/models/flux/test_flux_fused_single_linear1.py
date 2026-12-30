@@ -19,6 +19,7 @@ call, split); and the compositions with ``fused_single_act_pack``, ``fused_bias_
 ``joint_single_stream`` and ``fused_gated_residual``. The real kernels are checked on a GPU, not here.
 """
 
+import logging
 import sys
 import types
 
@@ -963,6 +964,42 @@ def _build_a6w4_linear1(prequantized, fake):
         module.MXFP6A6W4PrequantizedWeight = type("MXFP6A6W4PrequantizedWeight", (torch.Tensor,), {})
         sys.modules["primus_turbo.pytorch.ops"].mxfp6_prequant = module
     return build(a6w4_flux(seed=5), **precision, **ON)
+
+
+def _build_line(caplog, model, **sections):
+    """The one build line of the first linear (``fused_linear1``) the build of ``model`` logs."""
+    with caplog.at_level(logging.INFO):
+        build(model, **sections)
+    lines = [
+        r.getMessage() for r in caplog.records if "fused Flux single-block first linear" in r.getMessage()
+    ]
+    assert len(lines) == 1, lines
+    return lines[0]
+
+
+def test_the_build_line_says_the_pack_key_has_no_effect_with_linear1_under_a6w6_only(
+    fresh_options, l1_fake, a6w4_l1_fake, caplog
+):
+    """Under A6W6 Turbo's ``mlp_proj_fp6`` ignores ``merged_act_pack`` on the unsplit path, so the line says the key changes nothing;
+    under the A6W4 forward the argument selects the one-launch pack, so the line says the attention output is packed with the
+    activation. The same key, the same ``fused_linear1``: the line follows the recipe."""
+    line = _build_line(caplog, flux(seed=9), **MXFP6, **ON_PACK)
+    assert (
+        "fused_single_act_pack is set and has no effect on the output or the op calls with fused_linear1 under A6W6"
+        in line
+    )
+    assert "the attention output is packed with the activation" not in line
+
+    caplog.clear()
+    options.reset_for_tests()
+    line = _build_line(caplog, a6w4_flux(seed=5), **A6W4, **ON_PACK)
+    assert "; the attention output is packed with the activation (fused_single_act_pack)" in line
+    assert "no effect" not in line
+
+    caplog.clear()
+    options.reset_for_tests()
+    line = _build_line(caplog, a6w4_flux(seed=5), **A6W4, **ON)
+    assert "fused_single_act_pack" not in line  # the key is off: neither sentence
 
 
 def test_linear1_of_the_a6w4_forward_can_switch_to_fp8(fresh_options, a6w4_l1_fake, monkeypatch):

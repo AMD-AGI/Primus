@@ -12,8 +12,8 @@ What these tests defend is the wiring and the equivalence with the pair mode: th
 sits right after ``fused_single_mlp``; a request that cannot be honoured raises at build (never a silently ignored key); with
 the key on every single block is called with ``encoder_hidden_states=None`` and one contiguous joint tensor, the model
 concatenates once and slices once, and the output and every gradient equal the pair-mode model bit for bit (the same
-arithmetic on the same values; the real kernels and the compiled graph are checked on a GPU, by the block bench); the
-folded gated residual gets no split in this mode; the block list the stand-in swaps out is back after the call, also after an
+arithmetic on the same values; the real kernels and the compiled graph are not run here: they need a GPU run of the model
+with the key on); the folded gated residual gets no split in this mode; the block list the stand-in swaps out is back after the call, also after an
 error; the pair mode of the bound block is unchanged.
 """
 

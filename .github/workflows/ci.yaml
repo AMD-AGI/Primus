@@ -67,9 +67,12 @@ env:
   # attention (#564), Gluon attention backwards (#740, #746), the opt-in bf16 v4
   # attention forward (#759), the public check_mxfp6_support (#827) and the FLYDSL_HYBRID
   # MXFP6 backend with the MXFP4 backward directions (#842).
-  # Same aiter release as before: PRIMUS_TURBO_AITER_COMMIT stays.
+  # Same aiter release as before: PRIMUS_TURBO_AITER_COMMIT stays for this Turbo commit (AITER_VERSION 0.1.24.post1).
+  # Primus-Turbo asks for aiter 0.1.31.post1 from its compile-once FlyDSL change (#636, faf261724) on: move
+  # PRIMUS_TURBO_AITER_COMMIT in the same change as PRIMUS_TURBO_COMMIT once that moves to a commit at or after it
+  # (Turbo's own check only warns on a mismatch).
   PRIMUS_TURBO_COMMIT: 05bc1cb89bf832c4e94a31866ef32b7fee3baa0b
-  PRIMUS_TURBO_AITER_COMMIT: 04896172e283ecc389f0dfff6479c3379ed63fa1 # AITER v0.1.24.post1 (tag commit) — required by Primus-Turbo main aiter_utils.py
+  PRIMUS_TURBO_AITER_COMMIT: 04896172e283ecc389f0dfff6479c3379ed63fa1 # AITER v0.1.24.post1 (tag commit) — required by the pinned Turbo's aiter_utils.py
   #ROCSHMEM_COMMIT: 17ff985c026f9f97f85068647e863ab541dd5645 # Update version to 3.2.0 for 7.2.0 rocm release (#351) (#355)
   UCCL_COMMIT: 5afb4117893c58cc0c8557d9286336141a301053 # [EP]: fix fp8 error of internode_ll on amd gfx950 arch. (#710)
   TRITON_COMMIT: fc8d31a5439ec9842557a284dc7ca61aee69246b # triton-lang/triton release/3.9.x (3.9.0), built from source in Dockerfile
