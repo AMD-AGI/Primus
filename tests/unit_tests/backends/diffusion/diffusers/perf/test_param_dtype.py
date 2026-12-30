@@ -7,7 +7,8 @@
 """``primus_diffusion_parallel.param_dtype`` through the trainer on the tiny Wan (CPU): absent and ``float32`` are bit for bit the old
 fp32-master run; ``bfloat16`` stores parameters, gradients and AdamW state in bf16 without autocast, ``optimizer.impl: auto`` still
 resolves, the folded clip pins off with its reason, and an explicit ``sync_free: true`` stays active. FSDP refuses a model with
-mixed trainable dtypes, MLPerf mode refuses ``bfloat16``, and a checkpoint resumes only under the ``param_dtype`` it was written with."""
+mixed trainable dtypes, MLPerf mode refuses ``bfloat16``, and a checkpoint resumes only under the ``param_dtype`` it was written with.
+LoRA adapters follow ``param_dtype`` too (PEFT would keep them in fp32 on a bf16 base)."""
 
 import pytest
 
@@ -20,6 +21,7 @@ from primus.backends.diffusion.diffusers.distributed import fsdp  # noqa: E402
 from primus.backends.diffusion.diffusers.engine import (  # noqa: E402
     DiffusersEngine,
     EngineConfig,
+    LoraConfig,
 )
 from primus.backends.diffusion.diffusers.perf import policy as pp  # noqa: E402
 from tests.unit_tests.backends.diffusion.diffusers.fixtures import (  # noqa: E402
@@ -233,3 +235,128 @@ def test_a_checkpoint_without_the_record_counts_as_float32(tmp_path):
     _engine("float32").load_checkpoint(str(path))
     with pytest.raises(ValueError, match="param_dtype: float32, this run has bfloat16"):
         _engine("bfloat16").load_checkpoint(str(path))
+
+
+# ---- LoRA: the adapters follow param_dtype --------------------------------------------------------------------
+
+
+def _flux(dtype):
+    from primus.backends.diffusion.diffusers.models.flux.model import (
+        PrimusFluxTransformer,
+    )
+    from tests.unit_tests.backends.diffusion.diffusers.models.flux.test_flux import CFG
+
+    return PrimusFluxTransformer.load({"arch": CFG, "seed": 0}, torch_dtype=dtype)
+
+
+def _lora_engine(param_dtype, base_dtype):
+    eng = DiffusersEngine(
+        _flux(base_dtype),
+        EngineConfig(lr=1e-2, autocast_dtype=None, param_dtype=param_dtype, lora=LoraConfig(rank=2)),
+    )
+    eng.initialize()
+    return eng
+
+
+def _adapters(eng):
+    return {n: p for n, p in eng.module.named_parameters() if p.requires_grad}
+
+
+def _train(eng, steps, dtype):
+    latents, t, cond = tm.flux_batch(dtype=dtype)
+    target = torch.randn(latents.shape, generator=torch.Generator().manual_seed(1)).to(dtype)
+
+    def loss_fn(outputs, batch):
+        return torch.nn.functional.mse_loss(outputs.prediction.float(), batch["target"].float()), {}
+
+    losses = []
+    for _ in range(steps):
+        eng.optimizer_zero_grad()
+        batch = {"noisy_latents": latents, "timesteps": t, "conditioning": cond, "target": target}
+        losses.append(eng.forward_backward_batch(batch, loss_fn)["loss"])
+        eng.optimizer_step()
+    return losses
+
+
+@pytest.mark.parametrize(
+    "param_dtype,base,adapters",
+    [
+        ("bfloat16", torch.bfloat16, torch.bfloat16),
+        (
+            "bfloat16",
+            torch.float32,
+            torch.bfloat16,
+        ),  # a module the model keeps in fp32 gets a bf16 adapter too
+        ("float32", torch.float32, torch.float32),
+        (
+            "float32",
+            torch.bfloat16,
+            torch.float32,
+        ),  # fp32 masters for the adapters under bf16 autocast: PEFT's default
+    ],
+)
+def test_lora_adapters_follow_param_dtype(param_dtype, base, adapters):
+    eng = _lora_engine(param_dtype, base)
+    trainable = _adapters(eng)
+    assert trainable and all("lora_" in n for n in trainable)
+    assert {p.dtype for p in trainable.values()} == {adapters}
+    assert {p.dtype for p in eng.module.parameters() if not p.requires_grad} == {
+        base
+    }  # the base is left alone
+
+
+def test_bf16_lora_trains_with_bf16_gradients_and_optimizer_state():
+    eng = _lora_engine("bfloat16", torch.bfloat16)
+    before = {n: p.detach().clone() for n, p in _adapters(eng).items()}
+    losses = _train(eng, 3, torch.bfloat16)
+    assert all(torch.isfinite(torch.tensor(float(x))) for x in losses)
+    after = _adapters(eng)
+    assert {p.dtype for p in after.values()} == {torch.bfloat16}  # a step does not widen them
+    assert all(p.grad is not None and p.grad.dtype is torch.bfloat16 for p in after.values())
+    state = [eng.optimizer.state[p][k] for p in after.values() for k in ("exp_avg", "exp_avg_sq")]
+    assert state and {s.dtype for s in state} == {torch.bfloat16}
+    moved = [n for n, p in after.items() if not torch.equal(p, before[n])]  # lora_B starts at zero
+    assert any("lora_B" in n for n in moved) and any("lora_A" in n for n in moved)  # both halves update
+
+
+def test_bf16_lora_checkpoint_round_trip_keeps_the_dtype_and_the_values(tmp_path):
+    eng = _lora_engine("bfloat16", torch.bfloat16)
+    _train(eng, 2, torch.bfloat16)
+    path = tmp_path / "ckpt"
+    eng.save_checkpoint(str(path), global_step=2, async_save=False)
+    fresh = _lora_engine("bfloat16", torch.bfloat16)
+    fresh.load_checkpoint(str(path))
+    got, want = _adapters(fresh), _adapters(eng)
+    assert {p.dtype for p in got.values()} == {torch.bfloat16}
+    assert all(torch.equal(got[n], want[n]) for n in want)
+    for n in want:  # the AdamW moments come back in bf16, too
+        for k in ("exp_avg", "exp_avg_sq"):
+            a, b = fresh.optimizer.state[got[n]][k], eng.optimizer.state[want[n]][k]
+            assert a.dtype is torch.bfloat16 and torch.equal(a, b)
+
+
+def test_bf16_lora_adapter_export_is_written_in_bf16(tmp_path, fresh_options):
+    from safetensors.torch import load_file
+
+    fresh_options.load({})
+    eng = _lora_engine("bfloat16", torch.bfloat16)
+    _train(eng, 1, torch.bfloat16)
+    eng.save_pretrained(str(tmp_path / "lora"))  # export dtype unset: the stored dtype
+    for name in ("adapter_model.safetensors", "pytorch_lora_weights.safetensors"):
+        written = load_file(str(tmp_path / "lora" / name))
+        assert written and {t.dtype for t in written.values()} == {torch.bfloat16}, name
+
+
+def test_the_trainer_runs_lora_under_bf16_storage_with_bf16_adapters(tmp_path, fresh_options, tiny_source):
+    t = run(
+        tmp_path,
+        fresh_options,
+        tiny_source,
+        primus_diffusion_parallel={"param_dtype": "bfloat16"},
+        primus_diffusion_lora={"rank": 2},
+    )
+    trainable = _adapters(t.engine)
+    assert trainable and {p.dtype for p in trainable.values()} == {
+        torch.bfloat16
+    }  # the Wan keeps some modules in fp32
+    assert all(torch.isfinite(torch.tensor(m["loss"])) for m in t.loop.history)

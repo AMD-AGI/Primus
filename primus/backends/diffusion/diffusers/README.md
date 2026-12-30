@@ -115,7 +115,8 @@ and the recipe's environment block. Unlike the other Flux presets it sets `sync_
 compile on: sync-free with per-block compile and bf16 gradients has no GPU run (the three user presets keep `sync_free: false`: sync-free and
 compile have never run together, and sync-free never at real size). Run the preset on 8 GPUs before relying on it. `param_dtype: bfloat16` is refused with
 FSDP for a model that keeps trainable modules in fp32 (the Wan classes; Flux loads all in bf16), at the FSDP hook and with MLPerf mode at setup,
-and a checkpoint resumes only under the `param_dtype` it was written with. It does not set fused q/k/v or fused
+and a checkpoint resumes only under the `param_dtype` it was written with. With LoRA (`primus_diffusion_lora`) the adapters follow `param_dtype`:
+bf16 under `bfloat16` (their gradients and AdamW state too, and no fp32 master copy; PEFT would keep them in fp32 on a bf16 base), fp32 otherwise. It does not set fused q/k/v or fused
 Primus-Turbo Flux ops. Opt-in keys; no other preset changes.
 
 | Knob | `conservative` (the old code) | `performance` | Safety condition (a failure pins the knob to the conservative value, with a logged reason) |

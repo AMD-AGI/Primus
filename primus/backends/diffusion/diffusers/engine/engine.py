@@ -507,7 +507,15 @@ class DiffusersEngine:
         )
         self._peft = True
         self._peft_cfg = peft_cfg
-        return get_peft_model(model, peft_cfg)
+        # PEFT keeps the adapters of a bf16 base in fp32 unless told not to (``autocast_adapter_dtype``), which would
+        # leave the trainable parameters, their gradients and AdamW state in fp32 under ``param_dtype: bfloat16``
+        bf16 = self.config.param_dtype == "bfloat16"
+        peft_model = get_peft_model(model, peft_cfg, autocast_adapter_dtype=not bf16)
+        if bf16:  # adapters of a module the model keeps in fp32 follow the run's dtype too
+            for p in peft_model.parameters():
+                if p.requires_grad and p.dtype is not torch.bfloat16:
+                    p.data = p.data.to(torch.bfloat16)
+        return peft_model
 
     def add_frozen_role(self, name: str, module: Optional[torch.nn.Module] = None) -> torch.nn.Module:
         """A frozen copy (reference, teacher). ``module=None`` deep-copies the current policy."""
