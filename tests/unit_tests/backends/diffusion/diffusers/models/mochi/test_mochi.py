@@ -34,6 +34,9 @@ from primus.backends.diffusion.diffusers.models.mochi.model import (  # noqa: E4
 from tests.unit_tests.backends.diffusion.diffusers.models import (  # noqa: E402
     breadth_common as bc,
 )
+from tests.unit_tests.backends.diffusion.diffusers.models import (  # noqa: E402
+    checkpoint_edit as ckpt,
+)
 
 CFG = dict(
     patch_size=2, num_attention_heads=3, attention_head_dim=16, num_layers=2, pooled_projection_dim=48,
@@ -250,6 +253,14 @@ def test_checkpoint_loads_in_stock_diffusers_and_back(tmp_path):
         a = -stock_forward(stock, x, (1 - t) * 1000, cond)
         assert torch.equal(a, primus.predict(x, t, cond)) and torch.equal(a, m.predict(x, t, cond))
     assert isinstance(primus, PrimusMochiTransformer)
+
+
+@pytest.mark.parametrize("layout", ["single", "sharded"])
+def test_load_refuses_a_missing_or_an_unexpected_key(tmp_path, layout):
+    stock = MochiTransformer3DModel(**CFG)
+    ckpt.check_strict_load(
+        lambda path: PrimusMochiTransformer.load({"load_from_pretrained_path": path}), stock, tmp_path, layout
+    )
 
 
 def test_load_picks_the_transformer_subfolder_and_refuses_bad_config(tmp_path):

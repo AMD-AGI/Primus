@@ -32,6 +32,9 @@ from primus.backends.diffusion.diffusers.models.flux2.model import (  # noqa: E4
 from tests.unit_tests.backends.diffusion.diffusers.models import (  # noqa: E402
     breadth_common as bc,
 )
+from tests.unit_tests.backends.diffusion.diffusers.models import (  # noqa: E402
+    checkpoint_edit as ckpt,
+)
 
 # head_dim 16 = sum(axes_dims_rope); in_channels 16 = 4 * 4 VAE channels
 DEV = dict(
@@ -254,6 +257,14 @@ def test_checkpoint_loads_in_stock_diffusers_and_back(tmp_path):
         a = stock_forward(stock, x, t, cond)
         assert torch.equal(a, primus.predict(x, t, cond)) and torch.equal(a, m.predict(x, t, cond))
     assert isinstance(primus, PrimusFlux2Transformer)
+
+
+@pytest.mark.parametrize("layout", ["single", "sharded"])
+def test_load_refuses_a_missing_or_an_unexpected_key(tmp_path, layout):
+    stock = Flux2Transformer2DModel(**KLEIN)
+    ckpt.check_strict_load(
+        lambda path: PrimusFlux2Transformer.load({"load_from_pretrained_path": path}), stock, tmp_path, layout
+    )
 
 
 def test_load_picks_the_transformer_subfolder_of_a_pipeline_dir(tmp_path):

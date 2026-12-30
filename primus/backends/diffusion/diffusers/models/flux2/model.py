@@ -38,6 +38,7 @@ from primus.backends.diffusion.diffusers.interface import (
     QuantFilters,
 )
 from primus.backends.diffusion.diffusers.metrics import flops as flops_lib
+from primus.backends.diffusion.diffusers.models._loading import load_pretrained_strict
 from primus.backends.diffusion.diffusers.models._subfolder import resolve_subfolder
 from primus.backends.diffusion.diffusers.models.flux2.conditioning import (
     Flux2ConditioningAdapter,
@@ -207,7 +208,9 @@ class PrimusFlux2Transformer(PrimusDiffusionModel, Flux2Transformer2DModel):
         """Build the model from ``model.config``.
 
         * ``load_from_pretrained_path``: ``from_pretrained`` on a diffusers-format directory or hub id (``subfolder``:
-          see :func:`resolve_subfolder`). ``arch`` and ``seed`` are rejected (the weights come from the checkpoint).
+          see :func:`resolve_subfolder`). ``arch`` and ``seed`` are rejected (the weights come from the checkpoint). A
+          checkpoint whose keys differ from the model's (missing or unexpected) is refused, see
+          :func:`load_pretrained_strict`.
         * otherwise ``arch`` (a mapping of diffusers constructor arguments; ``{}`` is the stock FLUX.2 dev shape) builds a
           random-init model, with an optional ``seed`` for the draw. Klein shapes are not preset here: read them from
           the released ``transformer/config.json`` and pass them as ``arch``.
@@ -221,7 +224,7 @@ class PrimusFlux2Transformer(PrimusDiffusionModel, Flux2Transformer2DModel):
                 )
             subfolder = resolve_subfolder(path, config.get("subfolder"))
             kwargs = {"torch_dtype": torch_dtype} if torch_dtype is not None else {}
-            return cls.from_pretrained(path, subfolder=subfolder, **kwargs)
+            return load_pretrained_strict(cls, path, subfolder=subfolder, **kwargs)
         if "arch" not in config:
             raise ValueError(
                 "model.config needs load_from_pretrained_path, or `arch` for a random-init model"

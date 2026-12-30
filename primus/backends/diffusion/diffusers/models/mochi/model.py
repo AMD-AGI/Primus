@@ -45,6 +45,7 @@ from primus.backends.diffusion.diffusers.interface import (
     QuantFilters,
 )
 from primus.backends.diffusion.diffusers.metrics import flops as flops_lib
+from primus.backends.diffusion.diffusers.models._loading import load_pretrained_strict
 from primus.backends.diffusion.diffusers.models._subfolder import resolve_subfolder
 from primus.backends.diffusion.diffusers.models.mochi.conditioning import (
     MochiConditioningAdapter,
@@ -177,8 +178,9 @@ class PrimusMochiTransformer(PrimusDiffusionModel, MochiTransformer3DModel):
     @classmethod
     def load(cls, config, torch_dtype=None) -> "PrimusMochiTransformer":
         """Build the model from ``model.config``: ``load_from_pretrained_path`` (diffusers-format directory or hub id;
-        ``subfolder`` as :func:`resolve_subfolder`), or ``arch`` (a mapping of diffusers constructor arguments; ``{}`` is
-        the stock Mochi-1 shape) for a random-init model with an optional ``seed``."""
+        ``subfolder`` as :func:`resolve_subfolder`; a checkpoint whose keys differ from the model's, missing or unexpected,
+        is refused, see :func:`load_pretrained_strict`), or ``arch`` (a mapping of diffusers constructor arguments; ``{}``
+        is the stock Mochi-1 shape) for a random-init model with an optional ``seed``."""
         path = config.get("load_from_pretrained_path")
         if path:
             given = [k for k in ("arch", "seed") if k in config]
@@ -188,7 +190,7 @@ class PrimusMochiTransformer(PrimusDiffusionModel, MochiTransformer3DModel):
                 )
             subfolder = resolve_subfolder(path, config.get("subfolder"))
             kwargs = {"torch_dtype": torch_dtype} if torch_dtype is not None else {}
-            model = cls.from_pretrained(path, subfolder=subfolder, **kwargs)
+            model = load_pretrained_strict(cls, path, subfolder=subfolder, **kwargs)
             model.vae_scaling_factor = read_vae_scaling_factor(path, subfolder)
             return model
         if "arch" not in config:
