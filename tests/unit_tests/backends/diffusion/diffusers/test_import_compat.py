@@ -44,11 +44,25 @@ def test_requirements_pin_diffusers_and_transformers():
     assert {"diffusers", "transformers"} <= set(_pins())
 
 
+# The install a mismatch names: the three pinned packages as constraints, without their dependencies, so torch and
+# torchao stay as the image has them (``-r requirements.txt`` would replace torchao).
+_INSTALL = "pip install --no-deps -c primus/backends/diffusion/diffusers/requirements.txt diffusers transformers peft"
+
+
 @pytest.mark.parametrize("name", ["diffusers", "transformers"])
 def test_installed_version_matches_pin(name):
     assert _pins()[name].contains(
         metadata.version(name), prereleases=True
-    ), f"{name} differs from diffusers/requirements.txt; run pip install -r primus/backends/diffusion/diffusers/requirements.txt"
+    ), f"{name} differs from diffusers/requirements.txt; run {_INSTALL}"
+
+
+def test_a_version_that_misses_its_pin_says_how_to_install_without_touching_the_image(monkeypatch):
+    monkeypatch.setattr(metadata, "version", lambda name: "0.0.1")
+    with pytest.raises(AssertionError) as info:
+        test_installed_version_matches_pin("diffusers")
+    message = str(info.value)
+    assert "diffusers differs from diffusers/requirements.txt; run pip install --no-deps -c " in message
+    assert "requirements.txt diffusers transformers peft" in message and " -r " not in message
 
 
 def test_diffusers_and_transformers_import():
