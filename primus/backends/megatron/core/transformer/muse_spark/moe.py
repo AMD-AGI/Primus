@@ -377,6 +377,21 @@ class _SwiGLUFlyDSLBackward(torch.autograd.Function):
 
 
 _UNIT = {}
+_UNIT_ROWS = {}
+
+
+def _unit_rows(like: torch.Tensor) -> torch.Tensor:
+    """``torch.ones_like(like)`` for a contiguous ``like``: the first ``like.numel()`` ones of a buffer kept per
+    device and dtype (grown to the most asked for), so no allocation and no fill is launched per call. Nothing
+    writes unit probs."""
+    if torch.compiler.is_compiling() or not like.is_contiguous():
+        return torch.ones_like(like)
+    key, n = (like.device, like.dtype), like.numel()
+    ones = _UNIT_ROWS.get(key)
+    if ones is None or ones.numel() < n:
+        size = n if ones is None else max(n, 2 * ones.numel())
+        ones = _UNIT_ROWS[key] = torch.ones(size, dtype=like.dtype, device=like.device)
+    return ones[:n].view(like.shape)
 
 
 class _PostExpertNormMixin:
@@ -402,8 +417,8 @@ class _PostExpertNormMixin:
         )
 
     def _unit_probs(self, x, permuted_probs):
-        """Unit probs for the experts: a broadcast 1 when only the compiled SwiGLU reads them (no fill launched),
-        else ``ones_like``."""
+        """Unit probs for the experts: a broadcast 1 when only the compiled SwiGLU reads them, else materialized ones
+        (``_unit_rows``); neither launches a fill."""
         c = self.config
         if (
             self._compiled_swiglu()
@@ -421,7 +436,7 @@ class _PostExpertNormMixin:
             if one is None:
                 one = _UNIT[key] = torch.ones((), dtype=permuted_probs.dtype, device=permuted_probs.device)
             return one.expand_as(permuted_probs)
-        return torch.ones_like(permuted_probs)
+        return _unit_rows(permuted_probs)
 
     def bias_act_func(self, intermediate_parallel, bias_parallel, permuted_probs):
         # forward() passes unit probs (the routing prob is applied after post_expert_norm), so

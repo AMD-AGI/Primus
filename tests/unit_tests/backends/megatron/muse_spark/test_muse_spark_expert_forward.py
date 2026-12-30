@@ -104,6 +104,20 @@ def test_the_parent_gets_unit_probs(fused):
     assert torch.equal(seen, torch.ones_like(probs))
 
 
+def test_unit_probs_share_one_ones_buffer(monkeypatch):
+    # the materialized unit probs: ones of the asked shape and dtype, sliced from one buffer per device and dtype
+    monkeypatch.setattr(moe, "_UNIT_ROWS", {})
+    first, smaller = moe._unit_rows(torch.empty(6)), moe._unit_rows(torch.empty(2, 2))
+    assert torch.equal(first, torch.ones(6)) and torch.equal(smaller, torch.ones(2, 2))
+    assert smaller.data_ptr() == first.data_ptr()  # no allocation for a size the buffer holds
+    grown = moe._unit_rows(torch.empty(9))
+    assert torch.equal(grown, torch.ones(9)) and moe._unit_rows(torch.empty(9)).data_ptr() == grown.data_ptr()
+    half = moe._unit_rows(torch.empty(3, dtype=torch.bfloat16))
+    assert half.dtype == torch.bfloat16 and torch.equal(half, torch.ones(3, dtype=torch.bfloat16))
+    strided = torch.empty(4, 3).t()
+    assert moe._unit_rows(strided).stride() == strided.stride()  # not contiguous: ones_like keeps the strides
+
+
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
 def test_eager_path_is_hfs_rounding_order(dtype):
     out, probs = _inputs(dtype)
