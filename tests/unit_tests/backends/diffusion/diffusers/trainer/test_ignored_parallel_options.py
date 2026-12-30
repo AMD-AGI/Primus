@@ -112,6 +112,28 @@ def test_a_key_the_layout_reads_is_not_called_ignored(fresh_options, caplog, mon
     assert len(messages) == 1 and "reduce_dtype, no_reshard_units, bf16_all_gather ignored" in messages[0]
 
 
+def test_zero1_flat_reads_reduce_dtype_so_it_is_not_called_ignored(fresh_options, caplog):
+    """``validate_flat`` reads ``reduce_dtype`` (bfloat16 or unset; the flat gradient buckets reduce-scatter in bf16),
+    so the warning for FSDP-only options leaves it out and keeps naming the options this layout does not read.
+    """
+    components.load_all()
+    fresh_options.load(
+        {
+            "primus_diffusion_parallel": {
+                "sharding": "zero1_flat",
+                "reduce_dtype": "bfloat16",
+                "no_reshard_units": [0],
+            }
+        }
+    )
+    fresh_options.validate()
+    with caplog.at_level(logging.WARNING, logger=fsdp.__name__):
+        assert not fsdp.FsdpBuildHook().applies(None, None)
+    messages = _warned(caplog, "ignored")
+    assert len(messages) == 1 and "no_reshard_units ignored" in messages[0]
+    assert "reduce_dtype" not in messages[0] and "sharding: zero1_flat" in messages[0]
+
+
 @pytest.mark.parametrize("sharding", ["ddp", "zero1"])
 def test_a_layout_without_fsdp_says_nothing_when_no_fsdp_option_is_set(fresh_options, caplog, sharding):
     components.load_all()
