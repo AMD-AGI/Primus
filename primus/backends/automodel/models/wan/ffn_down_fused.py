@@ -22,13 +22,16 @@ WHAT (no diffusers fork, no kernel in Primus):
   ``ensure()``
   has decided for it. Only the stock bf16 path qualifies (``temb`` of rank 3; bf16 hidden states; diffusers'
   ``FeedForward`` itself, not a subclass, whose dropout is an identity (``nn.Dropout(p=0)`` or ``nn.Identity``) and
-  whose down-projection is a plain bf16 ``nn.Linear`` with plain-tensor weights, so not under tensor parallelism;
-  ``ffn``, ``ffn.net`` and the down-projection, which the fused forward does not call, without forward hooks or a
-  forward set on the instance); every other call keeps the stock forward.
+  whose down-projection is a plain bf16 ``nn.Linear`` or a traceable FP8 linear (``primus_turbo.fp8_linear_impl:
+  traceable``) with bf16 plain-tensor weights, so not under tensor parallelism; ``ffn``, ``ffn.net`` and the
+  down-projection, which the fused forward does not call, without forward hooks or a forward set on the instance);
+  every other call keeps the stock forward. A traceable FP8 down-projection runs as
+  ``primus_automodel::ffn_down_gated_residual_fp8`` (``ffn_down_fused_fp8``), the same step with that linear's FP8
+  GEMMs, so the block keeps its FP8 FFN-down.
 
   Declines with a warning (the FFN-down output is then not kept) when the installed Primus-Turbo has no
-  ``ffn_down_gated_residual``, or when ``WanTransformerBlock.forward`` is not the diffusers code this re-implements
-  (another diffusers release, or another patch already replaced it).
+  ``ffn_down_gated_residual``, or lacks the FP8 cast and GEMM the FP8 op calls, or when ``WanTransformerBlock.forward``
+  is not the diffusers code this re-implements (another diffusers release, or another patch already replaced it).
 
 Settings (module config, ``primus_perf:`` section):
   wan_ac_keep_ffn_down_fused: false   enable (default off; needs full AC with ac_keep_self_attention)
@@ -51,7 +54,11 @@ MARKER = _MARKER
 PROVIDED_MARKER = "_primus_ffn_down_fused_in_forward"
 # the forward a replacement stands in for, so the other replacement can check it against the pinned digest
 STOCK_FORWARD_ATTR = "_primus_stock_forward"
-KEPT_OPS = ("primus_turbo.ffn_down_gated_residual.default",)
+# the Turbo bf16 op, and the FP8 one (ffn_down_fused_fp8) run for a traceable FP8 down-projection
+KEPT_OPS = (
+    "primus_turbo.ffn_down_gated_residual.default",
+    "primus_automodel.ffn_down_gated_residual_fp8.default",
+)
 
 # ``pinned_source.digest`` of the diffusers ``WanTransformerBlock.forward`` this re-implements
 BLOCK_FORWARD_DIGEST = "a093a1899b5854b6133a0295e5d388721d69a4dafafc928c3e6ac8e58f28584e"
@@ -67,11 +74,6 @@ def is_enabled() -> bool:
 def in_use() -> bool:
     """Whether the block forwards call ``primus_turbo::ffn_down_gated_residual`` (decided by ``ensure()``)."""
     return _state["in_use"]
-
-
-def op():
-    """The Turbo op ``ensure()`` found; None until then."""
-    return _state["op"]
 
 
 def is_dtensor(tensor) -> bool:
@@ -98,7 +100,8 @@ def unmodified(module) -> bool:
 
 
 def down_projection_ok(block) -> bool:
-    """The block's FFN is the stock ``FeedForward`` shape the op re-implements, on plain bf16 tensors. The fused
+    """The block's FFN is the stock ``FeedForward`` shape the op re-implements, on plain bf16 tensors; the
+    down-projection is an ``nn.Linear`` or a traceable FP8 linear (which ``run`` sends to the FP8 op). The fused
     forward calls ``net[0]`` and ``net[1]`` but not ``ffn``, ``ffn.net`` or the down-projection, so those three must
     be unmodified."""
     import torch
@@ -117,13 +120,31 @@ def down_projection_ok(block) -> bool:
     identity_dropout = type(dropout) is nn.Identity or (type(dropout) is nn.Dropout and dropout.p == 0)
     return (
         identity_dropout
-        and type(down) is nn.Linear
+        and (type(down) is nn.Linear or _traceable_fp8(down))
         and down.weight.dtype == torch.bfloat16
         and not is_dtensor(down.weight)
         and unmodified(block.ffn)
         and unmodified(net)
         and unmodified(down)
     )
+
+
+def _traceable_fp8(linear) -> bool:
+    from primus.backends.automodel.models.wan import ffn_down_fused_fp8
+
+    return ffn_down_fused_fp8.eligible_linear(linear)
+
+
+def run(down, activated, resid, gate):
+    """``resid + gate * down(activated)`` as the kept op, for a down-projection ``down_projection_ok`` takes:
+    the Turbo op ``ensure()`` found for ``nn.Linear``, the FP8 op for a traceable FP8 linear."""
+    import torch.nn as nn
+
+    if type(down) is nn.Linear:
+        return _state["op"](activated, down.weight, down.bias, resid, gate)
+    from primus.backends.automodel.models.wan import ffn_down_fused_fp8
+
+    return ffn_down_fused_fp8.call(down, activated, resid, gate)
 
 
 def _eligible(block, hidden_states, temb) -> bool:
@@ -154,15 +175,21 @@ def ensure() -> bool:
     """Decide to use the op and make the block forward call it; True when it does (what the checkpoint keep list needs).
 
     Called by the Wan parallelizer before it applies activation checkpointing. Returns False, with a warning, when the
-    installed Primus-Turbo has no ``ffn_down_gated_residual`` or the block forward is not the pinned diffusers code.
+    installed Primus-Turbo has no ``ffn_down_gated_residual`` (or no FP8 cast and GEMM for the FP8 op) or the block
+    forward is not the pinned diffusers code.
     """
     from diffusers.models.transformers.transformer_wan import WanTransformerBlock
 
     if _state["in_use"]:
         return True
-    ops = turbo_ops(_TURBO_TAG, "ffn_down_gated_residual")
+    # quantize_fp8 / gemm_fp8: the Turbo FP8 cast and GEMM module (gemm_fp8_impl) the FP8 op calls
+    ops = turbo_ops(_TURBO_TAG, "ffn_down_gated_residual", "quantize_fp8", "gemm_fp8")
     if ops is None:
         return False
+    from primus.backends.automodel.models.wan import (  # noqa: F401  registers the FP8 op before the policy resolves it
+        ffn_down_fused_fp8,
+    )
+
     current = WanTransformerBlock.forward
     if getattr(current, PROVIDED_MARKER, False):
         logger.info("%s the fused_adaln_ln_bwd block forward calls the op; kept as is", _LOG_PREFIX)
@@ -178,7 +205,8 @@ def _install(block_cls, original_forward) -> bool:
         return False
     block_cls.forward = make_forward(original_forward)
     logger.info(
-        "%s WanTransformerBlock FFN down-projection + gated residual run as primus_turbo::ffn_down_gated_residual",
+        "%s WanTransformerBlock FFN down-projection + gated residual run as primus_turbo::ffn_down_gated_residual "
+        "(primus_automodel::ffn_down_gated_residual_fp8 for a traceable FP8 down-projection)",
         _LOG_PREFIX,
     )
     return True
@@ -210,7 +238,7 @@ def make_forward(original_forward):
         )
         net = self.ffn.net
         activated = net[1](net[0](norm_hidden_states))
-        return _state["op"](activated, net[2].weight, net[2].bias, hidden_states, c_gate_msa)
+        return run(net[2], activated, hidden_states, c_gate_msa)
 
     setattr(forward, _MARKER, True)
     setattr(forward, STOCK_FORWARD_ATTR, original_forward)

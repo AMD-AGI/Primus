@@ -17,9 +17,9 @@ WHAT (NO diffusers fork, no kernel in Primus):
   rank 3, bf16 CUDA hidden states, diffusers' ``FP32LayerNorm`` norms: no affine for norm1 / norm3, affine or ``nn.Identity`` for
   norm2, no DTensor weights, and, since the fused forward does not call the three norms, none with forward hooks or a
   forward set on the instance); every other call keeps the forward it replaced. When
-  ``primus_perf.wan_ac_keep_ffn_down_fused``
-  is in use (``ffn_down_fused.in_use()``, decided by the Wan parallelizer), the last step calls that op, so the two
-  compose in either install order.
+  ``primus_perf.wan_ac_keep_ffn_down_fused`` is in use (``ffn_down_fused.in_use()``, decided by the Wan parallelizer),
+  the last step calls that op (``run``: the FP8 one for a traceable FP8 down-projection), so the two compose in either
+  install order.
 
   Declines with a warning when the installed Primus-Turbo lacks one of the ops, or when the block forward is not the
   diffusers code this re-implements (another release, or another patch already replaced it).
@@ -130,12 +130,12 @@ def install() -> bool:
         if ffn_down_fused.in_use() and ffn_down_fused.down_projection_ok(self):
             net = self.ffn.net
             activated = net[1](net[0](norm_hidden_states))
-            return ffn_down_fused.op()(activated, net[2].weight, net[2].bias, residual, c_gate_msa)
+            return ffn_down_fused.run(net[2], activated, residual, c_gate_msa)
         ff_output = self.ffn(norm_hidden_states)
         return (residual.float() + ff_output.float() * c_gate_msa).type_as(residual)
 
     setattr(forward, _MARKER, True)
-    # this forward calls primus_turbo::ffn_down_gated_residual whenever ffn_down_fused.in_use(): ensure() keeps it
+    # this forward calls the FFN-down op (ffn_down_fused.run) whenever ffn_down_fused.in_use(): ensure() keeps it
     setattr(forward, ffn_down_fused.PROVIDED_MARKER, True)
     setattr(forward, ffn_down_fused.STOCK_FORWARD_ATTR, stock)
     WanTransformerBlock.forward = forward
