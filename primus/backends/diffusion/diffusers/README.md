@@ -108,7 +108,8 @@ never at real size (not validated). A checkpoint saved before the defaults flip 
 defaults; `trainer_state.pt` stores the resolved record of the run that saved it.
 
 `flux.1_schnell_t2i_diffusers-automodel-parity-256px-pretrain.yaml` is the Flux synthetic-pretrain cell (256 x 256, micro-batch 32)
-with the settings of the NeMo AutoModel FLUX.1-schnell recipe: no activation checkpointing, `reshard_after_forward: false` (units and root),
+with the FSDP, precision, compile and loop settings of the NeMo AutoModel FLUX.1-schnell recipe (its optimizer, schedule, objective and data are not the
+recipe's: learning rate, weight decay, betas, schedule and objective differ, and the engine has no cosine scheduler to match it; the header of the preset lists them): no activation checkpointing, `reshard_after_forward: false` (units and root),
 bf16 reduce and all-gather including the root, bf16 parameter storage (`primus_diffusion_parallel.param_dtype: bfloat16`: parameters, gradients and
 AdamW state in bf16, no autocast; the default is fp32 master weights; not for convergence runs), per-block compile in the default mode, the `performance` policy with `sync_free: true`,
 and the recipe's environment block. Unlike the other Flux presets it sets `sync_free: true`, and the `performance` policy then resolves per-block
