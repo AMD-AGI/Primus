@@ -77,7 +77,7 @@ export NEXP=1
 bash examples/mlperf/flux1/run_with_docker.sh
 ```
 
-Each trial writes `${LOGDIR}/<DATESTAMP>_<N>.log`. The MLPerf log is `${LOGDIR}/mlperf_logging.out`.
+Each trial writes `${LOGDIR}/<DATESTAMP>_<N>.log`. The MLPerf log is `${LOGDIR}/mlperf_logging.out`. The diffusers recipes set `primus_diffusion_mlperf.log_exists: append`, so a trial does not stop at setup because that file already holds the earlier trials: with `NEXP` above 1 it holds all of them. `run_with_docker_slurm.sh` cuts each trial's part out of it into the trial's `<DATESTAMP>_<N>.log`; `run_with_docker.sh` does not (there the `.log` is the trial's console output).
 
 Optional settings of `run_with_docker.sh`:
 
