@@ -15,8 +15,9 @@
 #   - data: this backend's `synthetic_latents` source (bf16, one batch per rank reused every step), where AutoModel draws
 #     from its own synthetic dataloader (16384 shuffled samples, fp16 latents, one shared T5 buffer); both are throughput
 #     data, and the seeds differ (training seed 10007, AutoModel 42);
-#   - the gradient clip: AutoModel folds it into the fused optimizer step (`fast_grad_clip`); here the fold is off with the
-#     bf16 gradients of this preset (see the `primus_diffusion_perf` block);
+#   - the gradient clip: neither run folds it into the optimizer step. AutoModel's `fast_grad_clip` scales the gradients with
+#     one fused multiply; here the performance policy's fold is pinned off by the bf16 gradients of this preset and the
+#     engine clips explicitly (see the `primus_diffusion_perf` block);
 #   - FSDP2 explicit prefetch (forward depth 2, backward depth 3) and `defer_fsdp_grad_sync` of the recipe have no key in
 #     this backend and are not set.
 #
@@ -99,8 +100,8 @@ modules:
 
       # Per-block compile with the torch.compile default mode (the AutoModel recipe sets no mode; `mode` is left unset) and the
       # sync-free loop (AutoModel: defer_host_sync). The policy asks for the gradient clip folded into the optimizer step
-      # (AutoModel: fast_grad_clip), but the gradients are bf16 under `param_dtype: bfloat16` below, and the engine folds the clip
-      # only for fp32 gradients: at the first step it pins the fold off, logs a warning and clips explicitly.
+      # (AutoModel does not fold it either), but the gradients are bf16 under `param_dtype: bfloat16` below, and the engine folds
+      # the clip only for fp32 gradients: at the first step it pins the fold off, logs a warning and clips explicitly.
       primus_diffusion_perf:
         policy: performance
         sync_free: true
