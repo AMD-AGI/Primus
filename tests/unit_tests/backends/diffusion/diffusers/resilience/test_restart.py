@@ -248,6 +248,40 @@ def test_a_hangup_to_the_wrappers_process_group_ends_the_launched_job(tmp_path):
             os.kill(pid, signal.SIGKILL)
 
 
+def test_a_quit_signal_to_the_wrappers_process_group_ends_the_launched_job(tmp_path):
+    """``Ctrl-\\`` sends SIGQUIT to the foreground job's group, which reaches only the wrapper (the command has a
+    session of its own); torchrun treats SIGQUIT like SIGTERM, so before the command got its own session the key
+    stopped the job. The wrapper has to forward it: without that it died of the signal and left the launcher's
+    process holding the GPUs."""
+    import resource
+    import signal
+    import subprocess
+    import time
+
+    launcher, out = _shell_launcher(tmp_path)
+    p = subprocess.Popen(
+        [sys.executable, "-m", "primus.backends.diffusion.diffusers.resilience.restart", "--output-dir", str(out),
+         "--max-restarts", "5", "--", str(launcher)],
+        start_new_session=True,
+        preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_CORE, (0, 0)),  # SIGQUIT's default action dumps core
+    )  # fmt: skip
+    pid = None
+    try:
+        pid = _wait_for_pid(tmp_path / "grand.pid")
+        os.killpg(p.pid, signal.SIGQUIT)
+        status = p.wait(timeout=30)
+        assert status == 128 + signal.SIGQUIT  # forwarded, then no relaunch: not killed by the signal itself
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline and _alive(pid):
+            time.sleep(0.05)
+        assert not _alive(pid), "the process the launcher script started is still running after the quit"
+    finally:
+        if p.poll() is None:
+            p.kill()
+        if pid is not None and _alive(pid):
+            os.kill(pid, signal.SIGKILL)
+
+
 def test_a_wrapper_started_with_the_hangup_ignored_keeps_ignoring_it(tmp_path):
     """``nohup`` starts a job with SIGHUP ignored so that it survives the terminal: the wrapper must not turn that
     into a forwarded signal that ends the chain."""
