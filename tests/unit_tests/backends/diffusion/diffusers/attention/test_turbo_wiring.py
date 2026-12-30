@@ -439,6 +439,43 @@ def test_a_failed_attention_backend_switch_leaves_the_registry_as_it_was(
         turbo.reset_installed()
 
 
+def test_a_failed_attention_backend_switch_puts_an_earlier_builds_install_back(
+    clean_options, fake_turbo, monkeypatch
+):
+    """An earlier model build in the same process installed Turbo (``flash``); the next build asks for ``fp8``, which
+    replaces that install, and ``set_attention_backend`` then raises. Restoring the stock entries would leave the
+    registry with no Turbo while ``installed_backend()`` still says ``flash``: the earlier install comes back.
+    """
+    import diffusers.models.attention_dispatch as dispatch
+
+    clean_options.declare("primus_diffusion_attention", "backend", "deterministic")
+    registry, flash = dispatch._AttentionBackendRegistry, dispatch.AttentionBackendName.FLASH
+    original = registry._backends[flash]
+    turbo.reset_installed()
+    try:
+        clean_options.load({"primus_diffusion_attention": {"backend": "flash"}})
+        turbo.AttentionBuildHook().apply(
+            object(), None
+        )  # a model without set_attention_backend: nothing can fail
+        assert (
+            turbo._installed == "flash" and getattr(registry._backends[flash], db.MARKER) == db.OVERRIDE_FLASH
+        )
+        monkeypatch.setattr(
+            dispatch, "_CAN_USE_FLASH_ATTN", False
+        )  # the real diffusers check, as without the package
+        clean_options.load({"primus_diffusion_attention": {"backend": "fp8"}})
+        with pytest.raises(RuntimeError, match="flash-attn"):
+            turbo.AttentionBuildHook().apply(tm.tiny_wan(), None)
+        assert (
+            getattr(registry._backends[flash], db.MARKER) == db.OVERRIDE_FLASH
+        )  # the earlier install, not the stock one
+        assert turbo._installed == "flash" and turbo.installed_backend() == "flash"
+    finally:
+        db.uninstall_turbo_attention()
+        turbo.reset_installed()
+    assert registry._backends[flash] is original
+
+
 def test_hook_order_convention():
     LORA_ORDER = 250  # engine.engine.LORA_ORDER; the engine is not imported here
     assert turbo.ATTENTION_HOOK_ORDER < 200 < LORA_ORDER < cp.CP_HOOK_ORDER < 300

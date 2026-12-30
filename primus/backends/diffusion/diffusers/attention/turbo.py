@@ -190,6 +190,9 @@ class AttentionBuildHook:
             _installed = "sdpa"
             return model
         deterministic = options.flag("primus_diffusion_attention.deterministic")
+        previous = (
+            _installed  # what an earlier build in this process left; a failed build must leave it as it was
+        )
         if not db.install_turbo_attention(backend, deterministic=deterministic, configured_backend="flash"):
             raise RuntimeError(
                 f"{_BACKEND_KEY}={backend!r} could not be installed: another attention "
@@ -201,8 +204,13 @@ class AttentionBuildHook:
                 set_backend("flash")  # the diffusers name whose function install_turbo_attention rebound
             except Exception:
                 # diffusers checks that flash-attn is installed here and raises when it is not, after the FLASH entry
-                # was rebound: put the registry back, so a failed build does not leave Turbo attention half installed
+                # was rebound: put the registry back, so a failed build does not leave Turbo attention half installed.
+                # Installing replaced an earlier build's install of Turbo, so that one is put back too
                 db.uninstall_turbo_attention()
+                if previous in db.MODES:
+                    db.install_turbo_attention(
+                        previous, deterministic=deterministic, configured_backend="flash"
+                    )
                 raise
         _installed = backend
         for reason in db.static_fallback_reasons(model, backend == "fp8"):
