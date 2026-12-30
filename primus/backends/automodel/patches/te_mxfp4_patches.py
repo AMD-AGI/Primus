@@ -7,13 +7,13 @@
 
 Gated on ``primus_te.mxfp4_linear``, and conditioned on ``_common.is_active``
 rather than the setting alone: only one precision can own AutoModel's swap symbol. This
-one has the highest precedence of the three, because naming both a precision and
+one has the highest precedence of the four, because naming both a precision and
 an implementation is the most specific request and should not lose to a broader
 one.
 
-Same priority as the other two swaps, since at most one can be active and their
-relative order therefore never arises. Like every before_train patch it runs
-before the transformer is built, sharded and checkpoint-wrapped.
+Same priority as the other three swaps (the FP8 swap, the MXFP4 swap and the MX linear),
+since at most one of the four can be active and their relative order therefore never arises. Like every
+before_train patch it runs before the transformer is built, sharded and checkpoint-wrapped.
 """
 
 from primus.backends.automodel import options

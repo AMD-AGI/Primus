@@ -10,8 +10,8 @@ rather than on the setting alone: only one precision can own AutoModel's swap sy
 the selector decides and a losing request is logged instead of silently dropped.
 MXFP4 outranks FP8, so asking for both gives four bits.
 
-Shares a priority with the FP8 swap because the two are mutually exclusive by
-construction -- at most one can be active, so their relative order never comes
+Shares a priority with the other three swaps (the FP8 swap, the MX linear and TE's MXFP4
+swap) because at most one of the four can be active, so their relative order never comes
 up.
 """
 
