@@ -23,7 +23,6 @@ keep their own registration.
 from primus.core.patches import PatchContext, get_args, register_patch
 from primus.core.utils.module_utils import log_rank_0
 
-
 # The DistributedDataParallel methods this patch mirrors, and their fingerprints in the Megatrons it was checked
 # against (megatron-core 0.19, Primus's third_party pin). Where they differ the patch keeps Megatron's hooks rather than
 # silently dropping the change.
@@ -50,7 +49,11 @@ def _hooks_fingerprint(ddp_cls):
         if func is None:
             return None
         body = func.body
-        if body and isinstance(body[0], ast.Expr) and isinstance(getattr(body[0], "value", None), ast.Constant):
+        if (
+            body
+            and isinstance(body[0], ast.Expr)
+            and isinstance(getattr(body[0], "value", None), ast.Constant)
+        ):
             body = body[1:]
         sha.update(name.encode())
         sha.update(ast.dump(ast.Module(body=body, type_ignores=[])).encode())
