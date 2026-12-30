@@ -25,6 +25,7 @@ from primus.backends.diffusion.diffusers import (  # noqa: E402
 )
 from primus.backends.diffusion.diffusers.distributed import fsdp  # noqa: E402
 from primus.backends.diffusion.diffusers.perf import policy as pp  # noqa: E402
+from primus.core.config.merge_utils import deep_merge  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[7]
 EXAMPLES = ROOT / "examples/diffusion/configs/MI355X"
@@ -34,7 +35,7 @@ BASE = EXAMPLES / "flux.1_schnell_t2i_diffusers-synthetic-pretrain.yaml"
 RECIPE = (
     ROOT / "examples/automodel/configs/MI355X/diffusion/flux_1_schnell_sq256_synthetic-BF16-pretrain.yaml"
 )
-RECIPE_MODULE = ROOT / "primus/configs/modules/automodel/flux_synth_pre_trainer.yaml"
+MODULE_CONFIGS = ROOT / "primus/configs/modules"
 
 #: AutoModel recipe key -> the preset key that states the same setting
 RECIPE_TO_PRESET = {
@@ -49,19 +50,13 @@ RECIPE_TO_PRESET = {
 }
 
 
-def _merge(base, over):
-    """``over`` deep-merged onto ``base``, as the launcher merges an EXP file's overrides onto the module config."""
-    out = dict(base)
-    for k, v in over.items():
-        out[k] = _merge(out[k], v) if isinstance(v, dict) and isinstance(out.get(k), dict) else v
-    return out
-
-
 def recipe():
-    """``(settings, env)`` of the AutoModel recipe run: the EXP overrides merged onto the module config, and the EXP env."""
+    """``(settings, env)`` of the AutoModel recipe run: the EXP overrides merged (by the launcher's own ``deep_merge``) onto
+    the module config the EXP names (``modules.pre_trainer.config`` of its framework), and the EXP env."""
     exp = yaml.safe_load(RECIPE.read_text())
-    merged = _merge(yaml.safe_load(RECIPE_MODULE.read_text()), exp["modules"]["pre_trainer"]["overrides"])
-    return merged, exp["env"]
+    module = exp["modules"]["pre_trainer"]
+    base = yaml.safe_load((MODULE_CONFIGS / module["framework"] / module["config"]).read_text())
+    return deep_merge(base, module["overrides"]), exp["env"]
 
 
 def recipe_value(settings, dotted):
