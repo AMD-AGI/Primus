@@ -78,12 +78,19 @@ class DiffusionSample(Sample):
 def _sidecar_timestep(sample: dict) -> Optional[torch.Tensor]:
     """The ``timestep`` of a sample's JSON sidecar as an int64 scalar, or None without the field.
 
-    Both cookers read it here. The only accepted value is an integer in [0, 7] that is not a bool:
-    a null, a string, a float, a list, an object or an out-of-range integer raises
-    ``FatalSampleError`` naming the sample. Energon's
-    error handler logs any other exception raised while cooking, skips the sample and reads on
-    (see ``_collate_timesteps``), so ``torch.tensor(value)`` failing on such a value would drop the
-    sample from an evaluation without a trace beyond a traceback on stdout.
+    Both ``DiffusionSample`` cookers read it here. The only accepted value is an integer in [0, 7] that
+    is not a bool: a null, a string, a float, a list, an object or an out-of-range integer raises
+    ``FatalSampleError`` naming the sample. Energon's error handler logs any other exception raised
+    while cooking, skips the sample and reads on (see ``_collate_timesteps``), so
+    ``torch.tensor(value)`` failing on such a value would drop the sample from an evaluation without
+    a trace beyond a traceback on stdout.
+
+    The guarantee covers the ``timestep`` value only, not the sidecar around it. Through the Energon
+    loader, which decodes the sidecar before the cooker runs, a sidecar that is not valid JSON fails in
+    Energon's decoder, and one that is not a JSON object (an array, a string, a number) raises an
+    ordinary error here; Energon logs either and skips the sample, as for a sample missing its tensors.
+    Passed in undecoded (bytes or str), a JSON array, or a string without the word ``timestep``, reads
+    as carrying no timestep.
     """
     if "json" not in sample:
         return None
@@ -123,6 +130,11 @@ def _collate_timesteps(samples) -> Optional[torch.Tensor]:
     on, giving up only after 100 failures in a row, so a plain ``ValueError``
     would turn an evaluation over a malformed split into one over a different,
     partly repeated set of samples, with a traceback on stdout as the only trace.
+
+    The dtype, shape and range checks below cannot fire for samples from the two ``DiffusionSample``
+    cookers (``cook_preencoded_diffusion`` and ``cook_preencoded_numpy_diffusion``), which refuse
+    those values as each sample is read (``_sidecar_timestep``). They are a backstop for
+    ``DiffusionSample`` objects built elsewhere.
 
     Returns None when no sample carries a timestep (the training split).
     """

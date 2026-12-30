@@ -73,10 +73,10 @@ def per_step_cuda_seed(seed: int, dp_rank: int, step_count: int, eval_step_index
 
 
 # MLPerf evaluates at t in {0/8, ..., 7/8}: NUM_VALIDATION_TIMESTEPS (8) is defined once, in
-# eval_timesteps, and the data layer validates each stored integer index against it when samples
-# are batched. For why the timestep source (DATASET_TIMESTEPS, EQUIDISTANT_TIMESTEPS) is explicit
-# rather than inferred from a missing data field, see the block above the resolve call in
-# flux_forward_step_func.
+# eval_timesteps. The data layer validates each stored integer index against it: the cooker refuses
+# an index outside [0, 7] as each sample is read, and collate checks the batch again. For why the
+# timestep source (DATASET_TIMESTEPS, EQUIDISTANT_TIMESTEPS) is explicit rather than inferred from a
+# missing data field, see the block above the resolve call in flux_forward_step_func.
 
 # Warn once per process rather than once per microbatch.
 _warned_uncovered_equidistant = False

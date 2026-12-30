@@ -14,8 +14,9 @@ source under ``mlperf_mode``).
 
 Deliberately free of imports, as ``eval_session`` is. Defined in the forward step
 or in the Energon task encoder, the evaluation guard would have to import one of
-them, and the forward step pulls in torch and the Flux model utilities while the
-task encoder pulls in Energon.
+them. The point is to keep the forward step, the Flux model utilities and Energon
+out of the guard's imports; torch is already loaded by the ``__init__`` of
+``primus.backends.megatron``.
 """
 
 # MLPerf Flux validation evaluates each sample at a fixed timestep drawn from
