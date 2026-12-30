@@ -417,8 +417,8 @@ fewer per single block). It applies to the training forward; it needs `primus_di
 Primus-Turbo whose `mlp_proj_fp6` has no `merged_act_pack` and a linear config that is not that recipe. The kernel takes a padded
 token count whose 256-row tiles are even in number and at least four (for Flux, B x (text + image tokens) padded to 256); any
 other count keeps the two separate packs, which write the same bytes (one launch and one read more), so the key does not raise
-on a shape. Together with `fused_linear1` under the A6W6 recipe it has no effect: Turbo's `mlp_proj_fp6` ignores `merged_act_pack` on that path, where
-the joined pack of `[o | activation]` is one launch already. Confirm in a trace, at a token count the kernel takes, that it ran: the single block's `quantize_mxfp6_kernel` launch on the attention output is gone, and the activation's BIAS_GELU pack is
+on a shape. Together with `fused_linear1` under the A6W6 recipe it has no effect on the output or the op calls: Turbo's `mlp_proj_fp6` ignores `merged_act_pack` on that path,
+where the joined pack of `[o | activation]` is already one launch at the token counts the merged kernel takes. Confirm in a trace, at a token count the kernel takes, that it ran: the single block's `quantize_mxfp6_kernel` launch on the attention output is gone, and the activation's BIAS_GELU pack is
 replaced by one pair-pack kernel per single block.
 
 `fused_gated_residual` (`models/flux/fused_mlp.py`, `fused_single_mlp.py`; helpers in `fused_ops.py`, default off) ends each double-block
@@ -467,9 +467,9 @@ alone picks the recipe, and no sharding is refused, since `linear1` is one param
 holds). The call-site arguments of every fused op that write a weight gradient into `main_grad` are in `quantization/wgrad_args.py`; nothing in this change sets the flag they read
 (`flat_fused_wgrad` does, in a later change), so here the call passes none, as a recipe without a weight gradient into `main_grad` (A6W4, a later change) does later. It refuses, as the other fused keys do, LoRA and tensor / pipeline /
 context parallelism, a missing `fused_single_mlp`, `fused_qkv`, `fused_qk_norm_rope`, `linear: mxfp6` or `mxfp6_backend: flydsl_hybrid`, a to_qkv that is not an MXFP6 `Float6Linear` of
-`proj_mlp`'s config, and a Primus-Turbo without `linear_act_fp6`. It accepts `fused_single_act_pack` (the A6W6 recipe sets both keys), which has no effect
-with `fused_linear1` under A6W6: Turbo's `mlp_proj_fp6` ignores `merged_act_pack` on the unsplit path, so the output and the op calls are the same with and without
-it. It composes with `fused_gated_residual`, `fused_bias_colsum` (passed to the producer), `joint_single_stream` and `fused_ln_modulate_bwd` (the block's modulated stream has one consumer then,
+`proj_mlp`'s config, and a Primus-Turbo without `linear_act_fp6`. It accepts `fused_single_act_pack` (the A6W6 recipe sets both keys), which has no effect on the output or the op calls
+with `fused_linear1` under A6W6: Turbo's `mlp_proj_fp6` ignores `merged_act_pack` on the unsplit path, so they are the same with and without
+it (the key's build checks still apply: a Turbo whose `mlp_proj_fp6` takes `merged_act_pack`, and the MXFP4 backward on `flydsl_hybrid`). It composes with `fused_gated_residual`, `fused_bias_colsum` (passed to the producer), `joint_single_stream` and `fused_ln_modulate_bwd` (the block's modulated stream has one consumer then,
 so it is handed over as one alias, not as `ln_modulate_split`'s two; the residual halves belong to the split, so the residual stays one joined tensor
 and the joined-residual cost given for `fused_ln_modulate_bwd` above applies to the combination). Not bit-identical to the unfused block, in the forward and
 in the backward: the contraction over the whole `proj_out` (forward, so the block's output differs too) and the input gradient of the whole `3H + F` width

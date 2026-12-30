@@ -35,8 +35,9 @@ that key's forward makes), ``fused_qkv`` and ``fused_qk_norm_rope`` (the attenti
 other single-block keys compose: ``fused_gated_residual``, ``fused_bias_colsum`` (passed to the producer),
 ``joint_single_stream`` and ``fused_ln_modulate_bwd`` (whose two-alias split of the modulated stream is not used here: one consumer
 of ``x`` is left, handed over as one alias). ``fused_single_act_pack`` is accepted (the A6W6 recipe sets both keys) but has no
-effect here under A6W6: Turbo's ``mlp_proj_fp6`` ignores ``merged_act_pack`` on the unsplit path, whose joined pack of
-``[o | activation]`` is one launch already, so the output and the op calls are the same with and without the key.
+effect on the output or the op calls here under A6W6: Turbo's ``mlp_proj_fp6`` ignores ``merged_act_pack`` on the unsplit path,
+whose joined pack of ``[o | activation]`` is already one launch at the token counts the merged kernel takes, so they are the same
+with and without the key (its build checks still apply).
 
 Checkpoints: the parameters are renamed (``single_transformer_blocks.N.linear1.{weight,bias}`` replaces the q/k/v projections' and
 ``proj_mlp``'s), so weight exports and diffusers checkpoints (``save_pretrained``) write the stock names back from :func:`split_table`
