@@ -62,6 +62,34 @@ def _cos(a, b):
     return F.cosine_similarity(a.float().flatten(), b.float().flatten(), dim=0).item()
 
 
+def _rel_l2(a, b):
+    """``|a - b| / |b|`` in fp32: how far the values are from the reference, not only whether they point the same way."""
+    a, b = a.float(), b.float()
+    return ((a - b).norm() / b.norm()).item()
+
+
+def _norm_ratio(a, b):
+    return (a.float().norm() / b.float().norm()).item()
+
+
+# What the kernels give against fp32 SDPA on these shapes (MI355X, gfx950; the same numbers on every run), and the bounds
+# set from it. Cosine is blind to a constant scale (``cos(c * a, a) = 1`` for any ``c > 0``): a lost FP8 descale or a
+# softmax scale applied twice passes every cosine floor, so each tensor is also held to a relative L2 error and to a norm
+# ratio near 1.
+#   bf16 kernel: relative L2 0.0021 to 0.0037, norm ratio within 0.0006 of 1  -> bounds 0.01 and 0.005
+#   FP8 kernel:  relative L2 0.053 to 0.065,  norm ratio 0.9967 to 0.9985      -> bounds 0.10 and 0.02
+BF16_REL_L2, BF16_NORM_TOL = 0.01, 0.005
+FP8_REL_L2, FP8_NORM_TOL = 0.10, 0.02
+
+
+def _check(name, got, want, cos_floor, rel_l2, norm_tol):
+    """``got`` against ``want``: the cosine floor, the relative L2 bound and the norm-ratio tolerance."""
+    assert got.shape == want.shape, (name, got.shape, want.shape)
+    assert _cos(got, want) >= cos_floor, (name, "cosine", _cos(got, want))
+    assert _rel_l2(got, want) <= rel_l2, (name, "relative L2 error", _rel_l2(got, want))
+    assert abs(_norm_ratio(got, want) - 1) <= norm_tol, (name, "norm ratio", _norm_ratio(got, want))
+
+
 def _run(kernel, sq, sk, causal):
     q, k, v, g = _qkv(sq, sk)
     q, k, v = (t.requires_grad_() for t in (q, k, v))
@@ -78,20 +106,21 @@ def _run(kernel, sq, sk, causal):
 )
 def test_the_bf16_kernel_matches_torch_sdpa(sq, sk, causal):
     out, grads, (r_out, *r_grads) = _run(db._flash_kernel(False), sq, sk, causal)
-    assert out.shape == r_out.shape and _cos(out, r_out) >= 0.9999, _cos(out, r_out)
+    _check("out", out, r_out, 0.9999, BF16_REL_L2, BF16_NORM_TOL)
     for name, got, want in zip("dq dk dv".split(), grads, r_grads):
-        assert _cos(got, want) >= 0.9999, (name, _cos(got, want))
+        _check(name, got, want, 0.9999, BF16_REL_L2, BF16_NORM_TOL)
 
 
 @pytest.mark.parametrize("sq", [256, 100], ids=["aligned", "queries_padded"])
 def test_the_fp8_kernel_matches_torch_sdpa_to_fp8_rounding(sq):
     """Keys are aligned; with 100 queries the wrapper zero-pads them to 128 and cuts the output back. The floors are the
-    FP8 rounding of q, k and v (about 0.998 here), well above what a wrong scale, layout or padding would give.
+    FP8 rounding of q, k and v (about 0.998 here), well above what a wrong layout or padding would give; the relative L2
+    error and the norm ratio catch a wrong scale, which the cosine cannot.
     """
     out, grads, (r_out, *r_grads) = _run(db._fp8_kernel(False), sq, 256, False)
-    assert out.shape == r_out.shape and _cos(out, r_out) >= 0.995, _cos(out, r_out)
+    _check("out", out, r_out, 0.995, FP8_REL_L2, FP8_NORM_TOL)
     for name, got, want in zip("dq dk dv".split(), grads, r_grads):
-        assert got.shape == want.shape and _cos(got, want) >= 0.99, (name, _cos(got, want))
+        _check(name, got, want, 0.99, FP8_REL_L2, FP8_NORM_TOL)
 
 
 def test_fp8_attention_with_unaligned_keys_runs_the_bf16_kernel(monkeypatch):
@@ -108,6 +137,6 @@ def test_fp8_attention_with_unaligned_keys_runs_the_bf16_kernel(monkeypatch):
         q, k, v, g = _qkv(256, 200)
         out = reg._backends[AttentionBackendName.FLASH](query=q, key=k, value=v)
         assert len(ran) == 1
-        assert _cos(out, _reference(q, k, v, g, False)[0]) >= 0.9999
+        _check("out", out, _reference(q, k, v, g, False)[0], 0.9999, BF16_REL_L2, BF16_NORM_TOL)
     finally:
         db.uninstall_turbo_attention()
