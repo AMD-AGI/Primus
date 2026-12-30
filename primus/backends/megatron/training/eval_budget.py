@@ -29,6 +29,7 @@ from primus.backends.megatron.training.eval_batch import (
     get_eval_global_batch_size,
     get_eval_num_microbatches,
 )
+from primus.backends.megatron.training.eval_timesteps import DATASET_TIMESTEPS
 
 __all__ = [
     "DEFAULT_VAL_NUM_WORKERS",
@@ -142,13 +143,6 @@ def assert_mlperf_timestep_source(args) -> None:
     """
     if not getattr(args, "mlperf_mode", False):
         return
-
-    # Imported here to keep this module free of the diffusion forward step, which
-    # pulls in torch and the Flux model utilities; the evaluation budget is also
-    # resolved from a build_args patch.
-    from primus.backends.megatron.training.diffusion.forward_step import (
-        DATASET_TIMESTEPS,
-    )
 
     source = getattr(args, "eval_timestep_source", None)
     if source == DATASET_TIMESTEPS:
