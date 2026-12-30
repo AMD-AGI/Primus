@@ -352,8 +352,9 @@ parallelism. Per call, extra
 arguments, a non-CUDA or non-BF16 activation, tokens below `min_tokens` and `eval()` mode with `eval_precision: bf16` keep
 the stock `Float6Linear` path. The single-stream blocks are `fused_single_mlp`'s (below). The result is not bit-identical to the
 unfused chain: Turbo's packer evaluates the GELU as `2 / (1 + exp(-2u))` (a few packed codes per million differ by one step),
-fc1's bias gradient is summed in another fp32 order, and the activation is never rounded to a BF16 tensor; run the precision gate
-before relying on it. Confirm in a trace that the op ran: the GELU kernels of the double blocks are gone and
+fc1's bias gradient is summed in another fp32 order; run the precision gate before relying on it. The activation is rounded
+to BF16 as in the unfused chain (the packer rounds the bias add and the GELU result to BF16 in registers before it packs
+them); it is only not written to memory. Confirm in a trace that the op ran: the GELU kernels of the double blocks are gone and
 the fused packers (`quantize_mxfp6_kernel` with the BIAS_GELU and BIAS_GELU_BACKWARD prologues) appear once per
 feed-forward and pass.
 

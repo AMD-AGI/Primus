@@ -23,8 +23,10 @@ by one ``proj_out`` GEMM over the joint width; that block is ``fused_single_mlp`
 which splits ``proj_out`` by columns and runs Turbo's ``mlp_proj_fp6`` over the two parts.
 
 Not bit-identical to the unfused chain, as Turbo's ``mlp_fp6`` documents: the packer evaluates the GELU as
-``2 / (1 + exp(-2u))`` (a few packed codes per million differ by one step), fc1's bias gradient is a different fp32
-summation, and the activation is never rounded to a BF16 tensor. Run the precision gate before relying on the key.
+``2 / (1 + exp(-2u))`` (a few packed codes per million differ by one step) and fc1's bias gradient is a different fp32
+summation. The activation is rounded to BF16 as in the unfused chain (the packer rounds the bias add and the GELU result
+to BF16 in registers before it packs them); it is only not written to memory. Run the precision gate before relying on
+the key.
 
 A request that cannot be honoured **raises** at model build: Primus-Turbo without ``mlp_fp6``, a diffusers
 ``FeedForward`` / ``GELU`` forward other than the pinned one, a feed-forward that is not Linear -> tanh GELU -> Dropout(0)
