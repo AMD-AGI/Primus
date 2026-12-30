@@ -104,7 +104,7 @@ class TestQkNormRopeEligibility:
         assert not f._eligible(attn, hidden, None, rope)
 
     def _args(self, seq=6, dtype=torch.bfloat16, channels=5120, head_dim=128):
-        """A stand-in for GPU hidden states (the check reads only their dtype, device, rank and shape) and a RoPE
+        """A stand-in for GPU hidden states (the check reads only their dtype, ``is_cuda``, rank and shape) and a RoPE
         pair."""
         hidden = SimpleNamespace(
             dtype=dtype, is_cuda=True, shape=torch.Size((2, seq, channels)), dim=lambda: 3
