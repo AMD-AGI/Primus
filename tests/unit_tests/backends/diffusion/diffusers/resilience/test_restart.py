@@ -279,7 +279,7 @@ def test_a_wrapper_started_with_the_hangup_ignored_keeps_ignoring_it(tmp_path):
 
 def test_a_signal_between_two_launches_ends_the_chain(tmp_path):
     calls = []
-    answers = iter([None, 15])  # nothing after the first launch returned; SIGTERM arrives before the second
+    answers = iter([None, None, 15])  # none before the first launch, none after it; SIGTERM before the second
 
     def launch(path, step):
         calls.append(step)
