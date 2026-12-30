@@ -29,6 +29,7 @@ from primus.backends.diffusion.diffusers.interface import (
     QuantFilters,
 )
 from primus.backends.diffusion.diffusers.metrics import flops as flops_lib
+from primus.backends.diffusion.diffusers.models._loading import load_pretrained_strict
 from primus.backends.diffusion.diffusers.models._subfolder import resolve_subfolder
 from primus.backends.diffusion.diffusers.models.qwen_image.conditioning import (
     QwenImageConditioningAdapter,
@@ -161,13 +162,14 @@ class PrimusQwenImageTransformer(PrimusDiffusionModel, QwenImageTransformer2DMod
     @classmethod
     def load(cls, config, torch_dtype=None) -> "PrimusQwenImageTransformer":
         """``from_pretrained`` on a diffusers-format directory or hub id; ``subfolder``: see
-        :func:`resolve_subfolder` (an explicit value, ``''`` for none, wins)."""
+        :func:`resolve_subfolder` (an explicit value, ``''`` for none, wins). A checkpoint whose keys differ from
+        the model's (missing or unexpected) is refused, see :func:`load_pretrained_strict`."""
         path = config.get("load_from_pretrained_path")
         if not path:
             raise ValueError("model.config.load_from_pretrained_path is required")
         subfolder = resolve_subfolder(path, config.get("subfolder"))
         kwargs = {"torch_dtype": torch_dtype} if torch_dtype is not None else {}
-        model = cls.from_pretrained(path, subfolder=subfolder, **kwargs)
+        model = load_pretrained_strict(cls, path, subfolder=subfolder, **kwargs)
         cfg = model.config
         unsupported = [
             flag

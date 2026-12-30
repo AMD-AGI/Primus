@@ -18,6 +18,9 @@ from primus.backends.diffusion.diffusers.models.wan.conditioning import (  # noq
 from primus.backends.diffusion.diffusers.models.wan.model import (  # noqa: E402
     PrimusWanTransformer,
 )
+from tests.unit_tests.backends.diffusion.diffusers.models import (  # noqa: E402
+    checkpoint_edit as ckpt,
+)
 
 CFG = dict(
     patch_size=(1, 2, 2),
@@ -113,6 +116,16 @@ def test_checkpoint_loads_in_stock_diffusers(tmp_path):
     loaded = PrimusWanTransformer.load({"load_from_pretrained_path": str(tmp_path)})
     with torch.no_grad():
         torch.testing.assert_close(loaded.predict(x, t, {"encoder_hidden_states": text}), a)
+
+
+@pytest.mark.parametrize("layout", ["single", "sharded"])
+def test_load_refuses_a_missing_or_an_unexpected_key(tmp_path, layout):
+    from diffusers import WanTransformer3DModel
+
+    stock = WanTransformer3DModel(**CFG)
+    ckpt.check_strict_load(
+        lambda path: PrimusWanTransformer.load({"load_from_pretrained_path": path}), stock, tmp_path, layout
+    )
 
 
 def test_load_uses_transformer_subfolder_for_pipeline_dirs(tmp_path):
