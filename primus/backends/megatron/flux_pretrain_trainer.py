@@ -20,10 +20,6 @@ import torch
 import torch.nn as nn
 
 from primus.backends.megatron.diffusion_trainer import DiffusionPretrainTrainer
-from primus.backends.megatron.training.diffusion.forward_step import (
-    EQUIDISTANT_TIMESTEPS,
-    EVAL_TIMESTEP_SOURCES,
-)
 from primus.backends.megatron.training.diffusion.rng import (
     seed_training_rng_per_dp_rank,
 )
@@ -32,6 +28,10 @@ from primus.backends.megatron.training.diffusion.schedulers import (
 )
 from primus.backends.megatron.training.diffusion.timestep_sampling import (
     create_timestep_sampler,
+)
+from primus.backends.megatron.training.eval_timesteps import (
+    EQUIDISTANT_TIMESTEPS,
+    EVAL_TIMESTEP_SOURCES,
 )
 from primus.core.utils.module_utils import log_rank_0
 

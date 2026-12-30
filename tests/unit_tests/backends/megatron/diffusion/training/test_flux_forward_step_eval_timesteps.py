@@ -71,6 +71,7 @@ def run(monkeypatch):
             try:
                 flux_forward_step_func(iter([batch]), model, scheduler=object(), **kwargs)
             except _Stop:
+                # The stand-in for latent preparation raises _Stop to end the forward path there.
                 pass
         return reached
 

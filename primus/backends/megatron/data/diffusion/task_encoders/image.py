@@ -13,6 +13,7 @@ Position IDs are generated in the model code, not here.
 """
 
 import io
+import json
 import logging
 from dataclasses import dataclass
 from pathlib import Path
@@ -31,11 +32,12 @@ from megatron.energon import (
 )
 from megatron.energon.errors import FatalSampleError
 
-logger = logging.getLogger(__name__)
+# MLPerf Flux validation evaluates each sample at a fixed timestep drawn from {0/8, ..., 7/8}; the
+# stored integer index is checked against this count. Defined in the import-free eval_timesteps and
+# importable from here as before.
+from primus.backends.megatron.training.eval_timesteps import NUM_VALIDATION_TIMESTEPS
 
-# MLPerf Flux validation evaluates each sample at a fixed timestep drawn from
-# {0/8, ..., 7/8}; forward_step turns the stored integer into sigma = t / 8.
-NUM_VALIDATION_TIMESTEPS = 8
+logger = logging.getLogger(__name__)
 
 
 # ============================================================================
@@ -76,23 +78,29 @@ class DiffusionSample(Sample):
 def _sidecar_timestep(sample: dict) -> Optional[torch.Tensor]:
     """The ``timestep`` of a sample's JSON sidecar as an int64 scalar, or None without the field.
 
-    Both cookers read it here. The only accepted value is an integer that is not a bool: a null,
-    a string, a float, a list or an object raises ``FatalSampleError`` naming the sample. Energon's
-    error handler logs any other exception raised while cooking, skips the sample and reads on
-    (see ``_collate_timesteps``), so ``torch.tensor(value)`` failing on such a value would drop the
-    sample from an evaluation without a trace beyond a traceback on stdout.
+    Both ``DiffusionSample`` cookers read it here. The only accepted value is an integer in [0, 7] that
+    is not a bool: a null, a string, a float, a list, an object or an out-of-range integer raises
+    ``FatalSampleError`` naming the sample. Energon's error handler logs any other exception raised
+    while cooking, skips the sample and reads on (see ``_collate_timesteps``), so
+    ``torch.tensor(value)`` failing on such a value would drop the sample from an evaluation without
+    a trace beyond a traceback on stdout.
+
+    The guarantee covers the ``timestep`` value only, not the sidecar around it. Through the Energon
+    loader, which decodes the sidecar before the cooker runs, a sidecar that is not valid JSON fails in
+    Energon's decoder, and one that is not a JSON object (an array, a string, a number) raises an
+    ordinary error here; Energon logs either and skips the sample, as for a sample missing its tensors.
+    Passed in undecoded (bytes or str), a JSON array, or a string without the word ``timestep``, reads
+    as carrying no timestep.
     """
     if "json" not in sample:
         return None
-    import json as json_mod
-
     raw = sample["json"]
     if isinstance(raw, dict):
         decoded = raw
     elif isinstance(raw, bytes):
-        decoded = json_mod.loads(raw.decode("utf-8"))
+        decoded = json.loads(raw.decode("utf-8"))
     else:
-        decoded = json_mod.loads(raw)
+        decoded = json.loads(raw)
     if "timestep" not in decoded:
         return None
     value = decoded["timestep"]
@@ -100,6 +108,11 @@ def _sidecar_timestep(sample: dict) -> Optional[torch.Tensor]:
         raise FatalSampleError(
             f"'timestep' must be one integer per sample (not null, a bool, a float, a string, a list or "
             f"an object); sample {sample.get('__key__')!r} carries {value!r} ({type(value).__name__})."
+        )
+    if not 0 <= int(value) < NUM_VALIDATION_TIMESTEPS:
+        raise FatalSampleError(
+            f"'timestep' must be in [0, {NUM_VALIDATION_TIMESTEPS - 1}]; "
+            f"sample {sample.get('__key__')!r} carries {int(value)}."
         )
     return torch.tensor(int(value))
 
@@ -118,6 +131,11 @@ def _collate_timesteps(samples) -> Optional[torch.Tensor]:
     would turn an evaluation over a malformed split into one over a different,
     partly repeated set of samples, with a traceback on stdout as the only trace.
 
+    The dtype, shape and range checks below cannot fire for samples from the two ``DiffusionSample``
+    cookers (``cook_preencoded_diffusion`` and ``cook_preencoded_numpy_diffusion``), which refuse
+    those values as each sample is read (``_sidecar_timestep``). They are a backstop for
+    ``DiffusionSample`` objects built elsewhere.
+
     Returns None when no sample carries a timestep (the training split).
     """
     present = [s.timestep is not None for s in samples]
@@ -130,7 +148,8 @@ def _collate_timesteps(samples) -> Optional[torch.Tensor]:
             f"{len(missing)} of {len(samples)} samples lack a 'timestep' field: "
             f"{missing[:8]}{' ...' if len(missing) > 8 else ''}. The batch mixes "
             f"samples from shards ingested with and without the timestep column; "
-            f"re-ingest the validation split so every sidecar carries it."
+            f"re-ingest the validation split into a fresh directory (ingest skips shards "
+            f"that already exist) so every sidecar carries it."
         )
 
     # Per sample, before stacking: torch.stack promotes a mix of dtypes, which would hide a bool

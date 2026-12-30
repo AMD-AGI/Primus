@@ -118,7 +118,24 @@ class TestEquidistantSource:
             _resolve(batch, EQUIDISTANT_TIMESTEPS, batch_size=2)
 
         assert "not a multiple of 8" in caplog.text
+        assert "only timesteps 0..1" in caplog.text
         assert set(batch["timestep"].tolist()) == {0, 1}
+
+    def test_wide_uneven_batch_warns_about_the_imbalance_not_missing_timesteps(self, caplog, monkeypatch):
+        """Width 12 reaches all eight timesteps, the first four twice."""
+        monkeypatch.setattr(
+            "primus.backends.megatron.training.diffusion.forward_step._warned_uncovered_equidistant",
+            False,
+        )
+        batch = {}
+
+        with caplog.at_level(logging.WARNING):
+            _resolve(batch, EQUIDISTANT_TIMESTEPS, batch_size=12)
+
+        assert "not a multiple of 8" in caplog.text
+        assert "never sees the rest" not in caplog.text
+        assert "more often than the rest" in caplog.text
+        assert set(batch["timestep"].tolist()) == set(range(NUM_VALIDATION_TIMESTEPS))
 
     def test_multiple_of_eight_does_not_warn(self, caplog, monkeypatch):
         monkeypatch.setattr(

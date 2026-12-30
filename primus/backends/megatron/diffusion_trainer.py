@@ -17,6 +17,8 @@ import torch
 import torch.nn.functional as F
 
 from primus.backends.megatron.megatron_pretrain_trainer import MegatronPretrainTrainer
+from primus.backends.megatron.training.eval_session import current_eval_session
+from primus.backends.megatron.training.eval_timesteps import EQUIDISTANT_TIMESTEPS
 from primus.core.utils.module_utils import log_rank_0
 
 
@@ -229,7 +231,6 @@ class DiffusionPretrainTrainer(MegatronPretrainTrainer):
             Tuple of (noise_pred, loss_func_callable)
         """
         from primus.backends.megatron.training.diffusion.forward_step import (
-            EQUIDISTANT_TIMESTEPS,
             flux_forward_step_func,
         )
 
@@ -354,7 +355,6 @@ class DiffusionPretrainTrainer(MegatronPretrainTrainer):
         from primus.backends.megatron.training.diffusion.forward_step import (
             EVAL_RNG_ITERATION_STRIDE,
         )
-        from primus.backends.megatron.training.eval_session import current_eval_session
 
         args = get_args()
         # Inside the loop the resume point is at most curr_iteration, so the
