@@ -28,6 +28,9 @@ from primus.backends.diffusion.diffusers.models.flux.model import (  # noqa: E40
 from tests.unit_tests.backends.diffusion.diffusers.fixtures import (  # noqa: E402
     tiny_models as tm,
 )
+from tests.unit_tests.backends.diffusion.diffusers.models import (  # noqa: E402
+    checkpoint_edit as ckpt,
+)
 
 CFG = tm.FLUX_CONFIG
 
@@ -210,6 +213,14 @@ def test_save_pretrained_loads_in_stock_diffusers(tmp_path):
         )[0]  # fmt: skip
         assert torch.equal(m.predict(latents, t, cond), ref)
         assert torch.equal(again.predict(latents, t, cond), ref)
+
+
+@pytest.mark.parametrize("layout", ["single", "sharded"])
+def test_load_refuses_a_missing_or_an_unexpected_key(tmp_path, layout):
+    stock = FluxTransformer2DModel(**CFG)
+    ckpt.check_strict_load(
+        lambda path: PrimusFluxTransformer.load({"load_from_pretrained_path": path}), stock, tmp_path, layout
+    )
 
 
 # ---- QK-norm epsilon -----------------------------------------------------------------------------

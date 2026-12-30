@@ -44,6 +44,7 @@ from primus.backends.diffusion.diffusers.interface import (
     QuantFilters,
 )
 from primus.backends.diffusion.diffusers.metrics import flops as flops_lib
+from primus.backends.diffusion.diffusers.models._loading import load_pretrained_strict
 from primus.backends.diffusion.diffusers.models._subfolder import resolve_subfolder
 from primus.backends.diffusion.diffusers.models.flux.init import init_torchtitan
 from primus.backends.diffusion.diffusers.registry import register_model
@@ -297,7 +298,8 @@ class PrimusFluxTransformer(PrimusDiffusionModel, FluxTransformer2DModel):
 
         * ``load_from_pretrained_path`` set: ``from_pretrained`` on a diffusers-format directory or hub id
           (``subfolder``: see :func:`resolve_subfolder`). ``init`` and ``seed`` are rejected here (the weights come from
-          the checkpoint).
+          the checkpoint). A checkpoint whose keys differ from the model's (missing or unexpected) is refused, see
+          :func:`load_pretrained_strict`.
         * otherwise a random-init model: ``variant`` (``schnell`` | ``dev``, default ``schnell``), optional ``arch``
           (diffusers constructor overrides, e.g. a tiny config), ``init`` (``torchtitan`` | ``default``; default
           ``torchtitan``), ``seed`` (``torchtitan``: every rank must draw the same weights; defaults to ``training.seed`` when
@@ -320,7 +322,7 @@ class PrimusFluxTransformer(PrimusDiffusionModel, FluxTransformer2DModel):
                 )
             subfolder = resolve_subfolder(path, config.get("subfolder"))
             kwargs = {"torch_dtype": torch_dtype} if torch_dtype is not None else {}
-            model = cls.from_pretrained(path, subfolder=subfolder, **kwargs)
+            model = load_pretrained_strict(cls, path, subfolder=subfolder, **kwargs)
             if "qk_norm_eps" not in config:
                 sidecar = os.path.join(str(path), subfolder or "", SIDECAR)
                 if os.path.isfile(sidecar):
