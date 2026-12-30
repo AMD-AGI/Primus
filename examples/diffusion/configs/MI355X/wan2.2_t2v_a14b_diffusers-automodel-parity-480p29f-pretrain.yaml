@@ -20,9 +20,10 @@
 #   - that recipe fuses qkv and compacts the cross-attention kv projection (fuse_qkv_projections, compact_cross_kv); here
 #     fused_qkv does both on the diffusers model; the env block is copied from it exactly.
 #
-# Status: CPU-tested only (unit tests check that the keys are declared and the option set and env block are as listed here);
-# this preset has not run on a GPU, and no peak memory or step time is claimed for it. Needs Primus-Turbo >= v0.8.0
-# (flash attention, ffn_down_gated_residual) and a bf16-capable GPU. Set OUTPUT_DIR to a unique path per run.
+# Status: unit tests check that the keys are declared and the option set and env block are as listed here. The preset has
+# run on MI355X GPUs as a short smoke run: every step finished with a finite loss and gradient norm. No peak memory, step
+# time or convergence is claimed for it. Needs Primus-Turbo >= v0.8.0 (flash attention, ffn_down_gated_residual) and a
+# bf16-capable GPU. Set OUTPUT_DIR to a unique path per run.
 env:
   # The AutoModel recipe's environment (existing ROCm / torch variables), copied exactly.
   TORCHINDUCTOR_COORDINATE_DESCENT_TUNING: "1"

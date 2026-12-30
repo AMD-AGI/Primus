@@ -407,8 +407,9 @@ synthetic 16 x 8 x 60 x 104 latents, 2 samples per GPU; `conservative` base vari
 `reshard_after_forward: false`, bf16 reduce and all-gather incl. the root, `fused_qkv`, `patch_embed_linear`,
 `compile_head_tail`; opt-in keys, no other preset changes). It is a diffusers-backend preset, not the AutoModel
 recipe: the YAML header lists the differences from the two 480p29f recipes (that recipe runs with
-activation checkpointing off; `patch_embed_linear` and `compile_head_tail` have no AutoModel counterpart). **CPU-tested
-only: it has not run on a GPU, and no peak memory or step time is claimed.** All three presets set
+activation checkpointing off; `patch_embed_linear` and `compile_head_tail` have no AutoModel counterpart). **Unit-tested,
+and run on MI355X GPUs as a short smoke run (finite loss and gradient norm at every step); no peak memory, step time or
+convergence is claimed.** All three presets set
 `primus_diffusion_parallel.activation_checkpointing: true`. AC is expected to be needed for Wan 2.2 A14B on one 288 GB
 GPU (no run with AC off has been made); it costs some step time.
 
