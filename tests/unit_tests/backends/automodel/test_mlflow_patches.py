@@ -17,9 +17,12 @@ No torch, MLflow or AutoModel required: ``collect_env_params`` is pure and
 stand-ins here.
 """
 
+import datetime
+import inspect
 import math
 import os
 import sys
+import tempfile
 import time
 import types
 from pathlib import Path
@@ -49,6 +52,22 @@ def offsets_for(path, offset):
     """
     stat = os.stat(path)
     return {(stat.st_dev, stat.st_ino): offset}
+
+
+def _fake_active_mlflow(monkeypatch, active=True):
+    """A stand-in mlflow with (or without) an active run.
+
+    _upload_artifacts now imports mlflow and checks for a run BEFORE trimming,
+    so that a teardown with no run does not redact and stage gigabytes into
+    /tmp only to delete them. Any test exercising what happens after that point
+    has to get past it.
+    """
+    module = types.ModuleType("mlflow")
+    module.active_run = lambda: object() if active else None
+    module.log_artifact = lambda *a, **k: None
+    module.log_artifacts = lambda *a, **k: None
+    monkeypatch.setitem(sys.modules, "mlflow", module)
+    return module
 
 
 class TestEnvAllowList:
@@ -2926,3 +2945,1825 @@ class TestResetJobState:
 
         mlflow_patches.install(exp_root=str(tmp_path))  # job 2 redoes the clear
         assert mlflow_patches._peer_failures(str(tmp_path)) == []
+
+
+class TestRankExtraction:
+    """Why this is not a copy of the Megatron rank filter.
+
+    ``torch_profiler`` writes ``rank{rank}.pt.trace.json`` -- no separator before
+    the digit. Every Megatron pattern requires one, so a copied filter selects
+    nothing and presents as "no traces found".
+    """
+
+    def test_automodel_trace_name_resolves(self):
+        assert mlflow_patches._extract_rank("rank0.pt.trace.json") == 0
+        assert mlflow_patches._extract_rank("rank13.pt.trace.json.gz") == 13
+
+    def test_megatron_trace_names_still_resolve(self):
+        assert mlflow_patches._extract_rank("rank_0_step_2.json.gz") == 0
+        assert mlflow_patches._extract_rank("rank_7.pt.trace.json") == 7
+        assert mlflow_patches._extract_rank("primus-exp-rank[3].json") == 3
+
+    def test_unranked_name_is_none_not_zero(self):
+        """None must not collapse to rank 0, or an unranked trace joins every
+        rank filter."""
+        assert mlflow_patches._extract_rank("profile.pt.trace.json") is None
+
+    def test_filter_keeps_only_requested_ranks(self):
+        files = ["/t/rank0.pt.trace.json", "/t/rank1.pt.trace.json", "/t/rank2.pt.trace.json"]
+        assert mlflow_patches._filter_by_rank(files, [0, 2]) == [
+            "/t/rank0.pt.trace.json",
+            "/t/rank2.pt.trace.json",
+        ]
+
+    def test_none_means_every_rank_and_empty_means_none(self):
+        files = ["/t/rank0.pt.trace.json"]
+        assert mlflow_patches._filter_by_rank(files, None) == files
+        assert mlflow_patches._filter_by_rank(files, []) == []
+
+
+class TestRankNormalization:
+    def test_string_form_from_yaml_is_parsed(self):
+        assert mlflow_patches._normalize_ranks("[0, 2]") == [0, 2]
+
+    def test_unparseable_value_uploads_everything_rather_than_nothing(self):
+        """An unreadable filter should over-collect, not silently collect
+        nothing: too many traces is recoverable, a missing one is not."""
+        assert mlflow_patches._normalize_ranks("not-a-list") is None
+
+    def test_a_list_of_junk_uploads_everything_rather_than_nothing(self):
+        """Asked for ranks, parsed none: an unparseable filter, not a request
+        for nothing. Returning [] here uploads zero traces -- the exact outcome
+        the unparseable-string path already avoids.
+        """
+        for raw in (["x", "y"], ["-1", "-2"], [None, "abc"], "['x','y']"):
+            assert mlflow_patches._normalize_ranks(raw) is None, raw
+
+    def test_an_explicitly_empty_list_still_means_none(self):
+        """That one is deliberate, so it is honoured."""
+        assert mlflow_patches._normalize_ranks([]) == []
+
+    def test_a_bare_scalar_means_that_one_rank(self):
+        """`upload_ranks: 0` is the narrowest request anyone can write.
+
+        Reading it as "every rank" would invert it into the widest, and upload
+        the gigabytes the config comment exists to warn about.
+        """
+        assert mlflow_patches._normalize_ranks(0) == [0]
+        assert mlflow_patches._normalize_ranks(3) == [3]
+        assert mlflow_patches._normalize_ranks("0") == [0]  # YAML scalar via literal_eval
+        # Still not a rank spec, and True must not become rank 1.
+        assert mlflow_patches._normalize_ranks(True) is None
+
+    def test_junk_entries_dropped_and_result_sorted_unique(self):
+        assert mlflow_patches._normalize_ranks([3, "1", -5, True, 3, "x"]) == [1, 3]
+
+
+class TestSizeCap:
+    """Multinode trace sets reach gigabytes and upload from one process."""
+
+    @staticmethod
+    def _write(tmp_path, name, size):
+        path = tmp_path / name
+        path.write_bytes(b"\0" * size)
+        return str(path)
+
+    def test_cap_keeps_smallest_first(self, tmp_path):
+        small = self._write(tmp_path, "rank0.pt.trace.json", 10)
+        medium = self._write(tmp_path, "rank1.pt.trace.json", 100)
+        large = self._write(tmp_path, "rank2.pt.trace.json", 10_000)
+        kept, dropped = mlflow_patches._cap_total_size([large, small, medium], 200)
+        assert kept == sorted([small, medium])
+        assert dropped == [large]
+
+    def test_single_oversized_file_is_still_kept(self, tmp_path):
+        """A cap smaller than the only file should not yield an empty upload --
+        one trace beats none."""
+        only = self._write(tmp_path, "rank0.pt.trace.json", 5_000)
+        kept, dropped = mlflow_patches._cap_total_size([only], 100)
+        assert kept == [only] and dropped == []
+
+    def test_zero_disables_the_cap(self, tmp_path):
+        files = [self._write(tmp_path, f"rank{i}.pt.trace.json", 1_000) for i in range(3)]
+        kept, dropped = mlflow_patches._cap_total_size(files, 0)
+        assert sorted(kept) == sorted(files) and dropped == []
+
+    def test_logs_cap_largest_first_because_rank0_is_the_one_that_matters(self, tmp_path):
+        """Smallest-first is right for traces and backwards for logs.
+
+        Rank 0's log is both the biggest and the only one carrying the [TRAIN]
+        and [PERF] lines and the patch results, so the trace rule would drop
+        precisely the file the upload exists for.
+        """
+        rank0 = self._write(tmp_path, "rank-0.log", 10_000)  # the useful one
+        others = [self._write(tmp_path, f"rank-{i}.log", 100) for i in range(1, 8)]
+
+        kept, _ = mlflow_patches._cap_total_size([rank0] + others, 10_050, smallest_first=False)
+        assert rank0 in kept
+
+        # The default ordering, as traces use it, loses exactly that file.
+        kept_small, dropped_small = mlflow_patches._cap_total_size([rank0] + others, 10_050)
+        assert rank0 in dropped_small and set(others) <= set(kept_small)
+
+
+class TestUploadedLogsDescribeThisRun:
+    """An artifact attached to a run must not be mostly some other run.
+
+    Trimming is by line timestamp, not byte offset. The offsets are taken on
+    rank 0 at train-loop entry; every other rank does its logging during
+    startup, before that, so an offset-based trim seeks past all of it and
+    uploads nothing. Both halves are pinned here.
+    """
+
+    LINE = "[%s][root/amd][pre_trainer][ip-localhost][rank-%d/8][INFO]     [--x.py:1] : %s\n"
+
+    def _write(self, logs, rank, name, rows, marker=True):
+        """A rank log as a real run leaves it: with this run's marker in it.
+
+        ``install()`` emits one on EVERY rank before the loop -- confirmed on a
+        2-rank run, where both rank directories carried one and only the
+        launcher master's did not. A markerless rank directory therefore means
+        a rank that died before ``before_train``, which is a different case
+        (see TestAMarkerlessDirectoryTakesNoCut), so the default here is the
+        realistic one.
+        """
+        d = logs / f"rank-{rank}"
+        d.mkdir(parents=True, exist_ok=True)
+        with open(d / name, "w") as fh:
+            if marker:
+                started = mlflow_patches._process_start_unixtime()
+                fh.write(self.LINE % (self._stamp(0), rank, mlflow_patches._run_marker(started)))
+            for stamp, msg in rows:
+                fh.write(self.LINE % (stamp, rank, msg))
+        return d / name
+
+    @staticmethod
+    def _stamp(offset_s):
+        import datetime
+
+        base = datetime.datetime.fromtimestamp(mlflow_patches._process_start_unixtime())
+        return (base + datetime.timedelta(seconds=offset_s)).strftime("%Y%m%d %H:%M:%S")
+
+    def test_a_rank_that_only_logged_before_loop_entry_is_not_emptied(self, tmp_path):
+        """Why the cut is a timestamp and not a byte offset.
+
+        rank-3 writes everything during startup, so at loop entry its byte
+        offset is already EOF and an offset-based trim yields a 0-byte
+        artifact -- the rank's whole contribution to the run, gone.
+        """
+        logs = tmp_path / "logs"
+        stale = self._stamp(-86400)  # yesterday's run, same file
+        p3 = self._write(
+            logs,
+            3,
+            "info.log",
+            [(stale, "LAST RUN setup"), (self._stamp(1), "THIS RUN setup")],
+        )
+        mlflow_patches._snapshot_log_offsets(str(tmp_path))  # after rank-3 finished
+
+        trimmed, _ = mlflow_patches._trim_logs_to_this_run([str(p3)], str(logs))
+        body = Path(trimmed[0]).read_text()
+        assert "THIS RUN setup" in body, "this run's lines were dropped"
+        assert "LAST RUN setup" not in body, "an earlier run's lines were attributed to this one"
+
+    def test_every_level_is_trimmed_not_just_the_one_the_summary_parses(self, tmp_path):
+        logs = tmp_path / "logs"
+        stale, fresh = self._stamp(-86400), self._stamp(1)
+        for name in ("info.log", "debug.log", "warning.log", "error.log"):
+            self._write(logs, 0, name, [(stale, "OLD"), (fresh, "NEW")])
+        found = mlflow_patches._find_files(str(logs), ("*.log",))
+        assert len(found) == 4
+        trimmed, _ = mlflow_patches._trim_logs_to_this_run(found, str(logs))
+        for path in trimmed:
+            body = Path(path).read_text()
+            assert "NEW" in body and "OLD" not in body, path
+
+    def test_an_undatable_file_is_copied_whole_not_dropped(self, tmp_path):
+        """Degrade toward over-inclusive. A format this cannot read must not
+        silently produce an empty artifact -- that is the failure being fixed."""
+        logs = tmp_path / "logs" / "rank-0"
+        logs.mkdir(parents=True)
+        odd = logs / "info.log"
+        odd.write_text("no timestamps here\nnor here\n")
+        trimmed, _ = mlflow_patches._trim_logs_to_this_run([str(odd)], str(tmp_path / "logs"))
+        body = Path(trimmed[0]).read_text()
+        assert body == "no timestamps here\nnor here\n"
+
+    def test_a_continuation_line_travels_with_its_header(self, tmp_path):
+        """A traceback has no timestamp of its own; it belongs to the line that
+        dated it, on whichever side of the boundary that fell.
+
+        error.log carries no marker -- the marker is written at INFO -- so it
+        inherits its DIRECTORY's cut from the info.log beside it, which is the
+        arrangement a real rank directory has.
+        """
+        logs = tmp_path / "logs" / "rank-0"
+        logs.mkdir(parents=True)
+        info = self._write(logs.parent, 0, "info.log", [(self._stamp(1), "started")])
+        path = logs / "error.log"
+        with open(path, "w") as fh:
+            fh.write(self.LINE % (self._stamp(-86400), 0, "OLD failure"))
+            fh.write("  File old.py, line 1\n")
+            fh.write(self.LINE % (self._stamp(1), 0, "NEW failure"))
+            fh.write("  File new.py, line 2\n")
+        trimmed, _ = mlflow_patches._trim_logs_to_this_run([str(path), str(info)], str(tmp_path / "logs"))
+        body = Path([t for t in trimmed if t.endswith("error.log")][0]).read_text()
+        assert "NEW failure" in body and "File new.py" in body
+        assert "OLD failure" not in body and "File old.py" not in body
+
+    def test_a_late_anchor_cannot_silently_empty_the_upload(self, tmp_path, monkeypatch):
+        """The failure the saw_timestamp guard does NOT catch."""
+        logs = tmp_path / "logs"
+        path = self._write(logs, 0, "info.log", [(self._stamp(1), "THIS RUN")])
+
+        monkeypatch.setattr(mlflow_patches, "_process_start_unixtime", lambda: None)
+        files, base = mlflow_patches._trim_logs_to_this_run([str(path)], str(logs))
+        # Trimmed into a temp tree, keeping everything: an unreadable anchor
+        # now costs over-inclusiveness rather than the redaction. It used to
+        # return the originals untouched, which shipped the one unscreened copy.
+        assert base != str(logs)
+        body = Path(files[0]).read_text()
+        assert "THIS RUN" in body
+
+    def test_the_anchor_is_process_start_not_when_proc_self_was_touched(self):
+        """os.path.getctime('/proc/self') is late by an unbounded amount.
+
+        It reports when /proc/<pid> was materialised, which is whenever
+        something first looked -- near interpreter start in practice, so the
+        common case works and the bug ships. Read field 22 against btime.
+        """
+        anchor = mlflow_patches._process_start_unixtime()
+        assert anchor is not None
+        with open("/proc/self/stat", "rb") as fh:
+            ticks = int(fh.read().rsplit(b")", 1)[1].split()[19])
+        with open("/proc/stat", "rb") as fh:
+            boot = next(int(line.split()[1]) for line in fh if line.startswith(b"btime"))
+        true_start = boot + ticks / os.sysconf("SC_CLK_TCK")
+        assert anchor == float(int(true_start))
+        assert anchor <= os.path.getctime("/proc/self")  # never later than getctime
+
+    def test_a_nonsense_anchor_is_refused(self, monkeypatch):
+        """A future anchor would empty every log, so it must read as absent.
+
+        Patches the module's ``time`` reference rather than a ``_time_now``
+        seam: the seam existed only for this test, and an indirection that no
+        production path needs is one more thing to keep true.
+        """
+        monkeypatch.setattr(mlflow_patches, "time", SimpleNamespace(time=lambda: 0.0))
+        assert mlflow_patches._process_start_unixtime() is None
+
+    def test_a_leading_continuation_line_is_kept(self, tmp_path):
+        """A rotated sibling starts at a byte boundary, so it can begin
+        mid-traceback with no timestamp above it. Over-inclusive, not dropped."""
+        logs = tmp_path / "logs" / "rank-0"
+        logs.mkdir(parents=True)
+        path = logs / "info.2026-01-01_00-00-00_000000.log"
+        with open(path, "w") as fh:
+            fh.write("    File tail_of_a_traceback.py, line 9\n")
+            fh.write(self.LINE % (self._stamp(1), 0, "THIS RUN"))
+        trimmed, _ = mlflow_patches._trim_logs_to_this_run([str(path)], str(tmp_path / "logs"))
+        body = Path(trimmed[0]).read_text()
+        assert "tail_of_a_traceback" in body and "THIS RUN" in body
+
+    def test_the_process_start_anchor_precedes_any_logging_this_run(self):
+        """Floored to the second, because the log carries whole seconds: a line
+        written a fraction after start would otherwise read as earlier."""
+        anchor = mlflow_patches._process_start_unixtime()
+        assert anchor == int(anchor)
+        assert anchor <= time.time()
+
+    def test_the_trimmed_copies_are_cleaned_up_after_upload(self, tmp_path, monkeypatch):
+        """The temp tree must not outlive the upload.
+
+        A few MB per run left in /tmp forever is a slow leak on a shared node.
+        The originals must survive: log_base is the real logs dir when trimming
+        was skipped, and removing that would delete the run's own logs.
+        """
+        logs = tmp_path / "logs" / "rank-0"
+        logs.mkdir(parents=True)
+        info = logs / "info.log"
+        info.write_text("EARLIER\n")
+        mlflow_patches._snapshot_log_offsets(str(tmp_path))
+        with open(info, "a") as handle:
+            handle.write("THIS RUN\n")
+
+        files, base = mlflow_patches._trim_logs_to_this_run([str(info)], str(tmp_path / "logs"))
+        assert base != str(tmp_path / "logs") and os.path.isdir(base)
+
+        monkeypatch.setattr(mlflow_patches.options, "flag", lambda path, default=False: False)
+        monkeypatch.setattr(mlflow_patches, "_find_files", lambda root, pats: [str(info)])
+        monkeypatch.setattr(mlflow_patches, "_trim_logs_to_this_run", lambda f, d, m=0: (list(files), base))
+        monkeypatch.setattr(
+            mlflow_patches.options, "flag", lambda path, default=False: path.endswith("upload_logs")
+        )
+        monkeypatch.setattr(mlflow_patches, "_upload_files", lambda *a, **k: 1)
+        fake = types.ModuleType("mlflow")
+        # _upload_artifacts refuses to publish with no active run, for the same
+        # reason _finish_run and _log_run_summary do: log_artifact resolves
+        # through _get_or_start_run(), so uploading into a closed run would mint
+        # a ghost one and attach the whole tree to it.
+        fake.active_run = lambda: object()
+        monkeypatch.setitem(sys.modules, "mlflow", fake)
+
+        mlflow_patches._upload_artifacts(str(tmp_path))
+        assert not os.path.exists(base)  # temp tree gone
+        assert info.exists() and "EARLIER" in info.read_text()  # originals intact
+
+    def test_no_empty_tempdir_when_there_is_nothing_to_trim(self, tmp_path):
+        """mkdtemp must not run before there is a file to put in it.
+
+        The downstream cleanup only fires on a real temp tree, so an empty one
+        would be left in /tmp once per tracked run.
+        """
+        import glob as globmod
+
+        mlflow_patches._snapshot_log_offsets(str(tmp_path))
+        before = set(globmod.glob("/tmp/primus-mlflow-logs-*"))
+        files, base = mlflow_patches._trim_logs_to_this_run([], str(tmp_path / "logs"))
+        assert files == [] and base == str(tmp_path / "logs")
+        assert set(globmod.glob("/tmp/primus-mlflow-logs-*")) == before
+
+    def test_a_mid_copy_failure_cleans_up_what_it_already_copied(self, tmp_path, monkeypatch):
+        """Falling back to the originals must not orphan the partial tree.
+
+        The caller only ever removes a base it was handed, so a base abandoned
+        here is never collected.
+        """
+        import glob as globmod
+
+        logs = tmp_path / "logs" / "rank-0"
+        logs.mkdir(parents=True)
+        for name in ("info.log", "debug.log"):
+            (logs / name).write_text("EARLIER\n")
+        mlflow_patches._snapshot_log_offsets(str(tmp_path))
+        for name in ("info.log", "debug.log"):
+            with open(logs / name, "a") as fh:
+                fh.write("THIS RUN\n")
+
+        # One copy path now, not two: every file goes through _copy_lines_since
+        # so that the redaction cannot be skipped for some of them. The original
+        # of this test patched shutil.copyfileobj and shutil.copyfile to reach
+        # both branches; there is only one branch to reach.
+        calls = {"n": 0}
+        real = mlflow_patches._copy_lines_since
+
+        def explode(src, dst, since):
+            calls["n"] += 1
+            if calls["n"] > 1:  # first file copies, second blows up
+                raise RuntimeError("something structural")
+            return real(src, dst, since)
+
+        monkeypatch.setattr(mlflow_patches, "_copy_lines_since", explode)
+        before = set(globmod.glob("/tmp/primus-mlflow-logs-*"))
+        files = [str(logs / "info.log"), str(logs / "debug.log")]
+        got, base = mlflow_patches._trim_logs_to_this_run(files, str(tmp_path / "logs"))
+
+        # A copy failure of ANY type is now attributed to its file and skipped,
+        # not just OSError: redact_secrets runs per line inside that block, so
+        # catching only OSError would route a redaction failure -- the one
+        # failure that matters here -- to the unredacted fallback.
+        assert base != str(tmp_path / "logs"), "must not fall back to the originals"
+        assert [os.path.basename(p) for p in got] == ["info.log"]
+        # And the surviving tree is the one handed back, so nothing is orphaned
+        # beyond it.
+        assert set(globmod.glob("/tmp/primus-mlflow-logs-*")) - before == {base}
+
+    def test_the_cap_measures_the_trimmed_bytes_not_the_originals(self, tmp_path):
+        """Trim first, then cap.
+
+        In a reused workspace an earlier run can leave a large log behind. If
+        the cap runs on the original size, a small this-run slice gets dropped
+        even though the bytes actually uploaded were never near the limit.
+        """
+        logs = tmp_path / "logs"
+        stale, fresh = self._stamp(-86400), self._stamp(1)
+        info = self._write(
+            logs,
+            0,
+            "info.log",
+            [(stale, "OLD " + "x" * 400)] * 120 + [(fresh, "NEW")],
+        )
+        assert os.path.getsize(info) > 20_000  # an earlier run's bulk
+
+        trimmed, _ = mlflow_patches._trim_logs_to_this_run([str(info)], str(logs))
+        kept, dropped = mlflow_patches._cap_total_size(trimmed, 1000, smallest_first=False)
+        assert kept and not dropped  # the this-run slice is nowhere near the cap
+        body = Path(kept[0]).read_text()
+        assert "NEW" in body and "OLD" not in body
+
+        # Capping the ORIGINAL instead would have dropped it: that is the bug.
+        _, dropped_untrimmed = mlflow_patches._cap_total_size([str(info)], 1000)
+        assert dropped_untrimmed == []  # single oversized file is still kept
+        assert os.path.getsize(info) > 1000 > os.path.getsize(kept[0])
+
+    def test_the_budget_bounds_the_temp_copy_not_only_the_upload(self, tmp_path, caplog):
+        """Trim-before-cap is right for measurement and leaves the COPY unbounded."""
+        logs = tmp_path / "logs"
+        fresh = self._stamp(1)
+        paths = [self._write(logs, rank, "info.log", [(fresh, "NEW " + "x" * 400)] * 20) for rank in range(4)]
+        each = os.path.getsize(paths[0])
+
+        with caplog.at_level("WARNING"):
+            trimmed, base = mlflow_patches._trim_logs_to_this_run(
+                [str(p) for p in paths], str(logs), max_bytes=int(each * 2.5)
+            )
+
+        assert base != str(logs), "still a trimmed copy, not the originals"
+        copied = sum(os.path.getsize(p) for p in trimmed)
+        assert copied <= each * 3, f"copied {copied} bytes against a {each * 2.5:.0f} budget"
+        assert len(trimmed) < len(paths), "something must actually be left out"
+        assert any(
+            "upload_max_bytes" in r.message for r in caplog.records
+        ), "a log left out for budget must name the key that left it out"
+
+    def test_no_budget_means_no_bound_on_the_copy(self, tmp_path):
+        """0 disables the cap, and the YAML says that disables this too. A user
+        who turns the cap off is asking for everything."""
+        logs = tmp_path / "logs"
+        fresh = self._stamp(1)
+        paths = [self._write(logs, rank, "info.log", [(fresh, "NEW " + "x" * 100)] * 5) for rank in range(3)]
+        trimmed, _ = mlflow_patches._trim_logs_to_this_run([str(p) for p in paths], str(logs), max_bytes=0)
+        assert len(trimmed) == len(paths)
+
+    def test_a_file_with_no_offset_uploads_whole(self, tmp_path):
+        """A log that appeared after the snapshot belongs entirely to this run."""
+        logs = tmp_path / "logs" / "rank-3"
+        logs.mkdir(parents=True)
+        seen = logs / "info.log"
+        seen.write_text("old\n")
+        mlflow_patches._snapshot_log_offsets(str(tmp_path))
+
+        fresh = logs / "warning.log"
+        fresh.write_text("all mine\n")
+        files, _ = mlflow_patches._trim_logs_to_this_run([str(fresh)], str(tmp_path / "logs"))
+        body = Path(files[0]).read_text()
+        assert body == "all mine\n"
+
+
+class TestTraceLensReportsAreFromThisRunOnly:
+    """reports_dir is reused, and TraceLens writes into it with exist_ok."""
+
+    @pytest.fixture(autouse=True)
+    def _reset(self):
+        """Set and clear the anchor explicitly."""
+        mlflow_patches._install_wall = time.time() - 2.0
+        yield
+        mlflow_patches._install_wall = 0.0
+
+    def test_a_stale_report_is_not_republished(self, tmp_path, monkeypatch):
+        """A run whose TraceLens fails finds the previous run's CSVs in place.
+
+        Collecting them unfiltered would attach another run's analysis to this
+        one -- the same misattribution the trace filter exists to prevent, one
+        directory along.
+        """
+        reports = tmp_path / "tracelens_reports" / "rank0"
+        reports.mkdir(parents=True)
+        stale = reports / "GEMM.csv"
+        stale.write_text("op,ms\n")
+        os.utime(stale, (1_000_000, 1_000_000))  # long before this run
+
+        assert mlflow_patches._written_since_install([str(stale)]) == []
+
+        fresh = reports / "SDPA_fwd.csv"
+        fresh.write_text("op,ms\n")
+        assert mlflow_patches._written_since_install([str(fresh)]) == [str(fresh)]
+
+
+class TestTracesAreFromThisRunOnly:
+    """exp_root is reused and the profiler overwrites rank{N}.pt.trace.json."""
+
+    @pytest.fixture(autouse=True)
+    def _reset(self):
+        mlflow_patches._install_wall = 0.0
+        yield
+        mlflow_patches._install_wall = 0.0
+
+    def test_a_trace_left_by_an_earlier_run_is_not_uploaded_as_this_run_s(self, tmp_path):
+        """A run that ends before the profiler's active window completes finds
+        the previous run's trace sitting in place and would publish it as its
+        own -- evidence attributed to the wrong run, which is worse than none.
+        """
+        stale = tmp_path / "rank0.pt.trace.json"
+        stale.write_text("{}")
+        os.utime(stale, (1_000_000, 1_000_000))  # long before this run
+
+        # The anchor install() takes, set directly: this is about the mtime
+        # filter, not about how install() reaches it.
+        mlflow_patches._install_wall = time.time() - 2.0
+        assert mlflow_patches._written_since_install([str(stale)]) == []
+
+        fresh = tmp_path / "rank1.pt.trace.json"
+        fresh.write_text("{}")  # written after the snapshot
+        assert mlflow_patches._written_since_install([str(fresh)]) == [str(fresh)]
+
+    def test_without_an_anchor_nothing_is_filtered(self, tmp_path):
+        """Never silently drop everything: no anchor means no opinion."""
+        path = tmp_path / "rank0.pt.trace.json"
+        path.write_text("{}")
+        os.utime(path, (1_000_000, 1_000_000))
+        assert mlflow_patches._written_since_install([str(path)]) == [str(path)]
+
+
+class TestArtifactUploadIsNonFatal:
+    def test_upload_failure_does_not_change_the_run_status(self, monkeypatch):
+        """A tracking server having a bad day must not turn a finished training
+        run into a failed one."""
+        statuses = []
+        monkeypatch.setattr(
+            mlflow_patches,
+            "_upload_artifacts",
+            lambda root: (_ for _ in ()).throw(RuntimeError("server down")),
+        )
+        monkeypatch.setattr(mlflow_patches, "_finish_run", statuses.append)
+        mlflow_patches._finalize(None, "FINISHED")
+        assert statuses == ["FINISHED"]
+
+    def test_nothing_enabled_means_mlflow_is_never_imported(self, monkeypatch, tmp_path):
+        """The no-op path must not reach for MLflow -- which is also what lets
+        this suite run without it installed."""
+        monkeypatch.setattr(mlflow_patches.options, "flag", lambda path, default=False: False)
+        monkeypatch.setitem(sys.modules, "mlflow", None)  # an import would raise
+        mlflow_patches._upload_artifacts(str(tmp_path))
+
+
+class TestTraceLensOutputFormat:
+    """The default must not need an optional dependency."""
+
+    def test_defaults_to_csv_not_xlsx(self):
+        """xlsx goes through openpyxl, and TraceLens does not raise when it is
+        missing -- it PROMPTS. A training job has no terminal, so the read hits
+        EOF and report generation dies on every rank."""
+        options.load(SimpleNamespace())
+        assert mlflow_patches._tracelens_format() == "csv"
+
+    def test_an_unknown_format_falls_back_to_csv(self):
+        options.load(SimpleNamespace(primus_mlflow={"tracelens_output_format": "parquet"}))
+        assert mlflow_patches._tracelens_format() == "csv"
+
+    def test_xlsx_falls_back_when_openpyxl_is_missing(self, monkeypatch):
+        """Asked for explicitly, but the dependency decides -- never a prompt."""
+        import builtins
+
+        real = builtins.__import__
+
+        def no_openpyxl(name, *a, **k):
+            if name == "openpyxl":
+                raise ImportError("not installed")
+            return real(name, *a, **k)
+
+        options.load(SimpleNamespace(primus_mlflow={"tracelens_output_format": "xlsx"}))
+        monkeypatch.setattr(builtins, "__import__", no_openpyxl)
+        assert mlflow_patches._tracelens_format() == "csv"
+
+    def test_the_shipped_config_pins_the_format(self):
+        """A default is not enough if the config can silently omit it.
+
+        Asserted against mlflow.yaml, the one place the block lives now. The
+        three module configs each carried their own copy before; they extend
+        the shared file instead, so checking them would be checking a commented
+        line.
+        """
+        import yaml
+
+        root = Path(__file__).resolve().parents[4] / "primus/configs/modules/automodel"
+        section = yaml.safe_load((root / "mlflow.yaml").read_text())["primus_mlflow"]
+        assert section.get("tracelens_output_format") == "csv"
+
+
+class TestUploadDefaults:
+    """Logs are evidence; traces are bulk. They do not get the same default."""
+
+    def test_logs_default_on_everywhere(self, monkeypatch):
+        """A tracked run with no logs attached is hard to debug and harder to
+        cite: the log is where the [TRAIN] lines, the patch results and any
+        warning live. Pinned in the code default and in every module config, so
+        neither can drift from the other."""
+        _fake_active_mlflow(monkeypatch)
+
+        import yaml
+
+        # Observed, not grepped: with NOTHING configured, the upload must still
+        # reach for logs. Asserting on the source text passes when a rename
+        # breaks the behaviour and fails when a harmless one does not.
+        options.load(SimpleNamespace())
+        looked_at = []
+        monkeypatch.setattr(mlflow_patches, "_find_files", lambda root, pats: looked_at.append(pats) or [])
+        # mlflow is imported BEFORE the trim now, to avoid staging gigabytes
+        # for a run that has nowhere to put them, so the stand-in above is what
+        # lets this reach _find_files at all.
+        mlflow_patches._upload_artifacts("/nonexistent-exp-root")
+        assert looked_at, "no config at all must still default to uploading logs"
+        assert any("*.log" in pats for pats in looked_at)
+
+        root = Path(__file__).resolve().parents[4] / "primus/configs/modules/automodel"
+        cfg = yaml.safe_load((root / "mlflow.yaml").read_text())["primus_mlflow"]
+        assert cfg["upload_logs"] is True, "mlflow.yaml: upload_logs must default true"
+        # Bulk artifacts keep the opposite default.
+        assert cfg["upload_traces"] is False
+        assert cfg["upload_tracelens_report"] is False
+
+
+class TestUploadedLogsAreRedacted:
+    """The uploaded log is the one artifact no publish gate screens."""
+
+    LINE = "[%s][root/amd][pre_trainer][ip-localhost][rank-0/8][INFO]     [--x.py:1] : %s\n"
+
+    @staticmethod
+    def _stamp(offset_s):
+        import datetime
+
+        base = datetime.datetime.fromtimestamp(mlflow_patches._process_start_unixtime())
+        return (base + datetime.timedelta(seconds=offset_s)).strftime("%Y%m%d %H:%M:%S")
+
+    def _trim(self, tmp_path, messages):
+        logs = tmp_path / "logs" / "rank-0"
+        logs.mkdir(parents=True)
+        path = logs / "info.log"
+        with open(path, "w") as fh:
+            for message in messages:
+                fh.write(self.LINE % (self._stamp(1), message))
+        trimmed, _ = mlflow_patches._trim_logs_to_this_run([str(path)], str(tmp_path / "logs"))
+        return Path(trimmed[0]).read_text()
+
+    def test_a_token_echoed_by_the_runner_does_not_reach_the_artifact(self, tmp_path):
+        """The --env echo, which is the most direct of the measured vectors."""
+        secret = "hf_" + "QwErTyUiOpAsDfGhJkLzXcVbNm1234567890"
+        body = self._trim(tmp_path, [f"HF_TOKEN={secret}"])
+        assert secret not in body
+        assert "HF_TOKEN=" in body, "the line itself must survive, redacted"
+
+    def test_a_credential_bearing_tracking_uri_is_redacted_in_the_config_dump(self, tmp_path):
+        """log_dict_aligned writes the RESOLVED value, so ${MLFLOW_TRACKING_URI}
+        arrives here already expanded."""
+        token = "dapi" + "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6"
+        body = self._trim(tmp_path, [f"  mlflow.tracking_uri : databricks://adb-123.7#{token} (str)"])
+        assert token not in body
+        assert "databricks://adb-123.7#" in body, "the host must survive; only the token goes"
+
+    def test_a_prefixless_secret_is_caught_by_its_name(self, tmp_path):
+        """An AWS secret access key has no issuer prefix, so shape cannot see
+        it. The assignment's NAME is what catches it -- which is why the
+        redactor reads names and not just shapes."""
+        secret = "wJalrXUtnFEMIK7MDENGbPxRfiCYEXAMPLEKEY"
+        body = self._trim(tmp_path, [f"AWS_SECRET_ACCESS_KEY={secret}"])
+        assert secret not in body
+
+    def test_the_line_is_redacted_not_dropped(self, tmp_path):
+        """Dropping would be strictly safer and is still wrong.
+
+        A user debugging a failed authentication has to see THAT their token was
+        present and scrubbed. A line that vanished is indistinguishable from one
+        never written, which sends them looking in the wrong place.
+        """
+        from primus.core.utils.log_redact import REDACTED
+
+        body = self._trim(tmp_path, ["MLFLOW_TRACKING_PASSWORD=hunter2-correct-horse"])
+        assert REDACTED in body
+        assert len(body.splitlines()) == 1
+
+    def test_training_output_and_provenance_are_untouched(self, tmp_path):
+        """The cost of the scrub has to be zero on ordinary lines."""
+        messages = [
+            "[TRAIN] step 10 loss 0.4213 lr 5.00e-05 grad_norm 1.02 step_time_ms 412.3",
+            "[Patch] Executing patches: backend=automodel, phase=before_train",
+            "wrapping FSDPFluxSingleTransformerBlock with PrimusBlockCheckpointing",
+            "  model.pretrained_model_name_or_path : /models/FLUX.1-schnell (str)",
+            "PRIMUS_TOKENIZER_PATH=/data/tok/llama3",
+            "[Ideogram4Cache] max_text_tokens=-1 pads to the per-batch maximum",
+            "SLURM_NODELIST=node-[01-08]",
+        ]
+        body = self._trim(tmp_path, messages)
+        for message in messages:
+            assert message in body, message
+
+    def test_a_non_utf8_line_round_trips_byte_for_byte(self, tmp_path):
+        """The byte-level read exists so one bad line cannot stop the copy.
+
+        Redaction needs text, so the decode is surrogateescape and so is the
+        re-encode -- otherwise a stray byte becomes U+FFFD and the artifact
+        quietly differs from the log on disk.
+        """
+        logs = tmp_path / "logs" / "rank-0"
+        logs.mkdir(parents=True)
+        path = logs / "info.log"
+        raw = b"\xff\xfe not valid utf-8 \x80\n"
+        path.write_bytes(raw)
+        trimmed, _ = mlflow_patches._trim_logs_to_this_run([str(path)], str(tmp_path / "logs"))
+        assert Path(trimmed[0]).read_bytes() == raw
+
+    def test_an_undatable_file_is_still_redacted(self, tmp_path):
+        """The copy-whole branch must not be a shutil.copyfile.
+
+        That branch exists to degrade over-inclusive on an unrecognised format,
+        and a plain copy there would hand back the one unscreened file in the
+        tree -- the gap being widest exactly where the format was unexpected.
+        """
+        logs = tmp_path / "logs" / "rank-0"
+        logs.mkdir(parents=True)
+        path = logs / "info.log"
+        secret = "ghp_" + "Ab3Cd4Ef5Gh6Ij7Kl8Mn9Op0Qr1St2Uv3Wx4"
+        path.write_text(f"no timestamp on this line, token={secret}\n")
+        trimmed, _ = mlflow_patches._trim_logs_to_this_run([str(path)], str(tmp_path / "logs"))
+        body = Path(trimmed[0]).read_text()
+        assert secret not in body
+        assert "no timestamp on this line" in body
+
+    def test_the_fallback_to_originals_is_announced_as_unredacted(self, tmp_path, monkeypatch, caplog):
+        """Without an anchor the originals are uploaded as they sit on disk.
+
+        That is the right direction -- never upload less than the truth -- but
+        it is the one path that ships something unscreened, so it must say so
+        rather than look like an ordinary skip.
+        """
+
+        logs = tmp_path / "logs" / "rank-0"
+        logs.mkdir(parents=True)
+        path = logs / "info.log"
+        path.write_text("whatever\n")
+
+        monkeypatch.setattr(mlflow_patches, "_process_start_unixtime", lambda: None)
+        files, base = mlflow_patches._trim_logs_to_this_run([str(path)], str(tmp_path / "logs"))
+        # Without a clock anchor the file is still copied and still redacted,
+        # just not trimmed -- not a fallback to the unredacted originals.
+        assert base != str(tmp_path / "logs")
+        assert Path(files[0]).read_text() == "whatever\n"
+
+        # ONE path still ships unscreened originals, and it is narrow: a
+        # failure belonging to no single file, which per-file handling cannot
+        # attribute or skip. tempfile.mkdtemp is the realistic one -- with no
+        # temp tree there is nowhere to write a redacted copy at all. It must
+        # SAY so, read off the log record rather than grepped out of the
+        # source, so the assertion is about what a user sees.
+        def no_temp_dir(*a, **k):
+            raise OSError("No space left on device")
+
+        monkeypatch.setattr(tempfile, "mkdtemp", no_temp_dir)
+        with caplog.at_level("WARNING"):
+            got, base2 = mlflow_patches._trim_logs_to_this_run([str(path)], str(tmp_path / "logs"))
+        assert got == [str(path)] and base2 == str(tmp_path / "logs")  # the originals
+        assert any(
+            "unredacted" in r.message for r in caplog.records
+        ), "the one path that ships unscreened originals must say so"
+
+    def test_a_per_file_oserror_skips_that_file_rather_than_unredacting_every_log(
+        self, tmp_path, monkeypatch, caplog
+    ):
+        """The failure that actually happens is per file, and it fails CLOSED."""
+        logs = tmp_path / "logs" / "rank-0"
+        logs.mkdir(parents=True)
+        for name in ("info.log", "debug.log"):
+            (logs / name).write_text(f"SECRET_TOKEN=abcdef0123456789 in {name}\n")
+
+        real = mlflow_patches._copy_lines_since
+
+        def rotate_one_away(src_path, dest_path, since):
+            if src_path.endswith("debug.log"):
+                raise OSError("No such file or directory")
+            return real(src_path, dest_path, since)
+
+        monkeypatch.setattr(mlflow_patches, "_copy_lines_since", rotate_one_away)
+        files = [str(logs / "info.log"), str(logs / "debug.log")]
+        with caplog.at_level("WARNING"):
+            got, base = mlflow_patches._trim_logs_to_this_run(files, str(tmp_path / "logs"))
+
+        assert base != str(tmp_path / "logs"), "must not fall back to the unredacted originals"
+        assert [os.path.basename(p) for p in got] == ["info.log"], "the bad file is dropped, not the good one"
+        assert "abcdef0123456789" not in Path(got[0]).read_text(), "the survivor is still redacted"
+        assert any(
+            "debug.log" in r.message for r in caplog.records
+        ), "a skipped log must be named, not silently absent"
+
+
+class TestUploadDeclinesWithoutAnExpRoot:
+    """A relative "logs" resolves against the process CWD, and a checkout is one."""
+
+    def test_a_cwd_logs_directory_is_not_uploaded_as_the_runs_own(self, tmp_path, monkeypatch):
+        _fake_active_mlflow(monkeypatch)
+        decoy = tmp_path / "logs" / "rank-0"
+        decoy.mkdir(parents=True)
+        (decoy / "info.log").write_text("[20261203 13:16:53] SOMEONE ELSE'S RUN\n")
+        monkeypatch.chdir(tmp_path)
+
+        looked_at = []
+        real_find = mlflow_patches._find_files
+        monkeypatch.setattr(
+            mlflow_patches,
+            "_find_files",
+            lambda root, pats: looked_at.append(root) or real_find(root, pats),
+        )
+        monkeypatch.setattr(
+            mlflow_patches.options, "flag", lambda path, default=False: path.endswith("upload_logs")
+        )
+
+        mlflow_patches._upload_artifacts(None)
+
+        assert "logs" not in looked_at, "globbed a CWD-relative logs directory"
+        assert not any(root and "rank-0" in str(root) for root in looked_at)
+
+
+class TestTraceLensDeclinesWithoutAnExpRoot:
+    """The sibling of TestUploadDeclinesWithoutAnExpRoot, one caller along."""
+
+    @staticmethod
+    def _install_fake_tracelens(monkeypatch):
+        """TraceLens is absent here, and its ImportError returns BEFORE the
+        reports directory is created -- so a test that does not stand one up
+        passes against the unguarded code too, proving nothing."""
+        reporting = types.ModuleType("TraceLens.Reporting")
+        reporting.generate_perf_report_pytorch = lambda *a, **k: None
+        package = types.ModuleType("TraceLens")
+        package.Reporting = reporting
+        monkeypatch.setitem(sys.modules, "TraceLens", package)
+        monkeypatch.setitem(sys.modules, "TraceLens.Reporting", reporting)
+
+    def test_no_reports_directory_is_created_in_the_cwd(self, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+        self._install_fake_tracelens(monkeypatch)
+        # Found if the function gets as far as resolving traces, so the only
+        # thing that can stop it before reports_dir is the exp_root guard.
+        monkeypatch.setattr(mlflow_patches, "_trace_dir", lambda root: str(tmp_path))
+        monkeypatch.setattr(mlflow_patches, "_find_files", lambda root, pats: ["rank0.pt.trace.json"])
+        monkeypatch.setattr(mlflow_patches, "_written_since_install", lambda files: list(files))
+
+        mlflow_patches._upload_tracelens(object(), None, None)
+
+        assert not (tmp_path / "tracelens_reports").exists(), "wrote a reports dir into the CWD"
+
+    def test_a_real_exp_root_still_reaches_the_trace_lookup(self, tmp_path, monkeypatch):
+        """The guard must decline only the None case, not disable the feature."""
+        looked = []
+        monkeypatch.setattr(mlflow_patches, "_trace_dir", lambda root: looked.append(root) or str(tmp_path))
+        monkeypatch.setattr(mlflow_patches, "_find_files", lambda root, pats: [])
+        monkeypatch.setattr(mlflow_patches, "_written_since_install", lambda files: list(files))
+
+        mlflow_patches._upload_tracelens(object(), str(tmp_path), None)
+
+        assert looked == [str(tmp_path)], "an exp_root run must still look for traces"
+
+    def test_tracelens_alone_without_an_exp_root_never_reaches_mlflow(self, tmp_path, monkeypatch):
+        """A run that can do nothing should say so before importing MLflow."""
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(
+            mlflow_patches.options,
+            "flag",
+            lambda path, default=False: path.endswith("upload_tracelens_report"),
+        )
+        called = []
+        monkeypatch.setattr(mlflow_patches, "_upload_tracelens", lambda *a: called.append(a))
+        monkeypatch.setitem(sys.modules, "mlflow", None)  # an import here would raise
+
+        mlflow_patches._upload_artifacts(None)
+
+        assert called == [], "reached the TraceLens call with nothing it could do"
+
+
+class TestTrimmingSurvivesClockSkew:
+    """A peer whose clock trails rank 0 must not have its whole log trimmed away."""
+
+    STAMP = "[%s][root/amd][pre_trainer][ip-localhost][rank-%d/2][INFO]     [--x.py:1] : %s\n"
+
+    @staticmethod
+    def _at(offset_s):
+        import datetime
+
+        base = datetime.datetime.fromtimestamp(mlflow_patches._process_start_unixtime())
+        return (base + datetime.timedelta(seconds=offset_s)).strftime("%Y%m%d %H:%M:%S")
+
+    @staticmethod
+    def _unixtime(offset_s):
+        """A unix time on the PEER's clock, which is what its marker carries."""
+        return mlflow_patches._process_start_unixtime() + offset_s
+
+    def _peer_log(self, tmp_path, skew_s):
+        """A peer rank's log whose clock is `skew_s` behind rank 0's."""
+        d = tmp_path / "logs" / "rank-1"
+        d.mkdir(parents=True)
+        path = d / "info.log"
+        with open(path, "w") as fh:
+            fh.write(self.STAMP % (self._at(skew_s - 3600), 1, "PREVIOUS RUN on this peer"))
+            fh.write(
+                self.STAMP % (self._at(skew_s), 1, mlflow_patches._run_marker(self._unixtime(skew_s - 1)))
+            )
+            fh.write(self.STAMP % (self._at(skew_s + 1), 1, "THIS RUN on a peer behind rank 0"))
+        return path
+
+    def test_a_peer_behind_rank_zero_keeps_its_log(self, tmp_path):
+        path = self._peer_log(tmp_path, skew_s=-60)
+        trimmed, _ = mlflow_patches._trim_logs_to_this_run([str(path)], str(tmp_path / "logs"))
+        body = Path(trimmed[0]).read_text()
+        assert "THIS RUN on a peer behind rank 0" in body, "clock skew emptied a peer's log"
+        assert "PREVIOUS RUN" not in body, "the marker must still exclude the earlier run"
+
+    def test_a_peer_ahead_of_rank_zero_still_excludes_its_earlier_run(self, tmp_path):
+        """The other skew direction, which the clock anchor got wrong the other
+        way round -- it kept an earlier run's lines rather than dropping this
+        run's."""
+        path = self._peer_log(tmp_path, skew_s=+60)
+        trimmed, _ = mlflow_patches._trim_logs_to_this_run([str(path)], str(tmp_path / "logs"))
+        body = Path(trimmed[0]).read_text()
+        assert "THIS RUN on a peer behind rank 0" in body
+        assert "PREVIOUS RUN" not in body
+
+    def test_the_marker_line_travels_into_the_artifact(self, tmp_path):
+        """Kept, not stripped: it shows a reader where the run was judged to
+        begin, which is the one thing an empty-looking artifact cannot."""
+        path = self._peer_log(tmp_path, skew_s=0)
+        trimmed, _ = mlflow_patches._trim_logs_to_this_run([str(path)], str(tmp_path / "logs"))
+        assert mlflow_patches._RUN_MARKER_PREFIX in Path(trimmed[0]).read_text()
+
+    def test_the_last_marker_wins(self, tmp_path):
+        """The file outlives the run, so an earlier run left its own marker."""
+        d = tmp_path / "logs" / "rank-0"
+        d.mkdir(parents=True)
+        path = d / "info.log"
+        with open(path, "w") as fh:
+            fh.write(self.STAMP % (self._at(-7200), 0, mlflow_patches._run_marker(self._unixtime(-7201))))
+            fh.write(self.STAMP % (self._at(-7199), 0, "PREVIOUS RUN body"))
+            fh.write(self.STAMP % (self._at(0), 0, mlflow_patches._run_marker(self._unixtime(-1))))
+            fh.write(self.STAMP % (self._at(1), 0, "THIS RUN body"))
+        trimmed, _ = mlflow_patches._trim_logs_to_this_run([str(path)], str(tmp_path / "logs"))
+        body = Path(trimmed[0]).read_text()
+        assert "THIS RUN body" in body and "PREVIOUS RUN body" not in body
+
+    def test_the_marker_is_emitted_once_per_job_not_once_per_install(self, monkeypatch, fake_recipe_class):
+        """before_train is dispatched twice, so without the guard a run carries two
+        markers.
+        """
+
+        # Counted from what install() actually logs across the two dispatches
+        # of one job, rather than inferred from where the call sits in the
+        # source -- the latter passes when a refactor moves the guard.
+        emitted = []
+        monkeypatch.setattr(
+            mlflow_patches.logger, "info", lambda msg, *a: emitted.append(msg % a if a else msg)
+        )
+        monkeypatch.setattr(mlflow_patches, "_snapshot_perf_offsets", lambda root: None)
+        monkeypatch.setattr(mlflow_patches, "_clear_peer_failure_markers", lambda root, **kw: None)
+        monkeypatch.setattr(mlflow_patches, "_job_in_progress", False)
+
+        mlflow_patches.install(exp_root="/tmp/x")
+        mlflow_patches.install(exp_root="/tmp/x")  # before_train is dispatched twice
+
+        markers = [m for m in emitted if mlflow_patches._RUN_MARKER_PREFIX in str(m)]
+        assert len(markers) == 1, f"one marker per job, got {len(markers)}"
+
+    def test_startup_lines_written_before_the_marker_survive(self, tmp_path):
+        """The regression the end-to-end check caught, pinned here."""
+        d = tmp_path / "logs" / "rank-0"
+        d.mkdir(parents=True)
+        path = d / "info.log"
+        with open(path, "w") as fh:
+            fh.write(self.STAMP % (self._at(-7200), 0, "PREVIOUS RUN, must go"))
+            # This run, but before the patch installs:
+            fh.write(self.STAMP % (self._at(1), 0, "  mlflow.tracking_uri : something (str)"))
+            fh.write(self.STAMP % (self._at(2), 0, "[Patch] Executing patches: phase=build_args"))
+            # The patch installs here.
+            fh.write(self.STAMP % (self._at(3), 0, mlflow_patches._run_marker(self._unixtime(0))))
+            fh.write(self.STAMP % (self._at(4), 0, "[TRAIN] step 1"))
+
+        trimmed, _ = mlflow_patches._trim_logs_to_this_run([str(path)], str(tmp_path / "logs"))
+        body = Path(trimmed[0]).read_text()
+        assert "mlflow.tracking_uri" in body, "dropped the config dump the redaction exists for"
+        assert "phase=build_args" in body, "dropped pre-install startup"
+        assert "[TRAIN] step 1" in body
+        assert "PREVIOUS RUN" not in body
+
+
+class TestTraceLensAbsentIsNotAFailure:
+    """TraceLens is an optional extra, not a Primus dependency."""
+
+    @staticmethod
+    def _without_tracelens(monkeypatch):
+        import builtins
+
+        real = builtins.__import__
+
+        def refuse(name, *args, **kwargs):
+            if name.startswith("TraceLens"):
+                raise ImportError("No module named 'TraceLens'")
+            return real(name, *args, **kwargs)
+
+        monkeypatch.setattr(builtins, "__import__", refuse)
+
+    def test_it_warns_and_skips_rather_than_raising(self, tmp_path, monkeypatch, caplog):
+        monkeypatch.setattr(mlflow_patches, "_trace_dir", lambda root: str(tmp_path))
+        monkeypatch.setattr(mlflow_patches, "_find_files", lambda root, pats: ["rank0.pt.trace.json"])
+        monkeypatch.setattr(mlflow_patches, "_written_since_install", lambda files: list(files))
+        self._without_tracelens(monkeypatch)
+
+        with caplog.at_level("WARNING"):
+            mlflow_patches._upload_tracelens(object(), str(tmp_path), None)
+
+        assert any("TraceLens is not installed" in r.message for r in caplog.records)
+
+    def test_the_run_still_finishes(self, tmp_path, monkeypatch):
+        """The status is what a reader trusts. _finalize must reach _finish_run
+        with FINISHED even though the optional tool was missing."""
+        monkeypatch.setattr(mlflow_patches, "_log_run_summary", lambda root: None)
+        monkeypatch.setattr(
+            mlflow_patches.options,
+            "flag",
+            lambda path, default=False: path.endswith("upload_tracelens_report"),
+        )
+        monkeypatch.setattr(mlflow_patches, "_clear_peer_failure_markers", lambda root, **kw: None)
+        monkeypatch.setattr(mlflow_patches, "_trace_dir", lambda root: str(tmp_path))
+        monkeypatch.setattr(mlflow_patches, "_find_files", lambda root, pats: ["rank0.pt.trace.json"])
+        monkeypatch.setattr(mlflow_patches, "_written_since_install", lambda files: list(files))
+        self._without_tracelens(monkeypatch)
+
+        fake = types.ModuleType("mlflow")
+        fake.active_run = lambda: object()
+        monkeypatch.setitem(sys.modules, "mlflow", fake)
+
+        statuses = []
+        monkeypatch.setattr(mlflow_patches, "_finish_run", statuses.append)
+        mlflow_patches._finalize(str(tmp_path), "FINISHED")
+
+        assert statuses == ["FINISHED"], "a missing optional tool changed the run's status"
+
+
+class TestARotatedSiblingCannotSetTheCut:
+    """A file this run never wrote to must not decide what counts as this run."""
+
+    STAMP = "[%s][root/amd][pre_trainer][ip-localhost][rank-0/2][INFO]     [--x.py:1] : %s\n"
+
+    @staticmethod
+    def _at(offset_s):
+        import datetime
+
+        base = datetime.datetime.fromtimestamp(mlflow_patches._process_start_unixtime())
+        return (base + datetime.timedelta(seconds=offset_s)).strftime("%Y%m%d %H:%M:%S")
+
+    @staticmethod
+    def _unixtime(offset_s):
+        return mlflow_patches._process_start_unixtime() + offset_s
+
+    def _workspace(self, tmp_path):
+        d = tmp_path / "logs" / "rank-0"
+        d.mkdir(parents=True)
+        sibling = d / "info.2026-12-01_00-00-00_000000.log"
+        with open(sibling, "w") as fh:
+            fh.write(self.STAMP % (self._at(-7200), mlflow_patches._run_marker(self._unixtime(-7200))))
+            fh.write(self.STAMP % (self._at(-7199), "PREVIOUS RUN body"))
+        live = d / "info.log"
+        with open(live, "w") as fh:
+            fh.write(self.STAMP % (self._at(1), mlflow_patches._run_marker(self._unixtime(0))))
+            fh.write(self.STAMP % (self._at(2), "[TRAIN] step 1 of THIS run"))
+        return sibling, live
+
+    def test_a_stale_sibling_does_not_drag_a_previous_run_into_the_artifact(self, tmp_path):
+        sibling, live = self._workspace(tmp_path)
+        trimmed, _ = mlflow_patches._trim_logs_to_this_run([str(sibling), str(live)], str(tmp_path / "logs"))
+        stale = [t for t in trimmed if "2026-12-01" in t][0]
+        assert "PREVIOUS RUN body" not in Path(stale).read_text()
+
+    def test_the_live_log_still_keeps_this_run(self, tmp_path):
+        """The cut must come from the directory's latest marker, not simply be
+        made stricter until everything is dropped."""
+        sibling, live = self._workspace(tmp_path)
+        trimmed, _ = mlflow_patches._trim_logs_to_this_run([str(sibling), str(live)], str(tmp_path / "logs"))
+        current = [t for t in trimmed if t.endswith("info.log") and "2026-12-01" not in t][0]
+        assert "[TRAIN] step 1 of THIS run" in Path(current).read_text()
+
+    def test_one_rank_directory_does_not_set_another_rank_s_cut(self, tmp_path):
+        """Per directory, not globally: ranks are separate hosts, and a maximum
+        taken across all of them would cross the clocks the marker avoids."""
+        logs = tmp_path / "logs"
+        for rank, skew in ((0, 0), (1, -600)):
+            d = logs / f"rank-{rank}"
+            d.mkdir(parents=True)
+            with open(d / "info.log", "w") as fh:
+                fh.write(self.STAMP % (self._at(skew), mlflow_patches._run_marker(self._unixtime(skew))))
+                fh.write(self.STAMP % (self._at(skew + 1), f"THIS RUN on rank {rank}"))
+        files = [str(logs / "rank-0" / "info.log"), str(logs / "rank-1" / "info.log")]
+        trimmed, _ = mlflow_patches._trim_logs_to_this_run(files, str(logs))
+        bodies = {Path(t).parent.name: Path(t).read_text() for t in trimmed}
+        assert "THIS RUN on rank 0" in bodies["rank-0"]
+        assert "THIS RUN on rank 1" in bodies["rank-1"], "rank 0's cut emptied the slower rank"
+
+
+class TestNoMarkerWhenTheProcessStartIsUnknown:
+    """An install-time marker is worse than no marker.
+
+    A marker is authoritative downstream, so one carrying install time cuts the
+    file at before_train and drops startup -- the positional bug the marker was
+    reshaped to avoid. With no marker the file falls back to `since is None`
+    and is copied whole and redacted.
+    """
+
+    def test_install_writes_no_marker_when_the_start_is_unreadable(self, monkeypatch, fake_recipe_class):
+        """Driven through install() rather than grepped: the failure mode is a
+        marker carrying the WRONG time, which a source check cannot see."""
+        emitted = []
+        monkeypatch.setattr(mlflow_patches.logger, "info", lambda msg, *a: emitted.append(str(msg)))
+        monkeypatch.setattr(mlflow_patches.logger, "warning", lambda msg, *a: None)
+        monkeypatch.setattr(mlflow_patches, "_process_start_unixtime", lambda: None)
+        monkeypatch.setattr(mlflow_patches, "_snapshot_perf_offsets", lambda root: None)
+        monkeypatch.setattr(mlflow_patches, "_clear_peer_failure_markers", lambda root, **kw: None)
+        monkeypatch.setattr(mlflow_patches, "_job_in_progress", False)
+
+        mlflow_patches.install(exp_root="/tmp/x")
+
+        assert not [
+            m for m in emitted if mlflow_patches._RUN_MARKER_PREFIX in m
+        ], "an unreadable start must produce NO marker, not one carrying install time"
+
+    def test_a_file_with_no_marker_and_no_start_is_copied_whole(self, tmp_path, monkeypatch):
+        d = tmp_path / "logs" / "rank-0"
+        d.mkdir(parents=True)
+        path = d / "info.log"
+        stamp = "[20261201 10:00:00][rank-0/2][INFO] [x.py:1] : %s\n"
+        with open(path, "w") as fh:
+            fh.write(stamp % "  mlflow.tracking_uri : something (str)")
+            fh.write(stamp % "[TRAIN] step 1")
+
+        monkeypatch.setattr(mlflow_patches, "_process_start_unixtime", lambda: None)
+        trimmed, _ = mlflow_patches._trim_logs_to_this_run([str(path)], str(tmp_path / "logs"))
+        body = Path(trimmed[0]).read_text()
+        assert "tracking_uri" in body and "[TRAIN] step 1" in body
+
+
+class TestPerJobStateThisPatchAddsFollowsTheResetHook:
+    """`reset_job_state()` is the hook for per-job state, and this patch adds some:
+    `_install_wall`, and the marker emission.
+    """
+
+    def test_a_reset_lets_the_next_job_take_a_fresh_anchor(self, monkeypatch, fake_recipe_class):
+        monkeypatch.setattr(mlflow_patches, "_snapshot_perf_offsets", lambda root: None)
+        monkeypatch.setattr(mlflow_patches, "_clear_peer_failure_markers", lambda root, **kw: None)
+        monkeypatch.setattr(mlflow_patches, "_job_in_progress", False)
+        monkeypatch.setattr(mlflow_patches, "_install_wall", 0.0)
+
+        mlflow_patches.install(exp_root="/tmp/job1")
+        first = mlflow_patches._install_wall
+        assert first, "install() must set the trace anchor"
+
+        # A second job WITHOUT a reset keeps job 1's anchor, which is the
+        # documented residual.
+        mlflow_patches.install(exp_root="/tmp/job2")
+        assert mlflow_patches._install_wall == first
+
+        # After the reset, the next job takes its own.
+        mlflow_patches.reset_job_state()
+        monkeypatch.setattr(mlflow_patches, "_install_wall", 0.0)
+        mlflow_patches.install(exp_root="/tmp/job3")
+        assert mlflow_patches._install_wall, "reset_job_state must let the next job re-anchor"
+
+    def test_a_reset_lets_the_next_job_emit_its_own_marker(self, monkeypatch, fake_recipe_class):
+        emitted = []
+        monkeypatch.setattr(mlflow_patches.logger, "info", lambda msg, *a: emitted.append(str(msg)))
+        monkeypatch.setattr(mlflow_patches, "_snapshot_perf_offsets", lambda root: None)
+        monkeypatch.setattr(mlflow_patches, "_clear_peer_failure_markers", lambda root, **kw: None)
+        monkeypatch.setattr(mlflow_patches, "_job_in_progress", False)
+
+        mlflow_patches.install(exp_root="/tmp/job1")
+        mlflow_patches.reset_job_state()
+        mlflow_patches.install(exp_root="/tmp/job2")
+
+        markers = [m for m in emitted if mlflow_patches._RUN_MARKER_PREFIX in m]
+        assert len(markers) == 2, "each job after a reset must mark its own logs"
+        # Emitted again, but NOT at a new time: both carry this process's start.
+        # Asserted so the test cannot be read as promising a fresh log cut.
+        assert markers[0] == markers[1], "a reset re-emits; it does not re-time"
+
+
+class TestADstFallBackDoesNotEmptyALog:
+    """A local wall clock repeats one hour a year, and the log writes local time.
+
+    The marker carries a true unix time from /proc, so during the repeated hour
+    a line can read an hour EARLIER than it was written and fall below a cut it
+    actually postdates. That trims real lines away -- toward empty, which is the
+    one direction this module refuses everywhere else.
+    """
+
+    @staticmethod
+    def _chicago():
+        os.environ["TZ"] = "America/Chicago"
+        time.tzset()
+
+    @staticmethod
+    def _restore(previous):
+        if previous is None:
+            os.environ.pop("TZ", None)
+        else:
+            os.environ["TZ"] = previous
+        time.tzset()
+
+    def test_a_line_in_the_repeated_hour_survives(self, tmp_path):
+        previous = os.environ.get("TZ")
+        self._chicago()
+        try:
+            import datetime
+
+            # 2026-11-01 01:30 local happens twice in US Central; the run starts
+            # in the SECOND occurrence, so the cut is the later unix time.
+            ambiguous = datetime.datetime(2026, 11, 1, 1, 30, 0)
+            first, second = ambiguous.timestamp(), ambiguous.replace(fold=1).timestamp()
+            assert second - first == 3600, "picked a date that is not actually ambiguous"
+
+            logs = tmp_path / "logs" / "rank-0"
+            logs.mkdir(parents=True)
+            src = logs / "info.log"
+            src.write_text("[20261101 01:30:00][rank-0/1][INFO][x] : written in the second hour\n")
+
+            dest = tmp_path / "out.log"
+            mlflow_patches._copy_lines_since(str(src), str(dest), second)
+            assert "second hour" in dest.read_text(), "fold=0 alone would have dropped this line"
+        finally:
+            self._restore(previous)
+
+    def test_an_unambiguous_earlier_line_is_still_dropped(self, tmp_path):
+        """The fold retry must not become a blanket hour of slack: a line from
+        a genuinely earlier run still goes."""
+        previous = os.environ.get("TZ")
+        self._chicago()
+        try:
+            import datetime
+
+            logs = tmp_path / "logs" / "rank-0"
+            logs.mkdir(parents=True)
+            src = logs / "info.log"
+            src.write_text(
+                "[20261101 00:15:00][rank-0/1][INFO][x] : an earlier run\n"
+                "[20261101 01:30:00][rank-0/1][INFO][x] : this run\n"
+            )
+            cut = datetime.datetime(2026, 11, 1, 1, 30, 0).replace(fold=1).timestamp()
+            dest = tmp_path / "out.log"
+            mlflow_patches._copy_lines_since(str(src), str(dest), cut)
+            body = dest.read_text()
+            assert "this run" in body and "an earlier run" not in body
+        finally:
+            self._restore(previous)
+
+
+class TestTheMasterLogIsDatedToo:
+    """The master sink does not lead with its timestamp, and it is in scope."""
+
+    MASTER = "(PrimusMaster  pid=12345, ip=10.0.0.1) [{stamp}][root/amd][pre_trainer][INFO] : {msg}\n"
+
+    @staticmethod
+    def _stamp(offset_days):
+        return (datetime.datetime.now() + datetime.timedelta(days=offset_days)).strftime("%Y%m%d %H:%M:%S")
+
+    def _master_log(self, tmp_path):
+        master = tmp_path / "logs" / "master"
+        master.mkdir(parents=True)
+        path = master / "master-info.log"
+        path.write_text(
+            self.MASTER.format(stamp=self._stamp(-1), msg="PREVIOUS RUN")
+            + self.MASTER.format(stamp=self._stamp(0), msg="this run")
+        )
+        return path
+
+    def test_a_master_line_is_recognised_as_dated(self):
+        line = self.MASTER.format(stamp="20261101 01:30:00", msg="hello").encode()
+        assert mlflow_patches._LOG_LINE_TIME.match(line), "the master prefix must not hide the timestamp"
+
+    def test_a_worker_line_still_matches(self):
+        """The prefix is optional, so the common format must be untouched."""
+        line = b"[20261101 01:30:00][root/amd][pre_trainer][ip-x][rank-0/2][INFO] : hello\n"
+        assert mlflow_patches._LOG_LINE_TIME.match(line)
+
+    def test_the_previous_runs_master_lines_are_trimmed_away(self, tmp_path):
+        path = self._master_log(tmp_path)
+        cut = (datetime.datetime.now() - datetime.timedelta(hours=1)).timestamp()
+        dest = tmp_path / "out.log"
+        datable = mlflow_patches._copy_lines_since(str(path), str(dest), cut)
+        body = dest.read_text()
+        assert datable, "a master log must report as datable, or it is copied whole"
+        assert "this run" in body and "PREVIOUS RUN" not in body
+
+    def test_an_undatable_file_is_announced_rather_than_passed_over(self, tmp_path, caplog):
+        """The silent outcome was the real defect: copied-whole fires neither
+        the emptied nor the skipped warning, so a log carrying an earlier run
+        looked exactly like a correct one."""
+        logs = tmp_path / "logs" / "rank-0"
+        logs.mkdir(parents=True)
+        odd = logs / "info.log"
+        odd.write_text("no timestamp anywhere in this file\nnor on this line\n")
+        with caplog.at_level("WARNING"):
+            trimmed, base = mlflow_patches._trim_logs_to_this_run([str(odd)], str(tmp_path / "logs"))
+        assert trimmed and base != str(tmp_path / "logs")
+        assert any(
+            "no recognised timestamp" in r.message for r in caplog.records
+        ), "copying a file whole must say that it may carry an earlier run"
+
+
+class TestTheTempTreeNeverOutlivesTheJob:
+    """Every exit from _upload_artifacts must remove the temp tree it was handed."""
+
+    def test_nothing_to_upload_still_cleans_up(self, tmp_path, monkeypatch):
+        _fake_active_mlflow(monkeypatch)
+        import glob as globmod
+
+        logs = tmp_path / "logs" / "rank-0"
+        logs.mkdir(parents=True)
+        (logs / "info.log").write_text("something\n")
+
+        leftover = tempfile.mkdtemp(prefix="primus-mlflow-logs-")
+        monkeypatch.setattr(mlflow_patches, "_exp_root", str(tmp_path))
+        # Exactly the shape a trim that skipped every file returns.
+        monkeypatch.setattr(mlflow_patches, "_trim_logs_to_this_run", lambda f, d, m=0: ([], leftover))
+        monkeypatch.setattr(mlflow_patches.options, "flag", lambda key, default=False: "upload_logs" in key)
+
+        mlflow_patches._upload_artifacts(str(tmp_path))
+
+        assert not os.path.isdir(leftover), "the early return must remove the tree it was handed"
+        assert leftover not in globmod.glob("/tmp/primus-mlflow-logs-*")
+
+
+class TestAMarkerlessDirectoryTakesNoCut:
+    """No marker means the directory is not ours, so our clock does not apply.
+
+    ``install()`` emits a marker on EVERY rank before the loop -- confirmed on
+    a real 2-rank run, where both rank directories carried one and only the
+    launcher master's did not. So a directory without one belongs to another
+    process: the master (``initialize.py``, ``setup_logger(is_head=True)``),
+    which starts first, or a peer that died before ``before_train``. Cutting
+    either at the uploader's start empties it.
+    """
+
+    def _dir(self, tmp_path, name, filename, body, marker=None):
+        d = tmp_path / "logs" / name
+        d.mkdir(parents=True)
+        path = d / filename
+        line = f"[20261101 01:00:00][root/amd][x][INFO] : {body}\n"
+        if marker is not None:
+            line = f"[20261101 01:00:00][root/amd][x][INFO] : {mlflow_patches._run_marker(marker)}\n" + line
+        path.write_text(line)
+        return path
+
+    def test_the_masters_directory_takes_no_cut(self, tmp_path):
+        path = self._dir(tmp_path, "master", "master-info.log", "master started")
+        assert mlflow_patches._cut_for_directory([str(path)]) is None
+
+    def test_a_peer_that_died_before_install_takes_no_cut(self, tmp_path):
+        """The case the master-only exemption missed. A rank that OOMs in setup
+        never reaches before_train, so it writes its error.log and no marker --
+        and it wrote it BEFORE the uploader's process start, so the uploader's
+        clock empties exactly the evidence a FAILED run is read for."""
+        path = self._dir(tmp_path, "rank-1", "error.log", "CUDA OOM during setup")
+        assert mlflow_patches._cut_for_directory([str(path)]) is None
+
+    def test_the_peers_crash_survives_the_trim(self, tmp_path, caplog):
+        path = self._dir(tmp_path, "rank-1", "error.log", "CUDA OOM during setup")
+        with caplog.at_level("WARNING"):
+            trimmed, base = mlflow_patches._trim_logs_to_this_run([str(path)], str(tmp_path / "logs"))
+        assert base != str(tmp_path / "logs")
+        assert "CUDA OOM" in Path(trimmed[0]).read_text(), "the crash evidence was trimmed away"
+        assert any("no run marker" in r.message for r in caplog.records)
+
+    def test_a_marker_is_still_used_when_present(self, tmp_path):
+        """The rule is about ABSENCE. A directory that has one is cut by it,
+        master or not."""
+        path = self._dir(tmp_path, "master", "master-info.log", "x", marker=4242.0)
+        assert mlflow_patches._cut_for_directory([str(path)]) == 4242.0
+        peer = self._dir(tmp_path, "rank-2", "info.log", "x", marker=99.0)
+        assert mlflow_patches._cut_for_directory([str(peer)]) == 99.0
+
+    def test_the_latest_marker_in_the_directory_wins(self, tmp_path):
+        """A rotated sibling holding an earlier run's marker must not set it."""
+        d = tmp_path / "logs" / "rank-0"
+        d.mkdir(parents=True)
+        for name, when in (("info.2026-12-01.log", 100.0), ("info.log", 900.0)):
+            (d / name).write_text(f"[20261101 01:00:00][x][INFO] : {mlflow_patches._run_marker(when)}\n")
+        paths = [str(d / "info.2026-12-01.log"), str(d / "info.log")]
+        assert mlflow_patches._cut_for_directory(paths) == 900.0
+
+
+class TestACappedUploadNamesWhatItDropped:
+    """mlflow.yaml promises it, and _cap_total_size returns the list for it."""
+
+    def test_the_log_cap_warning_names_the_files(self, tmp_path, monkeypatch, caplog):
+        _fake_active_mlflow(monkeypatch)
+        logs = tmp_path / "logs"
+        for rank in range(3):
+            d = logs / f"rank-{rank}"
+            d.mkdir(parents=True)
+            (d / "info.log").write_text("x" * (500 * (rank + 1)))
+
+        monkeypatch.setattr(mlflow_patches, "_exp_root", str(tmp_path))
+        monkeypatch.setattr(mlflow_patches, "_trim_logs_to_this_run", lambda f, d, m=0: (list(f), d))
+        monkeypatch.setattr(mlflow_patches.options, "flag", lambda key, default=False: "upload_logs" in key)
+        monkeypatch.setattr(mlflow_patches.options, "integer", lambda key, default=0: 800)
+        # The cap warning is emitted before mlflow is imported, and mlflow is
+        # not installed in the unit environment. The import failing is now a
+        # pass through the finally rather than a leak -- that is finding 4's
+        # fix -- so the exception is expected here and is not what is under
+        # test.
+        with caplog.at_level("WARNING"):
+            try:
+                mlflow_patches._upload_artifacts(str(tmp_path))
+            except ModuleNotFoundError:
+                pass
+
+        capped = [r for r in caplog.records if "upload capped" in r.message]
+        assert capped, "hitting the cap must warn"
+        assert "info.log" in capped[0].message, "the operator asks WHICH ranks are missing"
+
+    def test_a_failure_importing_mlflow_stages_nothing_at_all(self, tmp_path, monkeypatch):
+        """Better than cleaning up: there is nothing to clean up.
+
+        mlflow is imported and the active run checked BEFORE the trim, so a
+        teardown that cannot upload never redacts or stages anything. The old
+        order staged up to upload_max_bytes into /tmp -- frequently tmpfs, GPUs
+        still held -- and deleted it a moment later.
+        """
+        import glob as globmod
+
+        logs = tmp_path / "logs" / "rank-0"
+        logs.mkdir(parents=True)
+        (logs / "info.log").write_text("something\n")
+
+        trimmed = []
+        real = mlflow_patches._trim_logs_to_this_run
+        monkeypatch.setattr(
+            mlflow_patches,
+            "_trim_logs_to_this_run",
+            lambda f, d, m=0: trimmed.append(f) or real(f, d, m),
+        )
+        monkeypatch.setattr(mlflow_patches, "_exp_root", str(tmp_path))
+        monkeypatch.setattr(mlflow_patches.options, "flag", lambda key, default=False: "upload_logs" in key)
+        monkeypatch.setitem(sys.modules, "mlflow", None)  # import mlflow -> ImportError
+        before = set(globmod.glob("/tmp/primus-mlflow-logs-*"))
+
+        with pytest.raises(Exception):
+            mlflow_patches._upload_artifacts(str(tmp_path))
+
+        assert not trimmed, "nothing should be redacted for a run that cannot upload"
+        assert set(globmod.glob("/tmp/primus-mlflow-logs-*")) == before
+
+    def test_no_active_run_stages_nothing_either(self, tmp_path, monkeypatch):
+        """The same, for the case that actually happens: mlflow imports fine
+        but there is no run to attach to."""
+        logs = tmp_path / "logs" / "rank-0"
+        logs.mkdir(parents=True)
+        (logs / "info.log").write_text("something\n")
+
+        trimmed = []
+        monkeypatch.setattr(
+            mlflow_patches, "_trim_logs_to_this_run", lambda f, d, m=0: trimmed.append(f) or (list(f), d)
+        )
+        monkeypatch.setattr(mlflow_patches, "_exp_root", str(tmp_path))
+        monkeypatch.setattr(mlflow_patches.options, "flag", lambda key, default=False: "upload_logs" in key)
+        _fake_active_mlflow(monkeypatch, active=False)
+
+        mlflow_patches._upload_artifacts(str(tmp_path))
+        assert not trimmed, "no active run must not cost a redaction pass"
+
+
+class TestAnEmptyLogIsNotACrossRunWarning:
+    """loguru opens all four level sinks at startup."""
+
+    def test_a_clean_run_raises_no_contamination_warning(self, tmp_path, caplog):
+        logs = tmp_path / "logs"
+        files = []
+        for rank in range(3):
+            d = logs / f"rank-{rank}"
+            d.mkdir(parents=True)
+            (d / "error.log").write_text("")  # nothing raised, as on a good run
+            (d / "info.log").write_text("[20991231 23:59:59][root/amd][x][ip-y][rank-0/3][INFO] : this run\n")
+            files += [str(d / "error.log"), str(d / "info.log")]
+
+        with caplog.at_level("WARNING"):
+            mlflow_patches._trim_logs_to_this_run(files, str(logs))
+
+        assert not [
+            r for r in caplog.records if "no recognised timestamp" in r.message
+        ], "an empty sink is not evidence of an earlier run"
+
+    def test_a_non_empty_undatable_file_still_warns(self, tmp_path, caplog):
+        """The guard must not silence the case the warning exists for."""
+        logs = tmp_path / "logs" / "rank-0"
+        logs.mkdir(parents=True)
+        odd = logs / "info.log"
+        odd.write_text("no timestamp on this line\nnor this one\n")
+        with caplog.at_level("WARNING"):
+            mlflow_patches._trim_logs_to_this_run([str(odd)], str(tmp_path / "logs"))
+        assert any("no recognised timestamp" in r.message for r in caplog.records)
+
+
+class TestABadFlagValueDoesNotStrandTheCopy:
+    """options.flag raises on a value that is neither true nor false."""
+
+    def test_a_non_boolean_flag_leaks_nothing(self, tmp_path, monkeypatch):
+        import glob as globmod
+
+        logs = tmp_path / "logs" / "rank-0"
+        logs.mkdir(parents=True)
+        (logs / "info.log").write_text("something\n")
+
+        def flag(key, default=False):
+            if key.endswith("upload_logs"):
+                return True
+            raise ValueError(f"{key} must be true or false, got 'maybe'")
+
+        monkeypatch.setattr(mlflow_patches, "_exp_root", str(tmp_path))
+        monkeypatch.setattr(mlflow_patches.options, "flag", flag)
+        before = set(globmod.glob("/tmp/primus-mlflow-logs-*"))
+
+        with pytest.raises(ValueError):
+            mlflow_patches._upload_artifacts(str(tmp_path))
+
+        assert (
+            set(globmod.glob("/tmp/primus-mlflow-logs-*")) == before
+        ), "a YAML typo must not strand a redacted copy of the logs in /tmp"
+
+
+class TestUploadRanksGovernsBothKinds:
+    """One key filters plain traces and the TraceLens report alike."""
+
+    def test_a_plain_trace_upload_is_filtered_by_it(self, tmp_path, monkeypatch, caplog):
+        """Named for both, because it governs both: a user turning on
+        upload_traces to debug a rank-7 hang otherwise gets rank 0 and no word
+        about the other seven."""
+        _fake_active_mlflow(monkeypatch)
+        traces = tmp_path / "traces"
+        traces.mkdir()
+        for rank in range(3):
+            (traces / f"rank{rank}.pt.trace.json").write_text("{}")
+
+        monkeypatch.setattr(mlflow_patches, "_exp_root", str(tmp_path))
+        monkeypatch.setattr(mlflow_patches, "_trace_dir", lambda root: str(traces))
+        monkeypatch.setattr(mlflow_patches, "_written_since_install", lambda f: list(f))
+        monkeypatch.setattr(mlflow_patches.options, "flag", lambda key, default=False: "upload_traces" in key)
+        monkeypatch.setattr(
+            mlflow_patches.options,
+            "get",
+            lambda key, default=None: [0] if key.endswith("upload_ranks") else default,
+        )
+        with caplog.at_level("INFO"):
+            try:
+                mlflow_patches._upload_artifacts(str(tmp_path))
+            except ModuleNotFoundError:
+                pass  # mlflow is absent in the unit environment
+
+        said = [r for r in caplog.records if "upload_ranks keeps" in r.message]
+        assert said, "a trace left out by the rank filter must be named, not dropped in silence"
+        assert "rank1" in said[0].message and "rank2" in said[0].message
+
+    def test_the_key_is_not_named_for_tracelens(self):
+        """It is read once and passed to both paths, so a TraceLens-shaped name
+        would describe only half of what it does."""
+        source = inspect.getsource(mlflow_patches._upload_artifacts)
+        assert "upload_ranks" in source
+        assert "tracelens_ranks" not in source
+
+
+class TestACompressedTraceGetsItsOwnReport:
+    """``rank0.pt.trace.json`` and ``rank0.pt.trace.json.gz`` are two files."""
+
+    def test_the_names_do_not_collide(self):
+        plain = mlflow_patches._strip_trace_suffix("rank0.pt.trace.json")
+        gzipped = mlflow_patches._strip_trace_suffix("rank0.pt.trace.json.gz")
+        assert plain != gzipped, "one report name means the second analysis overwrites the first"
+        assert plain == "rank0" and gzipped == "rank0.gz"
+
+    @pytest.mark.parametrize(
+        "name,expected",
+        [
+            ("rank0.pt.trace.json", "rank0"),
+            ("rank0.pt.trace.json.gz", "rank0.gz"),
+            ("rank3.json", "rank3"),
+            ("rank3.json.gz", "rank3.gz"),
+            ("something_else", "something_else"),
+        ],
+    )
+    def test_the_suffix_mapping(self, name, expected):
+        assert mlflow_patches._strip_trace_suffix(name) == expected
+
+
+class TestTheMarkerScanIsBounded:
+    """_marker_since reads backward, so a reused workspace's bulk is not read."""
+
+    def _log(self, tmp_path, name, markers, filler=0):
+        path = tmp_path / name
+        with open(path, "w") as fh:
+            for i, when in enumerate(markers):
+                fh.write(f"[20991231 23:59:59][x][INFO] : {mlflow_patches._run_marker(when)}\n")
+                if filler and i == 0:
+                    fh.write("x" * filler + "\n")
+        return path
+
+    def test_the_last_marker_wins(self, tmp_path):
+        path = self._log(tmp_path, "info.log", [1000.0, 2000.0])
+        assert mlflow_patches._marker_since(str(path)) == 2000.0
+
+    @pytest.mark.parametrize("filler", [0, 65_536 - 60, 65_536 - 30, 65_536 + 5, 200_000])
+    def test_a_marker_straddling_a_window_boundary_is_found(self, tmp_path, filler):
+        """The window is re-read from the end each time it grows, so a marker
+        cut in half by one boundary is whole inside the next."""
+        path = self._log(tmp_path, f"f{filler}.log", [1000.0, 2000.0], filler=filler)
+        assert mlflow_patches._marker_since(str(path)) == 2000.0
+
+    def test_a_markerless_file_reports_none(self, tmp_path):
+        path = tmp_path / "warning.log"
+        path.write_text("[20991231 23:59:59][x][WARNING] : nothing to see\n")
+        assert mlflow_patches._marker_since(str(path)) is None
+
+    def test_an_empty_file_reports_none(self, tmp_path):
+        path = tmp_path / "error.log"
+        path.write_text("")
+        assert mlflow_patches._marker_since(str(path)) is None
+
+
+class TestTheMarkerScanReadsLittle:
+    """How MUCH is read, which the windowing tests do not assert.
+
+    A doubling window re-read from EOF each time, so a file whose marker sits
+    near the START cost about three times its own size -- and the suite could
+    not see it, because every test checked only which marker came back.
+    """
+
+    @staticmethod
+    def _counted(path):
+        """Bytes _marker_since actually reads from ``path``."""
+        import builtins
+
+        real = builtins.open
+        total = {"n": 0}
+
+        class Counting:
+            def __init__(self, fh):
+                self._fh = fh
+
+            def read(self, *a):
+                data = self._fh.read(*a)
+                total["n"] += len(data)
+                return data
+
+            def __iter__(self):
+                for line in self._fh:
+                    total["n"] += len(line)
+                    yield line
+
+            def __getattr__(self, name):
+                return getattr(self._fh, name)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return self._fh.__exit__(*a)
+
+        builtins.open = lambda *a, **k: Counting(real(*a, **k))
+        try:
+            mlflow_patches._marker_since(path)
+        finally:
+            builtins.open = real
+        return total["n"]
+
+    def _file(self, tmp_path, name, marker_at):
+        path = tmp_path / name
+        filler = ("x" * 200 + "\n") * 2000  # comfortably past one window
+        marker = f"[20991231 23:59:59][x][INFO] : {mlflow_patches._run_marker(1_700_000_000)}\n"
+        path.write_text(marker + filler if marker_at == "start" else filler + marker)
+        return path
+
+    def test_a_marker_at_the_end_costs_about_one_window(self, tmp_path):
+        """The reused-exp_root case, which is what trimming exists for."""
+        path = self._file(tmp_path, "end.log", "end")
+        assert self._counted(str(path)) <= mlflow_patches._MARKER_SCAN_WINDOW
+
+    def test_a_marker_at_the_start_costs_about_the_file_once(self, tmp_path):
+        """Not three times it. The tail window misses, then ONE forward pass."""
+        path = self._file(tmp_path, "start.log", "start")
+        size = os.path.getsize(path)
+        read = self._counted(str(path))
+        assert read < size * 1.5, f"read {read} of a {size}-byte file"
+
+    def test_a_torn_last_marker_does_not_hide_an_earlier_one(self, tmp_path):
+        """A prefix without its digits is a torn write, not an answer.
+
+        Built past one window on purpose, so the tail window is the path that
+        sees the torn marker and the forward pass is what recovers from it.
+        """
+        path = tmp_path / "torn.log"
+        lead = ("x" * 200 + "\n") * 2000
+        path.write_text(
+            lead
+            + f"[20991231 23:59:59][x][INFO] : {mlflow_patches._run_marker(1_700_000_000)}\n"
+            + f"[20991231 23:59:59][x][INFO] : {mlflow_patches._RUN_MARKER_PREFIX} \n"
+        )
+        assert os.path.getsize(path) > mlflow_patches._MARKER_SCAN_WINDOW
+        assert mlflow_patches._marker_since(str(path)) == 1_700_000_000.0
+
+
+class TestAnEarlierRunsMarkerIsCalledOut:
+    """A directory carrying only a PREVIOUS run's marker is cut by it.
+
+    Everything in it postdates that run's start, so it survives and is attached
+    to this run -- and because the cut is not None and nothing comes back
+    empty, it looks like an ordinary successful trim. The markerless case at
+    least warns; this one said nothing.
+
+    The warning is all that changes. Nothing is cut differently, so the
+    wall-clock comparison it needs governs a log line and never an upload.
+    """
+
+    def _dir(self, tmp_path, name, marker_age_s):
+        d = tmp_path / "logs" / name
+        d.mkdir(parents=True)
+        when = time.time() - marker_age_s
+        stamp = time.strftime("%Y%m%d %H:%M:%S", time.localtime(when + 10))
+        path = d / "info.log"
+        path.write_text(
+            f"[{stamp}][x][INFO] : {mlflow_patches._run_marker(when)}\n"
+            f"[{stamp}][x][INFO] : body from that run\n"
+        )
+        return path
+
+    def test_a_days_old_marker_is_named(self, tmp_path, caplog):
+        path = self._dir(tmp_path, "rank-7", 86400)
+        with caplog.at_level("WARNING"):
+            trimmed, _ = mlflow_patches._trim_logs_to_this_run([str(path)], str(tmp_path / "logs"))
+        said = [r for r in caplog.records if "earlier run's marker" in r.message]
+        assert said, "a directory trimmed to someone else's run must say so"
+        assert "rank-7" in said[0].message
+        # Behaviour is unchanged: it is still uploaded, still redacted.
+        assert "body from that run" in Path(trimmed[0]).read_text()
+
+    def test_this_runs_own_directory_is_not_named(self, tmp_path, caplog):
+        """Ranks of one job are spawned together, so their markers differ by
+        seconds. The grace must not fire on a peer."""
+        path = self._dir(tmp_path, "rank-1", 5)
+        with caplog.at_level("WARNING"):
+            mlflow_patches._trim_logs_to_this_run([str(path)], str(tmp_path / "logs"))
+        assert not [r for r in caplog.records if "earlier run's marker" in r.message]
+
+    def test_a_markerless_directory_keeps_its_own_warning(self, tmp_path, caplog):
+        """The two cases are distinct and say different things."""
+        d = tmp_path / "logs" / "master"
+        d.mkdir(parents=True)
+        path = d / "master-info.log"
+        path.write_text("(PrimusMaster  pid=1) [20991231 23:59:59][x][INFO] : hi\n")
+        with caplog.at_level("WARNING"):
+            mlflow_patches._trim_logs_to_this_run([str(path)], str(tmp_path / "logs"))
+        messages = " ".join(r.message for r in caplog.records)
+        assert "no run marker" in messages
+        assert "earlier run's marker" not in messages
+
+
+class TestTimestampParsingIsMemoized:
+    """A log timestamp has one-second resolution, so lines share keys.
+
+    It matters most where the work is heaviest: a wholly stale rotated sibling
+    takes the "drop" path on every line, and the DST fold retry makes that two
+    conversions per line rather than one.
+    """
+
+    @staticmethod
+    def _match(stamp="20261217 09:42:41"):
+        return mlflow_patches._LOG_LINE_TIME.match(
+            f"[{stamp}][root/amd][x][ip-y][rank-0/8][INFO] : hello\n".encode()
+        )
+
+    def test_the_cached_answer_equals_the_uncached_one(self):
+        m = self._match()
+        mlflow_patches._UNIXTIME_CACHE.clear()
+        cold = mlflow_patches._line_unixtime(m)
+        warm = mlflow_patches._line_unixtime(m)
+        mlflow_patches._UNIXTIME_CACHE.clear()
+        again = mlflow_patches._line_unixtime(m)
+        assert cold == warm == again
+
+    def test_the_fold_is_part_of_the_key(self):
+        """Otherwise the retry would return the first reading and the DST
+        rescue would silently stop working."""
+        previous = os.environ.get("TZ")
+        os.environ["TZ"] = "America/Chicago"
+        time.tzset()
+        try:
+            mlflow_patches._UNIXTIME_CACHE.clear()
+            m = self._match("20261101 01:30:00")  # occurs twice that day
+            first = mlflow_patches._line_unixtime(m)
+            second = mlflow_patches._line_unixtime(m, fold=1)
+            assert second - first == 3600
+        finally:
+            if previous is None:
+                os.environ.pop("TZ", None)
+            else:
+                os.environ["TZ"] = previous
+            time.tzset()
+
+    def test_a_trim_starts_from_an_empty_cache(self, tmp_path):
+        """A conversion is local-time dependent, so nothing may be reused
+        across a TZ that changed underneath it. Keeping the cache for the
+        process would do exactly that -- measured at six hours wrong."""
+        mlflow_patches._UNIXTIME_CACHE[("sentinel", 0)] = 1.0
+        logs = tmp_path / "logs" / "rank-0"
+        logs.mkdir(parents=True)
+        (logs / "info.log").write_text("[20991231 23:59:59][x][INFO] : hi\n")
+        mlflow_patches._trim_logs_to_this_run([str(logs / "info.log")], str(tmp_path / "logs"))
+        assert ("sentinel", 0) not in mlflow_patches._UNIXTIME_CACHE
+
+    def test_the_cache_is_bounded(self):
+        """A long run has many distinct seconds; the bound costs a miss, never
+        a wrong answer."""
+        mlflow_patches._UNIXTIME_CACHE.clear()
+        for minute in range(60):
+            for second in range(60):
+                mlflow_patches._line_unixtime(self._match(f"20261217 09:{minute:02d}:{second:02d}"))
+        assert len(mlflow_patches._UNIXTIME_CACHE) <= mlflow_patches._UNIXTIME_CACHE_MAX
+        assert mlflow_patches._UNIXTIME_CACHE, "the cache must actually be used"

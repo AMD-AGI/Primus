@@ -23,6 +23,19 @@ adds the four things upstream has no opinion about:
 * **A ``perf/*`` run summary** -- mean step time, harmonic-mean samples/s/GPU
   and peak memory, parsed from the run's own log after the loop returns, so it
   costs the run nothing and cannot perturb what it measures.
+* **End-of-run artifacts** -- the per-rank logs, the profiler traces and
+  TraceLens reports built from them, uploaded from ``_finalize`` after the loop
+  returns, so no upload can inflate a step time. Logs default on; traces and
+  TraceLens cost real storage and are opt-in.
+
+**Uploaded logs are redacted, which is a different gate from the param one.**
+``_publishable`` screens params; nothing screens a file's CONTENTS.
+``log_dict_aligned`` writes the whole resolved config after ``${VAR}``
+substitution, so a ``tracking_uri: ${MLFLOW_TRACKING_URI}`` reaches the log with
+the token in it. ``_copy_lines_since`` therefore passes every copied line
+through ``redact_secrets``. A backstop, not a guarantee -- see
+``primus/core/utils/log_redact.py``, which also says why it is separate from the
+param-side ``secret_filter``.
 
 Gated on ``primus_mlflow.enable``, false by default: a Primus run must not
 start contacting a tracking server because this module exists. The gate is the
@@ -51,13 +64,17 @@ allow-list) and is stripped before AutoModel sees it.
 
 from __future__ import annotations
 
+import ast
+import datetime
 import glob
 import logging
 import math
 import os
+import re
 import shutil
 import signal
 import sys
+import tempfile
 import time
 from importlib import metadata
 from typing import Any, Dict, Iterable, Mapping, Optional, Sequence
@@ -66,6 +83,7 @@ from primus.backends.automodel import options
 from primus.backends.automodel.profiling.torch_profiler import LOOP_WRAPPED_FLAG
 from primus.core.patches import PatchContext, patch_results, register_patch
 from primus.core.utils.git_metadata import collect_git_metadata
+from primus.core.utils.log_redact import redact_secrets
 from primus.core.utils.secret_filter import looks_like_secret
 from primus.tools.metrics.automodel_log import (
     compute_averages,
@@ -143,6 +161,12 @@ options.declare(
     "env_allowlist_extra",
     "summary",
     "logged_model_name",
+    "upload_logs",
+    "upload_traces",
+    "upload_tracelens_report",
+    "upload_ranks",
+    "tracelens_output_format",
+    "upload_max_bytes",
 )
 
 # Environment captured as run params. An allow-list, not a deny-list: a deny-list
@@ -1662,6 +1686,907 @@ def _log_run_summary(exp_root: Optional[str]) -> None:
         logger.warning("[PrimusMLflow] failed to log the run summary: %s", exc)
 
 
+# ---------------------------------------------------------------------------
+# End-of-run artifacts
+#
+# Ported from, not shared with, the Megatron equivalent: importing that module
+# runs ``primus/backends/megatron/__init__.py``, which registers the Megatron
+# adapter, trainers and patches as a side effect. Shapes deliberately mirror it.
+# ---------------------------------------------------------------------------
+
+_TRACE_PATTERNS: Sequence[str] = ("*.pt.trace.json", "*.pt.trace.json.gz")
+
+# Every log level, which is NOT the summary's one-file-per-rank glob. The four
+# sinks are nested supersets (debug contains info contains warning), so this
+# uploads the same bytes about twice -- kept on purpose, so the artifact tree
+# mirrors the run's own log directory, and because upload_max_bytes already
+# handles size per run. Only the SUMMARY must avoid the duplication, since
+# counting a [TRAIN] line twice changes a published number.
+_UPLOAD_LOG_PATTERNS: Sequence[str] = ("*.log",)
+
+
+# Rank extraction from a trace filename. The first pattern is AutoModel's own --
+# torch_profiler writes ``rank0.pt.trace.json``, no separator before the digit,
+# which none of the Megatron patterns match. The rest resolve other tooling.
+_RANK_PATTERNS: Sequence[Any] = (
+    re.compile(r"(?:^|[^A-Za-z0-9])rank(\d+)\."),
+    re.compile(r"rank_(\d+)[_.]"),
+    re.compile(r"rank\[(\d+)\]"),
+)
+
+
+# Traces from a multinode run reach gigabytes, and they are uploaded from one
+# process at the end of a job. Cap the total rather than discovering the limit
+# as a timeout. Megatron's version has no cap; this is an addition, not a port.
+_DEFAULT_UPLOAD_MAX_BYTES = 2 * 1024**3
+
+
+def _extract_rank(filename: str) -> Optional[int]:
+    """Rank encoded in a trace filename, or None when it carries no rank."""
+    for pattern in _RANK_PATTERNS:
+        match = pattern.search(filename)
+        if match:
+            return int(match.group(1))
+    return None
+
+
+def _normalize_ranks(raw: Any) -> Optional[Sequence[int]]:
+    """Rank filter as a sorted list, ``None`` for "every rank", ``[]`` for none.
+
+    Tolerates the string form a YAML or CLI override can produce. An unparseable
+    value disables the filter rather than silently uploading nothing, because
+    "all traces" is the recoverable mistake and "no traces" is not.
+    """
+    if raw is None:
+        return None
+    if isinstance(raw, str):
+        try:
+            raw = ast.literal_eval(raw)
+        except (ValueError, SyntaxError):
+            logger.warning("[PrimusMLflow] could not parse upload_ranks %r; uploading all ranks", raw)
+            return None
+    # A bare scalar means that one rank. Falling through to "all ranks" here
+    # would invert the intent of `upload_ranks: 0` and upload the gigabytes
+    # the config comment warns about -- the narrowest possible request read as
+    # the widest.
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        raw = [raw]
+    if not isinstance(raw, (list, tuple)):
+        logger.warning("[PrimusMLflow] upload_ranks is not a list; uploading all ranks")
+        return None
+
+    ranks = []
+    for item in raw:
+        if isinstance(item, bool):
+            continue
+        try:
+            value = int(item)
+        except (TypeError, ValueError):
+            continue
+        if value >= 0:
+            ranks.append(value)
+
+    # Asked for ranks, parsed none of them: that is an unparseable filter, not a
+    # request for nothing, and returning [] here would upload zero traces -- the
+    # outcome this function exists to avoid. An explicitly empty list still means
+    # none, because that one is deliberate.
+    if raw and not ranks:
+        logger.warning("[PrimusMLflow] no usable rank in upload_ranks %r; uploading all ranks", raw)
+        return None
+    return sorted(set(ranks))
+
+
+def _filter_by_rank(files: Sequence[str], ranks: Optional[Sequence[int]]) -> list:
+    """Keep only traces whose filename names a rank in ``ranks``."""
+    if ranks is None:
+        return list(files)
+    if not ranks:
+        return []
+    wanted = set(ranks)
+    return [f for f in files if _extract_rank(os.path.basename(f)) in wanted]
+
+
+def _file_size(path: str) -> int:
+    """Size in bytes, or 0 if it cannot be read.
+
+    0 rather than raising, deliberately: the usual cause is a rotation between
+    the glob and here, and 0 means the cap keeps it, so a transient stat
+    failure never drops a real log. A file genuinely gone fails again at the
+    copy, which skips it by name.
+    """
+    try:
+        return os.path.getsize(path)
+    except OSError:
+        return 0
+
+
+def _cap_total_size(files: Sequence[str], max_bytes: int, smallest_first: bool = True) -> tuple:
+    """Split ``files`` into (kept, dropped) so the kept total stays under the cap.
+
+    ``smallest_first`` suits traces, which are interchangeable per rank. It is
+    INVERTED for logs: rank 0's is the biggest AND the only one carrying the
+    [TRAIN] and [PERF] lines, so smallest-first would drop the file worth
+    keeping. For the nested sinks largest-first keeps debug.log over info.log,
+    which is right -- debug already contains every line info would have.
+
+    Returns the dropped list because the caller names it: a silent truncation
+    reads as "this is everything".
+
+    **Caps the TOTAL, not any single file.** The first file is kept whatever
+    its size, so "never upload nothing" wins over the budget.
+    """
+    if max_bytes <= 0:
+        return list(files), []
+
+    sizes = {path: _file_size(path) for path in files}
+    kept, dropped, total = [], [], 0
+    for path in sorted(files, key=lambda p: sizes[p], reverse=not smallest_first):
+        size = sizes[path]
+        if total + size > max_bytes and kept:
+            dropped.append(path)
+            continue
+        kept.append(path)
+        total += size
+    return sorted(kept), sorted(dropped)
+
+
+# A line every rank writes into its OWN log at install, carrying that rank's
+# process-start unix time. A cut taken from these compares a clock only with
+# lines the same host wrote, which is what makes trimming safe on multinode.
+#
+# It CARRIES the time rather than being the cut point: the patch installs at
+# before_train, while the config dump is already in the file -- exactly the
+# lines the redaction exists for. And the cut is per RANK DIRECTORY (see
+# _cut_for_directory), or a rotated sibling cuts itself at an earlier run's
+# start and ships all of it.
+#
+# Written at INFO, so warning.log and error.log inherit their directory's.
+# Emitted once per job; none at all when the start is unknown.
+#
+# Residual: two JOBS in one process share a process start, so the second cannot
+# exclude the first's lines.
+_RUN_MARKER_PREFIX = "[PrimusMLflow] ===== run marker: this run's log starts at unix time"
+_RUN_MARKER_PREFIX_BYTES = _RUN_MARKER_PREFIX.encode("utf-8")
+# How much older than our own start a directory's marker may be before it is
+# called out as an earlier run's. Ranks of one job are spawned together, so
+# their process starts differ by seconds; a previous run is minutes or more.
+# This governs a WARNING only -- never what is uploaded or where it is cut --
+# which is why a wall-clock comparison is acceptable here and nowhere else in
+# this file.
+_STALE_MARKER_GRACE = 600.0
+
+# First window _marker_since reads from the end; larger than a log line, so the
+# common case is one read.
+_MARKER_SCAN_WINDOW = 64 * 1024
+_RUN_MARKER_RE = re.compile(re.escape(_RUN_MARKER_PREFIX).encode("utf-8") + rb"\s+([0-9]+(?:\.[0-9]+)?)")
+
+
+def _run_marker(started: float) -> str:
+    """The marker line this rank writes into its own log at install."""
+    return f"{_RUN_MARKER_PREFIX} {started:.0f} ====="
+
+
+# The timestamp every Primus log line carries, e.g. "[20261217 09:42:41]".
+# Matched on bytes: these files are read in binary so a decode error in one line
+# cannot stop the copy. Still used for files that carry no marker.
+#
+# NOT always first on the line: core/utils/logger.py's master_file_sink_format
+# leads with "(PrimusMaster  pid=..., ip=...) ", and those sinks land in
+# exp_root/logs/master/, inside the tree _find_files globs. Anchored at ^\[ it
+# matched nothing there, so every master line read as undatable and the file was
+# copied whole -- a second run attaching the first run's master log, silently.
+_LOG_LINE_TIME = re.compile(
+    rb"^(?:\(PrimusMaster[^)]*\)\s*)?\[(\d{4})(\d{2})(\d{2}) (\d{2}):(\d{2}):(\d{2})\]"
+)
+
+
+def _last_marker_in(chunk: bytes) -> Optional[float]:
+    """The time carried by the last marker in ``chunk``, or None.
+
+    None covers "no marker" and "a torn one" alike, and the caller treats both
+    the same way: it falls through to a forward pass over the whole file, which
+    finds any earlier well-formed marker. So a prefix written without its
+    digits costs a slower read, never a wrong cut.
+    """
+    at = chunk.rfind(_RUN_MARKER_PREFIX_BYTES)
+    if at == -1:
+        return None
+    match = _RUN_MARKER_RE.search(chunk, at)
+    return float(match.group(1)) if match else None
+
+
+def _marker_since(path: str) -> Optional[float]:
+    """Unix time carried by this file's own run marker, or None if it has none.
+
+    The LAST marker in the file, because the file outlives the run: an earlier
+    run in the same workspace left its own further up.
+
+    An unreadable file reads as markerless rather than raising, so one bad file
+    cannot cost the directory its cut; a peer normally carries the same marker.
+    Residual: if the only marker-bearing file is the unreadable one, the
+    directory falls back to an older sibling's and ships more than this run.
+    """
+    # The TAIL first, then one forward pass. The tail answers when the run
+    # logged less than a window after before_train; anything busier falls
+    # through to the forward pass, which is the cost floor either way. Doubling
+    # the window instead re-reads from EOF each time, costing about three times
+    # the file when its marker is near the START.
+    try:
+        with open(path, "rb") as handle:
+            handle.seek(0, os.SEEK_END)
+            end = handle.tell()
+            if end > _MARKER_SCAN_WINDOW:
+                handle.seek(end - _MARKER_SCAN_WINDOW)
+                found = _last_marker_in(handle.read(_MARKER_SCAN_WINDOW))
+                if found is not None:
+                    return found
+            handle.seek(0)
+            found = None
+            for raw in handle:
+                # Cheap substring test before the regex: nearly every line of
+                # every uploaded log contains no marker.
+                if _RUN_MARKER_PREFIX_BYTES in raw and _RUN_MARKER_RE.search(raw):
+                    found = float(_RUN_MARKER_RE.search(raw).group(1))
+            return found
+    except OSError:
+        return None
+    return None
+
+
+def _process_start_unixtime() -> Optional[float]:
+    """This process's start, floored to the second, or None if it cannot be read.
+
+    Floored because the log carries whole seconds: a line written a fraction
+    after start would otherwise compare as earlier and be dropped.
+
+    None rather than an approximation. An anchor later than the run's own first
+    lines drops them, and the empty result is indistinguishable from a run that
+    logged nothing; the caller uploads in full instead.
+    """
+    try:
+        with open("/proc/self/stat", "rb") as handle:
+            # The comm field can contain spaces and parentheses; everything
+            # after the final ")" is positional.
+            fields = handle.read().rsplit(b")", 1)[1].split()
+        start_ticks = int(fields[19])  # field 22, less the first two
+        with open("/proc/stat", "rb") as handle:
+            for line in handle:
+                if line.startswith(b"btime"):
+                    boot = int(line.split()[1])
+                    break
+            else:
+                return None
+        started = boot + start_ticks / os.sysconf("SC_CLK_TCK")
+    except (OSError, ValueError, IndexError):
+        return None
+    # A nonsense anchor would empty every log, so refuse it.
+    if not (0 < started <= time.time()):
+        return None
+    return float(int(started))
+
+
+def _cut_for_directory(paths: Sequence[str]) -> Optional[float]:
+    """The cut for one rank directory: the LATEST marker any of its files carries.
+
+    Per DIRECTORY, not per file: ``*.log`` matches loguru's rotated siblings,
+    and in a reused ``exp_root`` such a sibling holds an earlier run's marker
+    and none of this run's -- read per file it would cut itself at that run's
+    start and ship all of it. One host writes a rank directory, so the maximum
+    crosses no clock.
+
+    **No marker means NO cut.** ``install()`` writes one into this process's own
+    directory, so a directory without one belongs to another process: the
+    launcher master, which starts first, or a peer that died before
+    ``before_train``. Cutting either at the uploader's clock empties it -- for
+    the peer, the ``error.log`` of exactly the FAILED run it explains. Copied
+    whole instead, which the caller announces.
+    """
+    markers = [m for m in (_marker_since(p) for p in paths) if m is not None]
+    return max(markers) if markers else None
+
+
+# Parsed timestamps, keyed on the matched text and the fold. Bounded because a
+# long run has many distinct seconds; the bound costs a miss, never a wrong
+# answer. Cleared at the start of each trim -- see _line_unixtime.
+_UNIXTIME_CACHE: Dict[tuple, float] = {}
+_UNIXTIME_CACHE_MAX = 100_000
+
+
+def _line_unixtime(match: Any, fold: int = 0) -> float:
+    """Unix time for a matched log timestamp, read as local time, as it is written.
+
+    A local wall clock is ambiguous for one hour a year: a DST fall-back reading
+    occurs twice, and a naive datetime resolves to the FIRST, so a line from the
+    second can fall below a cut it postdates. ``fold=1`` selects the later
+    reading, asked for only when the first says "drop" -- the one case it can
+    change, since it moves a line only forward.
+
+    Memoized on the parsed fields: a timestamp has one-second resolution, so
+    consecutive lines share a key, and a wholly stale sibling takes the drop
+    path on every line. Cleared per trim, because a conversion depends on local
+    time and nothing should survive a ``TZ`` that changed underneath it.
+    """
+    key = (match.group(0), fold)
+    hit = _UNIXTIME_CACHE.get(key)
+    if hit is not None:
+        return hit
+    year, month, day, hour, minute, second = (int(g) for g in match.groups())
+    value = datetime.datetime(year, month, day, hour, minute, second, fold=fold).timestamp()
+    if len(_UNIXTIME_CACHE) < _UNIXTIME_CACHE_MAX:
+        _UNIXTIME_CACHE[key] = value
+    return value
+
+
+def _copy_lines_since(src_path: str, dest_path: str, since: Optional[float]) -> bool:
+    """Copy this run's lines into ``dest_path``, redacted. False if undatable.
+
+    Lines are selected by the timestamp each carries, against ``since`` from
+    ``_cut_for_directory``; ``None`` copies the file whole rather than emptying
+    it. A line with no timestamp inherits the previous line's verdict, so a
+    traceback travels with the header that dated it.
+
+    **Every copied line goes through ``redact_secrets``.** The uploaded log is
+    the one artifact bypassing the publish-time gate: ``_publishable`` screens
+    params, nothing screens a file's contents, and ``log_dict_aligned`` writes
+    the whole resolved config -- so a ``tracking_uri: ${MLFLOW_TRACKING_URI}``
+    lands here with its credential substituted in.
+
+    Decoded with ``surrogateescape`` and re-encoded the same way, so a line that
+    is not valid UTF-8 round-trips rather than being mangled.
+    """
+
+    def _write(handle, raw: bytes) -> None:
+        handle.write(
+            redact_secrets(raw.decode("utf-8", "surrogateescape")).encode("utf-8", "surrogateescape")
+        )
+
+    saw_timestamp = False
+    # True, not False: a rotated sibling starts at a 10 MB byte boundary rather
+    # than a record boundary, so its first lines can be the tail of a traceback
+    # with no timestamp of their own. Keeping them matches the policy everywhere
+    # else here -- degrade over-inclusive, never toward empty.
+    keep = True
+    with open(src_path, "rb") as src, open(dest_path, "wb") as out:
+        for raw in src:
+            match = _LOG_LINE_TIME.match(raw)
+            if match:
+                saw_timestamp = True
+                if since is None:
+                    keep = True
+                else:
+                    try:
+                        keep = _line_unixtime(match) >= since
+                        if not keep:
+                            # Only now is the DST fold worth asking about: it
+                            # can only move a line LATER, so it can only turn a
+                            # drop into a keep. See _line_unixtime.
+                            keep = _line_unixtime(match, fold=1) >= since
+                    except ValueError:  # pragma: no cover - impossible date in a log
+                        keep = True
+            if keep:
+                _write(out, raw)
+    return saw_timestamp
+
+
+def _trim_logs_to_this_run(files: Sequence[str], logs_dir: str, max_bytes: int = 0) -> tuple:
+    """Copy each log's THIS-RUN lines into a temp tree. Returns (files, base).
+
+    Logs are appended across runs in one workspace, so uploading whole would
+    mix earlier ones into an artifact a reader takes for this run's.
+
+    Selected per LINE, by each line's timestamp, against one cut per rank
+    directory (``_cut_for_directory``). Not a byte offset: ranks other than 0
+    log only during startup, so nothing taken at train-loop entry bounds them.
+
+    Every degradation is toward over-inclusive -- an undatable file, or a
+    markerless directory whose process start is also unreadable, is copied
+    whole, and a mid-copy failure falls back to the originals. A file in a
+    directory where SOME file carries a marker cannot be wrongly emptied, since
+    one host wrote both. One emptied file is CORRECT: a rotated sibling trims
+    to nothing, and the ``emptied`` warning cannot tell the two apart.
+
+    **The fallback to the originals skips the redaction** -- the one path
+    shipping something less screened, so its warning says so.
+    """
+    if not files:
+        return list(files), logs_dir
+
+    base = None
+    try:
+        # Inside the try: this runs before the summary is published, so an
+        # escape here would cost the perf/* metrics too.
+        # One cut per rank DIRECTORY -- see _cut_for_directory -- resolved
+        # lazily. _cut_for_directory reads each file to the end, so computing
+        # every directory up front would read every byte of every log before
+        # the budget below has excluded anything.
+        by_directory: Dict[str, list] = {}
+        for path in files:
+            by_directory.setdefault(os.path.dirname(path), []).append(path)
+        cuts: Dict[str, Optional[float]] = {}
+
+        def cut_for(directory: str) -> Optional[float]:
+            if directory not in cuts:
+                cuts[directory] = _cut_for_directory(by_directory[directory])
+            return cuts[directory]
+
+        # Ours, for the stale check below. Not an anchor: nothing is cut by it.
+        ours = _process_start_unixtime()
+        _UNIXTIME_CACHE.clear()
+
+        emptied = []
+        stale = []
+        undated = []
+        unanchored = []
+        over_budget = []
+        unreadable = []
+        trimmed = []
+        copied_bytes = 0
+        # Largest original first, which is the order the log cap keeps in: a
+        # trimmed file is never bigger than its original, so this copies what
+        # the cap would most likely keep before it reaches the budget below.
+        for path in sorted(files, key=_file_size, reverse=True):
+            if max_bytes > 0 and copied_bytes >= max_bytes:
+                # The /tmp tree is bounded, not just the upload. Trimming before
+                # capping is right for measurement -- only a trimmed file has
+                # the size the cap should judge -- but it means the COPY runs
+                # before any limit applies, and a multinode run whose trimmed
+                # slice is still tens of GB would otherwise fill /tmp, which is
+                # often tmpfs. Past the budget the cap would drop these anyway.
+                over_budget.append(os.path.relpath(path, logs_dir))
+                continue
+            if base is None:
+                # Lazily: a run with nothing to trim must not leave an empty
+                # /tmp/primus-mlflow-logs-* behind, since the cleanup downstream
+                # only fires on a temp tree that reached the caller.
+                base = tempfile.mkdtemp(prefix="primus-mlflow-logs-")
+            dest = os.path.join(base, os.path.relpath(path, logs_dir))
+            try:
+                os.makedirs(os.path.dirname(dest), exist_ok=True)
+                cut = cut_for(os.path.dirname(path))
+                if cut is not None and ours is not None and ours - cut > _STALE_MARKER_GRACE:
+                    # The directory carries a marker, so it is cut and looks
+                    # trimmed -- but the marker is an earlier RUN's, which
+                    # happens when this run does not write here at all (fewer
+                    # ranks than last time, a renamed module directory). Its
+                    # whole content then postdates that run's start and is
+                    # attached to this one, and unlike the markerless case
+                    # nothing else says so. Still redacted: this is
+                    # attribution, not leakage.
+                    stale.append(os.path.relpath(path, logs_dir))
+                if cut is None:
+                    # No marker, so no process of ours wrote here: the launcher
+                    # master, or a peer that died before before_train. Copied
+                    # whole, so it can carry an earlier run's lines in a reused
+                    # exp_root, and that is said rather than left to look like
+                    # an ordinary trim.
+                    unanchored.append(os.path.relpath(path, logs_dir))
+                datable = _copy_lines_since(path, dest, cut)
+                size = os.path.getsize(dest)
+            except Exception as exc:
+                # Per FILE, so one bad file costs only itself. Under one try
+                # for the whole loop, a rotation between the glob and the copy
+                # -- a real window at teardown -- uploaded EVERY log unredacted.
+                # Skipping fails closed and names the file.
+                #
+                # Exception, not OSError: redact_secrets runs per line inside
+                # this block, so catching only OSError would route exactly the
+                # redaction failures to the unredacted fallback.
+                logger.warning("[PrimusMLflow] skipping %s, could not trim it: %s", path, exc)
+                unreadable.append(os.path.relpath(path, logs_dir))
+                continue
+            if not datable:
+                # Nothing datable: an unrecognised format, or continuation
+                # lines. Already copied WHOLE (keep starts True), and not via
+                # shutil.copyfile, which would hand back the one unredacted
+                # file. Said out loud, because copied-whole can carry an
+                # earlier run's lines and fires neither the emptied nor the
+                # skipped warning. An EMPTY file is not this case: loguru opens
+                # all four sinks at startup, so error.log is empty on a clean
+                # run and would warn once per rank.
+                if _file_size(path) > 0:
+                    undated.append(os.path.relpath(path, logs_dir))
+            elif size == 0 and _file_size(path) > 0:
+                # Every line predates this run. Legitimate for, say, an
+                # error.log on a run that raised nothing -- but it is also what
+                # a bad anchor looks like, so say which files rather than
+                # letting an empty artifact pass in silence.
+                emptied.append(os.path.relpath(path, logs_dir))
+            copied_bytes += size
+            trimmed.append(dest)
+        # Two separate lists, two separate warnings: a file left out for
+        # budget and one that could not be read are different facts.
+        if over_budget:
+            logger.warning(
+                "[PrimusMLflow] stopped trimming at %d bytes (%s.upload_max_bytes); %d log(s) not "
+                "uploaded: %s",
+                copied_bytes,
+                _SECTION,
+                len(over_budget),
+                ", ".join(sorted(over_budget)),
+            )
+        if unreadable:
+            logger.warning(
+                "[PrimusMLflow] %d log(s) could not be trimmed and are not uploaded: %s",
+                len(unreadable),
+                ", ".join(sorted(unreadable)),
+            )
+        if stale:
+            logger.warning(
+                "[PrimusMLflow] %d log(s) carry only an earlier run's marker and are uploaded as "
+                "trimmed to it, so they may belong to that run rather than this one: %s",
+                len(stale),
+                ", ".join(sorted(stale)),
+            )
+        if unanchored:
+            logger.warning(
+                "[PrimusMLflow] %d log(s) are written by a process that leaves no run marker and "
+                "are uploaded whole, so they may include lines from an earlier run in this "
+                "exp_root: %s",
+                len(unanchored),
+                ", ".join(sorted(unanchored)),
+            )
+        if undated:
+            logger.warning(
+                "[PrimusMLflow] %d log(s) carry no recognised timestamp and are uploaded whole, so "
+                "they may include lines from an earlier run in this exp_root: %s",
+                len(undated),
+                ", ".join(sorted(undated)),
+            )
+        if base is None:
+            return list(files), logs_dir
+        if emptied:
+            logger.info(
+                "[PrimusMLflow] %d log(s) had no lines from this run: %s",
+                len(emptied),
+                ", ".join(sorted(emptied)),
+            )
+        return trimmed, base
+    except Exception as exc:
+        logger.warning(
+            "[PrimusMLflow] could not trim logs to this run, uploading in full and unredacted: %s", exc
+        )
+        # Falling back orphans whatever was copied: the caller only cleans up
+        # a base it was handed. What still reaches here, now every per-file
+        # failure is skipped above, is a failure belonging to no single file --
+        # realistically tempfile.mkdtemp, which raises before `base` is set, so
+        # the cleanup below is defence rather than a tested path.
+        if base is not None:
+            shutil.rmtree(base, ignore_errors=True)
+        return list(files), logs_dir
+
+
+def _upload_files(mlflow: Any, files: Sequence[str], base_dir: str, artifact_path: str) -> int:
+    """Upload each file, preserving its path under ``base_dir``. Returns the count.
+
+    Per-file try/except: one unreadable trace must not cost the other nineteen.
+
+    **Serial, which is sized for a single node.** One ``log_artifact`` is one
+    round trip, and ``upload_max_bytes`` bounds bytes rather than file count, so
+    the cost scales with ranks x sinks: negligible for one node, tens of seconds
+    for a large multinode job against a remote artifact store, with the
+    allocation still held. A thread pool would hide that latency, but it needs
+    ``MlflowClient().log_artifact(run_id, ...)`` -- the fluent call resolves an
+    active run from ambient state -- and has to keep this per-file isolation.
+    Left for a follow-up with a measurement against a real server behind it.
+    """
+    uploaded = 0
+    for path in files:
+        try:
+            rel_dir = os.path.dirname(os.path.relpath(path, base_dir))
+            subpath = os.path.join(artifact_path, rel_dir) if rel_dir else artifact_path
+            mlflow.log_artifact(path, artifact_path=subpath)
+            uploaded += 1
+        except Exception as exc:
+            logger.warning("[PrimusMLflow] failed to upload %s: %s", path, exc)
+    return uploaded
+
+
+# Wall clock when the patch installed; anchors the trace/report "this run only"
+# filter. See _written_since_install.
+_install_wall: float = 0.0
+
+
+def _written_since_install(files: Sequence[str]) -> list:
+    """Keep only files written by THIS run.
+
+    exp_root is reused between runs and the profiler overwrites
+    ``rank{N}.pt.trace.json`` in place, so a run that ends before the profiler's
+    active window completes finds the PREVIOUS run's trace sitting there and
+    uploads it as its own. Logs avoid this with per-line timestamps; a trace is
+    a blob, so mtime is what there is. Without an anchor, nothing is filtered.
+
+    An unreadable mtime DROPS the file -- the opposite direction from the size
+    cap, because keeping it could upload a previous run's trace as this one's.
+    """
+    if not _install_wall:
+        return list(files)
+    kept = []
+    for path in files:
+        try:
+            if os.path.getmtime(path) >= _install_wall:
+                kept.append(path)
+        except OSError:
+            continue
+    return kept
+
+
+def _trace_dir(exp_root: Optional[str]) -> Optional[str]:
+    """Where ``torch_profiler`` writes traces, asked of the profiler itself.
+
+    Resolving the path here independently would mean two definitions of the same
+    directory that drift apart the first time either changes.
+    """
+    try:
+        from primus.backends.automodel.profiling import torch_profiler
+
+        out_dir = torch_profiler.resolve_output_dir(
+            options.string("primus_profiler.output_dir", "diffusion_profile"), exp_root
+        )
+    except Exception as exc:
+        logger.debug("[PrimusMLflow] could not resolve the profiler output dir: %s", exc)
+        return None
+    tag = options.string("primus_profiler.tag", "run")
+    return os.path.join(out_dir, tag)
+
+
+def _upload_artifacts(exp_root: Optional[str]) -> None:
+    """Attach logs, traces and TraceLens reports to the run.
+
+    Called after the train loop returns, so no upload can inflate a step time.
+    The ``perf/*`` summary is NOT published here -- ``_log_run_summary`` owns it
+    and ``_finalize`` calls that first, so the two cannot disagree about the
+    run's numbers or publish them twice.
+
+    Each step is independently guarded and the whole body is best-effort: a
+    tracking server having a bad day must not fail a finished training run. The
+    per-step guards are not re-wrapping what ``run_patches`` already catches --
+    they keep a partial upload from discarding the parts that did succeed.
+    """
+    max_bytes = options.integer(f"{_SECTION}.upload_max_bytes", _DEFAULT_UPLOAD_MAX_BYTES)
+    # Governs traces AND the TraceLens report, so it is named for neither.
+    ranks = _normalize_ranks(options.get(f"{_SECTION}.upload_ranks", None))
+
+    # NOT os.path.join(exp_root or "", "logs"), which yields a RELATIVE "logs"
+    # and resolves against the process CWD -- and a repository checkout has one.
+    # That would trim, redact and upload an unrelated tree as this run's logs,
+    # and the artifact would look entirely plausible. _sizes_of_logs and
+    # _log_run_summary decline for the same reason; this is the third caller of
+    # the same hazard, so it declines the same way.
+    logs_dir = os.path.join(exp_root, "logs") if exp_root else None
+
+    def capped(found: Sequence[str], kind: str, smallest_first: bool = True) -> list:
+        kept, dropped = _cap_total_size(found, max_bytes, smallest_first)
+        if dropped:
+            # NAMED, not counted. mlflow.yaml promises "whatever is dropped is
+            # named in a warning rather than omitted silently", and
+            # _cap_total_size returns the list for this reason -- a 16-rank run
+            # that hits the cap otherwise tells the operator nine files are
+            # missing without saying which ranks, which is the question they
+            # are about to ask.
+            logger.warning(
+                "[PrimusMLflow] %s upload capped at %d bytes: %d file(s) omitted: %s",
+                kind,
+                max_bytes,
+                len(dropped),
+                ", ".join(
+                    sorted(os.path.basename(os.path.dirname(d)) + "/" + os.path.basename(d) for d in dropped)
+                ),
+            )
+        return kept
+
+    # Logs default ON, unlike traces and TraceLens reports: the log is where the
+    # [TRAIN] lines, patch results and warnings live, and it is a few MB per rank
+    # against hundreds for a trace. The size cap still applies.
+    log_files: list = []
+    log_base = logs_dir
+    # All three read HERE, before the trim has anything to clean up.
+    # options.flag raises on a non-boolean, and these were read after the temp
+    # tree existed and before the try that removes it, so `upload_traces: maybe`
+    # stranded a redacted copy of the logs in /tmp.
+    want_logs = options.flag(f"{_SECTION}.upload_logs", True)
+    want_traces = options.flag(f"{_SECTION}.upload_traces", False)
+    # ``and exp_root`` because _upload_tracelens declines without one -- it
+    # would otherwise create a reports directory in the process CWD.
+    want_tracelens = bool(exp_root) and options.flag(f"{_SECTION}.upload_tracelens_report", False)
+
+    # NOTHING TO DO still returns without importing mlflow, which is the point
+    # of reading the flags first: a run that can do nothing says so without
+    # warning about an inactive run on its way to finding out.
+    if not (want_logs or want_traces or want_tracelens):
+        return
+
+    # But once there IS something to do, check for a run BEFORE trimming. The
+    # trim redacts and stages up to upload_max_bytes into /tmp, which is often
+    # tmpfs, with the GPUs still held -- all of it thrown away a moment later
+    # if no run is active. The import is the same one the upload needs.
+    import mlflow
+
+    # The same guard _finish_run and _log_run_summary carry: log_artifact is a
+    # fluent call resolving through _get_or_start_run(), so uploading with no
+    # active run would mint a ghost run and attach this to it.
+    if mlflow.active_run() is None:
+        logger.warning("[PrimusMLflow] no active run at teardown; artifacts not uploaded")
+        return
+
+    if want_logs and not logs_dir:
+        logger.debug("[PrimusMLflow] no exp_root; skipping the log upload")
+
+    # The try opens BEFORE the trim, because the trim is the first thing that
+    # can create a temp tree. Opening it after left the capping and the trace
+    # block outside, so a raise there stranded a full redacted copy of the
+    # run's logs in /tmp -- the leak this finally exists to prevent. Every exit
+    # past this point, including the "nothing to upload" return, now goes
+    # through it, which is why that return needs no cleanup of its own.
+    try:
+        if want_logs and logs_dir:
+            # Trim BEFORE capping, so the cap measures the bytes actually
+            # uploaded. Capping first measures whatever an earlier run left in
+            # the same workspace and can drop a small this-run slice that was
+            # never near the limit. Largest first, because rank 0's log is the
+            # big one and the only one worth having if the cap does bite.
+            trimmed, log_base = _trim_logs_to_this_run(
+                _find_files(logs_dir, _UPLOAD_LOG_PATTERNS), logs_dir, max_bytes
+            )
+            log_files = capped(trimmed, "log", smallest_first=False)
+
+        trace_dir = None
+        trace_files: list = []
+        if want_traces:
+            trace_dir = _trace_dir(exp_root)
+            found = _written_since_install(_find_files(trace_dir, _TRACE_PATTERNS))
+            selected = _filter_by_rank(found, ranks)
+            if ranks is not None and len(selected) < len(found):
+                logger.info(
+                    "[PrimusMLflow] %s.upload_ranks keeps %d of %d trace(s); omitted: %s",
+                    _SECTION,
+                    len(selected),
+                    len(found),
+                    ", ".join(sorted(os.path.basename(f) for f in found if f not in selected)),
+                )
+            trace_files = capped(selected, "trace")
+
+        # want_tracelens was read above with the other two. Its ``and exp_root``
+        # is what keeps _upload_tracelens from creating a reports directory in
+        # the process CWD; it does not replace that function's own guard, and
+        # deleting either as redundant re-opens a different hole.
+        if not (log_files or trace_files or want_tracelens):
+            return
+
+        if log_files:
+            logger.info(
+                "[PrimusMLflow] uploaded %d log file(s)", _upload_files(mlflow, log_files, log_base, "logs")
+            )
+    finally:
+        # For the EXCEPTION path: the block above can raise out of this
+        # function and _finalize's except would swallow it, leaving the tree in
+        # /tmp. Guarded on the PATH, not a flag -- log_base is the originals'
+        # directory when trimming was skipped, and deleting that would take the
+        # run's own logs.
+        if log_base != logs_dir:
+            shutil.rmtree(log_base, ignore_errors=True)
+
+    if trace_files and trace_dir:
+        logger.info(
+            "[PrimusMLflow] uploaded %d trace file(s)",
+            _upload_files(mlflow, trace_files, trace_dir, "traces"),
+        )
+
+    if want_tracelens:
+        _upload_tracelens(mlflow, exp_root, ranks)
+
+
+def _strip_trace_suffix(name: str) -> str:
+    """Trace filename without its ``.pt.trace.json[.gz]`` tail."""
+    for suffix in (".pt.trace.json", ".json"):
+        if name.endswith(suffix):
+            return name[: -len(suffix)]
+        if name.endswith(suffix + ".gz"):
+            # ".gz" is KEPT: stripping it maps rank0.pt.trace.json and
+            # rank0.pt.trace.json.gz to one report name, so the second analysis
+            # overwrites the first's output and both are uploaded.
+            return name[: -len(suffix + ".gz")] + ".gz"
+    return name
+
+
+def _tracelens_format() -> str:
+    """``csv`` or ``xlsx``, defaulting to csv and falling back to it.
+
+    xlsx goes through openpyxl, and TraceLens does not raise when it is
+    missing -- it PROMPTS. A training job has no terminal, so the read hits EOF
+    and report generation dies on every rank. CSV needs no optional dependency.
+    """
+    fmt = options.string(f"{_SECTION}.tracelens_output_format", "csv").strip().lower()
+    if fmt not in ("xlsx", "csv"):
+        logger.warning("[PrimusMLflow] unsupported tracelens_output_format %r; using csv", fmt)
+        return "csv"
+    if fmt == "xlsx":
+        try:
+            import openpyxl  # noqa: F401
+        except ImportError:
+            logger.warning(
+                "[PrimusMLflow] tracelens_output_format=xlsx needs openpyxl; writing CSV. "
+                "Install openpyxl in the image for xlsx."
+            )
+            return "csv"
+    return fmt
+
+
+def _upload_tracelens(mlflow: Any, exp_root: Optional[str], ranks: Optional[Sequence[int]]) -> None:
+    """Generate TraceLens reports for the selected ranks and upload them.
+
+    TraceLens is an optional extra, not a Primus dependency, so a missing import
+    is an expected outcome and not an error. Unlike the Megatron path this does
+    not pip-install anything: a training job that reaches for the network at
+    teardown is a job that hangs at teardown.
+    """
+    # Declines without an exp_root, as _upload_artifacts does: "tracelens_reports"
+    # would otherwise be relative to the process CWD, and a checkout is a CWD.
+    # _trace_dir above stays relative by design -- it resolves the profiler's
+    # own output directory and must agree with wherever the profiler wrote.
+    # That path READS what another component placed; this one creates.
+    if not exp_root:
+        logger.debug("[PrimusMLflow] no exp_root; skipping TraceLens rather than writing into the CWD")
+        return
+
+    trace_dir = _trace_dir(exp_root)
+    found = _written_since_install(_find_files(trace_dir, _TRACE_PATTERNS))
+    traces = _filter_by_rank(found, ranks)
+    if not traces:
+        logger.info("[PrimusMLflow] no traces from this run to analyse; skipping TraceLens")
+        return
+
+    try:
+        from TraceLens.Reporting import generate_perf_report_pytorch
+    except ImportError:
+        logger.warning(
+            "[PrimusMLflow] upload_tracelens_report is on but TraceLens is not installed; "
+            "skipping. Install it in the image rather than at run time."
+        )
+        return
+
+    reports_dir = os.path.join(exp_root, "tracelens_reports")
+    os.makedirs(reports_dir, exist_ok=True)
+    fmt = _tracelens_format()
+
+    produced = []
+    for trace in traces:
+        name = _strip_trace_suffix(os.path.basename(trace))
+        try:
+            if fmt == "xlsx":
+                out = os.path.join(reports_dir, f"{name}_analysis.xlsx")
+                generate_perf_report_pytorch(trace, output_xlsx_path=out)
+                produced.extend(_written_since_install([out] if os.path.exists(out) else []))
+            else:
+                out = os.path.join(reports_dir, name)
+                os.makedirs(out, exist_ok=True)
+                generate_perf_report_pytorch(trace, output_csvs_dir=out)
+                produced.extend(_written_since_install(_find_files(out, ("*.csv",))))
+        except Exception as exc:
+            logger.warning("[PrimusMLflow] TraceLens failed on %s: %s", name, exc)
+
+    # trace_checks.json sits beside the report and says what the analysis could
+    # not see, e.g. "with_stack=False". A few KB; not worth leaving behind.
+    extra = _written_since_install(_find_files(reports_dir, ("*.json",)))
+    # Deduped on the way in: a duplicate is capped and uploaded twice. Only
+    # this merge can collide, since _strip_trace_suffix keeps ".gz".
+    produced.extend(f for f in extra if f not in produced)
+
+    kept, dropped = _cap_total_size(
+        produced, options.integer(f"{_SECTION}.upload_max_bytes", _DEFAULT_UPLOAD_MAX_BYTES)
+    )
+    if dropped:
+        logger.warning(
+            "[PrimusMLflow] TraceLens upload capped: %d file(s) omitted: %s",
+            len(dropped),
+            ", ".join(sorted(os.path.basename(d) for d in dropped)),
+        )
+    if kept:
+        logger.info(
+            "[PrimusMLflow] uploaded %d TraceLens report file(s)",
+            _upload_files(mlflow, kept, reports_dir, "trace_analysis"),
+        )
+
+
 def install(exp_root: Optional[str] = None) -> bool:
     """Wrap the diffusion train loop so the run is tracked end to end.
 
@@ -1691,7 +2616,7 @@ def install(exp_root: Optional[str] = None) -> bool:
     process; a harness that swallows setup failures calls
     ``reset_job_state()``.
     """
-    global _exp_root, _job_in_progress
+    global _exp_root, _job_in_progress, _install_wall
     from nemo_automodel.recipes.diffusion.train import TrainDiffusionRecipe
 
     _exp_root = exp_root
@@ -1705,6 +2630,25 @@ def install(exp_root: Optional[str] = None) -> bool:
     if not _job_in_progress:
         _job_in_progress = True
         _snapshot_perf_offsets(_exp_root)
+        # Anchor for the "this run only" filter on traces and reports.
+        # Backdated a little, or a file written in the same second is ambiguous
+        # against a whole-second mtime. Kept out of _snapshot_perf_offsets,
+        # which is about log BYTE OFFSETS.
+        _install_wall = time.time() - 2.0
+        # The RUN MARKER -- unrelated to the peer-failure markers cleared just
+        # below, which are files in a directory rather than a line in a log.
+        # Design in the _RUN_MARKER_PREFIX block; emitted on EVERY rank because
+        # it has to land in the log of the host that wrote it. None at all when
+        # the process start is unknown: an install-time marker would cut the
+        # file at before_train and drop startup.
+        _started = _process_start_unixtime()
+        if _started is not None:
+            logger.info(_run_marker(_started))
+        else:
+            logger.warning(
+                "[PrimusMLflow] could not read this process's start; logs will be uploaded "
+                "untrimmed (still redacted)"
+            )
         if os.environ.get("RANK", "0") == "0":
             # stale_only: a peer that crashed before rank 0 got here has
             # already written its marker, and this run needs to read it.
@@ -1874,15 +2818,27 @@ def _uninstall_killed_handler() -> None:
 
 
 def _finalize(exp_root: Optional[str], status: str) -> None:
-    """Log the run summary, then end the run with ``status``.
+    """Log the run summary, upload the artifacts, then end the run with ``status``.
 
-    Order matters: ``mlflow.log_metrics`` needs an active run, so publishing
-    after ``end_run`` would silently record nothing.
+    Order matters twice. ``mlflow.log_metrics`` and ``mlflow.log_artifact`` both
+    need an active run, so anything after ``end_run`` would silently record
+    nothing -- which is why ``_finish_run`` is last. And the summary is
+    published BEFORE the upload: the upload's log trim reads the same files the
+    summary parses, and doing it the other way round would attach a log that
+    stops just short of the summary's own "logged run summary over N windows"
+    line, so the artifact would not show the work the metrics describe.
+
+    Independently guarded. An artifact upload that fails must still let the run
+    end with the right status, and a summary that fails must not cost the logs.
     """
     try:
         _log_run_summary(exp_root)
     except Exception as exc:
         logger.warning("[PrimusMLflow] run summary failed: %s", exc)
+    try:
+        _upload_artifacts(exp_root)
+    except Exception as exc:
+        logger.warning("[PrimusMLflow] artifact upload failed: %s", exc)
     _clear_peer_failure_markers(exp_root)
     _finish_run(status)
 
