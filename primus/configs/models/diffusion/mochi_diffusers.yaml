@@ -10,7 +10,8 @@
 # primus_diffusion_attention.backend unset the run uses and records sdpa for Mochi, whatever the default is for other
 # models; an explicit `backend: flash` or `fp8` is not silenced, it fails at setup.
 # The VAE scaling_factor is read from vae/config.json of a pipeline directory (1.0 for a bare transformer directory).
-# For a random-init model drop load_from_pretrained_path and give `arch` (`{}` is the stock Mochi-1 shape).
+# For a random-init model set load_from_pretrained_path to an empty value in the run's overrides (an override cannot
+# remove a key; an empty value counts as not set) and give `arch` (`{}` is the stock Mochi-1 shape).
 model:
   name: mochi
   impl: diffusers

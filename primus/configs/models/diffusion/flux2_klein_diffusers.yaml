@@ -9,7 +9,8 @@
 # The default is the undistilled FLUX.2-klein-base-4B, the usual fine-tuning target; FLUX.2-klein-4B is step-distilled
 # (same transformer shape). Released Klein shape: 24 heads x 128, 5 double + 20 single blocks, joint_attention_dim 7680,
 # in_channels 128, guidance_embeds false. (The shape was read from the hub config.json; no weights were loaded here.)
-# For a random-init model drop load_from_pretrained_path and give `arch` (the released transformer/config.json fields).
+# For a random-init model set load_from_pretrained_path to an empty value in the run's overrides (an override cannot
+# remove a key; an empty value counts as not set) and give `arch` (the released transformer/config.json fields).
 model:
   name: flux2
   impl: diffusers
