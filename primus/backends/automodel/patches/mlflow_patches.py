@@ -163,7 +163,6 @@ _DEFAULT_ENV_EXACT: Sequence[str] = (
     "SLURM_NODELIST",
     "SLURM_NNODES",
     "OMP_NUM_THREADS",
-    "PRIMUS_IMAGE_DIGEST",
 )
 
 _DEFAULT_ENV_PREFIXES: Sequence[str] = (
