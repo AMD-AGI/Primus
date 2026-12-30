@@ -430,6 +430,30 @@ def install_override(
     return True
 
 
+def snapshot_target_backends() -> dict:
+    """The registry entries of the target backends (FLASH, AITER) as they are now, for :func:`restore_target_backends`."""
+    from diffusers.models.attention_dispatch import (
+        AttentionBackendName,
+        _AttentionBackendRegistry,
+    )
+
+    reg = _AttentionBackendRegistry
+    snapshot = {}
+    for name_str, _ in TARGET_BACKENDS:
+        name = getattr(AttentionBackendName, name_str, None)
+        if name is not None and name in reg._backends:
+            snapshot[name] = reg._backends[name]
+    return snapshot
+
+
+def restore_target_backends(snapshot: dict) -> None:
+    """Put the entries of :func:`snapshot_target_backends` back, whatever has replaced them since."""
+    from diffusers.models.attention_dispatch import _AttentionBackendRegistry
+
+    for name, fn in snapshot.items():
+        _AttentionBackendRegistry._backends[name] = fn
+
+
 def uninstall_override(override_name: str) -> int:
     """Restore the original backend functions owned by ``override_name``.
 

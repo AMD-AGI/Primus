@@ -476,6 +476,79 @@ def test_a_failed_attention_backend_switch_puts_an_earlier_builds_install_back(
     assert registry._backends[flash] is original
 
 
+def _target_entries(dispatch):
+    """The registry entries the hook rebinds (FLASH and AITER, where this diffusers registers them), by name."""
+    registry = dispatch._AttentionBackendRegistry
+    names = {n: getattr(dispatch.AttentionBackendName, n, None) for n, _ in db.TARGET_BACKENDS}
+    return {n: registry._backends.get(name) for n, name in names.items() if name is not None}
+
+
+def test_a_failed_attention_backend_switch_keeps_the_earlier_builds_settings(
+    clean_options, fake_turbo, monkeypatch
+):
+    """The earlier build installed Turbo with ``deterministic: false``; the failing build asks for the other mode with
+    ``deterministic: true``. Both entries come back as the very objects the earlier build left, not as a new install
+    that takes the failing build's settings."""
+    import diffusers.models.attention_dispatch as dispatch
+
+    clean_options.declare("primus_diffusion_attention", "backend", "deterministic")
+    original = _target_entries(dispatch)
+    turbo.reset_installed()
+    try:
+        clean_options.load({"primus_diffusion_attention": {"backend": "flash", "deterministic": False}})
+        turbo.AttentionBuildHook().apply(
+            object(), None
+        )  # a model without set_attention_backend: nothing can fail
+        earlier = _target_entries(dispatch)
+        assert all(getattr(earlier[n], db.MARKER) == db.OVERRIDE_FLASH for n in earlier)
+        monkeypatch.setattr(
+            dispatch, "_CAN_USE_FLASH_ATTN", False
+        )  # the real diffusers check, as without the package
+        clean_options.load({"primus_diffusion_attention": {"backend": "fp8", "deterministic": True}})
+        with pytest.raises(RuntimeError, match="flash-attn"):
+            turbo.AttentionBuildHook().apply(tm.tiny_wan(), None)
+        after = _target_entries(dispatch)
+        assert all(after[n] is earlier[n] for n in earlier), (earlier, after)
+        assert turbo._installed == "flash"
+    finally:
+        db.uninstall_turbo_attention()
+        turbo.reset_installed()
+    assert all(_target_entries(dispatch)[n] is original[n] for n in original)
+
+
+def test_a_failed_attention_backend_switch_after_an_sdpa_build_keeps_the_registry_as_it_was(
+    clean_options, fake_turbo, monkeypatch
+):
+    """A Turbo build, then an ``sdpa`` build (which leaves the Turbo entries in the registry and records ``sdpa``), then
+    a build whose backend switch fails: the entries and the recorded backend are what the ``sdpa`` build left.
+    """
+    import diffusers.models.attention_dispatch as dispatch
+
+    clean_options.declare("primus_diffusion_attention", "backend", "deterministic")
+    original = _target_entries(dispatch)
+    turbo.reset_installed()
+    try:
+        clean_options.load({"primus_diffusion_attention": {"backend": "flash"}})
+        turbo.AttentionBuildHook().apply(object(), None)
+        clean_options.load({"primus_diffusion_attention": {"backend": "sdpa"}})
+        turbo.AttentionBuildHook().apply(object(), None)
+        before = _target_entries(dispatch)
+        assert turbo._installed == "sdpa" and all(
+            getattr(before[n], db.MARKER) == db.OVERRIDE_FLASH for n in before
+        )
+        monkeypatch.setattr(dispatch, "_CAN_USE_FLASH_ATTN", False)
+        clean_options.load({"primus_diffusion_attention": {"backend": "fp8"}})
+        with pytest.raises(RuntimeError, match="flash-attn"):
+            turbo.AttentionBuildHook().apply(tm.tiny_wan(), None)
+        after = _target_entries(dispatch)
+        assert all(after[n] is before[n] for n in before), (before, after)
+        assert turbo._installed == "sdpa"
+    finally:
+        db.uninstall_turbo_attention()
+        turbo.reset_installed()
+    assert all(_target_entries(dispatch)[n] is original[n] for n in original)
+
+
 def test_hook_order_convention():
     LORA_ORDER = 250  # engine.engine.LORA_ORDER; the engine is not imported here
     assert turbo.ATTENTION_HOOK_ORDER < 200 < LORA_ORDER < cp.CP_HOOK_ORDER < 300
