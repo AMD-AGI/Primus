@@ -173,6 +173,32 @@ def test_zero1_flat_in_one_process_says_that_reduce_dtype_is_ignored(fresh_optio
     assert answers == (False, False) and messages == []
 
 
+def test_zero1_flat_in_one_process_says_that_the_copy_engine_keys_are_ignored(fresh_options, caplog):
+    """The copy-engine all-gather is attached to the flat buckets, which are built only with a device mesh: in one process
+    ``all_gather_backend`` and ``sdma_modules`` are ignored like ``reduce_dtype``, and one line names the three.
+    """
+    parallel = {
+        "sharding": "zero1_flat",
+        "reduce_dtype": "bfloat16",
+        "all_gather_backend": "rccl_sdma",
+        "sdma_modules": ["flat"],
+        "bf16_all_gather": "blocks",
+    }
+    answers, messages = _flat_hooks(fresh_options, caplog, parallel, mesh=False)
+    assert answers == (False, False)
+    assert sorted(messages) == [
+        "primus_diffusion_parallel.bf16_all_gather ignored: sharding: zero1_flat does not use FSDP",
+        "primus_diffusion_parallel.reduce_dtype, all_gather_backend, sdma_modules ignored: "
+        "zero1_flat is not applied (no device mesh, single process)",
+    ]
+    # with a device mesh the keys are read: only the FSDP-only key is named
+    answers, messages = _flat_hooks(fresh_options, caplog, parallel, mesh=True)
+    assert answers == (False, True)
+    assert messages == [
+        "primus_diffusion_parallel.bf16_all_gather ignored: sharding: zero1_flat does not use FSDP"
+    ]
+
+
 def test_zero1_flat_with_a_device_mesh_reads_reduce_dtype_and_says_nothing_of_it(fresh_options, caplog):
     parallel = {"sharding": "zero1_flat", "reduce_dtype": "bfloat16", "no_reshard_units": [0]}
     answers, messages = _flat_hooks(fresh_options, caplog, parallel, mesh=True)
