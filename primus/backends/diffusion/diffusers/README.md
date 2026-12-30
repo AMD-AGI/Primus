@@ -325,8 +325,10 @@ dimension (a power of two in [16, 256]), and plain `nn.Linear` projections (or t
 lets `linear: mxfp6` through); anything else raises at build. A norm weight or bias whose dtype differs from the activation
 dtype is cast to it under autocast in that dtype (FP32 master weights, the default precision; the cast is differentiable, so
 the gradient returns to the master) and raises per call without autocast (run with BF16 parameters). With FP32 masters this
-means the q/k RMSNorm weights are rounded to BF16 at every call, by design (the op takes BF16 operands; the unfused path
-normalizes against the FP32 master weight). The key has not been validated for convergence: no convergence run with it has
+means the q/k RMSNorm weights, and the projection bias the op adds, are rounded to BF16 at every call, by design (the op
+needs them in the dtype of the projection output, here BF16; the unfused path normalizes against the FP32 master weight).
+Their gradients are BF16 too: the op returns them in that dtype, so the FP32 masters receive BF16-valued gradients, where
+without the key they have FP32 precision. The key has not been validated for convergence: no convergence run with it has
 been made, so run one at the intended precision before relying on it. Refused with LoRA, context, tensor and pipeline
 parallelism.
 `fused_qk_norm_rope_tables` (`float32` default: diffusers' own tables, exact; `bfloat16`: Megatron's convention, the only
