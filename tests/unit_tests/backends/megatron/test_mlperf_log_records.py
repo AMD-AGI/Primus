@@ -1,0 +1,132 @@
+###############################################################################
+# Copyright (c) 2026, Advanced Micro Devices, Inc. All rights reserved.
+#
+# See LICENSE for license information.
+###############################################################################
+
+"""
+The records the v6.1 ruleset reads, and what keeps them valid.
+
+The logger runs against a recording stand-in for ``mlperf_logging.mllog``; the checker-valid test hands
+a log written through the real one to the real checker. Here: block and evaluation records carry
+samples_count, run_stop is emitted once, and a block closed for an evaluation reopens when training
+carries on.
+"""
+
+from unittest.mock import MagicMock
+
+import pytest
+
+from primus.backends.megatron.patches import mlperf_logging_patches as patches
+from tests.unit_tests.backends.megatron.mlperf_recording import install_recording_mllog
+from tests.unit_tests.backends.megatron.test_mlperf_patches import (
+    _install_fake_megatron,
+    _make_ctx,
+)
+
+
+@pytest.fixture
+def mllog(monkeypatch):
+    recorder = install_recording_mllog(monkeypatch)
+    monkeypatch.setattr(patches, "log_rank_0", lambda *a, **k: None)
+    return recorder
+
+
+def _logger():
+    return patches.FluxMLPerfLogger(global_batch_size=512, micro_batch_size=32)
+
+
+def _run_logger(monkeypatch, loss=None, **overrides):
+    """A Flux run through the patch; returns (megatron training module, megatron args).
+
+    ``loss`` is what every evaluation reports; without it the evaluation reports nothing readable.
+    """
+    mt, megatron_args = _install_fake_megatron(monkeypatch)
+    if loss is not None:
+        mt.evaluate = lambda *a, **k: ({"loss": loss},)
+        mt.evaluate_and_print_results = lambda *a, **k: mt.evaluate(*a, **k)
+    megatron_args.train_iters = 5000
+    patches.patch_mlperf_logging(_make_ctx(mlperf_mode=True, **overrides))
+    return mt, megatron_args
+
+
+def _evaluate_at(mt, iteration):
+    mt.evaluate_and_print_results(
+        f"iteration {iteration}", lambda: None, None, [MagicMock()], iteration, None, MagicMock()
+    )
+
+
+def _training_log(mt, iteration, loss=0.5):
+    mt.training_log({"loss": loss}, {}, 1e-4, iteration, 1.0, False, False, 0.0, None, 0, None)
+
+
+def _start_the_run(mt):
+    """The first training_log call starts the run when nothing earlier did."""
+    _training_log(mt, 1)
+
+
+class TestSamplesCountMetadata:
+    def test_blocks_and_evaluations_are_keyed_on_samples_count(self, mllog, monkeypatch):
+        mt, _ = _run_logger(monkeypatch, loss=0.9)
+        _start_the_run(mt)
+
+        _evaluate_at(mt, 512)
+
+        for key in ("block_start", "block_stop", "eval_start"):
+            assert all("samples_count" in metadata for metadata in mllog.metadata(key)), key
+        assert [m["samples_count"] for m in mllog.metadata("block_start")] == [0, 512 * 512]
+        assert [m["samples_count"] for m in mllog.metadata("block_stop")] == [512 * 512]
+        assert [m["samples_count"] for m in mllog.metadata("eval_start")] == [512 * 512]
+        # the key the v6.1 ruleset rejects a block record for
+        assert not any("first_epoch_num" in (record[3] or {}) for record in mllog.records)
+
+
+class TestRunStopIsOnceOnly:
+    def test_a_second_run_stop_is_not_emitted(self, mllog):
+        logger = _logger()
+
+        logger.log_run_stop(success=True, global_step=100)
+        logger.log_run_stop(success=False, global_step=200)
+
+        assert mllog.values("run_stop") == ["success"]
+        assert logger.converged is True
+
+    def test_an_aborted_run_cannot_later_report_success(self, mllog):
+        logger = _logger()
+
+        logger.log_run_stop(success=False, global_step=100)
+        logger.log_run_stop(success=True, global_step=200)
+
+        assert mllog.values("run_stop") == ["aborted"]
+        assert logger.converged is False and logger.run_stopped is True
+
+
+class TestBlockAcrossEvaluations:
+    def test_the_block_reopens_after_an_evaluation_that_ends_nothing(self, mllog, monkeypatch):
+        mt, _ = _run_logger(monkeypatch, loss=0.9)
+        _start_the_run(mt)
+
+        _evaluate_at(mt, 512)
+
+        keys = mllog.keys()
+        assert keys[-1] == "block_start" and keys.count("block_start") == 2
+        assert mllog.metadata("block_start")[-1] == {"samples_count": 512 * 512}
+
+    def test_the_block_reopens_when_the_loss_could_not_be_read(self, mllog, monkeypatch):
+        """Training carries on, so it must not run outside any block."""
+        mt, _ = _run_logger(monkeypatch)  # the evaluation reports nothing to extract a loss from
+        _start_the_run(mt)
+
+        _evaluate_at(mt, 512)
+
+        assert "eval_accuracy" not in mllog.keys()
+        assert mllog.keys()[-1] == "block_start" and mllog.keys().count("block_start") == 2
+
+    def test_a_converging_evaluation_leaves_the_block_closed(self, mllog, monkeypatch):
+        mt, _ = _run_logger(monkeypatch, loss=0.5)
+        _start_the_run(mt)
+
+        _evaluate_at(mt, 512)
+
+        assert mllog.values("run_stop") == ["success"]
+        assert mllog.keys().count("block_start") == 1

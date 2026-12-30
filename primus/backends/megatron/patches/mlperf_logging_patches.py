@@ -221,7 +221,15 @@ class FluxMLPerfLogger:
             self._end(key=self._constants.INIT_STOP)
             self._start(key=self._constants.RUN_START)
             self._start(key=self._constants.EPOCH_START, metadata={"epoch_num": 0})
-            self._start(key=self._constants.BLOCK_START, metadata={"first_epoch_num": 0})
+            self.log_block_start(0)
+
+    def log_block_start(self, global_step: int):
+        # v6.1 keys block and evaluation records on samples_count; Flux is sample-based and has one epoch
+        if int(os.environ.get("RANK", "0")) == 0:
+            self._start(
+                key=self._constants.BLOCK_START,
+                metadata={"samples_count": global_step * self.gbs},
+            )
 
     def on_train_batch_end(self, global_step: int, loss: float, lr: float):
         self.timer.mark_training_start()
@@ -259,9 +267,12 @@ class FluxMLPerfLogger:
                 )
             self._end(
                 key=self._constants.BLOCK_STOP,
-                metadata={"first_epoch_num": 0},
+                metadata={"samples_count": global_step * self.gbs},
             )
-            self._start(key=self._constants.EVAL_START, metadata={"epoch_num": 0})
+            self._start(
+                key=self._constants.EVAL_START,
+                metadata={"samples_count": global_step * self.gbs},
+            )
 
     def on_validation_end(self, global_step: int, val_loss: float):
         self.timer.resume_after_eval()
@@ -315,6 +326,10 @@ class FluxMLPerfLogger:
         return self._run_stopped
 
     def log_run_stop(self, success: bool, global_step: int):
+        # run_stop is EXACTLY_ONE: a converged run that also reaches the end-of-training path must not
+        # emit a second, contradictory record
+        if self._run_stopped:
+            return
         self._run_stopped = True
         if success:
             self._converged = True
@@ -523,10 +538,8 @@ def patch_mlperf_logging(ctx: PatchContext):
                 # the last step without the target: the run ends here
                 log_rank_0(f"[MLPerf] train_iters reached without the target (accuracy={accuracy:.6f})")
                 mlperf_logger.log_run_stop(success=False, global_step=iteration)
-            elif int(os.environ.get("RANK", "0")) == 0:
-                mlperf_logger._start(
-                    key=mlperf_logger._constants.BLOCK_START, metadata={"first_epoch_num": 0}
-                )
+            else:
+                mlperf_logger.log_block_start(iteration)
             return result
 
         # the image-QA eval's teacher-forced loss over its fixed rows when it ran (already the
@@ -592,13 +605,12 @@ def patch_mlperf_logging(ctx: PatchContext):
                 log_rank_0(f"[MLPerf] train_iters reached without the target (val_loss={val_loss:.6f})")
                 mlperf_logger.log_run_stop(success=False, global_step=iteration)
             else:
-                if int(os.environ.get("RANK", "0")) == 0:
-                    mlperf_logger._start(
-                        key=mlperf_logger._constants.BLOCK_START,
-                        metadata={"first_epoch_num": 0},
-                    )
+                mlperf_logger.log_block_start(iteration)
         else:
             logger.warning("Could not extract validation loss from evaluate result")
+            # Training carries on, so the block on_validation_start closed has to be reopened on this
+            # path too, or the steps that follow run outside any block.
+            mlperf_logger.log_block_start(iteration)
 
         return result
 
