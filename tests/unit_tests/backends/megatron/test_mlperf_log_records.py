@@ -200,3 +200,45 @@ class TestTerminalRunStop:
         assert entry is not None and entry.backend == "megatron" and entry.phase == "after_train"
         assert entry.condition(_make_ctx(mlperf_mode=True)) is True
         assert not entry.condition(_make_ctx(mlperf_mode=False))
+
+
+class TestLossIsReadWhereItIsLogged:
+    """The training_log wrapper stalled the host on a device sync every step on every rank."""
+
+    class _Loss:
+        def __init__(self, value):
+            self.value = value
+            self.reads = 0
+
+        def item(self):
+            self.reads += 1
+            return self.value
+
+    def test_rank_zero_reads_it_only_on_the_logged_steps(self, mllog, monkeypatch):
+        mt, _ = _run_logger(monkeypatch, log_interval=10)
+        loss = self._Loss(0.25)
+
+        for iteration in range(1, 21):
+            _training_log(mt, iteration, loss)
+
+        assert loss.reads == 2  # steps 10 and 20
+        assert [m["step"] for m in mllog.metadata("tracked_stats")] == [10, 20]
+        assert mllog.values("tracked_stats") == [{"train_loss": 0.25}] * 2
+
+    def test_another_rank_never_reads_it(self, mllog, monkeypatch):
+        monkeypatch.setenv("RANK", "2")
+        mt, _ = _run_logger(monkeypatch, log_interval=10)
+        loss = self._Loss(0.25)
+
+        for iteration in range(1, 21):
+            _training_log(mt, iteration, loss)
+
+        assert loss.reads == 0 and mllog.records == []
+
+    def test_the_throughput_clock_still_counts_every_rank_s_samples(self, mllog, monkeypatch):
+        monkeypatch.setenv("RANK", "2")
+        mt, _ = _run_logger(monkeypatch, log_interval=10)
+
+        _training_log(mt, 7, self._Loss(0.1))
+
+        assert mt._primus_mlperf_logger.timer.consumed_samples == 7 * 512
