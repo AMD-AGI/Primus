@@ -482,10 +482,10 @@ def test_memory_cap_uses_raw_projection(tmp_path, monkeypatch, recompute, projec
 
 
 @pytest.mark.parametrize(
-    "recompute, method, num_layers",
-    [("selective", None, None), ("full", "block", 4)],
+    "recompute, workload_method, method, num_layers",
+    [("selective", "block", None, None), ("full", "block", "block", 4), ("full", None, "block", 4)],
 )
-def test_write_trial_yaml_recompute_fields(tmp_path, recompute, method, num_layers):
+def test_write_trial_yaml_recompute_fields(tmp_path, recompute, workload_method, method, num_layers):
     """Selective trials clear the workload's recompute_method/num_layers; full keeps block/N."""
     workload = tmp_path / "workload.yaml"
     workload.write_text(
@@ -495,7 +495,7 @@ def test_write_trial_yaml_recompute_fields(tmp_path, recompute, method, num_laye
                     "pre_trainer": {
                         "overrides": {
                             "recompute_granularity": "full",
-                            "recompute_method": "block",
+                            "recompute_method": workload_method,
                             "recompute_num_layers": 32,
                         }
                     }
