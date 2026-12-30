@@ -39,7 +39,8 @@ other single-block keys compose: ``fused_gated_residual``, ``fused_bias_colsum``
 of ``x`` is left, handed over as one alias). ``fused_single_act_pack`` is accepted (the A6W6 recipe sets both keys) but has no
 effect on the output or the op calls here under A6W6: Turbo's ``mlp_proj_fp6`` ignores ``merged_act_pack`` on the unsplit path,
 whose joined pack of ``[o | activation]`` is already one launch at the token counts the merged kernel takes, so they are the same
-with and without the key (its build checks still apply).
+with and without the key (its build checks still apply). With the A6W4 forward the key has the op pack ``[o | activation]`` in one
+launch (off: one launch per leg), as it does without ``fused_linear1``.
 
 Checkpoints: the parameters are renamed (``single_transformer_blocks.N.linear1.{weight,bias}`` replaces the q/k/v projections' and
 ``proj_mlp``'s), so weight exports and diffusers checkpoints (``save_pretrained``) write the stock names back from :func:`split_table`

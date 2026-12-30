@@ -928,7 +928,7 @@ def enable(model: nn.Module) -> Dict[str, int]:
                 "; fused_single_act_pack is set and has no effect on the output or the op calls with fused_linear1 under "
                 "A6W6 (Turbo's joined pack of the attention output and the activation is already one launch at the token "
                 "counts the merged kernel takes)"
-                if linear1
+                if linear1 and not whole
                 else "; the attention output is packed with the activation (fused_single_act_pack)"
             )
             if merged_pack
