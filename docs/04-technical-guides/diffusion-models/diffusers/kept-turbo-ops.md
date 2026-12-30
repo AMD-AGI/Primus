@@ -5,7 +5,7 @@ Primus only wires them; the FFN-down kernel lives in Primus-Turbo, the FFN-up op
 
 | Option | Op | What is kept | Needs |
 |---|---|---|---|
-| `primus_diffusion_parallel.keep_ffn_up_outputs` | `primus_diffusion::kept_linear` (a copy of the AutoModel backend's op under this backend's namespace; no Turbo version needed) | the FFN up-projection output of each block | AC on; accepted under `primus_diffusion_compile` (a custom op stays one dispatcher call), CPU-tested only: the pair has not run on a GPU on this backend |
+| `primus_diffusion_parallel.keep_ffn_up_outputs` | `primus_diffusion::kept_linear` (a copy of the AutoModel backend's op under this backend's namespace; no Turbo version needed) | the FFN up-projection output of each block | AC on; accepted under `primus_diffusion_compile` (a custom op stays one dispatcher call); the pair has run on MI355X GPUs on this backend, eager and compiled |
 | `primus_diffusion_parallel.keep_qkv_outputs` (Wan only) | `primus_diffusion::kept_linear`, as above | the outputs of each block's self-attention `to_q`, `to_k`, `to_v` (three per block, or one `to_qkv` per block with `primus_diffusion_wan.fused_qkv`) | AC on; works under `primus_diffusion_compile`; refused with context parallelism (`sp_size > 1`), tensor or pipeline parallelism (`tp_size > 1`, `pp_size > 1`), DTensor or non-plain linears; refused together with `keep_ffn_up_outputs` when the q/k/v and FFN up weights have the same shape (with `fused_qkv`: when `ffn_dim` is three times the model width; the kept outputs could not be counted per kind) |
 | `primus_diffusion_wan.fused_qkv` (Wan only) | none (pure PyTorch; no Turbo) | not a kept output: it fuses each block's self-attention `to_q/to_k/to_v` into one `to_qkv` and cross-attention `to_k/to_v` into one `to_kv` (originals removed), so `keep_qkv_outputs` keeps one output per block instead of three | no AC needed; refused with LoRA, context parallelism (`sp_size > 1`), tensor or pipeline parallelism (`tp_size > 1`, `pp_size > 1`), DTensor or non-plain projections, a diffusers-fused model and I2V `added_kv_proj_dim`; diffusers-format save and export are split back to stock names; a resume needs the same value; not bit-identical to unfused (accumulation order only; FP8 tensorwise shares one weight scale over q/k/v) |
 | `primus_diffusion_wan.ffn_down_fused` (Wan only) | `primus_turbo::ffn_down_gated_residual` | the block output (= the next block's checkpoint input: zero extra memory) | AC on; **Primus-Turbo >= v0.8.0** (the public fused FFN-down op, AMD-AGI/Primus-Turbo#745) |
@@ -116,21 +116,25 @@ comparison exists.
 ## What ran, what did not
 
 * Ran on GPU: `ffn_down_fused` on 8-GPU FSDP2 with compile (12 outputs kept) and Primus-Turbo v0.8.0's own GPU tests
-  of the op. The FFN-up keep ran on GPU only through an earlier routing (a Turbo-local op, not part of v0.8.0).
+  of the op. The FFN-up keep first ran on GPU through an earlier routing (a Turbo-local op, not part of v0.8.0); the
+  `kept_linear` routing has run since (below).
 * CPU tests: the `ffn_down_fused` tests run against an in-repo `torch.library` fake of
   `primus_turbo::ffn_down_gated_residual` when the installed Turbo does not register it (the real op is used when it
   does), so they run without Turbo installed. The fake enforces the public v0.8.0 entry checks (bf16 `a` / `weight` /
   `resid`, shapes, gate size, `wgrad_dtype` in {fp32, bf16}). The `kept_linear` tests run against the real op on CPU
   (eager and compiled, kept-not-recomputed counts, deepcopy, fp32 masters under autocast, mutants).
-* Not run on a GPU: `primus_diffusion_wan.fused_qkv` and `primus_diffusion_parallel.keep_qkv_outputs`; both are
-  CPU-tested only (eager and Inductor on CPU). With `fused_qkv` the stock processor takes `to_qkv(h).chunk(3)`, so `v`
+* Ran on a GPU: `primus_diffusion_wan.fused_qkv`, `primus_diffusion_parallel.keep_qkv_outputs` and
+  `primus_diffusion_parallel.keep_ffn_up_outputs` (the last also compiled, the default under the performance policy),
+  on MI355X GPUs in an image built on v26.10 with this backend's pins (diffusers 0.43.0 and the other pins of
+  `requirements.txt`; the stock v26.10 image stops at the prepare hook, see `dependencies.md`): kept outputs counted
+  per key, eager and compiled (one per checkpointed block with `fused_qkv`, three without), and, eager, the loss and
+  gradient norm of each key within the run-to-run spread of the run without it (that run does not repeat bitwise on
+  8 GPUs); the compiled `keep_ffn_up_outputs` pair stayed within twice the run-to-run spread of compiled runs without
+  the key. `ffn_down_fused` was also compared with the unfused FFN down at the 14B shape with a fixed seed: loss and
+  gradient norm agreed within 1e-4 relative. With `fused_qkv` the stock processor takes `to_qkv(h).chunk(3)`, so `v`
   reaches the Turbo flash attention as a strided view (its last dimension stays contiguous); `keep_qkv_outputs` adds
-  `kept_linear` under compile. What a GPU step has to show: loss and gradient norm finite and equal to the unfused run
-  within bf16 noise, and one kept output per checkpointed block with `fused_qkv`.
-* Not run: `kept_linear` on GPU on this backend (so `keep_ffn_up_outputs` with `primus_diffusion_compile`, the default
-  under the performance policy, is CPU-tested only), a fixed-seed fused-against-unfused comparison of the loss and the
-  gradient norm at the 14B / A14B shape, a long convergence run with the fused block, a real tensor-parallel run, the
-  v26.10 image.
+  `kept_linear` under compile.
+* Not run: a long convergence run with the fused block, a real tensor-parallel run.
 
 ## Interaction with other parallel modes
 
@@ -157,7 +161,7 @@ with a CPU parity test of the key under that axis:
 
 * `keep_ffn_up_outputs` no longer pins `primus_diffusion_compile` off and no longer refuses an explicit
   `compile.enable: true`: compile is on by default under the performance policy, and the FFN up-projections go through
-  the `kept_linear` custom op instead of the eager marks. `kept_linear` under compile is CPU-tested only; it has not
-  run on a GPU on this backend.
+  the `kept_linear` custom op instead of the eager marks. `kept_linear` under compile has run on MI355X GPUs on this
+  backend (kept counts, and loss and gradient norm within twice the run-to-run spread of compiled runs without the key).
 * `keep_self_attention_outputs` now resolves the Turbo attention op at the first checkpointed region (it never raises
   there). An earlier same-image GPU run showed no time effect (n=1).
