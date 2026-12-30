@@ -40,10 +40,7 @@ def _flux_loss_func(monkeypatch, pred, clean, noise):
     monkeypatch.setitem(
         sys.modules,
         "primus.backends.megatron.training.diffusion.forward_step",
-        SimpleNamespace(
-            EQUIDISTANT_TIMESTEPS="equidistant",
-            flux_forward_step_func=lambda *a, **k: (pred, clean, noise, None, {}, False),
-        ),
+        SimpleNamespace(flux_forward_step_func=lambda *a, **k: (pred, clean, noise, None, {}, False)),
     )
     trainer = SimpleNamespace(
         _forward_step_count=0,
