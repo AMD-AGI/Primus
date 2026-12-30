@@ -9,8 +9,10 @@
 ``concat_conditioning(a, b)`` stacks two conditionings along the batch axis. Per key: tensors are concatenated on
 dim 0 (when only dim 1 differs, the shorter one is zero-padded and the ``<key>_mask`` of the dict is rebuilt with 1 for
 valid and 0 for padded rows, None counting as all valid; padding without a mask key raises; 0-dim tensors must be
-equal); lists and tuples are concatenated (Qwen ``img_shapes`` has one entry per sample); equal scalars/None pass through. Anything else raises, so a model whose conditioning does not
-batch fails loudly instead of being guessed.
+equal); lists and tuples are concatenated (Qwen ``img_shapes`` has one entry per sample); equal scalars/None pass through.
+Flux position ids (``img_ids``, ``txt_ids``) in the 2-D form ``[N, 3]`` belong to the whole batch, not to a sample: they
+are kept once (and must be equal on both sides), not stacked. Anything else raises, so a model whose conditioning does
+not batch fails loudly instead of being guessed.
 """
 
 from __future__ import annotations
@@ -18,6 +20,10 @@ from __future__ import annotations
 from typing import Any, Mapping
 
 import torch
+
+#: conditioning keys that hold a position id table the whole batch shares when it is 2-D (diffusers' ``FluxPipeline``
+#: form, and what ``flux_ids`` returns): stacking it would give the transformer ids for twice the tokens
+_SHARED_IDS = ("img_ids", "txt_ids")
 
 
 def _is_mask(key: str) -> bool:
@@ -83,6 +89,14 @@ def concat_conditioning(a: Mapping[str, Any], b: Mapping[str, Any]) -> dict:
             if va.dim() == 0:
                 if not torch.equal(va, vb):
                     raise ValueError(f"conditioning {key!r}: 0-dim tensors differ and cannot be batched")
+                out[key] = va
+                continue
+            if key in _SHARED_IDS and va.dim() == 2:
+                if va.shape != vb.shape or not torch.equal(va, vb):
+                    raise ValueError(
+                        f"conditioning {key!r}: 2-D position ids are shared by the whole batch and must be equal on "
+                        f"both sides, got shapes {tuple(va.shape)} and {tuple(vb.shape)} (a per-sample table is 3-D)"
+                    )
                 out[key] = va
                 continue
             length = _padded_length(key, va, vb)
