@@ -37,7 +37,9 @@ backward that is not listed, raises at swap time:
 Run it with ``PRIMUS_TURBO_AUTO_TUNE=0`` and ``PRIMUS_TURBO_STRICT_DISPATCH=1``: the first keeps repeated
 runs identical, and the second turns a silent fallback to another library into an error. The layer sets
 neither, because Primus-Turbo caches them process-wide at their first read. The library itself needs no
-variable: ``mx_gemm_backend`` sets the ``default_backend`` of every GEMM the layer calls.
+variable: ``mx_gemm_backend`` sets the ``default_backend`` of every GEMM the layer calls. Primus-Turbo's GEMM
+backend setting, made in code or in ``PRIMUS_TURBO_GEMM_BACKEND``, overrides ``mx_gemm_backend``, and the
+swap warns when it does.
 
 Leave ``model.transformer_engine_fp8`` off: it would wrap the swapped layers in TE's FP8 autocast as well.
 
@@ -157,6 +159,8 @@ def replace_linears(module, module_name: str, *, fp8_safe_only: bool = False) ->
         settings.gemm_backend,
         ",".join(settings.keep_bf16) or "none",
     )
+    if converted:
+        _mx_common.warn_if_backend_overridden(settings.gemm_backend, _LOG_PREFIX)
     return converted
 
 

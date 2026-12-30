@@ -22,7 +22,8 @@
 # the shell's, so the report path, which differs per run, goes on the launch line. Why each line is there:
 #   PRIMUS_TURBO_AUTO_TUNE, PRIMUS_TURBO_STRICT_DISPATCH: autotuning off so that repeated runs agree, and
 #     strict dispatch so that a GEMM FlyDSL cannot run is an error, not a silent fallback. FlyDSL itself
-#     is the MX linear's own default, primus_turbo.mx_gemm_backend.
+#     is the MX linear's own default, primus_turbo.mx_gemm_backend. A PRIMUS_TURBO_GEMM_BACKEND exported
+#     in the shell would override it, and the swap warns if so.
 #   PRIMUS_TURBO_ATTN_BACKEND: the AITER attention kernels, which the non-deterministic backward uses.
 #   NCCL_MAX_CTAS, NCCL_MIN_CTAS: cap RCCL's collectives at 64 workgroups, so that they take fewer compute
 #     units from the GEMMs they overlap with.

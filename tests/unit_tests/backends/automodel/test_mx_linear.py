@@ -477,6 +477,21 @@ def _install_fake_turbo(monkeypatch, *, float8_fields=None, with_gemm_fp8=True):
         AITER = 3
         FLYDSL = 7
 
+    class Precision(enum.Enum):
+        FP8 = 1
+        FP4 = 3
+
+    class NoBackendManager:
+        """The job pins no library and tunes nothing, so the override warning stays quiet."""
+
+        @staticmethod
+        def get_gemm_backend(precision):
+            return None
+
+        @staticmethod
+        def auto_tune_enabled():
+            return False
+
     class Fmt(enum.Enum):
         E4M3 = 1
         E2M1_X2 = 3
@@ -536,7 +551,9 @@ def _install_fake_turbo(monkeypatch, *, float8_fields=None, with_gemm_fp8=True):
             ScaleDtype=Scale,
             ScalingGranularity=Granularity,
         ),
-        "primus_turbo.pytorch.core.backend": dict(BackendType=Backend),
+        "primus_turbo.pytorch.core.backend": dict(
+            BackendType=Backend, PrecisionType=Precision, GlobalBackendManager=NoBackendManager
+        ),
         "primus_turbo.pytorch.ops": dict(gemm_fp8=gemm_fp8) if with_gemm_fp8 else {},
     }
     for name in list(sys.modules):
@@ -694,6 +711,17 @@ class TestRouting:
         model = torch.nn.Sequential(torch.nn.Linear(256, 512))
         assert mx_linear.replace_linears(model, "m") == 1
         assert mx_linear.replace_linears(model, "m") == 0
+
+    def test_the_swap_checks_for_a_backend_override_once_and_only_when_it_converts(self, fake, monkeypatch):
+        from primus.backends.automodel.quantization import mx_linear
+
+        calls = []
+        monkeypatch.setattr(_mx_common, "warn_if_backend_overridden", lambda *args: calls.append(args))
+        model = torch.nn.Sequential(torch.nn.Linear(256, 512), torch.nn.Linear(256, 512))
+        assert mx_linear.replace_linears(model, "m") == 2
+        assert len(calls) == 1
+        assert mx_linear.replace_linears(model, "m") == 0
+        assert len(calls) == 1
 
     def test_operands_that_are_not_bf16_raise_an_error_that_names_the_layer(self, fake):
         from primus.backends.automodel.quantization import mx_linear
@@ -1209,3 +1237,109 @@ class TestOnGpu:
         forward = [r for r in report["shapes"] if r["dispatcher"] == fp8]
         assert len(forward) == 1
         assert forward[0]["shape"].startswith(f"({TOKENS}, {n_out}, {n_in},")
+
+
+@requires_torch
+@requires_mx_gpu
+class TestBackendOverrideWarning:
+    """The swap warns when Primus-Turbo's GEMM backend setting or auto-tune moves the GEMMs off the layer's
+    library."""
+
+    @pytest.mark.parametrize(
+        "pin,auto_tune,expected,words",
+        [
+            (None, "0", 0, ()),
+            ("fp8:flydsl,fp4:flydsl", "1", 0, ()),  # a pin wins over auto-tune
+            ("fp4:hipblaslt", "0", 1, ("backward", "HIPBLASLT")),
+            (None, "1", 1, ("forward and backward", "auto-tune")),
+        ],
+    )
+    def test_a_pin_off_the_layers_library_or_auto_tune_on_an_unpinned_stage_warns(
+        self, caplog, pin, auto_tune, expected, words
+    ):
+        with turbo_env(PRIMUS_TURBO_GEMM_BACKEND=pin, PRIMUS_TURBO_AUTO_TUNE=auto_tune):
+            with caplog.at_level("WARNING", logger=_mx_common.__name__):
+                _mx_common.warn_if_backend_overridden("flydsl", "[test]")
+        warnings = [r.getMessage() for r in caplog.records if r.name == _mx_common.__name__]
+        assert len(warnings) == expected
+        for word in words:
+            assert word in warnings[0]
+
+
+@requires_torch
+class TestBackendOverrideWarningRules:
+    """The warning's rules against a stand-in for Primus-Turbo's backend manager."""
+
+    @pytest.fixture
+    def manager(self, monkeypatch):
+        """Install the fake Turbo and return a function that sets each stage's pin and global auto-tune."""
+        _install_fake_turbo(monkeypatch)
+        module = sys.modules["primus_turbo.pytorch.core.backend"]
+
+        def configure(forward=None, backward=None, auto_tune=False):
+            choices = {module.PrecisionType.FP8: forward, module.PrecisionType.FP4: backward}
+            monkeypatch.setattr(
+                module,
+                "GlobalBackendManager",
+                types.SimpleNamespace(
+                    get_gemm_backend=lambda precision: choices[precision],
+                    auto_tune_enabled=lambda: auto_tune,
+                ),
+            )
+            return module
+
+        return configure
+
+    @staticmethod
+    def _warnings(caplog):
+        with caplog.at_level("WARNING", logger=_mx_common.__name__):
+            _mx_common.warn_if_backend_overridden("flydsl", "[test]")
+        return [r.getMessage() for r in caplog.records if r.name == _mx_common.__name__]
+
+    def test_nothing_set_does_not_warn(self, manager, caplog):
+        manager()
+        assert self._warnings(caplog) == []
+
+    def test_a_pin_to_the_layers_library_wins_over_auto_tune_and_does_not_warn(self, manager, caplog):
+        flydsl = manager().BackendType.FLYDSL
+        manager(
+            forward=types.SimpleNamespace(backend=flydsl, auto_tune=False),
+            backward=flydsl,
+            auto_tune=True,
+        )
+        assert self._warnings(caplog) == []
+
+    def test_a_backward_pin_off_the_layers_library_warns_once(self, manager, caplog):
+        aiter = manager().BackendType.AITER
+        manager(backward=types.SimpleNamespace(backend=aiter, auto_tune=False))
+        warnings = self._warnings(caplog)
+        assert len(warnings) == 1
+        for word in ("backward", "AITER", "mx_gemm_backend=flydsl"):
+            assert word in warnings[0]
+
+    def test_global_auto_tune_with_nothing_pinned_warns_for_both_stages(self, manager, caplog):
+        manager(auto_tune=True)
+        warnings = self._warnings(caplog)
+        assert len(warnings) == 1
+        assert "forward and backward" in warnings[0]
+
+    def test_auto_tune_on_the_forward_alone_warns_for_the_forward_only(self, manager, caplog):
+        manager(forward=types.SimpleNamespace(backend=None, auto_tune=True))
+        warnings = self._warnings(caplog)
+        assert len(warnings) == 1
+        assert "forward" in warnings[0]
+        assert "backward" not in warnings[0]
+
+    def test_a_malformed_setting_raises_at_the_swap(self, manager, caplog, monkeypatch):
+        module = manager()
+
+        def parse_error(precision):
+            raise KeyError("BOGUS")
+
+        monkeypatch.setattr(
+            module,
+            "GlobalBackendManager",
+            types.SimpleNamespace(get_gemm_backend=parse_error, auto_tune_enabled=lambda: False),
+        )
+        with pytest.raises(KeyError):
+            self._warnings(caplog)

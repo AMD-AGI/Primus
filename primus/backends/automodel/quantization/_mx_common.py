@@ -32,11 +32,14 @@ Kept free of torch at import time so the patch condition and the unit tests can 
 """
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from typing import Tuple
 
 from primus.backends.automodel import options
 from primus.backends.automodel.quantization import _common
+
+logger = logging.getLogger(__name__)
 
 BACKEND_NAME = "turbo_mx"
 
@@ -207,6 +210,49 @@ def require_turbo() -> None:
             raise RuntimeError(f"{needs}; {config.__name__} has no {', '.join(sorted(missing))}")
 
 
+def warn_if_backend_overridden(backend: str, log_prefix: str) -> None:
+    """Warn when Primus-Turbo's own GEMM backend setting moves the MX GEMMs off ``backend``.
+
+    Primus-Turbo ranks its setting, made in code with ``GlobalBackendManager.set_gemm_backend`` or in the
+    job's ``PRIMUS_TURBO_GEMM_BACKEND``, above the ``default_backend`` the layer passes, so a value exported
+    in the shell would silently change the library. A pinned library also wins over auto-tune, so auto-tune
+    picks the library only for a stage the setting leaves unpinned, and that gets its own warning. A
+    malformed ``PRIMUS_TURBO_GEMM_BACKEND`` raises Primus-Turbo's parse error here, which stops the run at
+    the swap instead of at the first GEMM.
+    """
+    from primus_turbo.pytorch.core.backend import (
+        BackendType,
+        GlobalBackendManager,
+        PrecisionType,
+    )
+
+    wanted = BackendType[backend.upper()]
+    tuned = []
+    for precision, stage in ((PrecisionType.FP8, "forward"), (PrecisionType.FP4, "backward")):
+        choice = GlobalBackendManager.get_gemm_backend(precision)
+        pinned = getattr(choice, "backend", choice)
+        if pinned is not None:
+            if pinned != wanted:
+                logger.warning(
+                    "%s Primus-Turbo's GEMM backend setting (PRIMUS_TURBO_GEMM_BACKEND or set_gemm_backend) "
+                    "pins the MX linear's %s GEMMs to %s, which overrides primus_turbo.mx_gemm_backend=%s.",
+                    log_prefix,
+                    stage,
+                    pinned.name,
+                    backend,
+                )
+        elif getattr(choice, "auto_tune", False) or GlobalBackendManager.auto_tune_enabled():
+            tuned.append(stage)
+    if tuned:
+        logger.warning(
+            "%s Primus-Turbo auto-tune picks the library of the MX linear's %s GEMMs per shape, so "
+            "primus_turbo.mx_gemm_backend=%s applies there only where auto-tune finds none.",
+            log_prefix,
+            " and ".join(tuned),
+            backend,
+        )
+
+
 def build_gemm_config(settings: MXSettings):
     """The ``Float8QuantConfig`` of one layer: an MXFP8 forward and an MXFP4 backward.
 
@@ -214,8 +260,9 @@ def build_gemm_config(settings: MXSettings):
     layout, which FlyDSL refuses, so neither is a setting: both are fixed off here. ``mx_scale_rounding_mode``
     reaches the MXFP4 quantizers of the backward, and the MXFP8 quantizer takes no such mode. The library
     named by ``mx_gemm_backend`` is the default of the forward GEMM through the outer configuration and of
-    both backward GEMMs through ``fp4_backward``. It is a default only: the job's
-    ``PRIMUS_TURBO_GEMM_BACKEND`` still takes precedence.
+    both backward GEMMs through ``fp4_backward``. It is a default only:
+    Primus-Turbo's own GEMM backend setting still takes precedence, and the swap warns when it does
+    (``warn_if_backend_overridden``).
     """
     from primus_turbo.pytorch.core.backend import BackendType
     from primus_turbo.pytorch.core.low_precision import (
