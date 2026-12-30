@@ -82,6 +82,29 @@ def test_bad_values_fail_with_the_key_name(fresh_options, bad, match):
         mc.MlperfConfig.from_options()
 
 
+def test_log_exists_defaults_to_refuse_and_takes_append(fresh_options):
+    load(**OK)
+    assert mc.MlperfConfig.from_options().log_exists == "refuse"
+    load(**OK, log_exists="refuse")
+    assert mc.MlperfConfig.from_options().log_exists == "refuse"
+    load(**OK, log_exists="append")
+    options.validate()  # a declared key
+    assert mc.MlperfConfig.from_options().log_exists == "append"
+
+
+@pytest.mark.parametrize("bad", ["overwrite", "Append", "true"])
+def test_an_unknown_log_exists_value_is_refused(fresh_options, bad):
+    load(**OK, log_exists=bad)
+    with pytest.raises(ValueError, match=r"log_exists must be one of \('refuse', 'append'\), got"):
+        mc.MlperfConfig.from_options()
+
+
+def test_log_exists_is_refused_when_mlperf_mode_is_off(fresh_options):
+    load(enable=False, log_exists="append")
+    with pytest.raises(ValueError, match=r"log_exists.*enable is not true"):
+        mc.MlperfConfig.from_options()
+
+
 def test_a_misspelled_key_is_rejected_by_validate(fresh_options):
     load(**OK, target_eval_los=0.5)
     with pytest.raises(ValueError, match="primus_diffusion_mlperf.target_eval_los"):

@@ -373,8 +373,13 @@ weights, both directions), `init.py` (TorchTitan init: the native rules, drawn i
     `clear_caches` and `config_filename` have no default (the log must state what the launcher did). `mlperf_logging` is
     imported only in this mode. The `primus_diffusion_mlperf` section, the objective name and the ignored objective options
     are also validated at `DiffusersTrainer.setup()` (the callback's `on_setup`), before the model is built. Leave `training.output_dir` unset for a timed run (the loop would save and export after the
-    stop) and give `primus_diffusion_mlperf.output_file`. The log holds one run: setup refuses a log file that is not empty
-    (mllog appends, and the checker rejects two `RUN_START`s), so a relaunch needs a new path.
+    stop) and give `primus_diffusion_mlperf.output_file`. The log holds one run: by default
+    (`primus_diffusion_mlperf.log_exists: refuse`) global rank 0, the only writer, refuses a log file that is not empty, at setup
+    and where it opens the file (mllog appends, and the checker rejects two `RUN_START`s), so a relaunch needs a new path.
+    `log_exists: append` lets the run append instead. It is for a launcher that records the file's size before each trial
+    and cuts the trial's part out afterwards, as `examples/mlperf/flux1/run_with_docker_slurm.sh` does for its `NEXP` trials
+    in one `MLLOG_OUTPUT_FILE`: the file then holds every trial, so only each trial's slice (one header, one `RUN_START`) goes to
+    the checker. A hand run that sets `append` gets no protection against a second `RUN_START` in the file.
   * *Refused in this mode*: resuming (a complete checkpoint in `training.output_dir` with `checkpoint.resume` on, the default,
     is refused at setup, and a step > 0 at `on_train_begin` is the backstop; the timer, the evaluation index and
     the data position would not be those of a fresh run), the loss-spike guard, `spike_factor > 0` with any `spike_action` (a rollback reloads a checkpoint and rewinds the

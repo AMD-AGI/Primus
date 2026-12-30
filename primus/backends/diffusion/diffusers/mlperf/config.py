@@ -15,6 +15,9 @@
 ``train_samples``      1099776: asserted against the training set
 ``warmup_train_steps`` / ``warmup_val_steps``  steps run before RUN_START and then undone (no optimizer update)
 ``output_file``        the mllog file (default ``<training.output_dir>/mlperf_compliance.log``)
+``log_exists``         ``refuse`` (default): a log file that is not empty is refused, on global rank 0, at setup and where
+                       rank 0 opens it. ``append``: the run appends to it; only for a launcher that records the file
+                       size before each trial and cuts the trial's part out afterwards (``run_with_docker_slurm.sh``)
 ``clear_caches``       the cache_clear value the log states; set it to what the launcher really did (required)
 ``eval_batch_size``    micro-batch of the validation pass (default: ``primus_diffusion_data.batch_size``)
 ``warmup_text_len`` / ``warmup_latent_size``  256 / 32: shapes of the synthetic warm-up batches (no dataset is read)
@@ -43,6 +46,7 @@ KEYS = (
     "warmup_train_steps",
     "warmup_val_steps",
     "output_file",
+    "log_exists",
     "clear_caches",
     "eval_batch_size",
     "warmup_text_len",
@@ -57,6 +61,7 @@ KEYS = (
 )
 options.declare(SECTION, *KEYS)
 
+LOG_EXISTS = ("refuse", "append")
 DIVISIONS = ("closed", "open")
 STATUSES = ("onprem", "cloud", "research")
 
@@ -71,6 +76,7 @@ class MlperfConfig:
     warmup_train_steps: int = 0
     warmup_val_steps: int = 0
     output_file: Optional[str] = None
+    log_exists: str = "refuse"
     clear_caches: Optional[bool] = None
     eval_batch_size: Optional[int] = None
     warmup_text_len: int = 256
@@ -104,6 +110,7 @@ class MlperfConfig:
             warmup_train_steps=options.integer(p + "warmup_train_steps", d.warmup_train_steps),
             warmup_val_steps=options.integer(p + "warmup_val_steps", d.warmup_val_steps),
             output_file=options.get(p + "output_file"),
+            log_exists=options.string(p + "log_exists", d.log_exists),
             clear_caches=(
                 options.flag(p + "clear_caches") if options.get(p + "clear_caches") is not None else None
             ),
@@ -141,6 +148,8 @@ class MlperfConfig:
                 f"{p}warmup_text_len must be >= 1 and {p}warmup_latent_size an even number >= 2 "
                 f"(got {self.warmup_text_len}, {self.warmup_latent_size})"
             )
+        if self.log_exists not in LOG_EXISTS:
+            raise ValueError(f"{p}log_exists must be one of {LOG_EXISTS}, got {self.log_exists!r}")
         if self.clear_caches is None:
             raise ValueError(
                 f"{p}clear_caches is required in MLPerf mode: the log states whether the caches were cleared, so "
