@@ -658,6 +658,33 @@ def warn_turbo_grouped_gemm_without_expandable_segments(args) -> None:
     )
 
 
+def validate_mlperf_mode(args) -> None:
+    """Stop a ``mlperf_mode`` run that would train without writing its MLPerf log.
+
+    The runtime applies the ``before_train`` patches without ``stop_on_error``, so the logging patch
+    refuses a run whose claims are missing by raising, and the runner logs one error and goes on: the
+    run would train its whole budget and write no log. The patches of that phase are installed before
+    Megatron's ``validate_args`` runs this, and a raise here stops the run on every rank. The claims
+    are resolved again, so the error names every key that is missing or invalid, and the run is
+    refused when the patch did not run to its end, for whatever reason.
+    """
+    if not getattr(args, "mlperf_mode", False):
+        return
+    from primus.backends.megatron.patches.mlperf_logging_patches import (
+        mlperf_benchmark_name,
+        mlperf_logging_installed,
+        resolve_submission_claims,
+    )
+
+    resolve_submission_claims(args, mlperf_benchmark_name(args))
+    if not mlperf_logging_installed():
+        raise RuntimeError(
+            "mlperf_mode is set, but the patch megatron.training.mlperf_logging did not install. Patch "
+            "failures are only logged, so the run would train its whole budget and write no MLPerf log. "
+            "Look for the failure of that patch in the log, or set mlperf_mode to false."
+        )
+
+
 def validate_args_on_rocm(args):
     if getattr(args, "early_expert_param_gather", False) or getattr(
         args, "pipeline_forward_prefix_layers", 0
@@ -787,6 +814,7 @@ def validate_args_on_rocm(args):
     validate_mxfp8_on_gfx1250(args)
     validate_turbo_mega_moe_balance(args)
     validate_moe_replica(args)
+    validate_mlperf_mode(args)
 
     # turbo deepep
     if args.use_turbo_deepep:

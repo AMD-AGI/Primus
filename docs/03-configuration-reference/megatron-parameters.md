@@ -467,6 +467,27 @@ models:
 | `torch_profiler_with_stack` | `true` | *Primus:* capture Python stacks in profiler. |
 | `torch_profiler_use_gzip` | `false` | *Primus:* gzip profiler outputs. |
 
+### 9.3 MLPerf logging claims (`primus_megatron_module.yaml`)
+
+*Applies with `mlperf_mode: true` and `mlperf_benchmark: flux1` (the default). A run with another `mlperf_benchmark` (the image-QA recipe) logs the identity it always did and ignores these keys. A run without `mlperf_mode` ignores them too.*
+
+The Flux log states who submitted the run, at what precision it ran and how it was started, and the compliance checker judges those statements (ruleset 6.1). None of the keys marked "required" has a default: the run refuses to start on every rank, before anything is logged, while one is `null` or empty, and the error names every key that is missing or invalid. The patch that installs the logging raises first, but the patch runner only logs a patch's exception and goes on, so `validate_args` repeats the refusal (`validate_mlperf_mode`) and that is what stops the run. It also stops a `mlperf_mode` run whose logging patch did not install, which would otherwise train without writing a log. The shipped `*_mlperf.yaml` recipes read the keys from environment variables with the names the native Flux launcher (`examples/mlperf/flux1`) uses (see the recipe's comments); that launcher does not start these recipes and sets no division, so export them before the run.
+
+| Parameter | Default | Description |
+|-----------|---------|-------------|
+| `mlperf_submission_org` | `null` (required) | Submitting organization, logged as `submission_org`. |
+| `mlperf_submission_division` | `null` (required) | `closed` or `open`, logged as `submission_division`. |
+| `mlperf_submission_platform` | `null` (required) | The system the run was measured on, logged as `submission_platform`. |
+| `mlperf_submission_status` | `onprem` | `onprem`, `cloud` or `research`, logged as `submission_status`. |
+| `mlperf_cache_cleared` | `null` (required) | `true` or `false`: whether the launcher dropped the page cache before this run. Logged as `cache_clear`, ahead of `init_start`. A run whose caches were not cleared must say so. |
+| `mlperf_config_filename` | `null` (required) | The submission's configuration file, as a reviewer finds it in the code package. Logged as `config_filename`. |
+| `mlperf_lowest_numerical_precision_in_linear` | `null` (required) | Lowest precision the run uses in linear layers. One of `fp64`, `fp32`, `tf32`, `fp16`, `fp8`, `mxfp6`, `nvfp4`, `mxfp4`, `bfloat16`, `int8`, `uint8`, `int4`, `uint4`, `Graphcore FLOAT 16.16`; any other value is refused at startup. |
+| `mlperf_lowest_numerical_precision_in_attn` | `null` (required) | The same, for attention. |
+| `mlperf_lowest_numerical_precision_in_comm` | `null` (required) | The same, for communication (gradient reduction and parameter gather). |
+| `mlperf_output_file` | `null` | File rank 0 writes the MLPerf log to. `null` falls back to the `MLLOG_OUTPUT_FILE` environment variable, the name the native Flux launcher uses for it; with neither, the run is refused. |
+
+Also logged for such a run, from keys the run already has: `evaluation_frequency` (`eval_interval` x `global_batch_size`, in samples), `opt_learning_rate_warmup_steps` (`lr_warmup_iters`), `opt_gradient_clip_norm` (`clip_grad`), `micro_batch_size`, and the tensor, pipeline, context and expert parallel sizes. Block and evaluation records carry `samples_count`, which the 6.1 ruleset requires; `run_start` and `run_stop` are each emitted once, and a run that exhausts its step budget ends with `run_stop` with status `aborted`.
+
 ---
 
 ## 10. Model architecture

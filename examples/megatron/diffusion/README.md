@@ -143,10 +143,23 @@ primus-cli direct -- data diffusion-ingest \
   --config primus/configs/data/megatron/diffusion/preprocessing/mlperf_flux1.yaml
 
 # Step 2: Train (configs already set vae_latent_mode: resample, vae_scale: 0.3611, vae_shift: 0.1159)
+export MLLOG_SUBMISSION_ORG=<organization> MLLOG_SUBMISSION_DIVISION=closed \
+       MLLOG_SUBMISSION_PLATFORM=<system> MLLOG_CONFIG_FILENAME=<configuration file name> \
+       MLPERF_CACHE_CLEARED=true MLLOG_OUTPUT_FILE=<result file>
 GPUS_PER_NODE=8 \
 ./primus-cli direct -- train pretrain \
   --config examples/megatron/configs/MI355X/diffusion/flux_12b_ddp_energon_schnell_resample_local_spec_fp8_mlperf.yaml
 ```
+
+The MLPerf log states who submitted the run, at what precision it ran and how it was started, and
+the compliance checker judges those statements, so the recipes do not invent them: a run whose
+`mlperf_submission_org`, `mlperf_submission_division`, `mlperf_submission_platform`,
+`mlperf_cache_cleared`, `mlperf_config_filename` or result file is missing is refused at startup,
+naming the keys. The recipes read the first five from the variables above; set the keys in the YAML
+instead if you prefer (`MLPERF_CACHE_CLEARED` should say whether the page cache was really dropped
+before the run). The lowest numerical precision in linear layers, attention and communication is set
+in the recipe next to the settings it follows. See "MLPerf logging claims" in
+`docs/03-configuration-reference/megatron-parameters.md`.
 
 ---
 

@@ -13,6 +13,7 @@ training_log call, convergence detection, and the FP8/optimizer warmup helper
 functions (_reset_fp8_te_spec, seed FP8 amax, optimizer neuter/restore/reset).
 """
 
+import os
 import types
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -89,6 +90,20 @@ def _install_fake_megatron(monkeypatch):
     return training_mod, _megatron_args
 
 
+# What a Flux MLPerf run has to state (resolve_submission_claims refuses to start without them).
+_FLUX_CLAIMS = dict(
+    mlperf_submission_org="AMD",
+    mlperf_submission_division="closed",
+    mlperf_submission_platform="MI355X",
+    mlperf_cache_cleared=True,
+    mlperf_config_filename="config_test.sh",
+    mlperf_lowest_numerical_precision_in_linear="fp8",
+    mlperf_lowest_numerical_precision_in_attn="bfloat16",
+    mlperf_lowest_numerical_precision_in_comm="bfloat16",
+    mlperf_output_file=os.devnull,
+)
+
+
 def _make_ctx(
     mlperf_mode=False,
     warmup_train_steps=0,
@@ -96,6 +111,8 @@ def _make_ctx(
     **kwargs,
 ):
     """Build a minimal PatchContext-like object."""
+    claims = _FLUX_CLAIMS if mlperf_mode else {}
+    kwargs = {**claims, **kwargs}
     params = SimpleNamespace(
         mlperf_mode=mlperf_mode,
         warmup_train_steps=warmup_train_steps,

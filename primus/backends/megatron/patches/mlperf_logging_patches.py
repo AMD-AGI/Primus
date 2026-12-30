@@ -14,6 +14,14 @@ Installs MLPerf-compliant logging into Megatron's training loop by wrapping:
 
 Uses mlperf_logging.mllog library for structured event output.
 
+A run of a benchmark with a compliance ruleset (``flux1``) states claims its log is judged on: who
+submitted it, how it was configured, at what precision it ran. They come from config keys
+(``mlperf_submission_*``, ``mlperf_lowest_numerical_precision_in_*``, ``mlperf_config_filename``,
+``mlperf_cache_cleared``, the result file) with no defaults, and the run refuses to start while one is
+missing, on every rank, instead of logging a value the run did not choose. The patch raises before
+anything is logged, but the patch runner only logs an exception of a patch and goes on, so the refusal
+that stops the run is ``validate_mlperf_mode`` in the argument validation.
+
 The benchmark name is ``mlperf_benchmark`` (default ``flux1``). The quality target is
 ``target_val_loss`` (an eval loss, lower is better) unless ``mlperf_target_accuracy`` is set:
 then ``eval_accuracy`` is ``args._eval_accuracy``, which an evaluation patch sets (the image-QA
@@ -25,12 +33,171 @@ import logging
 import os
 import sys
 import time
+from dataclasses import dataclass
 
 from primus.backends.megatron.patches.training_log import training_log_args
 from primus.core.patches import PatchContext, get_args, register_patch
 from primus.core.utils.module_utils import log_rank_0
 
 logger = logging.getLogger(__name__)
+
+# Benchmarks whose compliance ruleset this logger is written to satisfy. A run of one of them states
+# claims that the log is judged on, so they come from config keys with no defaults. Other benchmark
+# names (the image-QA recipe) keep the identity they have always logged.
+_COMPLIANCE_BENCHMARKS = frozenset({"flux1"})
+
+# What lowest_numerical_precision_in_{linear,attn,comm} accept (training_6.1.0/common.yaml). The
+# checker rejects anything else, so a value outside the set is a mistake in the recipe and is refused
+# at startup instead of after the run.
+_PRECISION_VALUES = frozenset(
+    {
+        "fp64",
+        "fp32",
+        "tf32",
+        "fp16",
+        "fp8",
+        "mxfp6",
+        "nvfp4",
+        "mxfp4",
+        "bfloat16",
+        "Graphcore FLOAT 16.16",
+        "int8",
+        "uint8",
+        "int4",
+        "uint4",
+    }
+)
+
+# MLLOG key -> the config key that supplies it
+_PRECISION_KEYS = {
+    "lowest_numerical_precision_in_linear": "mlperf_lowest_numerical_precision_in_linear",
+    "lowest_numerical_precision_in_attn": "mlperf_lowest_numerical_precision_in_attn",
+    "lowest_numerical_precision_in_comm": "mlperf_lowest_numerical_precision_in_comm",
+}
+_SUBMISSION_DIVISIONS = ("closed", "open")
+_SUBMISSION_STATUSES = ("onprem", "cloud", "research")
+
+# Frames from mllogger.event() back to the FluxMLPerfLogger method that called it, so every record
+# reports the method that logged it and not the _event helper they all pass through.
+_MLLOG_STACK_OFFSET = 3
+
+
+def _is_rank_zero() -> bool:
+    return int(os.environ.get("RANK", "0")) == 0
+
+
+@dataclass(frozen=True)
+class SubmissionClaims:
+    """What a compliance-benchmark log states about the submission and how the run was set up."""
+
+    org: str
+    division: str
+    platform: str
+    status: str
+    cache_cleared: bool
+    config_filename: str
+    output_file: str
+    precisions: dict  # MLLOG key -> value
+
+
+def _text(value) -> str:
+    return "" if value is None else str(value).strip()
+
+
+def resolve_submission_claims(args, benchmark: str):
+    """The claims the log of ``benchmark`` makes, or None for a benchmark without a compliance ruleset.
+
+    Nothing is inferred or defaulted: a claim the config does not state is a claim the log must not
+    make, because a default is how a wrong one gets submitted without anyone noticing. Every missing
+    or invalid key is reported at once, and every rank calls this, so no rank starts training while
+    another is about to refuse.
+    """
+    if benchmark not in _COMPLIANCE_BENCHMARKS:
+        return None
+
+    missing, invalid = [], []
+
+    def required(key):
+        value = _text(getattr(args, key, None))
+        if not value:
+            missing.append(key)
+        return value
+
+    org = required("mlperf_submission_org")
+    platform = required("mlperf_submission_platform")
+    config_filename = required("mlperf_config_filename")
+
+    division = required("mlperf_submission_division")
+    if division and division not in _SUBMISSION_DIVISIONS:
+        invalid.append(
+            f"mlperf_submission_division={division!r} (one of: {', '.join(_SUBMISSION_DIVISIONS)})"
+        )
+
+    # "onprem" is how the submission is hosted, not a measurement of this run; the other two values
+    # are for cloud and research submissions.
+    status = _text(getattr(args, "mlperf_submission_status", None)) or "onprem"
+    if status not in _SUBMISSION_STATUSES:
+        invalid.append(f"mlperf_submission_status={status!r} (one of: {', '.join(_SUBMISSION_STATUSES)})")
+
+    cache_cleared = getattr(args, "mlperf_cache_cleared", None)
+    if isinstance(cache_cleared, str) and cache_cleared.strip().lower() in ("true", "false"):
+        cache_cleared = cache_cleared.strip().lower() == "true"
+    if not isinstance(cache_cleared, bool):
+        if _text(cache_cleared):
+            invalid.append(f"mlperf_cache_cleared={cache_cleared!r} (true or false)")
+        else:
+            missing.append("mlperf_cache_cleared")
+
+    # The result file is the artifact the checker reads. MLLOG_OUTPUT_FILE is the variable the native
+    # Flux launcher (examples/mlperf/flux1) uses for it.
+    output_file = _text(getattr(args, "mlperf_output_file", None)) or _text(
+        os.environ.get("MLLOG_OUTPUT_FILE")
+    )
+    if not output_file:
+        missing.append("mlperf_output_file (or the MLLOG_OUTPUT_FILE environment variable)")
+
+    precisions = {}
+    for mllog_key, config_key in _PRECISION_KEYS.items():
+        value = required(config_key)
+        if value and value not in _PRECISION_VALUES:
+            invalid.append(f"{config_key}={value!r} (one of: {', '.join(sorted(_PRECISION_VALUES))})")
+        precisions[mllog_key] = value
+
+    if missing or invalid:
+        problems = []
+        if missing:
+            problems.append("missing: " + ", ".join(missing))
+        if invalid:
+            problems.append("invalid: " + "; ".join(invalid))
+        raise RuntimeError(
+            f"mlperf_mode with mlperf_benchmark={benchmark!r} logs claims the compliance checker judges "
+            "(submitter, precision, configuration, how the run was started) and none has a default. "
+            + ". ".join(problems)
+            + "."
+        )
+
+    return SubmissionClaims(
+        org=org,
+        division=division,
+        platform=platform,
+        status=status,
+        cache_cleared=cache_cleared,
+        config_filename=config_filename,
+        output_file=output_file,
+        precisions=precisions,
+    )
+
+
+def mlperf_benchmark_name(args) -> str:
+    """The benchmark a ``mlperf_mode`` run logs: ``mlperf_benchmark``, ``flux1`` when unset."""
+    return str(getattr(args, "mlperf_benchmark", None) or "flux1")
+
+
+def mlperf_logging_installed() -> bool:
+    """Whether ``patch_mlperf_logging`` ran to its end: it sets the marker as its last step."""
+    import megatron.training.training as megatron_training
+
+    return bool(getattr(megatron_training, "_primus_mlperf_logging_installed", False))
 
 
 def _mlperf_logging_enabled(ctx: PatchContext) -> bool:
@@ -105,14 +272,16 @@ class FluxMLPerfLogger:
         log_every_n_steps: int = 10,
         benchmark: str = "flux1",
         target_accuracy=None,
+        claims: "SubmissionClaims | None" = None,
     ):
         from mlperf_logging import mllog
 
-        output_file = os.environ.get("MLLOG_OUTPUT_FILE")
-        if output_file and int(os.environ.get("RANK", "0")) == 0:
+        self.claims = claims
+        output_file = claims.output_file if claims is not None else os.environ.get("MLLOG_OUTPUT_FILE")
+        if output_file and _is_rank_zero():
             # the MLPerf log file the recipes collect (stdout keeps the :::MLLOG lines too)
             os.makedirs(os.path.dirname(output_file) or ".", exist_ok=True)
-            mllog.config(filename=output_file)
+            mllog.config(filename=output_file, default_stack_offset=_MLLOG_STACK_OFFSET)
         self._mllogger = mllog.get_mllogger()
         self._constants = mllog.constants
         self.gbs = global_batch_size
@@ -151,22 +320,27 @@ class FluxMLPerfLogger:
         self._mllogger.end(key=key, value=value, metadata=metadata)
 
     def log_init(self, seed: int):
-        if int(os.environ.get("RANK", "0")) == 0:
+        if _is_rank_zero():
+            claims = self.claims
+            if claims is not None:
+                # what the launcher did before the run; a run that did not clear the caches must not
+                # claim a cold start
+                self._event(key="cache_clear", value=claims.cache_cleared)
             self._start(key=self._constants.INIT_START)
             self._event(key=self._constants.SUBMISSION_BENCHMARK, value=self.benchmark)
             self._event(
                 key=self._constants.SUBMISSION_ORG,
-                value=os.environ.get("MLLOG_SUBMISSION_ORG", "AMD"),
+                value=claims.org if claims else os.environ.get("MLLOG_SUBMISSION_ORG", "AMD"),
             )
             self._event(
                 key=self._constants.SUBMISSION_DIVISION,
-                value=os.environ.get("MLLOG_SUBMISSION_DIVISION", "closed"),
+                value=claims.division if claims else os.environ.get("MLLOG_SUBMISSION_DIVISION", "closed"),
             )
             self._event(
                 key=self._constants.SUBMISSION_PLATFORM,
-                value=os.environ.get("MLLOG_SUBMISSION_PLATFORM", "MI355X"),
+                value=claims.platform if claims else os.environ.get("MLLOG_SUBMISSION_PLATFORM", "MI355X"),
             )
-            self._event(key=self._constants.SUBMISSION_STATUS, value="onprem")
+            self._event(key=self._constants.SUBMISSION_STATUS, value=claims.status if claims else "onprem")
             self._event(
                 key="target_accuracy",
                 value=self.target_val_loss if self.target_accuracy is None else self.target_accuracy,
@@ -174,9 +348,11 @@ class FluxMLPerfLogger:
             self._event(key=self._constants.SEED, value=seed)
 
     def log_hyperparams(self, args):
-        if int(os.environ.get("RANK", "0")) != 0:
+        if not _is_rank_zero():
             return
         self._event(key=self._constants.GLOBAL_BATCH_SIZE, value=self.gbs)
+        if self.claims is not None:
+            self._log_disclosures(args)
         # the training set's and the evaluation's sample counts (mlperf_train_samples /
         # mlperf_eval_samples; an iteration-based run has no train_samples)
         train_samples = getattr(args, "mlperf_train_samples", None) or getattr(args, "train_samples", None)
@@ -189,6 +365,12 @@ class FluxMLPerfLogger:
             key=self._constants.EVAL_SAMPLES,
             value=int(eval_samples) if eval_samples else 29696,
         )
+        if self.claims is not None:
+            # how often evaluation runs, in samples (a literal: no mlperf_logging release has a constant)
+            self._event(
+                key="evaluation_frequency",
+                value=int(getattr(args, "eval_interval", 0) or 0) * self.gbs,
+            )
         gas = max(self.gbs // (self.mbs * _data_parallel_size(args)), 1)
         self._event(key=self._constants.GRADIENT_ACCUMULATION_STEPS, value=gas)
         self._event(key=self._constants.OPT_NAME, value="adamw")
@@ -212,12 +394,31 @@ class FluxMLPerfLogger:
             key="opt_adamw_weight_decay",
             value=getattr(args, "weight_decay", 0.1),
         )
+        if self.claims is not None:
+            self._event(key="opt_learning_rate_warmup_steps", value=getattr(args, "lr_warmup_iters", 0))
+            self._event(key="opt_gradient_clip_norm", value=getattr(args, "clip_grad", 1.0))
+
+    def _log_disclosures(self, args):
+        """The v6.1 disclosure keys: precision, parallelism, micro-batch size, configuration."""
+        claims = self.claims
+        for key, value in claims.precisions.items():
+            self._event(key=key, value=value)
+        for key, config_key in (
+            ("tensor_parallelism", "tensor_model_parallel_size"),
+            ("pipeline_parallelism", "pipeline_model_parallel_size"),
+            ("context_parallelism", "context_parallel_size"),
+            ("expert_parallelism", "expert_model_parallel_size"),
+        ):
+            self._event(key=key, value=int(getattr(args, config_key, 1) or 1))
+        self._event(key="micro_batch_size", value=self.mbs)
+        # names the configuration a reviewer has to be able to find in the submission's code
+        self._event(key="config_filename", value=claims.config_filename)
 
     def log_init_stop_run_start(self):
         # the throughput clock starts with the run, on every rank (with pipeline parallelism rank 0,
         # which logs, never sees a loss: on_train_batch_end alone would never start it)
         self.timer.mark_training_start()
-        if int(os.environ.get("RANK", "0")) == 0:
+        if _is_rank_zero():
             self._end(key=self._constants.INIT_STOP)
             self._start(key=self._constants.RUN_START)
             self._start(key=self._constants.EPOCH_START, metadata={"epoch_num": 0})
@@ -225,7 +426,7 @@ class FluxMLPerfLogger:
 
     def log_block_start(self, global_step: int):
         # v6.1 keys block and evaluation records on samples_count; Flux is sample-based and has one epoch
-        if int(os.environ.get("RANK", "0")) == 0:
+        if _is_rank_zero():
             self._start(
                 key=self._constants.BLOCK_START,
                 metadata={"samples_count": global_step * self.gbs},
@@ -237,7 +438,7 @@ class FluxMLPerfLogger:
 
         self._handle_profiler(global_step)
 
-        if int(os.environ.get("RANK", "0")) != 0:
+        if not _is_rank_zero():
             return
         if global_step % self.log_every_n_steps == 0:
             self._event(
@@ -254,7 +455,7 @@ class FluxMLPerfLogger:
         self.timer.update_samples(global_step)
         self.timer.pause_for_eval()
 
-        if int(os.environ.get("RANK", "0")) == 0:
+        if _is_rank_zero():
             if global_step > 0:
                 throughput = self.timer.compute_throughput()
                 self._event(
@@ -277,7 +478,7 @@ class FluxMLPerfLogger:
     def on_validation_end(self, global_step: int, val_loss: float):
         self.timer.resume_after_eval()
 
-        if int(os.environ.get("RANK", "0")) == 0:
+        if _is_rank_zero():
             self._event(
                 key=self._constants.EVAL_ACCURACY,
                 value=val_loss,
@@ -333,7 +534,7 @@ class FluxMLPerfLogger:
         self._run_stopped = True
         if success:
             self._converged = True
-        if int(os.environ.get("RANK", "0")) == 0:
+        if _is_rank_zero():
             status = "success" if success else "aborted"
             self._end(
                 key=self._constants.RUN_STOP,
@@ -390,14 +591,22 @@ def patch_mlperf_logging(ctx: PatchContext):
     log_interval = getattr(args, "log_interval", 10)
     target_accuracy = getattr(args, "mlperf_target_accuracy", None)
     target_accuracy = None if target_accuracy is None else float(target_accuracy)
+    benchmark = mlperf_benchmark_name(args)
+
+    # On every rank, before anything is logged: a run that cannot state its claims must not start
+    # training on the ranks that happen not to log. The patch runner only logs a patch's exception, so
+    # this keeps the log empty and validate_mlperf_mode (rocm_arg_validation), which runs in Megatron's
+    # validate_args, is what stops the run.
+    claims = resolve_submission_claims(args, benchmark)
 
     mlperf_logger = FluxMLPerfLogger(
         global_batch_size=gbs,
         micro_batch_size=mbs,
         target_val_loss=target_val_loss,
         log_every_n_steps=log_interval,
-        benchmark=str(getattr(args, "mlperf_benchmark", None) or "flux1"),
+        benchmark=benchmark,
         target_accuracy=target_accuracy,
+        claims=claims,
     )
 
     mlperf_logger.log_init(seed=seed)

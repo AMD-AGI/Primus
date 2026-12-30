@@ -42,6 +42,21 @@ modules:
       warmup_train_steps: 2
       target_val_loss: 0.586
 
+      # The claims the Flux MLPerf log makes (see "MLPerf logging claims" in
+      # docs/03-configuration-reference/megatron-parameters.md). The recipe states the precision it runs at;
+      # the rest has no default, and the run refuses to start while one is empty. They are read from the
+      # variable names the native Flux launcher (examples/mlperf/flux1) uses, which does not start this
+      # recipe and sets no division: export all of them before the run. The result file comes from
+      # MLLOG_OUTPUT_FILE or mlperf_output_file.
+      mlperf_lowest_numerical_precision_in_linear: fp8 # fp8: hybrid
+      mlperf_lowest_numerical_precision_in_attn: bfloat16 # enable_turbo_attention_float8: false (the default)
+      mlperf_lowest_numerical_precision_in_comm: bfloat16 # grad_reduce_in_bf16: true
+      mlperf_submission_org: ${MLLOG_SUBMISSION_ORG:}
+      mlperf_submission_division: ${MLLOG_SUBMISSION_DIVISION:}
+      mlperf_submission_platform: ${MLLOG_SUBMISSION_PLATFORM:}
+      mlperf_config_filename: ${MLLOG_CONFIG_FILENAME:}
+      mlperf_cache_cleared: ${MLPERF_CACHE_CLEARED:}
+
       # ==========================================
       # MLPerf Training v5.1 Alignment
       # ==========================================
