@@ -651,10 +651,12 @@ resume path. It stops on exit 0, or after `--max-restarts` *consecutive* relaunc
 checkpoint (a relaunch that does resets the count); `--target-step` ends the chain once the run has finished at that
 step: a complete checkpoint at it and a `run_summary.json` that records at least that many steps (the summary is
 written after the final checkpoint and the export, so a run killed in between is relaunched and finishes). SIGTERM, SIGINT, SIGHUP and SIGQUIT
-(`Ctrl-\`, which torchrun treats like SIGTERM) to the wrapper are forwarded to the child's whole process group (the child is started in its own session, so a shell
+(`Ctrl-\`) to the wrapper reach the child's whole process group (the child is started in its own session, so a shell
 launcher and the processes below it get the signal; SIGHUP is what a shell sends its job when the terminal or the SSH
-session closes) and end the chain with 128 + signal, without a relaunch, also when the signal arrives between two
-launches; a wrapper started with SIGHUP ignored (`nohup`) keeps ignoring it, and SIGKILL cannot be forwarded; a child
+session closes) and end the chain with 128 + the signal the wrapper received, without a relaunch, also when the signal
+arrives between two launches. SIGQUIT is sent to the child as SIGTERM, so that it stops the job like the others and the
+ranks write no core files (torchrun stops its ranks with the signal it got, and SIGQUIT's default action is a core
+dump). A wrapper started with SIGHUP ignored (`nohup`) keeps ignoring it, and SIGKILL cannot be forwarded; a child
 killed by signal N is reported as 128 + N.
 
 ## Precision (FP8 / MXFP8 / MXFP4)
