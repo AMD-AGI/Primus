@@ -218,6 +218,65 @@ def test_the_attention_default_is_read_from_the_installed_backend(fresh_options,
     Precision.from_options().validate_autocast_compat()  # an explicit sdpa is fine
 
 
+@pytest.fixture
+def servable_flash(monkeypatch):
+    """A flash default that a fake Primus-Turbo can serve: what a GPU run with Turbo installed sees."""
+    from diffusers.models import attention_dispatch as ad
+
+    from primus.backends.diffusion.diffusers.attention import diffusers_backend as db
+    from primus.backends.diffusion.diffusers.attention import turbo as attention_turbo
+
+    monkeypatch.setattr(ad, "_CAN_USE_FLASH_ATTN", True, raising=False)
+    attention_turbo.reset_installed()
+    monkeypatch.setattr(attention_turbo, "DEFAULT_BACKEND", "flash")
+    monkeypatch.setattr(db, "check_turbo_attention", lambda fp8=False: None)
+
+
+def test_fp32_is_not_refused_for_a_backend_a_model_without_attention_dispatch_never_runs(
+    fresh_options, servable_flash
+):
+    # Mochi sets attention_dispatch = False: with the key unset it runs SDPA whatever the default is
+    from primus.backends.diffusion.diffusers.models.mochi.model import (
+        PrimusMochiTransformer,
+    )
+
+    class Dispatching:  # the diffusers attention dispatch is used (the interface default)
+        attention_dispatch = True
+
+    fresh_options.load({SECTION: {"autocast_dtype": "fp32"}})
+    Precision.from_options().validate_autocast_compat(PrimusMochiTransformer)  # the class
+    Precision.from_options().validate_autocast_compat(PrimusMochiTransformer.__new__(PrimusMochiTransformer))
+    with pytest.raises(ValueError, match="attention.backend=flash"):
+        Precision.from_options().validate_autocast_compat(Dispatching)  # a dispatching model still runs flash
+    with pytest.raises(ValueError, match="attention.backend=flash"):
+        Precision.from_options().validate_autocast_compat()  # no model: the default of a dispatching one
+    for backend in ("fp8", "flash"):  # an explicit backend stands, for any model
+        fresh_options.load(
+            {SECTION: {"autocast_dtype": "fp32"}, "primus_diffusion_attention": {"backend": backend}}
+        )
+        with pytest.raises(ValueError, match=f"attention.backend={backend}"):
+            Precision.from_options().validate_autocast_compat(Dispatching)
+    fresh_options.load({SECTION: {"autocast_dtype": "fp32"}, **SDPA})
+    Precision.from_options().validate_autocast_compat(Dispatching)  # an explicit sdpa is fine for every model
+
+
+def test_setup_asks_for_the_attention_backend_of_the_registered_model(
+    tmp_path, fresh_options, tiny_source, servable_flash, monkeypatch
+):
+    from tests.unit_tests.backends.diffusion.diffusers.fixtures import tiny_models as tm
+
+    # a model that does not dispatch (Mochi's flag) under fp32, key unset: setup passes; one that does is refused
+    monkeypatch.setattr(tm.TinyWan, "attention_dispatch", False, raising=False)
+    trainer = _trainer(_args(tmp_path / "a", **{SECTION: {"autocast_dtype": "fp32"}}))
+    trainer.setup()
+    assert trainer.registration.primus_cls is tm.TinyWan
+    monkeypatch.setattr(tm.TinyWan, "attention_dispatch", True, raising=False)
+    with pytest.raises(
+        ValueError, match=r"autocast_dtype=fp32 with primus_diffusion_attention\.backend=flash"
+    ):
+        _trainer(_args(tmp_path / "b", **{SECTION: {"autocast_dtype": "fp32"}})).setup()
+
+
 def test_setup_refuses_fp32_with_a_custom_attention_backend_before_the_model_loads(
     tmp_path, fresh_options, tiny_source
 ):

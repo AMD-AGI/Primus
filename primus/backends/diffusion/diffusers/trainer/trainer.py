@@ -357,14 +357,16 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
         EngineConfig.from_sections(args.sections)
         from primus.backends.diffusion.diffusers.quantization.precision import Precision
 
-        Precision.from_options().validate_autocast_compat()  # after the perf policy: it may have injected a bf16 gather
+        # after the perf policy: it may have injected a bf16 gather; for the model's class: the attention backend the run
+        # uses with the key unset depends on it (Mochi runs SDPA)
+        self.registration = registry.get_by_name(args.model["name"])
+        Precision.from_options().validate_autocast_compat(self.registration.primus_cls)
         self._validate_sharding(args)
         self._validate_context_parallel(args)
         self._validate_tp(args)
         self._validate_pp(args)
         self._validate_ep(args)
         extension_points.validate_setup(self)  # callbacks refuse their bad options here (MLPerf mode)
-        self.registration = registry.get_by_name(args.model["name"])
         self.profile = self._resolve_profile()
         failed = {
             k: v
