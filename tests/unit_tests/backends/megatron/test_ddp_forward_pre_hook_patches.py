@@ -91,8 +91,7 @@ def _build(log, align=False):
     return model, _DDP(model, mapping, align)
 
 
-@pytest.fixture
-def patched(monkeypatch):
+def _fake_megatron(monkeypatch):
     names = (
         "megatron",
         "megatron.core",
@@ -111,6 +110,14 @@ def patched(monkeypatch):
     monkeypatch.setitem(sys.modules, ddp_mod.__name__, ddp_mod)
     monkeypatch.setitem(sys.modules, graphs.__name__, graphs)
     monkeypatch.setattr(lean, "log_rank_0", lambda *a, **k: None)
+    return ddp_cls
+
+
+@pytest.fixture
+def patched(monkeypatch):
+    ddp_cls = _fake_megatron(monkeypatch)
+    # the stand-in DDP mirrors Megatron's hooks; its source is not Megatron's file
+    monkeypatch.setattr(lean, "_hooks_fingerprint", lambda cls: next(iter(lean._MIRRORED_FINGERPRINTS)))
     lean.patch_ddp_lean_forward_pre_hooks(None)
     return ddp_cls
 
@@ -149,3 +156,17 @@ def test_tags_skip_flag_and_disable(patched):
     ddp.disable_forward_pre_hook()
     assert not ddp.remove_forward_pre_hook_handles and ddp.synced == 1
     assert all(not m._forward_pre_hooks for m in hooked)
+
+
+def test_changed_megatron_hooks_stay(monkeypatch):
+    ddp_cls = _fake_megatron(monkeypatch)
+    monkeypatch.setattr(lean, "_hooks_fingerprint", lambda cls: "changed")
+    lean.patch_ddp_lean_forward_pre_hooks(None)
+    assert ddp_cls._make_forward_pre_hook is _DDP._make_forward_pre_hook
+    assert ddp_cls.enable_forward_pre_hook is _DDP.enable_forward_pre_hook
+    assert not getattr(ddp_cls, "_primus_lean_forward_pre_hooks", False)
+
+
+def test_pinned_megatron_hooks_are_the_mirrored_ones():
+    ddp_mod = pytest.importorskip("megatron.core.distributed.distributed_data_parallel")
+    assert lean._hooks_fingerprint(ddp_mod.DistributedDataParallel) in lean._MIRRORED_FINGERPRINTS

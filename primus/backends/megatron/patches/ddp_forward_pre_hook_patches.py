@@ -24,6 +24,39 @@ from primus.core.patches import PatchContext, get_args, register_patch
 from primus.core.utils.module_utils import log_rank_0
 
 
+# The DistributedDataParallel methods this patch mirrors, and their fingerprints in the Megatrons it was checked
+# against (megatron-core 0.19, Primus's third_party pin). Where they differ the patch keeps Megatron's hooks rather than
+# silently dropping the change.
+_MIRRORED = ("_make_forward_pre_hook", "enable_forward_pre_hook", "disable_forward_pre_hook")
+_MIRRORED_FINGERPRINTS = frozenset({"c42f9efe021df681"})
+
+
+def _hooks_fingerprint(ddp_cls):
+    """The mirrored methods' code as written in ``ddp_cls``'s source file (monkeypatching leaves it as it is),
+    docstrings, comments and layout aside; None where it cannot be read."""
+    import ast
+    import hashlib
+    import inspect
+    import textwrap
+
+    try:
+        cls = ast.parse(textwrap.dedent(inspect.getsource(ddp_cls))).body[0]
+    except (OSError, TypeError, SyntaxError, IndexError):
+        return None
+    funcs = {node.name: node for node in getattr(cls, "body", []) if isinstance(node, ast.FunctionDef)}
+    sha = hashlib.sha256()
+    for name in _MIRRORED:
+        func = funcs.get(name)
+        if func is None:
+            return None
+        body = func.body
+        if body and isinstance(body[0], ast.Expr) and isinstance(getattr(body[0], "value", None), ast.Constant):
+            body = body[1:]
+        sha.update(name.encode())
+        sha.update(ast.dump(ast.Module(body=body, type_ignores=[])).encode())
+    return sha.hexdigest()[:16]
+
+
 def _compile_hooks(args) -> bool:
     """Whether ``megatron.ddp.overlap_param_gather_compile`` owns the hooks (its condition)."""
     return bool(
@@ -50,6 +83,13 @@ def patch_ddp_lean_forward_pre_hooks(ctx: PatchContext) -> None:
     from megatron.core.transformer.cuda_graphs import is_graph_capturing
 
     if getattr(DDP, "_primus_lean_forward_pre_hooks", False):
+        return
+    fingerprint = _hooks_fingerprint(DDP)
+    if fingerprint not in _MIRRORED_FINGERPRINTS:
+        log_rank_0(
+            "[Patch:megatron.ddp.lean_forward_pre_hooks] skipped: Megatron's DDP forward pre-hooks differ from the "
+            f"ones this patch mirrors (fingerprint {fingerprint}); Megatron's hooks stay"
+        )
         return
     original_make = DDP._make_forward_pre_hook
 
