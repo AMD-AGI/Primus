@@ -190,6 +190,10 @@ def test_conditioning_adapter_refuses_a_text_mask_with_padding():
         m.conditioning_adapter().adapt({**padded, "prompt_embeds_mask": mask})
     with pytest.raises(ValueError, match=match):  # the flat raw dict's own key
         m.conditioning_adapter().adapt({**padded, "text_mask": mask})
+    with pytest.raises(
+        ValueError, match=match
+    ):  # an integer mask (a custom encoder's attention mask) counts the same
+        m.conditioning_adapter().adapt({**padded, "prompt_embeds_mask": mask.long()})
     # a mask that is all true (full-length prompts, the synthetic source) or no mask at all is fine
     full = torch.ones(2, 5, dtype=torch.bool)
     lat, cond = m.conditioning_adapter().adapt({**padded, "prompt_embeds_mask": full})

@@ -89,7 +89,7 @@ class Flux2ConditioningAdapter(ConditioningAdapter):
         mask = batch.get("prompt_embeds_mask", batch.get("text_mask"))
         if mask is not None and not bool(mask.all()):
             raise ValueError(
-                f"the text mask has padding ({int((~mask).sum())} of {mask.numel()} rows are zero padding of short "
+                f"the text mask has padding ({int((mask == 0).sum())} of {mask.numel()} rows are zero padding of short "
                 "prompts), but FLUX.2 attends to every text row and takes no mask: the stock pipeline always passes the "
                 "encoder's own 512 rows, whose padding rows are not zero, so a trimmed prompt would train on another "
                 "conditioning than inference uses and a sample's prediction would depend on the other prompts of its "
