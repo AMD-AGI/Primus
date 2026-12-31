@@ -226,6 +226,35 @@ def test_a_direct_forward_after_predict_with_ac_is_refused_clearly(fresh_options
         _direct(model, latents, t, cond)
 
 
+def test_the_direct_call_guard_follows_a_deep_copy_of_the_model(fresh_options):
+    """A frozen role is a deep copy of the model. The guard of a direct call (``model(...)`` after a ``predict`` under
+    activation checkpointing) must read the copy's own holder: one that reads the original's would let the copy's
+    stale-state call through, and refuse a copy that has not run a ``predict`` because the original had."""
+    import copy
+
+    from primus.backends.diffusion.diffusers.distributed import fsdp
+
+    fresh_options.load(
+        {"primus_diffusion_varlen": {"enable": True}, "primus_diffusion_attention": {"backend": "sdpa"}}
+    )
+    latents, t, cond, mask = batch_for("wan")
+    packed = packed_cond(cond, mask, "wan")
+    model = hooked("wan")
+    fsdp.apply_activation_checkpointing(model)
+    twin = copy.deepcopy(model)  # copied before either has run a predict
+    assert twin._primus_varlen_holder is not model._primus_varlen_holder
+    twin.predict(latents, t, packed).sum().backward()  # a state on the copy's holder only
+    assert model._primus_varlen_holder.state is None
+    with pytest.raises(RuntimeError, match="called directly .* after a predict"):
+        _direct(twin, latents, t, cond)
+    model.predict(latents, t, packed).sum().backward()  # now the original has a state too
+    other = copy.deepcopy(model)
+    other._primus_varlen_holder.state = None  # a copy that has run no predict of its own
+    _direct(other, latents, t, cond)  # nothing stale to recompute with: allowed
+    with pytest.raises(RuntimeError, match="called directly .* after a predict"):
+        _direct(model, latents, t, cond)  # the original is still refused
+
+
 def test_in_backward_is_false_outside_and_true_inside_a_backward():
     seen = []
 

@@ -560,7 +560,7 @@ def wrap_predict(model, holder: Optional[StateHolder] = None) -> None:
         return
     if holder is not None:
         model._primus_varlen_holder = holder
-    holder = _holder_of(model)
+    _holder_of(model)  # the model carries a holder from here on (a copy of the model gets its own)
     func = getattr(inner, "__func__", None)
     own = func is not None and getattr(inner, "__self__", None) is model
     unbound, as_given = (func, None) if own else (None, inner)  # the closure must not hold the model itself
@@ -609,7 +609,7 @@ def wrap_predict(model, holder: Optional[StateHolder] = None) -> None:
     predict._primus_varlen = True
     model.predict = types.MethodType(predict, model)
     if not getattr(model, "_primus_varlen_guard", None):
-        model._primus_varlen_guard = model.register_forward_pre_hook(_direct_call_guard(model, holder))
+        model._primus_varlen_guard = model.register_forward_pre_hook(_direct_call_guard)
 
 
 def _has_checkpoint_wrappers(model) -> bool:
@@ -620,27 +620,26 @@ def _has_checkpoint_wrappers(model) -> bool:
     return any(isinstance(m, CheckpointWrapper) for m in model.modules())
 
 
-def _direct_call_guard(model, holder: StateHolder):
-    """Forward pre-hook: with activation checkpointing, a grad-enabled ``model(...)`` call outside ``predict`` after a
+def _direct_call_guard(module, args) -> None:
+    """Forward pre-hook: with activation checkpointing, a grad-enabled ``module(...)`` call outside ``predict`` after a
     ``predict`` would be recomputed in backward with that ``predict``'s stale state, so it is refused (no AC, or
-    no_grad, or no ``predict`` yet: a pass-through)."""
+    no_grad, or no ``predict`` yet: a pass-through). It reads the module and the holder from its own argument, so a
+    deep copy of the model (a frozen role) is guarded by its own holder, not the original's."""
+    import torch
 
-    def hook(module, args):
-        import torch
-
-        if (
-            holder.state is not None
-            and _STATE.get() is None
-            and torch.is_grad_enabled()
-            and _has_checkpoint_wrappers(model)
-        ):
-            raise RuntimeError(
-                f"{SECTION}: the model was called directly (not through predict) after a predict while activation "
-                "checkpointing is on: its backward would recompute with the previous predict's text packing. Call "
-                "model.predict(...) with a conditioning that carries the packing, or run the call under torch.no_grad()"
-            )
-
-    return hook
+    holder = getattr(module, "_primus_varlen_holder", None)
+    if (
+        holder is not None
+        and holder.state is not None
+        and _STATE.get() is None
+        and torch.is_grad_enabled()
+        and _has_checkpoint_wrappers(module)
+    ):
+        raise RuntimeError(
+            f"{SECTION}: the model was called directly (not through predict) after a predict while activation "
+            "checkpointing is on: its backward would recompute with the previous predict's text packing. Call "
+            "model.predict(...) with a conditioning that carries the packing, or run the call under torch.no_grad()"
+        )
 
 
 def _warn_once_host_build() -> None:
