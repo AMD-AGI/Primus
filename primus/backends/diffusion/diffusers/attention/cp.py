@@ -9,9 +9,10 @@
 diffusers' ``enable_parallelism`` splits the sequence with a ``_cp_plan`` (which modules' inputs and
 outputs to split and gather) and routes attention through the backend's CP path. This module wraps it:
 
-* models with a stock ``_cp_plan`` (Wan, Qwen-Image, Flux) use it through ``cp_plan()``;
-* models without one (Mochi) provide ``cp_plan()`` themselves, the same dict format, which is the
-  "forward pre/post hooks" route: diffusers installs the split/gather hooks from that plan.
+* models with a stock ``_cp_plan`` (Wan, Qwen-Image, Flux, FLUX.2) use it through ``cp_plan()``;
+* models without one provide ``cp_plan()`` themselves (Nucleus-Image), the same dict format, which is the
+  "forward pre/post hooks" route: diffusers installs the split/gather hooks from that plan. Mochi-1 has no stock plan
+  and no plan of its own, and does not declare ``cp``.
 
 Attention must run on a CP-capable backend (the Primus-Turbo override of ``diffusers_backend`` serves
 ``flash_attn_usp_func``, including keys of another length than the queries when the installed Primus-Turbo takes them, see
@@ -24,10 +25,10 @@ Mesh: the CP groups are the ``ring`` and ``ulysses`` axes of the trainer's main 
 (``distributed/mesh.py``: ``(dp_replicate, dp_shard, ring, ulysses, tp)``), which is passed to diffusers' ``ContextParallelConfig``;
 there is no private CP mesh, so CP composes with TP (CP ranks strided by ``tp``).
 
-Loss scaling: the three stock plans (Wan, Qwen-Image, Flux) gather the output before the loss, so every CP rank
-computes the full-sequence loss and no ``cp_mean`` is needed; parameter gradients are partial sums over the sequence
-shards (summed over CP, averaged over data-parallel ranks by the FSDP divide factor). A plan that leaves the loss on a
-sequence shard would have to average it over the CP group (``cp_mean``).
+Loss scaling: the plans of Wan, Qwen-Image, Flux, FLUX.2 (stock) and Nucleus-Image (its own) gather the output before
+the loss, so every CP rank computes the full-sequence loss and no ``cp_mean`` is needed; parameter gradients are
+partial sums over the sequence shards (summed over CP, averaged over data-parallel ranks by the FSDP divide factor). A
+plan that leaves the loss on a sequence shard would have to average it over the CP group (``cp_mean``).
 """
 
 from __future__ import annotations
