@@ -191,6 +191,95 @@ def can_consume_fused_mxfp4_activation(module) -> bool:
         )
 
 
+# The same for gfx1250's MXFP8 dense linears: a producer (a Muse Spark norm) writes the row and column copies its
+# MXFP8 GEMM would quantize from the carrier, in that GEMM's layout, and leaves the carrier unwritten.
+_FUSED_MXFP8_ACTIVATION_ATTR = "_primus_fused_mxfp8_activation"
+_LOGGED_FUSED_MXFP8_CONSUMERS = set()
+
+
+def can_consume_fused_mxfp8_activation(module) -> bool:
+    """Whether ``module`` runs its input through gfx1250's MXFP8 ``gemm_fp8`` (E4M3, 32-element blocks, an MXFP8
+    backward), so that it takes the copies of :func:`attach_fused_mxfp8_activation` instead of the input's bytes.
+    """
+    if PrimusTurboQuantizedTensor is None or PrimusTurboQuantizedTensorPair is None or not is_gfx1250():
+        return False
+    if not isinstance(
+        module, (PrimusTurboLinear, PrimusTurboRowParallelLinear, PrimusTurboColumnParallelLinear)
+    ):
+        return False
+    if _use_split_wgrad_op() or getattr(module, "offload", False):
+        return False
+    with _get_fp8_autocast_for_quant_params(module.te_quant_params, module.training):
+        if not PrimusTurboLowPrecisionGlobalStateManager.is_turbo_fp8_enabled():
+            return False
+        quant_config = PrimusTurboLowPrecisionGlobalStateManager.get_turbo_quant_config()
+        if quant_config is None or not quant_config.mxfp8_scaling():
+            return False
+        config = quant_config.data()
+        return (
+            config.granularity == ScalingGranularity.MX_BLOCKWISE
+            and config.block_size == 32
+            and config.format == Format.E4M3
+            and config.dgrad_format is None
+            and config.fp4_backward is None
+        )
+
+
+def attach_fused_mxfp8_activation(carrier: torch.Tensor, copies) -> None:
+    """Attach a single-use MXFP8 activation payload ``(q_row, s_row, q_col, s_col)`` (``quant_mxfp8``'s copies of
+    ``carrier`` viewed as [-1, K], in gfx1250's MX GEMM layout) to ``carrier``."""
+    setattr(carrier, _FUSED_MXFP8_ACTIVATION_ATTR, tuple(copies))
+
+
+def _take_fused_mxfp8_activation(carrier: torch.Tensor):
+    payload = getattr(carrier, _FUSED_MXFP8_ACTIVATION_ATTR, None)
+    if payload is not None:
+        delattr(carrier, _FUSED_MXFP8_ACTIVATION_ATTR)
+    return payload
+
+
+def _mxfp8_activation(module, x: torch.Tensor, payload) -> PrimusTurboQuantizedTensorPair:
+    """The fused MXFP8 copies of ``x`` (the carrier viewed as [-1, K]) as the GEMM's pre-quantized A operand,
+    gradients flowing to ``x``."""
+    from primus_turbo.pytorch.ops.utils import MX_A, MX_B
+
+    assert (
+        PrimusTurboLowPrecisionGlobalStateManager.get_turbo_quant_config().mxfp8_scaling()
+    ), "fused MXFP8 activation payload reached a linear without the MXFP8 recipe"
+    row, row_scale, col, col_scale = payload
+    assert (
+        row.shape == x.shape
+    ), f"fused MXFP8 row copy {tuple(row.shape)} is not of the input {tuple(x.shape)}"
+    name = type(module).__name__
+    if name not in _LOGGED_FUSED_MXFP8_CONSUMERS:
+        warning_rank_0(f"First fused MXFP8 activation consumed by {name}: shape={tuple(x.shape)}")
+        _LOGGED_FUSED_MXFP8_CONSUMERS.add(name)
+    common = dict(
+        shape=x.shape,
+        orig_dtype=x.dtype,
+        dest_dtype=float8_e4m3,
+        granularity=ScalingGranularity.MX_BLOCKWISE,
+        block_size=32,
+        requires_grad=x.requires_grad,
+    )
+    rowwise = PrimusTurboQuantizedTensor(row, row_scale, scaling_recipe=MX_A, quantized_axis=-1, **common)
+    colwise = PrimusTurboQuantizedTensor(col, col_scale, scaling_recipe=MX_B, quantized_axis=-2, **common)
+    rowwise, colwise = _ActivationGradBridge.apply(x, rowwise, colwise)
+    return PrimusTurboQuantizedTensorPair(data=rowwise, data_t=colwise)
+
+
+class _ActivationGradBridge(torch.autograd.Function):
+    """Pre-quantized copies of ``x`` in, gradients of the first one out to ``x`` (whose bytes are not read)."""
+
+    @staticmethod
+    def forward(ctx, x, rowwise, colwise):
+        return rowwise, colwise
+
+    @staticmethod
+    def backward(ctx, grad_rowwise, grad_colwise):
+        return grad_rowwise, None, None
+
+
 def attach_fused_mxfp4_activation(
     carrier: torch.Tensor,
     row: torch.Tensor,
@@ -222,15 +311,6 @@ def _bridge_activation_grad(
     gradient onto the fused RMSNorm's BF16 carrier without reading its forward
     bytes, which are intentionally unwritten on the optimized path.
     """
-
-    class _ActivationGradBridge(torch.autograd.Function):
-        @staticmethod
-        def forward(ctx, x, rowwise, colwise):
-            return rowwise, colwise
-
-        @staticmethod
-        def backward(ctx, grad_rowwise, grad_colwise):
-            return grad_rowwise, None, None
 
     global _LOGGED_FUSED_MXFP4_CONSUMER
     if not _LOGGED_FUSED_MXFP4_CONSUMER:
@@ -1679,6 +1759,7 @@ class PrimusTurboLinear(TELinear):
         x: torch.Tensor,
         is_first_microbatch: bool = False,
     ):
+        fused_mxfp8_payload = _take_fused_mxfp8_activation(x)
         weight = self._parameters["weight"]
         if self.use_bias:
             bias_tensor = torch.cat([getattr(self, name) for name in self.bias_names])
@@ -1690,6 +1771,9 @@ class PrimusTurboLinear(TELinear):
         if self.offload:
             OFFLOAD_BUFFER.add_offload_tensor(f"linear_input", x)
 
+        assert fused_mxfp8_payload is None or (
+            not _use_split_wgrad_op() and PrimusTurboLowPrecisionGlobalStateManager.is_turbo_fp8_enabled()
+        ), "fused MXFP8 activation payload reached a linear that does not run the MXFP8 GEMM"
         if _use_split_wgrad_op():
             from .zbpp_gemm import gemm_with_weight_gradient_store
 
@@ -1704,6 +1788,8 @@ class PrimusTurboLinear(TELinear):
                 ), "Turbo FP8 is enabled but quant config is not mxfp8, current scaling, or block scaling."
 
                 if get_num_microbatches() == 1:
+                    if fused_mxfp8_payload is not None:
+                        x = _mxfp8_activation(self, x, fused_mxfp8_payload)
                     out = primus_turbo_torch.ops.gemm_fp8(
                         x,
                         weight,
@@ -1735,6 +1821,8 @@ class PrimusTurboLinear(TELinear):
                         ),
                         fuse_wgrad_accum=fuse_pattern is not None,
                     )
+                    if fused_mxfp8_payload is not None:
+                        x = _mxfp8_activation(self, x, fused_mxfp8_payload)
                     out = primus_turbo_torch.ops.gemm_fp8(
                         x,
                         quantized_weight,
@@ -1890,6 +1978,7 @@ class PrimusTurboRowParallelLinear(TERowParallelLinear):
         x: torch.Tensor,
         is_first_microbatch: bool = False,
     ):
+        fused_mxfp8_payload = _take_fused_mxfp8_activation(x)
         weight = self._parameters["weight"]
 
         if self.use_bias:
@@ -1906,6 +1995,9 @@ class PrimusTurboRowParallelLinear(TERowParallelLinear):
         if self.offload:
             OFFLOAD_BUFFER.add_offload_tensor(f"row_parallel_linear_input", x)
 
+        assert fused_mxfp8_payload is None or (
+            not _use_split_wgrad_op() and PrimusTurboLowPrecisionGlobalStateManager.is_turbo_fp8_enabled()
+        ), "fused MXFP8 activation payload reached a linear that does not run the MXFP8 GEMM"
         if _use_split_wgrad_op():
             from .zbpp_gemm import gemm_with_weight_gradient_store
 
@@ -1920,6 +2012,8 @@ class PrimusTurboRowParallelLinear(TERowParallelLinear):
                 ), "Turbo FP8 is enabled but quant config is not mxfp8, current scaling, or block scaling."
 
                 if get_num_microbatches() == 1:
+                    if fused_mxfp8_payload is not None:
+                        x = _mxfp8_activation(self, x, fused_mxfp8_payload)
                     out = primus_turbo_torch.ops.gemm_fp8(
                         x,
                         weight,
@@ -1951,6 +2045,8 @@ class PrimusTurboRowParallelLinear(TERowParallelLinear):
                         ),
                         fuse_wgrad_accum=fuse_pattern is not None,
                     )
+                    if fused_mxfp8_payload is not None:
+                        x = _mxfp8_activation(self, x, fused_mxfp8_payload)
                     out = primus_turbo_torch.ops.gemm_fp8(
                         x,
                         quantized_weight,
@@ -2110,6 +2206,7 @@ class PrimusTurboColumnParallelLinear(TEColumnParallelLinear):
             assert (
                 PrimusTurboLowPrecisionGlobalStateManager.is_turbo_fp4_enabled()
             ), "fused RMSNorm MXFP4 payload reached a non-FP4 linear context"
+        fused_mxfp8_payload = _take_fused_mxfp8_activation(x)
         weight = self._parameters["weight"]
         if self.use_bias:
             bias_tensor = torch.cat([getattr(self, name) for name in self.bias_names])
@@ -2121,6 +2218,9 @@ class PrimusTurboColumnParallelLinear(TEColumnParallelLinear):
         if self.offload:
             OFFLOAD_BUFFER.add_offload_tensor(f"column_parallel_linear_input", x)
 
+        assert fused_mxfp8_payload is None or (
+            not _use_split_wgrad_op() and PrimusTurboLowPrecisionGlobalStateManager.is_turbo_fp8_enabled()
+        ), "fused MXFP8 activation payload reached a linear that does not run the MXFP8 GEMM"
         if _use_split_wgrad_op():
             from .zbpp_gemm import gemm_with_weight_gradient_store
 
@@ -2135,6 +2235,8 @@ class PrimusTurboColumnParallelLinear(TEColumnParallelLinear):
                 ), "Turbo FP8 is enabled but quant config is not mxfp8, current scaling, or block scaling."
 
                 if get_num_microbatches() == 1:
+                    if fused_mxfp8_payload is not None:
+                        x = _mxfp8_activation(self, x, fused_mxfp8_payload)
                     out = primus_turbo_torch.ops.gemm_fp8(
                         x,
                         weight,
@@ -2166,6 +2268,8 @@ class PrimusTurboColumnParallelLinear(TEColumnParallelLinear):
                         ),
                         fuse_wgrad_accum=fuse_pattern is not None,
                     )
+                    if fused_mxfp8_payload is not None:
+                        x = _mxfp8_activation(self, x, fused_mxfp8_payload)
                     out = primus_turbo_torch.ops.gemm_fp8(
                         x,
                         quantized_weight,
