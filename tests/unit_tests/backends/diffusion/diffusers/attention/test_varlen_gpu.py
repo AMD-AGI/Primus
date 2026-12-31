@@ -16,8 +16,10 @@ two implementations of the SAME varlen semantics:
 * the Turbo varlen kernel (``backend: flash``) vs masked SDPA with the same key-padding mask, forward AND backward
   (dq, dk, dv through the gather; parameter gradients of a multi-layer tiny model), activation checkpointing on,
   ``deterministic`` on and off, lengths including 1 and the full width, key layouts ``extra`` 0 and 64;
-* which Turbo varlen backend actually ran is logged (``resolve_flash_attn_backend``; the local Turbo snapshot defaults
-  to FlyDSL; the image's aiter backend is the other candidate).
+* the Turbo varlen kernel really ran: every test counts the calls of ``varlen._turbo_varlen_kernel`` and fails when there
+  is none (a dispatch that does not recognise the call falls back to masked SDPA, which is the reference of the test);
+* which Turbo varlen backend serves these calls is logged: the dispatcher is asked with the arguments of a non-causal
+  call (``resolve_flash_attn_backend``). Turbo's default, FlyDSL, serves causal calls only, so these calls run on aiter.
 
 Throughput is the only padded-vs-varlen comparison, and it is a run, not a test (see the docs).
 """
@@ -51,11 +53,35 @@ def _require_turbo_varlen():
 
 
 def turbo_varlen_backend() -> str:
-    """The Turbo flash backend that serves ``flash_attn_varlen_func`` (best effort; the module path may differ)."""
+    """The Turbo flash backend that serves the varlen calls of these tests (best effort; the module path and the
+    dispatcher's arguments may differ between Turbo versions): the dispatcher is asked, without recording the choice,
+    with what ``flash_attn_varlen_func`` passes for a non-causal bf16 call with ragged key lengths."""
     try:
         from primus_turbo.pytorch.kernels.attention import attention_impl
 
-        return str(attention_impl.resolve_flash_attn_backend())
+        q = torch.zeros(8, 4, 64, device="cuda", dtype=torch.bfloat16)
+        cu_q = torch.tensor([0, 4, 8], dtype=torch.int32, device="cuda")
+        cu_k = torch.tensor([0, 3, 8], dtype=torch.int32, device="cuda")
+        backend = attention_impl.resolve_flash_attn_backend(
+            True,
+            None,
+            q=q,
+            k=q,
+            v=q,
+            cu_seqlens_q=cu_q,
+            cu_seqlens_k=cu_k,
+            max_seqlen_q=4,
+            max_seqlen_k=5,
+            dropout_p=0.0,
+            softmax_scale=None,
+            causal=False,
+            window_size=(-1, -1),
+            bias=None,
+            alibi_slopes=None,
+            sink=None,
+            record=False,
+        )
+        return str(backend)
     except Exception as exc:  # noqa: BLE001
         return f"unknown ({exc!r})"
 
@@ -73,11 +99,30 @@ def _options_cleared_after_each_test(fresh_options):
     yield
 
 
+@pytest.fixture
+def kernel_calls(monkeypatch):
+    """The list of calls of the Primus-Turbo varlen kernel (``varlen._turbo_varlen_kernel``) made by the test."""
+    calls = []
+    real = varlen._turbo_varlen_kernel
+
+    def counting(deterministic):
+        kernel = real(deterministic)
+
+        def run(*args, **kwargs):
+            calls.append(deterministic)
+            return kernel(*args, **kwargs)
+
+        return run
+
+    monkeypatch.setattr(varlen, "_turbo_varlen_kernel", counting)
+    return calls
+
+
 # ------------------------------------------------------------------ kernel vs masked SDPA, forward and backward
 @pytest.mark.parametrize("deterministic", [False, True])
 @pytest.mark.parametrize("extra", [0, 64])
 @pytest.mark.parametrize("lengths", [[37, 128, 5], [1, 128, 1], [128, 128, 128]])
-def test_kernel_matches_masked_sdpa_forward_and_backward(lengths, extra, deterministic):
+def test_kernel_matches_masked_sdpa_forward_and_backward(lengths, extra, deterministic, kernel_calls):
     torch.manual_seed(0)
     width, nq, heads, dim, b = 128, 192, 4, 64, len(lengths)
     layout = pk.KeyLayout(width, extra)
@@ -94,6 +139,9 @@ def test_kernel_matches_masked_sdpa_forward_and_backward(lengths, extra, determi
     a = [x.clone().requires_grad_(True) for x in base]
     r = [x.float().clone().requires_grad_(True) for x in base]
     out = varlen.varlen_attention(*a, kp, deterministic=deterministic)
+    assert kernel_calls == [
+        deterministic
+    ], "the Primus-Turbo varlen kernel did not run: the comparison is SDPA vs SDPA"
     ref = varlen.masked_sdpa(*r, kp.mask)
     torch.testing.assert_close(out.float(), ref, rtol=2e-2, atol=2e-2)
     g = torch.randn_like(ref)
@@ -168,9 +216,12 @@ def model_grads(kind, route, device="cuda", dtype=torch.bfloat16, ac=True, deter
 
 @pytest.mark.parametrize("deterministic", [False, True])
 @pytest.mark.parametrize("kind", ["wan", "qwen"])
-def test_flash_varlen_equals_masked_sdpa_forward_and_backward_with_ac(kind, deterministic):
+def test_flash_varlen_equals_masked_sdpa_forward_and_backward_with_ac(kind, deterministic, kernel_calls):
     ref_loss, ref = model_grads(kind, "sdpa", deterministic=deterministic)
+    assert not kernel_calls, "the masked-SDPA reference ran the Primus-Turbo varlen kernel"
     loss, grads = model_grads(kind, "flash", deterministic=deterministic)
+    assert kernel_calls, "the Primus-Turbo varlen kernel never ran: the flash route fell back to masked SDPA"
+    assert set(kernel_calls) == {deterministic}
     torch.testing.assert_close(loss, ref_loss, rtol=2e-2, atol=1e-3)
     assert set(grads) == set(ref)
     for name, g in ref.items():

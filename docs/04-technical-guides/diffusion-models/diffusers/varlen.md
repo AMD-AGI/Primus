@@ -88,8 +88,11 @@ The check compares the right pairs:
 
 * **Numerics**: varlen-flash vs varlen-masked-SDPA (same semantics), forward **and** backward: dq, dk, dv through the
   gather (lengths including 1 and the full width, key extra 0 and 64), then a multi-layer tiny Wan and Qwen-Image
-  fwd+bwd with activation checkpointing on, `deterministic` on and off. The Turbo varlen backend that serves the call
-  is logged (the local Turbo snapshot defaults to FlyDSL; the image's Turbo build was not checked).
+  fwd+bwd with activation checkpointing on, `deterministic` on and off. Every test counts the calls of the Turbo varlen
+  kernel and fails when there is none, so a dispatch that does not recognise the call (and falls back to masked SDPA, the
+  reference of the test) cannot pass. The Turbo varlen backend that serves these calls is logged: the dispatcher is
+  asked with the arguments of a non-causal call. Turbo's default backend, FlyDSL, serves causal calls only, so these calls
+  run on the aiter backend, which the log line shows on a GPU.
 * **Throughput** (the only padded-vs-varlen comparison): varlen-flash vs padded-flash on Wan 1.3B and Qwen-Image with a
   real prompt-length distribution. A run, not a test; no config exists yet.
 
