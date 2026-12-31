@@ -24,7 +24,7 @@ Inside an already running container, add `PRIMUS_LAUNCHER=direct`. The log is wr
 |---|---|---|
 | `MOE` | `deepep` | `alltoall` (Megatron alltoall dispatcher), `deepep` (Primus-Turbo DeepEP) or `megamoe` (Primus-Turbo Mega MoE, post-norm stage2) |
 | `DTYPE` | `BF16` | `BF16` or `MXFP8` (the `-MXFP8-pretrain-4gpu-ep4-proxy.yaml` config; Mega MoE's experts run MXFP8 too) |
-| `MBS`, `GBS` | `2`, `48` | micro / global batch size; GBS 48 is the MAIDAS projection's Config 1 (4-layer proxy, 4 GPUs, EP 4, ZeRO-1): 6 micro-batches per GPU at MBS 2, 12 at MBS 1 |
+| `MBS`, `GBS` | `3` (`deepep`) / `2` (`megamoe`, `alltoall`), `48` | micro / global batch size; GBS 48 is the MAIDAS projection's Config 1 (4-layer proxy, 4 GPUs, EP 4, ZeRO-1): 4 micro-batches per GPU at MBS 3, 6 at MBS 2, 12 at MBS 1 |
 | `TRAIN_ITERS` | `40` | the yaml's cosine LR decay runs over `train_iters`: compare losses only between runs of the same length |
 | `DOCKER_IMAGE` | `amdprimus/amdprimus:tas-20261109-triton-83c9228329` | image used by the container launcher |
 | `PRIMUS_LAUNCHER` | `container` | `container` (from the host) or `direct` (inside the container) |
@@ -33,12 +33,14 @@ Inside an already running container, add `PRIMUS_LAUNCHER=direct`. The log is wr
 The three paths share everything else in the yaml: Turbo FlyDSL grouped GEMM experts with the wgrads added into
 the fp32 `main_grad`, the expert gradient scaling inside the fused Adam (`PRIMUS_FUSED_ADAM_EXPERT_GRAD_SCALE`),
 `ddp_average_in_collective`, compiled norms and Turbo FlyDSL sliding-window attention. As on the 1-GPU proxies, the
-expert wgrads of three micro-batches run as one GEMM whose first write in a step stores the fp32 `main_grad`
-(`PRIMUS_TURBO_GRAD_OWNERSHIP`, `PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT`, `PRIMUS_TURBO_WGRAD_ACCUM_MERGE: 3`; Mega
-MoE's at most two, `muse_spark_mega_moe_wgrad_accum_merge: 2`, as its fused launches leave less device memory for
-the held operands), and the other parameters' gradients go into `main_grad` six micro-batches at a time
-(`grad_accum_group: 6`, `grad_accum_first_write`). At MBS 2 a merge of three holds as much as six did at MBS 1; with
-`MBS=1`, `PRIMUS_TURBO_WGRAD_ACCUM_MERGE: 6` and the Mega MoE cap 4 were the faster settings.
+expert wgrads of two micro-batches run as one GEMM whose first write in a step stores the fp32 `main_grad`
+(`PRIMUS_TURBO_GRAD_OWNERSHIP`, `PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT`, `PRIMUS_TURBO_WGRAD_ACCUM_MERGE: 2`; Mega
+MoE's at most two too, `muse_spark_mega_moe_wgrad_accum_merge: 2`, as its fused launches leave less device memory for
+the held operands), and the other parameters' gradients go into `main_grad` four micro-batches at a time
+(`grad_accum_group: 4`, `grad_accum_first_write`; the run script passes 6 for `megamoe` / `alltoall` at MBS 2). At
+MBS 3 a merge of two holds as much as three did at MBS 2 and six at MBS 1; with `MBS=2` a merge of three and with
+`MBS=1` a merge of six and the Mega MoE cap 4 were the faster settings. With DeepEP, MBS 3 is -1.0% (BF16) / -2.5%
+(MXFP8) step time against MBS 2 at the same peak device memory.
 
 At EP 4 = DP 4 the experts' data-parallel group is a single rank, so their gradient reduce-scatter and parameter
 all-gather are identities and are skipped (`ddp_skip_single_rank_grad_reduce`). RCCL communicators are created at
