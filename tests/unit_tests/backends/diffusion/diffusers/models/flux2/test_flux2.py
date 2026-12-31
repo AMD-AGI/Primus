@@ -459,6 +459,91 @@ def test_the_engine_runs_the_backward_inside_autocast():
     assert seen == [True, False]
 
 
+class _LogProbSampler:
+    """A sampler whose replay returns a fixed tensor: only the engine's own checks are under test."""
+
+    def replay_log_probs(self, predict, trajectory, conditioning, **kwargs):
+        return torch.zeros(2, 1)
+
+
+def _rl_engine(fresh_options, monkeypatch, model=None, autocast=torch.bfloat16, ulysses=2):
+    """An engine with a sampler and FLUX.2 on the native sdpa backend, context parallelism 2 (the plan is not installed:
+    only the degree is read)."""
+    _cp_options(fresh_options, "sdpa")
+    monkeypatch.setattr(cp_lib, "cp_degrees", lambda: (ulysses, 1))
+    monkeypatch.setattr(cp_lib, "enable_context_parallel", lambda m, u, r: m)
+    eng = DiffusersEngine(
+        model if model is not None else tiny(),
+        EngineConfig(lr=1e-3, autocast_dtype=autocast),
+        sampler=_LogProbSampler(),
+    )
+    eng.initialize()
+    return eng
+
+
+def test_compute_log_probs_refuses_a_backward_outside_autocast_for_fp32_blocks_with_cp_and_sdpa(
+    fresh_options, monkeypatch
+):
+    """The one case of the combination that is still refused: ``compute_log_probs`` called directly with gradients and
+    autocast off hands its graph to a backward outside autocast, which fails on the mixed dtypes on a GPU."""
+    eng = _rl_engine(fresh_options, monkeypatch)
+    with pytest.raises(ValueError, match=r"outside autocast.*train_batch.*backend: flash.*bf16_all_gather"):
+        eng.compute_log_probs(None, {})
+    with torch.no_grad():  # old-policy values: no graph, no backward
+        assert eng.compute_log_probs(None, {}).shape == (2, 1)
+    with torch.autocast("cpu", dtype=torch.bfloat16):  # the caller's own autocast around the call
+        assert eng.compute_log_probs(None, {}).shape == (2, 1)
+
+
+def test_compute_log_probs_inside_train_batch_is_not_refused(fresh_options, monkeypatch):
+    """The loss function of ``train_batch`` calls ``compute_log_probs``: the backward is the engine's, inside autocast."""
+    m = tiny()
+    eng = _rl_engine(fresh_options, monkeypatch, m)
+    x, t, cond = batch(m)
+    calls = []
+
+    def loss_fn(outputs, b):
+        calls.append(eng.compute_log_probs(None, {}).shape)
+        return outputs.prediction.float().square().mean(), {}
+
+    out = eng.train_batch({"noisy_latents": x, "timesteps": t, "conditioning": cond}, loss_fn)
+    assert calls == [(2, 1)] and out["metrics"]["grad_norm"] > 0
+
+
+@pytest.mark.parametrize("case", ["flash", "bf16_blocks", "no_autocast", "no_cp"])
+def test_compute_log_probs_is_not_refused_where_the_backward_outside_autocast_works(
+    fresh_options, monkeypatch, case
+):
+    from primus.backends.diffusion.diffusers.attention import turbo as attention_turbo
+
+    model = tiny().to(torch.bfloat16) if case == "bf16_blocks" else None
+    eng = _rl_engine(
+        fresh_options,
+        monkeypatch,
+        model,
+        autocast=None if case == "no_autocast" else torch.bfloat16,
+        ulysses=1 if case == "no_cp" else 2,
+    )
+    if (
+        case == "flash"
+    ):  # the Primus-Turbo flash backend does not take the native backward (not installable on CPU)
+        monkeypatch.setattr(attention_turbo, "_installed", "flash")
+    assert eng.compute_log_probs(None, {}).shape == (2, 1)
+
+
+def test_the_backward_outside_autocast_refusal_is_lifted_by_the_bf16_gather_only_under_fsdp(fresh_options):
+    m = tiny()  # fp32 block parameters
+    for gather in ("blocks", True):
+        _cp_options(fresh_options, "sdpa", bf16_all_gather=gather, sharding="zero3")
+        m.check_backward_outside_autocast(2, 1, torch.bfloat16)  # FSDP2 gathers the blocks in bf16
+    _cp_options(fresh_options, "sdpa", bf16_all_gather=False, sharding="zero3")
+    with pytest.raises(ValueError, match="fp32 block parameters"):
+        m.check_backward_outside_autocast(2, 1, torch.bfloat16)
+    _cp_options(fresh_options, "sdpa", bf16_all_gather="blocks", sharding="ddp")  # ddp has no gather
+    with pytest.raises(ValueError, match="fp32 block parameters"):
+        m.check_backward_outside_autocast(2, 1, torch.bfloat16)
+
+
 def test_quant_filters_exclude_norm_and_modulation_names():
     # The exclude is defensive: no block linear of the stock model carries these names, so name the filter directly.
     f = tiny(DEV).quant_filters()

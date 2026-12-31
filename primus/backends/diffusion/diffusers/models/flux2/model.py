@@ -21,9 +21,11 @@ Context parallelism uses the stock diffusers ``_cp_plan`` (it splits hidden stat
 along dim 1, so the image and text lengths must divide by the CP degree; ids must be 3-D). With the blocks in fp32
 under bf16 autocast and the native sdpa backend, diffusers' native attention backward re-runs
 ``scaled_dot_product_attention`` on the saved q, k, v, which the fp32 QK-norm weights leave a mix of float and
-bfloat16, so that backward has to run inside the same autocast. The engine's backward does, so nothing is refused. A
-caller whose backward runs outside autocast must use the Primus-Turbo flash backend
-(``primus_diffusion_attention.backend: flash``).
+bfloat16, so that backward has to run inside the same autocast. The engine's backward does (``train_batch``, also with
+``compute_log_probs`` inside its loss function), so the combination is not refused at build time. A caller whose backward
+runs outside autocast must use the Primus-Turbo flash backend (``primus_diffusion_attention.backend: flash``): the one
+case still refused is ``DiffusersEngine.compute_log_probs`` with gradients, called with autocast off and so outside
+``train_batch`` (:meth:`check_backward_outside_autocast`); any other loop of your own is not checked.
 """
 
 from __future__ import annotations
@@ -66,6 +68,40 @@ class PrimusFlux2Transformer(PrimusDiffusionModel, Flux2Transformer2DModel):
     # No ``primus_diffusion_validation.decode`` family: ``flux`` is the FLUX.1 pipeline's decode (a 16-channel VAE on
     # unpacked latents), while FLUX.2's latents are patchified 4x wider with the batch-norm statistics kept in the VAE.
     validation_decode_families = ()
+
+    def check_backward_outside_autocast(self, ulysses_degree, ring_degree=1, autocast_dtype=None):
+        """Refuse a backward outside autocast for context parallelism with fp32 block parameters, bf16 autocast and the
+        native sdpa backend: diffusers' native attention backward re-runs SDPA on the saved q, k, v, which are a mix of
+        float and bfloat16 there. The blocks run in fp32 unless the wrap units are gathered in bf16 under FSDP2
+        (``primus_diffusion_parallel.bf16_all_gather``: ``blocks`` or true) or the model was loaded in bf16.
+        """
+        from primus.backends.diffusion.diffusers.attention import (
+            turbo as attention_turbo,
+        )
+
+        if autocast_dtype != torch.bfloat16 or attention_turbo.installed_backend(self) != "sdpa":
+            return
+        if not self._blocks_run_in_fp32():
+            return
+        raise ValueError(
+            "FLUX.2 with context parallelism (sp_size > 1), fp32 block parameters, bf16 autocast and "
+            "primus_diffusion_attention.backend: sdpa fails in a backward that runs outside autocast (diffusers' "
+            "native attention backward rejects mixed float and bfloat16 q, k, v), and compute_log_probs outside "
+            "train_batch hands the graph to such a backward. Run the backward under torch.autocast (train_batch "
+            "does), use primus_diffusion_attention.backend: flash, gather the blocks in bf16 "
+            "(primus_diffusion_parallel.bf16_all_gather: blocks) or load the model in bf16"
+        )
+
+    def _blocks_run_in_fp32(self) -> bool:
+        from primus.backends.diffusion.diffusers.distributed import ddp, fsdp
+
+        if (
+            ddp.sharding_from_options() in ddp.FSDP_SHARDINGS
+            and fsdp.bf16_gather_mode_from_options() != "off"
+        ):
+            return False  # FSDP2 gathers the wrap units (the blocks) in bf16
+        blocks = (*self.transformer_blocks, *self.single_transformer_blocks)
+        return any(p.dtype == torch.float32 for block in blocks for p in block.parameters())
 
     # ---- forward ---------------------------------------------------------------------------------
     def predict(self, latents, timestep, conditioning, guidance=None):

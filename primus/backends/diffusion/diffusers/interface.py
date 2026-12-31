@@ -263,6 +263,14 @@ class PrimusDiffusionModel:
         autocast dtype (``None`` = no autocast); raise ``ValueError`` for a run this model cannot do. Default: nothing
         to refuse."""
 
+    def check_backward_outside_autocast(
+        self, ulysses_degree: int, ring_degree: int = 1, autocast_dtype: Optional["torch.dtype"] = None
+    ) -> None:
+        """Called by ``DiffusersEngine.compute_log_probs`` when it hands a graph with gradients to a caller whose
+        backward runs outside the engine's autocast (context parallelism is on, ``autocast_dtype`` is set, and autocast
+        was off at the call); raise ``ValueError`` when this model's attention backward cannot run there. The engine's
+        own backward is inside autocast and never gets here. Default: nothing to refuse."""
+
     def tp_plan(self) -> Optional[Mapping[str, Any]]:
         """Tensor-parallel plan, or ``None`` (default; ``capabilities.tp`` must then be False)."""
         return None

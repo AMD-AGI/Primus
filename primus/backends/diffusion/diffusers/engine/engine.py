@@ -782,11 +782,33 @@ class DiffusersEngine:
         """Per-step log-probabilities ``[B, steps]`` of a recorded SDE trajectory under the current policy.
 
         ``kwargs`` (``negative_conditioning``, ``guidance_scale``) go to the sampler. Gradients flow when the caller
-        has them enabled (a training step); wrap in ``torch.no_grad()`` for the old-policy values."""
+        has them enabled (a training step); wrap in ``torch.no_grad()`` for the old-policy values.
+
+        The forward runs under the engine's autocast, the backward runs wherever the caller calls it. Inside
+        ``train_batch`` (the loss function calls this) that is the engine's own backward, inside autocast. Called
+        directly with gradients and autocast off, a model whose attention backward cannot run outside autocast refuses
+        (``check_backward_outside_autocast``: FLUX.2 with context parallelism, fp32 blocks and the native sdpa
+        backend); run the backward under ``torch.autocast`` or use ``backend: flash`` there."""
         if self.sampler is None:
             raise NotImplementedError("compute_log_probs needs a Sampler; pass sampler= to the engine")
+        self._check_backward_outside_autocast()
         with self._autocast():
             return self.sampler.replay_log_probs(self.module.predict, trajectory, conditioning, **kwargs)
+
+    def _check_backward_outside_autocast(self) -> None:
+        """Ask the model whether it can take a backward outside autocast, for a graph built with gradients and
+        autocast off at the call (inside ``forward_backward_batch`` autocast is on: the engine's own backward).
+        """
+        if self.config.autocast_dtype is None or not torch.is_grad_enabled():
+            return
+        if torch.is_autocast_enabled(torch.device(self.config.device).type):
+            return
+        from primus.backends.diffusion.diffusers.attention import cp
+
+        ulysses, ring = cp.cp_degrees()
+        check = getattr(self._base_model(), "check_backward_outside_autocast", None)
+        if ulysses * ring > 1 and check is not None:
+            check(ulysses, ring, self.config.autocast_dtype)
 
     # ------------------------------------------------------------------ weights
     def get_per_tensor_param(
