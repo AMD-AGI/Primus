@@ -30,6 +30,9 @@ primus_diffusion_attention:
   "each sample run alone through the stock pipeline".
 * Speed only on `backend: flash`. With `backend: sdpa` the boolean mask moves SDPA off its flash kernel: expect
   varlen on sdpa to be slower than padded sdpa. The build logs one rank-0 line stating which case applies.
+* **A speed run on `synthetic_latents` shows no packing**: its text mask is all ones (every sample has the full text
+  width), so every key row is real and varlen does the padded path's work plus the gather. Measure the gain on a real
+  dataset, or on cached text whose lengths vary.
 * Expected gain (INFERRED, not measured): small on Wan (cross-attention keys are at most 512 against tens of thousands
   of query tokens), possibly negative on Flux (joint attention gathers all image keys and values per layer to drop at
   most `512 - len` text keys), Qwen "flash instead of masked SDPA". A `seqused_k`-style Turbo API would remove the
