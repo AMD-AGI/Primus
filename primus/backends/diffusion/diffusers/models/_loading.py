@@ -29,6 +29,10 @@ def load_pretrained_strict(model_cls, path, *, subfolder=None, **kwargs):
     dropped, so the run trains on weights other than the ones that were asked for. Both are refused here, with the
     key names, before any step. A shape mismatch is refused by diffusers itself.
 
+    A sharded checkpoint is checked against its index, not its shards: diffusers takes the key lists from the index
+    and skips a tensor that its shard does not hold, so the parameter stays on the meta device and the lists show
+    nothing. The model is therefore also checked for tensors left on the meta device, and one is refused by name.
+
     Logs the tensor count and the (zero) missing/unexpected counts on rank 0 when the load is clean.
     """
     model, info = model_cls.from_pretrained(path, subfolder=subfolder, output_loading_info=True, **kwargs)
@@ -47,6 +51,14 @@ def load_pretrained_strict(model_cls, path, *, subfolder=None, **kwargs):
             f"the checkpoint at {where} does not match {model_cls.__name__}: " + "; ".join(parts) + ". "
             "Training would start from uninitialised or dropped weights. Check load_from_pretrained_path and "
             "subfolder (a transformer checkpoint of this model, saved by diffusers or by Primus)."
+        )
+    on_meta = [name for name, tensor in model.state_dict().items() if tensor.is_meta]
+    if on_meta:
+        raise ValueError(
+            f"the checkpoint at {where} does not match {model_cls.__name__}: {len(on_meta)} tensor(s) left on the "
+            "meta device after loading, which no checkpoint file supplied (a sharded checkpoint whose index lists "
+            f"a tensor that its shard lacks): {_names(on_meta)}. Training would start from uninitialised weights. "
+            "Check that every shard file named in the index is complete."
         )
     log_rank_0(
         f"[diffusers] loaded {len(model.state_dict())} tensors into {model_cls.__name__} from {where}: "

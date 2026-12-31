@@ -8,7 +8,8 @@
 
 Used by the per-model loader tests: ``check_strict_load(load, stock_model, tmp_path, layout)`` saves the stock model,
 then loads the untouched copy (must work), a copy with one key dropped and a copy with one key added (both must be
-refused, naming the key and the counts), on CPU with tiny random models.
+refused, naming the key and the counts), and, for a sharded layout, a copy whose shard lacks a tensor that the index
+still lists (refused by name, as left on the meta device), on CPU with tiny random models.
 """
 
 import json
@@ -61,6 +62,24 @@ def drop_key(directory):
     return _edit(directory, mutate)
 
 
+def drop_key_from_shard(directory):
+    """Remove one tensor from a shard and leave the shard index as it was, so the index still lists it (a directory
+    edited by hand; ``save_pretrained`` never writes one). Returns its name."""
+
+    def mutate(directory, shards, index, index_path):
+        assert index is not None, "needs a sharded checkpoint"
+        name = shards[0]
+        tensors = load_file(os.path.join(directory, name))
+        keys = sorted(tensors)
+        victim = keys[len(keys) // 2]
+        del tensors[victim]
+        save_file(tensors, os.path.join(directory, name), metadata={"format": "pt"})
+        assert victim in index["weight_map"]
+        return victim
+
+    return _edit(directory, mutate)
+
+
 def add_key(directory, key=EXTRA):
     """Add one tensor the model does not have to the saved weights (and to the shard index)."""
 
@@ -81,7 +100,7 @@ def check_strict_load(load, stock_model, tmp_path, layout, sub=""):
     """``load(path)`` returns the Primus model from a checkpoint directory. ``sub``: where the stock weights sit under
     ``path`` (``"transformer"`` for a pipeline directory)."""
     tmp_path = Path(tmp_path)
-    for case in ("clean", "dropped", "added", "both"):
+    for case in ("clean", "dropped", "added", "both", "short_shard"):
         save_stock(stock_model, tmp_path / case / sub, layout)
     model = load(str(tmp_path / "clean"))
     assert not any(p.is_meta for p in model.parameters())  # the control loads with every weight present
@@ -103,3 +122,10 @@ def check_strict_load(load, stock_model, tmp_path, layout, sub=""):
     with pytest.raises(ValueError) as err:
         load(str(tmp_path / "both"))
     assert victim in str(err.value) and EXTRA in str(err.value)
+
+    # the index lists a tensor that its shard does not hold: only the meta device shows it
+    if layout == "sharded":
+        victim = drop_key_from_shard(tmp_path / "short_shard" / sub)
+        left = "1 tensor(s) left on the meta device after loading, which no checkpoint file supplied"
+        with pytest.raises(ValueError, match=re.escape(left) + ".*" + re.escape(f"'{victim}'")):
+            load(str(tmp_path / "short_shard"))

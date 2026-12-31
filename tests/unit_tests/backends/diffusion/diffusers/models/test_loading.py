@@ -51,6 +51,23 @@ def test_a_refusal_names_the_checkpoint_and_the_subfolder(tmp_path):
         load_pretrained_strict(WanTransformer3DModel, str(tmp_path), subfolder="transformer")
 
 
+def test_a_shard_that_lacks_a_tensor_its_index_lists_is_refused(tmp_path):
+    """diffusers builds the key lists of a sharded checkpoint from its index and skips a tensor its shard does not
+    hold, so the lists are empty and the parameter stays on the meta device: the loader names it."""
+    ckpt.save_stock(WanTransformer3DModel(**CFG), tmp_path, "sharded")
+    victim = ckpt.drop_key_from_shard(tmp_path)
+    with pytest.raises(ValueError, match=r"does not match Wan.*1 tensor\(s\) left on the meta device") as e:
+        load_pretrained_strict(WanTransformer3DModel, str(tmp_path))
+    assert f"'{victim}'" in str(e.value) and "index lists a tensor that its shard lacks" in str(e.value)
+
+
+def test_a_clean_sharded_checkpoint_has_nothing_on_the_meta_device(tmp_path):
+    model = WanTransformer3DModel(**CFG)
+    ckpt.save_stock(model, tmp_path, "sharded")
+    loaded = load_pretrained_strict(WanTransformer3DModel, str(tmp_path))
+    assert not any(t.is_meta for t in loaded.state_dict().values())
+
+
 def test_long_key_lists_are_cut_with_a_count():
     assert _loading._names(["b", "a"]) == "'a', 'b'"
     names = _loading._names([f"k{i:02d}" for i in range(_loading._SHOWN + 3)])
