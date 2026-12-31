@@ -586,18 +586,25 @@ def test_mllog_file_and_line_name_the_callback(train_ds, val_ds, tmp_path, fresh
 
 
 # ------------------------------------------------------------------------------------------ refusals at setup, before the model is built
-def _setup_trainer(optimizer=None, checkpoint=None, output_dir="/nonexistent/out"):
-    """What ``on_setup`` reads of the trainer: the objective name and the YAML sections."""
+def _setup_trainer(
+    optimizer=None, checkpoint=None, output_dir="/nonexistent/out", model_config=None, seed=None
+):
+    """What ``on_setup`` reads of the trainer: the objective name and the YAML sections (``model_config``: the
+    ``model.config`` mapping the argument builder hands over; ``seed``: ``training.seed``)."""
     import types
 
     sections = {
-        "training": {"output_dir": output_dir} if output_dir else {},
+        "training": {
+            **({"output_dir": output_dir} if output_dir else {}),
+            **({} if seed is None else {"seed": seed}),
+        },
         "optimizer": optimizer or {},
         "checkpoint": checkpoint or {},
     }
+    model = {"name": "flux", "impl": "diffusers", "config": model_config or {}}
     return types.SimpleNamespace(
         objective_name="flux_mlperf",
-        backend_args=types.SimpleNamespace(sections=sections),
+        backend_args=types.SimpleNamespace(sections=sections, model=model),
     )
 
 
@@ -623,6 +630,65 @@ def test_on_setup_refuses_a_closed_division_optimizer_and_names_the_key(fresh_op
         cb.on_setup(_setup_trainer(optimizer={**REFERENCE_OPTIMIZER, **bad}))
     options.load({SECTION: {**CLOSED, "submission_division": "open"}})
     cb.on_setup(_setup_trainer(optimizer={**REFERENCE_OPTIMIZER, **bad}))  # the open division may differ
+
+
+REFERENCE_START = {"variant": "schnell", "init": "torchtitan", "load_from_pretrained_path": None}
+
+
+@pytest.mark.parametrize(
+    "bad, seed, key",
+    [
+        (
+            {"load_from_pretrained_path": "/ckpt/flux"},
+            7,
+            r"model\.config\.load_from_pretrained_path '/ckpt/flux'",
+        ),
+        ({"init": "default"}, 7, r"model\.config\.init 'default' != 'torchtitan'"),
+        ({"seed": 8}, 7, r"model\.config\.seed 8 != training\.seed 7"),
+        ({"seed": 3}, None, r"model\.config\.seed 3 != training\.seed 0"),
+    ],
+)
+def test_closed_division_refuses_a_start_the_reference_does_not_use(fresh_options, bad, seed, key):
+    options.load({SECTION: CLOSED})
+    cb = MLPerfCallback()
+    cb.on_setup(_setup_trainer(optimizer=REFERENCE_OPTIMIZER, model_config=REFERENCE_START, seed=seed))
+    cb.on_setup(  # the seed the argument builder fills in from training.seed is the same one
+        _setup_trainer(optimizer=REFERENCE_OPTIMIZER, model_config={**REFERENCE_START, "seed": 7}, seed=7)
+    )
+    with pytest.raises(ValueError, match=rf"closed division: the run does not start as the reference.*{key}"):
+        cb.on_setup(
+            _setup_trainer(optimizer=REFERENCE_OPTIMIZER, model_config={**REFERENCE_START, **bad}, seed=seed)
+        )
+    options.load({SECTION: {**CLOSED, "submission_division": "open"}})
+    cb.on_setup(  # the open division may start anywhere
+        _setup_trainer(optimizer=REFERENCE_OPTIMIZER, model_config={**REFERENCE_START, **bad}, seed=seed)
+    )
+
+
+def test_closed_division_refuses_lora(fresh_options):
+    options.load({SECTION: CLOSED, "primus_diffusion_lora": {"rank": 8}})
+    with pytest.raises(
+        ValueError, match=r"closed division: the run does not start.*primus_diffusion_lora\.rank 8"
+    ):
+        MLPerfCallback().on_setup(_setup_trainer(optimizer=REFERENCE_OPTIMIZER, model_config=REFERENCE_START))
+    options.load({SECTION: CLOSED, "primus_diffusion_lora": {"rank": 0}})
+    MLPerfCallback().on_setup(_setup_trainer(optimizer=REFERENCE_OPTIMIZER, model_config=REFERENCE_START))
+    options.load({SECTION: {**CLOSED, "submission_division": "open"}, "primus_diffusion_lora": {"rank": 8}})
+    MLPerfCallback().on_setup(_setup_trainer(optimizer=REFERENCE_OPTIMIZER, model_config=REFERENCE_START))
+
+
+def test_closed_division_names_every_start_difference_at_once(fresh_options):
+    options.load({SECTION: CLOSED, "primus_diffusion_lora": {"rank": 4}})
+    config = {"load_from_pretrained_path": "/ckpt/flux", "init": "default", "seed": 9}
+    with pytest.raises(ValueError) as err:
+        MLPerfCallback().on_setup(_setup_trainer(optimizer=REFERENCE_OPTIMIZER, model_config=config, seed=1))
+    for key in (
+        "load_from_pretrained_path",
+        "model.config.init",
+        "primus_diffusion_lora.rank",
+        "model.config.seed",
+    ):
+        assert key in str(err.value)
 
 
 def test_on_setup_refuses_a_resume_when_the_output_dir_holds_a_checkpoint(tmp_path, fresh_options):

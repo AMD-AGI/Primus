@@ -63,6 +63,33 @@ def _optimizer_problems(betas, eps, weight_decay, max_grad_norm) -> list:
     ]
 
 
+def _start_problems(model_config: Any, training_seed: Any, lora_rank: Any) -> list:
+    """Where the run starts that the reference does not: the reference trains the full weights of a model it
+    initializes itself (the torchtitan init, drawn from the run seed), so the closed division refuses stock weights, the
+    stock diffusers init, LoRA, and a weight seed that is not the seed the log states. Each message names its YAML key.
+    """
+    config = model_config if isinstance(model_config, dict) else {}
+    problems = []
+    if config.get("load_from_pretrained_path"):
+        problems.append(
+            f"model.config.load_from_pretrained_path {config['load_from_pretrained_path']!r} starts from stock "
+            "weights, the reference starts from its own random init"
+        )
+    if config.get("init", "torchtitan") != "torchtitan":
+        problems.append(f"model.config.init {config.get('init')!r} != 'torchtitan' (the reference's init)")
+    if int(lora_rank or 0) > 0:
+        problems.append(
+            f"primus_diffusion_lora.rank {lora_rank} trains an adapter, the reference trains the full weights"
+        )
+    seed = config.get("seed")
+    if seed is not None and int(seed) != int(training_seed or 0):
+        problems.append(
+            f"model.config.seed {seed} != training.seed {int(training_seed or 0)} (the log states training.seed; "
+            "leave model.config.seed unset to draw the weights from it)"
+        )
+    return problems
+
+
 def _base_seed(trainer: Any) -> int:
     """``training.seed``, as the training data source stores it (``dropout_seed``: the trainer passes ``training.seed``
     to every source); the loop's own seed is ``training.seed + dp_rank`` and is not used."""
@@ -154,7 +181,7 @@ class MLPerfCallback(BaseStepCallback):
     def on_setup(self, trainer: Any) -> None:
         """Early validation (``DiffusersTrainer.setup``): a bad ``primus_diffusion_mlperf`` section, the wrong objective,
         ignored objective options, and everything else that needs only the options (a resume, the closed-division
-        optimizer settings, the log file, the ``mlperf_logging`` package) fail before the model is built, not after the
+        optimizer settings and start, the log file, the ``mlperf_logging`` package) fail before the model is built, not after the
         model build, the checkpoint restore and the data."""
         cfg = MlperfConfig.from_options()  # validates the section (stray keys, required keys, ranges)
         if not cfg.enable:
@@ -212,6 +239,15 @@ class MLPerfCallback(BaseStepCallback):
             if problems:
                 raise ValueError(
                     "closed division: the compliance checker would reject this run: " + "; ".join(problems)
+                )
+            problems = _start_problems(
+                (getattr(trainer.backend_args, "model", None) or {}).get("config"),
+                (sections.get("training") or {}).get("seed", 0),
+                options.integer("primus_diffusion_lora.rank", 0),
+            )
+            if problems:
+                raise ValueError(
+                    "closed division: the run does not start as the reference does: " + "; ".join(problems)
                 )
 
     # ------------------------------------------------------------------------------------------ wiring checks

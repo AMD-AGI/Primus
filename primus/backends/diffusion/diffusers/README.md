@@ -395,7 +395,9 @@ weights, both directions), `init.py` (TorchTitan init: the native rules, drawn i
     is refused at setup, and a step > 0 at `on_train_begin` is the backstop; the timer, the evaluation index and
     the data position would not be those of a fresh run), the loss-spike guard, `spike_factor > 0` with any `spike_action` (a rollback reloads a checkpoint and rewinds the
     timed run, a skip leaves `samples_count` ahead of the updates; refused at setup), a non-bf16 compute dtype or objective dtype (sigma / t and the noise are bf16 as native; there is no `sigma_dtype` option), and, for `submission_division: closed`, an
-    optimizer / clip / evaluation cadence that differs from the reference. `evaluation_frequency` is logged as
+    optimizer / clip / evaluation cadence that differs from the reference, and a start the reference does not use
+(`model.config.load_from_pretrained_path`, `model.config.init: default`, LoRA with `primus_diffusion_lora.rank > 0`, a
+`model.config.seed` that differs from `training.seed`; all refused at setup, the open division may use them). `evaluation_frequency` is logged as
     `ceil(262144 / global batch) * global batch`. A non-finite gradient norm raises (`FloatingPointError`) instead of the
     engine's usual skip of the step (`EngineConfig.skip_nonfinite_grad` is turned off at the end of `on_train_begin` and restored at the end of the run). Warm-up uses synthetic batches (`warmup_text_len`,
     `warmup_latent_size`) and reads no dataset sample. The comm-precision disclosure is `fp32` unless
