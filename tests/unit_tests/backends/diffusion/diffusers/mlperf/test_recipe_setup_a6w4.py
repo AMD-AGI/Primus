@@ -55,7 +55,7 @@ def _load_recipe(script, monkeypatch, tmp_path):
     assert env["NNODES"] == nodes and env["GPUS_PER_NODE"] == gpus and env["LOCAL_BATCH_SIZE"] == local_batch
     env.update(MLLOG_OUTPUT_FILE=str(tmp_path / "mllog.out"), PRIMUS_WORKSPACE=str(tmp_path / "ws"))
     world = int(nodes) * int(gpus)
-    # the log check reads trainer.module_rank (set below), not the RANK of the environment
+    # the log check runs on every rank and reads no rank: RANK=1 here must not change what setup says
     for key, value in {**env, "WORLD_SIZE": str(world), "RANK": "1"}.items():
         monkeypatch.setenv(key, value)
 
@@ -102,11 +102,10 @@ def test_setup_accepts_every_node_config_of_the_a6w4_recipe(script, monkeypatch,
     trainer._validate_run_options(args)
     trainer._validate_sharding(args)
     # the recipe's log already holds a line, as the second trial of a launcher that runs every trial into one file
-    # sees it: without ``log_exists: append`` in the recipe the setup refuses it (global rank 0 is the one that checks)
+    # sees it: without ``log_exists: append`` in the recipe the setup refuses it (every rank checks)
     log = Path(env["MLLOG_OUTPUT_FILE"])
     assert MlperfConfig.from_options().output_file == str(log)
     log.write_text('{"key": "submission_benchmark"}\n')
-    trainer.module_rank = 0
     extension_points.validate_setup(
         trainer
     )  # the callbacks' setup checks: MLPerf mode, the FP8 forward switch
