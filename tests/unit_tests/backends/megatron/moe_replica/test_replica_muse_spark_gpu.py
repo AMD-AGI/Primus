@@ -21,7 +21,6 @@ from types import SimpleNamespace
 import pytest
 import torch
 import torch.distributed as dist
-import torch.multiprocessing as mp
 
 from tests.unit_tests.backends.megatron.moe_replica.test_replica_moe_layer_gpu import (
     FFN,
@@ -111,73 +110,71 @@ def _worker(rank: int, init_file: str, case: str):
 
     replica_args, recompute = CASES[case]
     signs = (1.0, -1.0)
-    torch.cuda.set_device(rank)
-    dist.init_process_group("nccl", init_method=f"file://{init_file}", rank=rank, world_size=WORLD)
-    try:
+    if not dist.is_initialized():  # the first test on these processes
+        torch.cuda.set_device(rank)
+        dist.init_process_group("nccl", init_method=f"file://{init_file}", rank=rank, world_size=WORLD)
         ps.initialize_model_parallel(expert_model_parallel_size=WORLD)
-        torch.manual_seed(0)
-        ref = _muse_moe_layer(None)
-        rep = _muse_moe_layer("ultraep", **replica_args)
-        rep.load_state_dict(ref.state_dict())
-        sch.attach(rep)  # what the megatron.moe.replica_attach patch does once the layer is built
-        sch._num_microbatches = lambda: len(signs)
-        _skew_router(ref, rep)
-        assert rep.token_dispatcher.config.hidden_size == LATENT
-        gen = torch.Generator().manual_seed(1 + rank)
-        inputs = [
-            (torch.randn(TOKENS, 1, HIDDEN, generator=gen) + sign).cuda().to(torch.bfloat16) for sign in signs
-        ]
-        grads = [torch.randn(TOKENS, 1, HIDDEN, generator=gen).cuda().to(torch.bfloat16) for _ in inputs]
+    torch.manual_seed(0)
+    ref = _muse_moe_layer(None)
+    rep = _muse_moe_layer("ultraep", **replica_args)
+    rep.load_state_dict(ref.state_dict())
+    sch.attach(rep)  # what the megatron.moe.replica_attach patch does once the layer is built
+    sch._num_microbatches = lambda: len(signs)
+    _skew_router(ref, rep)
+    assert rep.token_dispatcher.config.hidden_size == LATENT
+    gen = torch.Generator().manual_seed(1 + rank)
+    inputs = [
+        (torch.randn(TOKENS, 1, HIDDEN, generator=gen) + sign).cuda().to(torch.bfloat16) for sign in signs
+    ]
+    grads = [torch.randn(TOKENS, 1, HIDDEN, generator=gen).cuda().to(torch.bfloat16) for _ in inputs]
 
-        def step(layer):
-            # under Megatron's DDP the owners have a main_grad from the start (see test_replica_moe_layer_gpu.py)
-            for linear in (layer.experts.linear_fc1, layer.experts.linear_fc2):
-                linear.weights.grad = torch.zeros_like(linear.weights)
-            xs = [x.clone().requires_grad_() for x in inputs]
-            outs = []
-            for x, g in zip(xs, grads):
-                out, _ = checkpoint(layer, x, use_reentrant=True) if recompute else layer(x)
-                out.backward(g)
-                outs.append(out.detach())
-            params = {name: p.grad for name, p in layer.named_parameters() if p.requires_grad}
-            return outs, [x.grad for x in xs], params
+    def step(layer):
+        # under Megatron's DDP the owners have a main_grad from the start (see test_replica_moe_layer_gpu.py)
+        for linear in (layer.experts.linear_fc1, layer.experts.linear_fc2):
+            linear.weights.grad = torch.zeros_like(linear.weights)
+        xs = [x.clone().requires_grad_() for x in inputs]
+        outs = []
+        for x, g in zip(xs, grads):
+            out, _ = checkpoint(layer, x, use_reentrant=True) if recompute else layer(x)
+            out.backward(g)
+            outs.append(out.detach())
+        params = {name: p.grad for name, p in layer.named_parameters() if p.requires_grad}
+        return outs, [x.grad for x in xs], params
 
-        want = step(ref)
-        got = step(rep)
-        sched = rep.token_dispatcher.replica
-        per_step = replica_args.get("moe_replica_placement") == "per_step"
-        assert sched.num_plans == (1 if per_step else len(signs)), sched.num_plans
-        assert sched.plan.num_replicas() > 0, "the skewed routing must build replicas"
-        assert sched.new_step and sched.mb_in_step == 0, "the step did not end in the last backward"
+    want = step(ref)
+    got = step(rep)
+    sched = rep.token_dispatcher.replica
+    per_step = replica_args.get("moe_replica_placement") == "per_step"
+    assert sched.num_plans == (1 if per_step else len(signs)), sched.num_plans
+    assert sched.plan.num_replicas() > 0, "the skewed routing must build replicas"
+    assert sched.new_step and sched.mb_in_step == 0, "the step did not end in the last backward"
 
-        def rel(a, b):
-            return ((a.float() - b.float()).abs().max() / b.float().abs().max().clamp_min(1e-6)).item()
+    def rel(a, b):
+        return ((a.float() - b.float()).abs().max() / b.float().abs().max().clamp_min(1e-6)).item()
 
-        for name, a, b in zip(("output", "input grad"), got[:2], want[:2]):
-            for i, (x, y) in enumerate(zip(a, b)):
-                assert rel(x, y) <= TOL, (name, i, rel(x, y))
-        assert got[2].keys() == want[2].keys(), (sorted(got[2]), sorted(want[2]))
-        norm = "post_expert_norm.weight"
-        assert norm in want[2], sorted(want[2])
-        moved = torch.tensor(rel(got[2][norm], want[2][norm]), device="cuda")
-        dist.all_reduce(moved, op=dist.ReduceOp.MAX)
-        assert (
-            moved.item() > TOL
-        ), "the replica rows must move part of the post_expert_norm gradient to other ranks"
-        for name, y in want[2].items():
-            x = got[2][name]
-            assert x is not None and y is not None, name
-            if not name.startswith("experts."):
-                x, y = x.clone(), y.clone()
-                dist.all_reduce(x, group=ps.get_expert_model_parallel_group())
-                dist.all_reduce(y, group=ps.get_expert_model_parallel_group())
-            assert rel(x, y) <= TOL, (name, rel(x, y))
-        for linear in (rep.experts.linear_fc1, rep.experts.linear_fc2):
-            assert not bool(linear._replica_slots.main_grad.any()), "slot gradients left after the step"
-    finally:
-        dist.destroy_process_group()
+    for name, a, b in zip(("output", "input grad"), got[:2], want[:2]):
+        for i, (x, y) in enumerate(zip(a, b)):
+            assert rel(x, y) <= TOL, (name, i, rel(x, y))
+    assert got[2].keys() == want[2].keys(), (sorted(got[2]), sorted(want[2]))
+    norm = "post_expert_norm.weight"
+    assert norm in want[2], sorted(want[2])
+    moved = torch.tensor(rel(got[2][norm], want[2][norm]), device="cuda")
+    dist.all_reduce(moved, op=dist.ReduceOp.MAX)
+    assert (
+        moved.item() > TOL
+    ), "the replica rows must move part of the post_expert_norm gradient to other ranks"
+    for name, y in want[2].items():
+        x = got[2][name]
+        assert x is not None and y is not None, name
+        if not name.startswith("experts."):
+            x, y = x.clone(), y.clone()
+            dist.all_reduce(x, group=ps.get_expert_model_parallel_group())
+            dist.all_reduce(y, group=ps.get_expert_model_parallel_group())
+        assert rel(x, y) <= TOL, (name, rel(x, y))
+    for linear in (rep.experts.linear_fc1, rep.experts.linear_fc2):
+        assert not bool(linear._replica_slots.main_grad.any()), "slot gradients left after the step"
 
 
 @pytest.mark.parametrize("case", list(CASES))
-def test_muse_spark_moe_layer_with_replicas_matches_without(tmp_path, case):
-    mp.spawn(_worker, args=(str(tmp_path / "pg_init"), case), nprocs=WORLD, join=True)
+def test_muse_spark_moe_layer_with_replicas_matches_without(run_ranks, case):
+    run_ranks(_worker, case, nprocs=WORLD)
