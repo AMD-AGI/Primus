@@ -303,9 +303,9 @@ units, quantization filters and FLOPs). Wan 2.2 A14B is two 14B transformers spl
 * `load` refuses a `model.config.subfolder` that names the other expert's stock folder (`transformer` with
   `stage: low_noise`, `transformer_2` with `stage: high_noise`: a stock pipeline directory has no sidecar that would
   tell, so the wrong expert would train silently), a `load_from_pretrained_path` that is itself the other expert's stock
-  folder (a `transformer` or `transformer_2` directory inside a pipeline directory that holds a `model_index.json`,
-  without a `primus_wan.json`: it takes its expert from the folder name, and a `stage` that says the other expert is
-  refused), and any `model.config` key it does not read (a misspelled `sigma_window_mod`, say), with a did-you-mean hint.
+  folder (a `transformer` or `transformer_2` directory inside a pipeline directory whose `model_index.json` lists a
+  `transformer_2`, without a `primus_wan.json`: it takes its expert from the folder name, and a `stage` that says the
+  other expert is refused), and any `model.config` key it does not read (a misspelled `sigma_window_mod`, say), with a did-you-mean hint.
 
 Checkpoints and export. A run writes its expert in stock diffusers layout (`final/`, `step_N` for resume; a bare
 `WanTransformer3DModel` directory) plus the `primus_wan.json` sidecar with `stage` and `boundary_ratio`. A resume (and a
