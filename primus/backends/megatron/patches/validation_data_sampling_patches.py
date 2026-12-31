@@ -8,8 +8,10 @@
 Megatron Validation Data Sampling Patches
 
 Patches Megatron's validation data loading to use a fixed, reproducible
-subset of validation samples (eval_iters * global_batch_size) starting
-from offset 0, matching MLPerf evaluation protocol.
+subset of validation samples (eval_iters x the evaluation global batch size)
+starting from offset 0, matching MLPerf evaluation protocol. The evaluation
+batch shape is eval_global_batch_size / eval_micro_batch_size, which default to
+the training values.
 
 Without this patch, Megatron:
   1. Over-allocates validation samples proportional to total training steps
@@ -19,6 +21,10 @@ Without this patch, Megatron:
 
 import os
 
+from primus.backends.megatron.training.eval_batch import (
+    get_eval_global_batch_size,
+    get_eval_micro_batch_size,
+)
 from primus.core.patches import PatchContext, get_args, register_patch
 from primus.core.utils.module_utils import log_rank_0
 
@@ -32,14 +38,17 @@ def _is_mlperf_enabled(ctx):
     backend="megatron",
     phase="before_train",
     description=(
-        "Fix validation sample count to eval_iters * global_batch_size " "instead of scaling with train_iters"
+        "Fix validation sample count to "
+        "eval_iters x the evaluation global batch size (eval_global_batch_size, default "
+        "global_batch_size) instead of scaling with train_iters"
     ),
     condition=_is_mlperf_enabled,
 )
 def patch_validation_num_samples(ctx: PatchContext):
     """
     Patch get_train_valid_test_num_samples to allocate only
-    eval_iters * global_batch_size validation samples instead of
+    eval_iters x the evaluation global batch size (eval_global_batch_size, default
+    global_batch_size) validation samples instead of
     (train_iters // eval_interval + 1) * eval_iters * global_batch_size.
     """
     import megatron.training.training as training_module
@@ -54,12 +63,13 @@ def patch_validation_num_samples(ctx: PatchContext):
         else:
             train_samples = args.train_iters * args.global_batch_size
 
+        eval_global_batch_size = get_eval_global_batch_size(args)
         if args.full_validation:
             eval_samples = None
         else:
-            eval_samples = args.eval_iters * args.global_batch_size
+            eval_samples = args.eval_iters * eval_global_batch_size
 
-        test_samples = args.eval_iters * args.global_batch_size
+        test_samples = args.eval_iters * eval_global_batch_size
 
         if hasattr(args, "phase_transition_iterations") and args.phase_transition_iterations:
             phase_transition_samples = (
@@ -78,7 +88,7 @@ def patch_validation_num_samples(ctx: PatchContext):
     training_module.get_train_valid_test_num_samples = patched_get_train_valid_test_num_samples
     log_rank_0(
         "[Patch:megatron.training.validation_num_samples] "
-        "Patched get_train_valid_test_num_samples: eval_samples = eval_iters * gbs"
+        "Patched get_train_valid_test_num_samples: eval_samples = eval_iters x eval global batch size"
     )
 
 
@@ -88,14 +98,15 @@ def patch_validation_num_samples(ctx: PatchContext):
     phase="before_train",
     description=(
         "Always build validation dataloader with consumed_samples=0 and "
-        "cap total_samples at eval_iters * gbs for reproducible evaluation"
+        "cap total_samples at eval_iters x the eval global batch size for reproducible evaluation"
     ),
     condition=_is_mlperf_enabled,
 )
 def patch_validation_data_loader(ctx: PatchContext):
     """
     Patch build_pretraining_data_loader to detect validation datasets and
-    force consumed_samples=0 with total_samples capped at eval_iters * gbs.
+    force consumed_samples=0 with total_samples capped at eval_iters x the evaluation global batch size;
+    the loader samples at eval_micro_batch_size.
 
     Also patches build_train_valid_test_data_loaders to always pass
     consumed_samples=0 for validation dataloaders (instead of
@@ -134,12 +145,12 @@ def patch_validation_data_loader(ctx: PatchContext):
         is_validation = (split == Split.valid) or (name == "validation")
 
         if is_validation:
-            eval_samples = args.eval_iters * args.global_batch_size
+            eval_samples = args.eval_iters * get_eval_global_batch_size(args)
             total_samples = min(len(dataset), eval_samples)
             batch_sampler = MegatronPretrainingSampler(
                 total_samples=total_samples,
                 consumed_samples=0,
-                micro_batch_size=args.micro_batch_size,
+                micro_batch_size=get_eval_micro_batch_size(args),
                 data_parallel_rank=mpu.get_data_parallel_rank(),
                 data_parallel_size=mpu.get_data_parallel_world_size(),
             )
@@ -164,5 +175,5 @@ def patch_validation_data_loader(ctx: PatchContext):
     log_rank_0(
         "[Patch:megatron.training.validation_data_loader] "
         "Patched build_pretraining_data_loader: validation always uses "
-        "consumed_samples=0, total_samples capped at eval_iters * gbs"
+        "consumed_samples=0, total_samples capped at eval_iters x eval global batch size, sampled at eval_micro_batch_size"
     )

@@ -17,6 +17,8 @@ child process that quietly exited non-zero.
 """
 
 import os
+import shutil
+import tempfile
 import traceback
 
 import pytest
@@ -24,16 +26,10 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
-# Port is fixed rather than random so a leaked process is obvious instead of
-# intermittently colliding with the next run.
-_PORT = os.environ.get("PRIMUS_TEST_DIST_PORT", "29593")
 
-
-def _child(rank, world, port, fn, args, q):
-    os.environ["MASTER_ADDR"] = "127.0.0.1"
-    os.environ["MASTER_PORT"] = port
+def _child(rank, world, store_path, fn, args, q):
     try:
-        dist.init_process_group("gloo", rank=rank, world_size=world)
+        dist.init_process_group("gloo", store=dist.FileStore(store_path, world), rank=rank, world_size=world)
         group = dist.new_group(list(range(world)))
         fn(rank, world, group, *args)
         q.put((rank, None))
@@ -48,7 +44,11 @@ def run_dist(fn, world_size, *args, timeout=180):
     """Run ``fn(rank, world, group, *args)`` on ``world_size`` gloo ranks."""
     ctx = mp.get_context("spawn")
     q = ctx.Queue()
-    procs = [ctx.Process(target=_child, args=(r, world_size, _PORT, fn, args, q)) for r in range(world_size)]
+    store_dir = tempfile.mkdtemp(prefix="primus_dist_")
+    store_path = os.path.join(store_dir, "store")
+    procs = [
+        ctx.Process(target=_child, args=(r, world_size, store_path, fn, args, q)) for r in range(world_size)
+    ]
     for p in procs:
         p.start()
     try:
@@ -62,6 +62,7 @@ def run_dist(fn, world_size, *args, timeout=180):
             p.join(timeout=30)
             if p.is_alive():
                 p.terminate()
+        shutil.rmtree(store_dir, ignore_errors=True)
 
     failures = [(r, tb) for r, tb in sorted(results) if tb is not None]
     if failures:

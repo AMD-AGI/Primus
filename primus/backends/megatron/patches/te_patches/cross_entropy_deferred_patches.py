@@ -113,8 +113,11 @@ def _deferred_grad_kernel(
 
 
 def te_rounds_once() -> Optional[bool]:
-    """Whether the installed TE keeps the forward gradient in a separate FP32 buffer; None if
-    its Triton kernel cannot be inspected."""
+    """Whether the installed TE rounds its gradient to BF16 once (FP32 gradient buffer, or the
+    gradient built in backward); None if its Triton kernel cannot be inspected."""
+    if te_defers_gradient():
+        # cross_entropy_backward_kernel builds the FP32 gradient and rounds it once
+        return True
     try:
         from transformer_engine.common.triton.cross_entropy import cross_entropy_kernel
     except ImportError:

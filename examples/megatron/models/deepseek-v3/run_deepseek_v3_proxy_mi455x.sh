@@ -80,7 +80,7 @@ mi455x_launch deepseek-v3-mi455x "${MI455X_FORWARD[@]}" TURBO_GROUPED_GEMM_BACKE
 # Triton's gfx1250 expert scheduling off in the container's Triton, unless PATCH_TRITON_EXPERT_SCHEDULING=0
 mi455x_patch_triton
 
-# tas-20261019's primus_turbo predates the gfx1250 MegaMoE kernels
+# auto: MegaMoE when the Primus-Turbo in use has the gfx1250 MegaMoE kernels
 if [[ "${USE_TURBO_MEGA_MOE}" == auto ]]; then
     USE_TURBO_MEGA_MOE=$(mi455x_turbo_has mega_moe.bf16)
     echo "USE_TURBO_MEGA_MOE=auto: ${USE_TURBO_MEGA_MOE} (Primus-Turbo at $(mi455x_turbo_has --where))"

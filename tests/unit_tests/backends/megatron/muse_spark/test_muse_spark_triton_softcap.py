@@ -45,10 +45,12 @@ def _logits(rows, vocab, seed=0):
 
 
 def _softcap_grad_formula(x, g):
-    """The eager soft-cap's gradient, each autograd step rounded to bf16 (aten.tanh_backward rounds 1 - t^2)."""
+    """The eager soft-cap's gradient, each autograd step rounded to bf16 (aten.tanh_backward rounds 1 - t^2 where
+    the installed torch does)."""
     r = lambda t: t.bfloat16().float()  # noqa: E731
     t3 = r(torch.tanh(r(r(x.float() * MULT) / CAP)))
-    g2 = r(r(g.float() * CAP) * r(1 - t3 * t3))
+    dt = 1 - t3 * t3
+    g2 = r(r(g.float() * CAP) * (r(dt) if sk.tanh_backward_rounds(x.device) else dt))
     return r(r(g2 / CAP) * MULT).bfloat16()
 
 

@@ -70,12 +70,17 @@ def _preload_forkserver_torch() -> None:
     multiprocessing starts the forkserver lazily, at the first worker launch, so
     without the explicit start the daemon (and its torch import) would come up
     inside the first data-loader iteration. Starting it here moves that process
-    set-up into initialization; no dataset file is touched. Pure optimization;
-    safe to skip."""
+    set-up into initialization; no dataset file is touched.
+
+    The daemon also preloads ``primus.core.utils.torch_jit_script_preload`` so
+    that forked workers have ``torch.jit.script`` (dropped by newer torch builds)
+    before unpickling their dataset imports ``megatron.core``."""
     try:
         import torch.multiprocessing as tmp
 
-        tmp.get_context("forkserver").set_forkserver_preload(["torch"])
+        tmp.get_context("forkserver").set_forkserver_preload(
+            ["torch", "primus.core.utils.torch_jit_script_preload"]
+        )
         from multiprocessing import forkserver
 
         forkserver.ensure_running()

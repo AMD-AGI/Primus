@@ -17,6 +17,15 @@ touched.
 Priority 95 ensures this hook is the outermost wrapper around the full
 train_step chain (FP8 cache, delayed scaling, wall-clock timer, etc.).
 Self-removal restores the inner chain intact.
+
+A resumed run (Megatron restored ``args.iteration > 0``) skips the warmup,
+because its epilogue zeroes the optimizer step counters and
+``consumed_train_samples`` that the checkpoint just loaded. The skip still
+refreshes the FSDP2 FP8 all-gather cache, which is filled at wrap time,
+before the checkpoint loads, and would otherwise hold FP8 copies of the
+pre-load weights for the first resumed step. After a real warmup the
+diffusion forward-step counter that seeds per-step RNG is rewound to the
+current iteration; a forward step without a rewind hook logs a warning.
 """
 
 import logging
@@ -25,7 +34,7 @@ import torch
 import torch.distributed
 
 from primus.core.patches import PatchContext, get_args, register_patch
-from primus.core.utils.module_utils import log_rank_0
+from primus.core.utils.module_utils import log_rank_0, warning_rank_0
 
 logger = logging.getLogger(__name__)
 
@@ -37,6 +46,54 @@ def _log(msg):
 def _warmup_enabled(ctx: PatchContext) -> bool:
     args = get_args(ctx)
     return args is not None and getattr(args, "warmup_train_steps", 0) > 0
+
+
+def _is_resumed_training(args) -> bool:
+    """Return whether Megatron has restored a positive training iteration."""
+    iteration = getattr(args, "iteration", 0)
+    return isinstance(iteration, int) and not isinstance(iteration, bool) and iteration > 0
+
+
+def _refresh_fsdp2_fp8_cache(models, megatron_args, fatal=False):
+    """Recompute the FSDP2 FP8 all-gather scales and data cache from current weights.
+
+    ``precompute_fp8_scales_for_fsdp`` runs once at FSDP wrap time, before
+    ``load_checkpoint``, and ``fsdp_pre_all_gather`` returns the cached FP8
+    data until the per-step refresh runs after the first train step. Call this
+    whenever the weights changed behind that cache (warmup restore, resume).
+    A failure is logged as a warning and swallowed, unless ``fatal`` is set, in
+    which case it is re-raised (the resume path: a stale cache would make the
+    first resumed step all-gather the pre-load weights).
+    """
+    try:
+        from primus.backends.megatron.core.distributed.fsdp2_fp8_all_gather import (
+            precompute_fp8_scales_for_fsdp,
+        )
+
+        precompute_fp8_scales_for_fsdp(
+            models[0],
+            cache_data=getattr(megatron_args, "fp8_precompute_data_cache", True),
+            use_cpp_quantize=getattr(megatron_args, "use_cpp_fp8_quantize", False),
+            stochastic_rounding=getattr(megatron_args, "fp8_all_gather_stochastic_rounding", False),
+        )
+        _log("Recomputed FSDP2 FP8 all-gather scales")
+    except Exception as e:
+        if fatal:
+            raise
+        warning_rank_0(f"[MLPerf_WARMUP] FSDP2 FP8 recompute failed (non-fatal): {e}")
+
+
+def _rewind_forward_step_counter(forward_step_func, iteration):
+    """Rewind the diffusion forward-step RNG counter to ``iteration``, or warn if it cannot."""
+    reset_forward_counter = getattr(forward_step_func, "reset_forward_step_count", None)
+    if callable(reset_forward_counter):
+        reset_forward_counter(iteration)
+        _log("Reset diffusion forward-step RNG counter after warmup")
+    else:
+        warning_rank_0(
+            "[MLPerf_WARMUP] forward_step_func has no reset_forward_step_count; "
+            "per-step RNG counter not rewound"
+        )
 
 
 def _reset_fp8_te_spec(models):
@@ -171,6 +228,30 @@ def _restore_optimizer(optimizer, saved):
     _log("Restored optimizer parameters")
 
 
+def _restore_lr_scheduler(opt_param_scheduler, num_steps):
+    """Put the LR scheduler back at ``num_steps`` and rewrite the optimizer's lr and weight decay.
+
+    Each warmup ``train_step`` advances the scheduler, which writes that step's lr and weight
+    decay into every ``param_group``. ``_restore_optimizer`` puts the weight decay back but
+    does not touch ``lr``, and restoring ``num_steps`` alone leaves the warmup's lr in place, so
+    the first real step would run at the lr of the last warmup step. ``step(0)`` recomputes both
+    from the restored count without advancing it.
+    """
+    opt_param_scheduler.num_steps = num_steps
+    opt_param_scheduler.step(0)
+
+
+def _param_group_lrs(optimizer):
+    """The distinct lr values in the optimizer's param groups, in group order.
+
+    A decoupled lr gives some groups their own value, so the list can have more than one entry.
+    """
+    # ``param_groups`` is defined on a Megatron optimizer, aggregated over a ChainedOptimizer's
+    # members and present on a bare torch optimizer; ``.optimizer`` is not (a ChainedOptimizer
+    # with more than one member asserts on it).
+    return list(dict.fromkeys(group.get("lr") for group in optimizer.param_groups))
+
+
 def _reset_optimizer_state(optimizer):
     """Zero per-parameter step counters so Adam acts as if no steps occurred.
 
@@ -198,6 +279,91 @@ def _reset_optimizer_state(optimizer):
     else:
         _reset_single(optimizer)
     _log("Reset optimizer step counters")
+
+
+# The per-bucket-group state Megatron's overlapped grad reduce calibrates on its first batch.
+_CALIBRATION_ATTRIBUTES = (
+    "is_first_batch",
+    "golden_per_param_grad_ready_counts",
+    "per_param_grad_ready_counts",
+)
+
+
+def _is_megatron_ddp(chunk) -> bool:
+    """Whether ``chunk`` is Megatron's ``DistributedDataParallel``, the only wrapper with bucket groups.
+
+    Megatron's own training code tells its wrappers apart the same way. Megatron-FSDP
+    (``FullyShardedDataParallel``) and torch FSDP2 (``TorchFullyShardedDataParallel``, and Primus's
+    ``PrimusTorchFullyShardedDataParallel`` that FSDP2 runs use instead) derive from
+    ``_BaseDataParallel`` and do not subclass it. The import is not guarded: a Megatron that moved
+    the class should fail here, not read as "no DDP".
+    """
+    from megatron.core.distributed import DistributedDataParallel
+
+    return isinstance(chunk, DistributedDataParallel)
+
+
+def _reset_ddp_grad_ready_calibration(models):
+    """Put each DDP bucket group back into the uncalibrated state a run without warmup starts in.
+
+    Megatron's gradient buffers learn, on their first batch, how many times each parameter
+    registers a ready gradient; from the second batch on they issue a bucket's reduce-scatter
+    only when that golden count is reached again. Warmup steps are batches like any other, so
+    they consume the calibration, and the golden counts end up describing a synthetic step
+    rather than the first real one. If the real step then registers a different number of
+    times, the bucket either fires early (the next registration finds a collective already in
+    flight) or never reaches the golden count and its reduce-scatter is never issued.
+
+    Any outstanding collective is drained first: its handle belongs to a synthetic step whose
+    gradients have been discarded, and leaving it in flight would hand the first real step a
+    bucket that is busy for reasons it cannot see. The drain also clears ``param_gather_dispatched``
+    as ``finish_grad_sync`` does.
+
+    Two Megatron changes would otherwise turn this reset into a silent no-op, with the first real
+    step running on the warmup's counts again, so both raise. A bucket group that lacks the
+    calibration attributes raises. So does a chunk that is Megatron's ``DistributedDataParallel``
+    with a trainable parameter but yields no bucket groups, dense and expert-parallel together,
+    which is what a rename of the containers looks like from here. Other chunks have no bucket
+    groups by design and are left alone: Megatron-FSDP, torch FSDP2, an unwrapped model, and a DDP
+    chunk whose parameters are all frozen (its constructor skips them, so it builds no buffers).
+
+    Returns the number of bucket groups reset.
+    """
+    drained = groups_reset = 0
+    for m in models:
+        groups = list(getattr(m, "bucket_groups", [])) + list(getattr(m, "expert_parallel_bucket_groups", []))
+        if not groups and _is_megatron_ddp(m) and any(p.requires_grad for p in m.parameters()):
+            raise RuntimeError(
+                f"{type(m).__name__} is Megatron's DistributedDataParallel with trainable parameters "
+                "but has no bucket groups "
+                "(bucket_groups and expert_parallel_bucket_groups are both missing or empty): the "
+                "DDP grad-ready calibration the warmup consumed cannot be reset, and the first real "
+                "step would run on the warmup's counts. The Megatron version changed these "
+                "attributes; update _reset_ddp_grad_ready_calibration."
+            )
+        for group in groups:
+            missing = [name for name in _CALIBRATION_ATTRIBUTES if not hasattr(group, name)]
+            if missing:
+                raise RuntimeError(
+                    f"{type(group).__name__} has no {missing}: the DDP grad-ready calibration the "
+                    "warmup consumed cannot be reset. The Megatron version changed these "
+                    "attributes; update _reset_ddp_grad_ready_calibration."
+                )
+            handle = getattr(group, "grad_reduce_handle", None)
+            if handle is not None:
+                handle.wait()
+                group.grad_reduce_handle = None
+                group.param_gather_dispatched = False
+                drained += 1
+            group.is_first_batch = True
+            group.golden_per_param_grad_ready_counts = {}
+            group.per_param_grad_ready_counts = {}
+            groups_reset += 1
+    _log(
+        f"Reset DDP grad-ready calibration on {groups_reset} bucket groups "
+        f"({drained} outstanding collectives drained)"
+    )
+    return groups_reset
 
 
 @register_patch(
@@ -285,11 +451,38 @@ def patch_mlperf_warmup(ctx: PatchContext):
                 **train_kwargs,
             )
 
-        _lazy_init()
-
         from megatron.training import get_args as megatron_get_args
 
         megatron_args = megatron_get_args()
+        if _is_resumed_training(megatron_args):
+            # The warmup ends by zeroing the optimizer step counters and
+            # consumed_train_samples, which is right for a fresh run and wrong
+            # for one that has just loaded them from a checkpoint. Its job,
+            # compiling and autotuning before the measured run, is not needed
+            # to continue training, so a resumed run skips it.
+            _warmup_done[0] = True
+            mt.train_step = _wrapped_chain
+            _log(f"Skipping synthetic warmup for resumed training at iteration={megatron_args.iteration}")
+            # The FSDP2 FP8 all-gather cache was filled at wrap time, before
+            # the checkpoint loaded; refresh it from the loaded weights.
+            if getattr(megatron_args, "use_fsdp2_fp8_all_gather", False):
+                _refresh_fsdp2_fp8_cache(
+                    model if isinstance(model, (list, tuple)) else [model], megatron_args, fatal=True
+                )
+            return _wrapped_chain(
+                forward_step_func,
+                data_iterator,
+                model,
+                optimizer,
+                opt_param_scheduler,
+                config,
+                forward_backward_func,
+                iteration=iteration,
+                **train_kwargs,
+            )
+
+        _lazy_init()
+
         models = model if isinstance(model, (list, tuple)) else [model]
         synthetic_iter = _lazy_state["synthetic_iter"]
 
@@ -330,6 +523,12 @@ def patch_mlperf_warmup(ctx: PatchContext):
             )
         _log(f"Completed {warmup_steps} warmup steps")
 
+        # The warmup's forward steps advanced the diffusion forward-step
+        # counter, which seeds per-step RNG. Rewind it so the first real step
+        # draws what an uninterrupted run without warmup, or a resumed run
+        # (which skips the warmup), draws at the same iteration.
+        _rewind_forward_step_counter(forward_step_func, megatron_args.iteration)
+
         # ---- 5. Restore optimizer ----
         _restore_optimizer(optimizer, saved_opt)
         _reset_optimizer_state(optimizer)
@@ -355,23 +554,7 @@ def patch_mlperf_warmup(ctx: PatchContext):
 
         # ---- 8. FSDP2 FP8 all-gather recompute ----
         if _lazy_state["use_fsdp2_fp8"]:
-            try:
-                from primus.backends.megatron.core.distributed.fsdp2_fp8_all_gather import (
-                    precompute_fp8_scales_for_fsdp,
-                )
-
-                cache_data = getattr(megatron_args, "fp8_precompute_data_cache", True)
-                use_cpp = getattr(megatron_args, "use_cpp_fp8_quantize", False)
-                sr = getattr(megatron_args, "fp8_all_gather_stochastic_rounding", False)
-                precompute_fp8_scales_for_fsdp(
-                    models[0],
-                    cache_data=cache_data,
-                    use_cpp_quantize=use_cpp,
-                    stochastic_rounding=sr,
-                )
-                _log("Recomputed FSDP2 FP8 all-gather scales")
-            except Exception as e:
-                _log(f"FSDP2 FP8 recompute failed (non-fatal): {e}")
+            _refresh_fsdp2_fp8_cache(models, megatron_args)
 
         # ---- 9. Reload model params in optimizer (FSDP2 BF16 master weight) ----
         if hasattr(optimizer, "reload_model_params"):
@@ -392,13 +575,19 @@ def patch_mlperf_warmup(ctx: PatchContext):
         except TypeError:
             optimizer.zero_grad()
 
+        # ---- 11b. Undo the DDP grad-ready calibration the warmup steps consumed ----
+        _reset_ddp_grad_ready_calibration(models)
+
         # ---- 12. Reset counters ----
         megatron_args.consumed_train_samples = 0
         megatron_args.skipped_train_samples = 0
-        opt_param_scheduler.num_steps = saved_lr_num_steps
+        _restore_lr_scheduler(opt_param_scheduler, saved_lr_num_steps)
+        # The lr the first real step runs at. Megatron's training_log reports the lr after that
+        # step's scheduler.step, which is the next step's, so this line is the only place it shows.
         _log(
             f"Reset consumed_train_samples=0, skipped_train_samples=0, "
-            f"lr_scheduler.num_steps={saved_lr_num_steps}"
+            f"lr_scheduler.num_steps={saved_lr_num_steps}, "
+            f"param_group_lr={_param_group_lrs(optimizer)} (the first real step's)"
         )
 
         # ---- 13. Restore training_log and eval ----

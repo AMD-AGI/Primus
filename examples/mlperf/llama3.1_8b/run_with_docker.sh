@@ -171,7 +171,9 @@ _extra_env=(
     "--env=LOGDIR=/results"
 )
 if [[ -n "${HF_TOKEN:-}" ]]; then
-    _extra_env+=("--env=HF_TOKEN=${HF_TOKEN}")
+    # By name: docker takes the value from this environment, so it is never on a command line (ps) or in a log.
+    export HF_TOKEN
+    _extra_env+=("--env=HF_TOKEN")
 fi
 
 if [[ "${SUBMISSION_QUIET}" == "1" ]]; then

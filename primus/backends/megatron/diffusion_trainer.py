@@ -17,6 +17,8 @@ import torch
 import torch.nn.functional as F
 
 from primus.backends.megatron.megatron_pretrain_trainer import MegatronPretrainTrainer
+from primus.backends.megatron.training.eval_session import current_eval_session
+from primus.backends.megatron.training.eval_timesteps import EQUIDISTANT_TIMESTEPS
 from primus.core.utils.module_utils import log_rank_0
 
 
@@ -50,6 +52,10 @@ class DiffusionPretrainTrainer(MegatronPretrainTrainer):
         self._compiled_loss_fn = None
         self._forward_step_count = 0
         self._forward_step_count_initialized = False
+        # None rather than 0: the session counter also starts at 0, and a run
+        # that never opens a session must still reset on its first evaluation.
+        self._eval_session = None
+        self._eval_microbatch_index = 0
 
         # Composition pattern: avoids recreating the provider on each call
         use_mock_data = getattr(self.backend_args, "mock_data", False)
@@ -232,10 +238,21 @@ class DiffusionPretrainTrainer(MegatronPretrainTrainer):
         # validation steps would shift the next training step's per-step seed
         # by eval_iters * num_microbatches per --eval-interval window,
         # defeating the goal of isolating training RNG from unrelated forward
-        # passes. Eval forward passes reuse the most recent training counter
-        # value, so the per-step CUDA reseed is a no-op replay during eval.
+        # passes.
+        #
+        # Validation instead gets its own advancing index, because reusing the
+        # frozen training counter reseeds every eval microbatch identically and
+        # so repeats one draw of VAE epsilon and flow noise across the whole
+        # evaluation.
+        per_step_rng_reseed = getattr(self, "per_step_rng_reseed", False)
+        eval_step_index = None
         if model.training:
             self._forward_step_count += 1
+        elif per_step_rng_reseed:
+            # Only derived when reseeding will consume it; without reseeding the
+            # ambient generator already advances per batch, which is the
+            # behaviour both references have.
+            eval_step_index = self._next_eval_step_index()
 
         # Megatron's pattern: forward_step returns model output, loss_func computes loss
         noise_pred, clean_latents, noise, loss_mask, metrics, is_validation = flux_forward_step_func(
@@ -251,8 +268,10 @@ class DiffusionPretrainTrainer(MegatronPretrainTrainer):
             vae_scale=getattr(self, "vae_scale", None),
             vae_shift=getattr(self, "vae_shift", None),
             vae_latent_mode=getattr(self, "vae_latent_mode", "presampled"),
-            per_step_rng_reseed=getattr(self, "per_step_rng_reseed", False),
+            per_step_rng_reseed=per_step_rng_reseed,
             step_count=self._forward_step_count,
+            eval_step_index=eval_step_index,
+            eval_timestep_source=getattr(self, "eval_timestep_source", EQUIDISTANT_TIMESTEPS),
         )
 
         # Store values needed for loss computation (will be used by loss function)
@@ -306,6 +325,67 @@ class DiffusionPretrainTrainer(MegatronPretrainTrainer):
 
         return noise_pred, diffusion_loss_func
 
+    def _next_eval_step_index(self) -> int:
+        """Index identifying this validation microbatch within the run.
+
+        Built from ``(training step under evaluation, microbatch index within
+        this evaluation)``, so it is a pure function of where the run is and
+        reproduces after a checkpoint resume without checkpointing a counter.
+
+        The step is ``args.curr_iteration``, not ``args.iteration``.
+        ``args.iteration`` is the resume point: Megatron assigns it at setup
+        and at checkpoint load and never inside the training loop, so keying on
+        it made the index depend on where the run *started*. An evaluation at
+        step k then drew one set of noise when reached continuously and a
+        different set when reached after a resume.
+
+        ``curr_iteration`` is the 0-based index of the last step the loop
+        completed, so it is one below the step count the evaluation reports.
+        ``args.iteration - 1`` is the same quantity for an evaluation that does
+        not run inside the loop (``--skip-train``, or a run resumed at
+        ``train_iters``, where ``pretrain`` has reset ``curr_iteration`` to 0
+        and the loop never runs). Taking the larger of the two gives an
+        evaluation of a checkpoint the same index as the in-run evaluation that
+        preceded it. The offset from the reported step is constant, and
+        constant is all reproducibility needs, but it does mean this index
+        cannot be lined up directly against the step in an MLLOG record.
+        """
+        from megatron.training import get_args
+
+        from primus.backends.megatron.training.diffusion.forward_step import (
+            EVAL_RNG_ITERATION_STRIDE,
+        )
+
+        args = get_args()
+        # Inside the loop the resume point is at most curr_iteration, so the
+        # larger value is the step being evaluated. Outside it (--skip-train
+        # leaves curr_iteration unset; a run resumed at train_iters leaves it at
+        # 0) the checkpoint's step, minus the same one, is.
+        checkpoint_step = getattr(args, "iteration", 0) - 1
+        last_completed = getattr(args, "curr_iteration", None)
+        step = checkpoint_step if last_completed is None else max(last_completed, checkpoint_step)
+        step = max(step, 0)
+
+        # Reset per evaluation rather than per step: the in-loop evaluation
+        # that ends a run and pretrain's post-training one share a step, and
+        # the second has to reproduce the first rather than continue it.
+        session = current_eval_session()
+        if session != self._eval_session:
+            self._eval_session = session
+            self._eval_microbatch_index = 0
+
+        index = self._eval_microbatch_index
+        self._eval_microbatch_index += 1
+
+        if index >= EVAL_RNG_ITERATION_STRIDE:
+            raise RuntimeError(
+                f"Evaluation ran {index + 1} microbatches, at or beyond the "
+                f"stride {EVAL_RNG_ITERATION_STRIDE} that keeps consecutive "
+                f"training steps' evaluation RNG streams disjoint."
+            )
+
+        return step * EVAL_RNG_ITERATION_STRIDE + index
+
     def get_forward_step(self):
         """
         Return forward step function for diffusion models.
@@ -318,22 +398,37 @@ class DiffusionPretrainTrainer(MegatronPretrainTrainer):
         the per-step RNG seed sequence continues correctly after resume.
         """
 
+        def set_forward_step_count(iteration):
+            """Place the counter where a run at ``iteration`` would have it."""
+            from megatron.core.num_microbatches_calculator import get_num_microbatches
+
+            self._forward_step_count = int(iteration) * get_num_microbatches()
+            self._forward_step_count_initialized = True
+
         def diffusion_forward_step(data_iterator, model):
             if not self._forward_step_count_initialized:
-                from megatron.core.num_microbatches_calculator import (
-                    get_num_microbatches,
-                )
                 from megatron.training import get_args
 
-                args = get_args()
                 # Reconstruct counter from checkpoint iteration. Assumes no
                 # iterations were skipped (iterations_to_skip is unused in
                 # diffusion training).
-                self._forward_step_count = args.iteration * get_num_microbatches()
-                self._forward_step_count_initialized = True
+                set_forward_step_count(get_args().iteration)
 
             return self.forward_step(data_iterator, model, return_schedule_plan=False)
 
+        def reset_forward_step_count(iteration=0):
+            """Set the counter to where a run without extra forward steps would be.
+
+            Called after forward steps that are not training iterations (the
+            MLPerf synthetic warmup) so the per-step RNG sequence of the real
+            steps does not depend on how many of them ran.
+            """
+            set_forward_step_count(iteration)
+            log_rank_0(
+                f"[DiffusionPretrainTrainer] Reset forward-step RNG counter to {self._forward_step_count}"
+            )
+
+        diffusion_forward_step.reset_forward_step_count = reset_forward_step_count
         return diffusion_forward_step
 
     def get_datasets_provider(self):

@@ -148,6 +148,86 @@ def _row_id_map_pass_2_kernel(
 
 
 @triton.jit
+def _row_id_map_tile_pass_1_kernel(
+    # pointers
+    routing_map_ptr,
+    # sizes
+    num_tokens,
+    num_blocks,
+    # strides
+    stride_routing_map_token,
+    stride_routing_map_expert,
+    stride_row_id_map_token,
+    stride_row_id_map_expert,
+    # output pointers
+    row_id_map_ptr,
+    workspace_ptr,
+    # metas
+    num_experts: tl.constexpr,
+    E_ALIGNED: tl.constexpr,
+    BLOCK_T: tl.constexpr,
+):
+    """Pass 1 of the row_id_map over one [BLOCK_T, experts] token tile per program.
+
+    Writes the same integers as _row_id_map_pass_1_kernel (the in-block rank of each token per
+    expert, 0 where not routed), reading and writing whole rows of row_id_map instead of one
+    strided column element per program. workspace[e, b] = tokens of block b routed to expert e.
+    """
+    pid = tl.program_id(0)
+    t = pid * BLOCK_T + tl.arange(0, BLOCK_T)
+    e = tl.arange(0, E_ALIGNED)
+    m = (t < num_tokens)[:, None] & (e < num_experts)[None, :]
+    x = tl.load(
+        routing_map_ptr + t[:, None] * stride_routing_map_token + e[None, :] * stride_routing_map_expert,
+        mask=m,
+        other=0,
+    ).to(tl.int32)
+    row_id_within_token_block = tl.cumsum(x, axis=0) * x
+    tl.store(
+        row_id_map_ptr + t[:, None] * stride_row_id_map_token + e[None, :] * stride_row_id_map_expert,
+        row_id_within_token_block,
+        mask=m,
+    )
+    tl.store(workspace_ptr + e * num_blocks + pid, tl.sum(x, axis=0), mask=e < num_experts)
+
+
+@triton.jit
+def _row_id_map_tile_pass_2_kernel(
+    # pointers
+    row_id_map_ptr,
+    workspace_ptr,
+    # sizes
+    num_tokens,
+    num_blocks,
+    # strides
+    stride_row_id_map_token,
+    stride_row_id_map_expert,
+    # metas
+    num_experts: tl.constexpr,
+    E_ALIGNED: tl.constexpr,
+    NB_ALIGNED: tl.constexpr,
+    BLOCK_T: tl.constexpr,
+):
+    """Pass 2 of the row_id_map for the token-tile layout of pass 1: dst row = tokens of earlier
+    experts + tokens of earlier blocks of this expert + in-block rank - 1, and -1 where not routed."""
+    pid = tl.program_id(0)
+    e = tl.arange(0, E_ALIGNED)
+    b = tl.arange(0, NB_ALIGNED)
+    ws = tl.load(
+        workspace_ptr + e[:, None] * num_blocks + b[None, :],
+        mask=(e < num_experts)[:, None] & (b < num_blocks)[None, :],
+        other=0,
+    )
+    per_expert = tl.sum(ws, axis=1)
+    base = tl.cumsum(per_expert, axis=0) - per_expert + tl.sum(tl.where(b[None, :] < pid, ws, 0), axis=1)
+    t = pid * BLOCK_T + tl.arange(0, BLOCK_T)
+    m = (t < num_tokens)[:, None] & (e < num_experts)[None, :]
+    ptrs = row_id_map_ptr + t[:, None] * stride_row_id_map_token + e[None, :] * stride_row_id_map_expert
+    v = tl.load(ptrs, mask=m, other=0)
+    tl.store(ptrs, tl.where(v == 0, -1, v + base[None, :] - 1), mask=m)
+
+
+@triton.jit
 def _row_id_map_pass_3_kernel(
     # pointers
     row_id_map_ptr,
@@ -407,6 +487,8 @@ try:
             triton.Config({"BLOCK_SIZE": 1024}),
             triton.Config({"BLOCK_SIZE": 2048}),
             triton.Config({"BLOCK_SIZE": 4096}),
+            # An 8-warp option at the widest block; the autotuner keeps it only where it is faster.
+            triton.Config({"BLOCK_SIZE": 4096}, num_warps=8),
         ],
         key=["hidden_size"],
     )(_unpermute_kernel)

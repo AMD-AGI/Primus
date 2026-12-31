@@ -442,6 +442,67 @@ def test_msa_triton_fusions_are_opt_in():
     )
 
 
+@pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="the patch imports the MSA modules, which need a GPU"
+)
+@pytest.mark.parametrize("gfx1250", [True, False])
+def test_patch_takes_the_index_projection_switch_from_the_args(monkeypatch, gfx1250):
+    from types import SimpleNamespace
+
+    import primus.core.utils.gpu_arch as gpu_arch
+    from primus.backends.megatron.patches import minimax_m3_patches as patches
+    from primus.core.patches import PatchContext
+
+    def apply(**args):
+        ctx = PatchContext(
+            backend="megatron",
+            phase="before_train",
+            extra={"module_config": SimpleNamespace(params=SimpleNamespace(**args))},
+        )
+        patches.patch_minimax_sparse_attention(ctx)
+        return patches._BF16_INDEX_PROJECTIONS
+
+    monkeypatch.setattr(gpu_arch, "is_gfx1250", lambda: gfx1250)
+    monkeypatch.setattr(
+        patches, "is_patched", lambda *a, **k: True
+    )  # the switch is set before the specs are wrapped
+    monkeypatch.setattr(patches, "_BF16_INDEX_PROJECTIONS", not gfx1250)
+    mxfp8 = dict(fp8="e4m3", fp8_recipe="mxfp8", enable_primus_turbo=True, use_turbo_gemm=True)
+    for other in ({**mxfp8, "fp8_recipe": "blockwise"}, {}):  # {}: a BF16 run
+        assert apply(**mxfp8) is gfx1250  # each of them follows an MXFP8 run in the same process
+        assert apply(**other) is False
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="imports TransformerEngine's linear, which needs a GPU"
+)
+def test_index_projections_are_te_linear_where_turbo_quantizes_mxfp8(monkeypatch):
+    import dataclasses
+
+    from megatron.core.extensions import (
+        transformer_engine_spec_provider as spec_provider,
+    )
+    from megatron.core.extensions.transformer_engine import TELinear
+    from megatron.core.transformer.attention import SelfAttentionSubmodules
+
+    from primus.backends.megatron.patches import minimax_m3_patches as patches
+
+    class Swapped:
+        def linear(self):
+            return "swapped linear"
+
+        def layer_norm(self, rms_norm=False, for_qk=False):
+            return "swapped norm"
+
+    monkeypatch.setattr(spec_provider, "TESpecProvider", Swapped)
+    upstream = SelfAttentionSubmodules(**{f.name: None for f in dataclasses.fields(SelfAttentionSubmodules)})
+    for bf16, linear in ((False, "swapped linear"), (True, TELinear)):
+        monkeypatch.setattr(patches, "_BF16_INDEX_PROJECTIONS", bf16)
+        submodules = patches._widen_submodules(upstream)
+        assert submodules.linear_index_q is linear and submodules.linear_index_k is linear
+        assert submodules.index_q_layernorm == submodules.index_k_layernorm == "swapped norm"
+
+
 def test_flydsl_backend_needs_the_sparse_indexer_loss():
     """The dense loss needs the full score matrix, which the flydsl kernels never form."""
     assert _msa_config(msa_backend="flydsl").sparse_indexer_loss_type == "sparse"

@@ -42,6 +42,10 @@ outside hipBLASLt tuning before that section used hipBLASLt's own kernels, which
 Primus-Turbo's Triton grouped GEMM, which `TURBO_GROUPED_GEMM_BACKEND=default` restores. Every
 multi-GPU run before MegaMoE and gradient accumulation fusion used Megatron's all-to-all dispatch
 without the fusion, which `USE_TURBO_MEGA_MOE=False GRADIENT_ACCUMULATION_FUSION=False` restores.
+Every M3.1-Flash run with BF16 gradients and Adam moments (Optimizer under Run) before HIP Adam on
+M3.1-Flash used TE's Adam with Megatron's clip, which `PRIMUS_FUSED_ADAM_CLIP: "0"` in the
+experiment's `env:` block restores; the earlier ones, with FP32 gradients, ran the launcher's default
+of the time, the HIP Adam.
 
 ## Run
 
@@ -60,6 +64,11 @@ PRIMUS_LAUNCHER=direct bash examples/megatron/models/minimax-m3/run_minimax_m3_m
 
 # MiniMax-M3.1-Flash (MSA in every layer, see MiniMax-M3.1-Flash), the baseline shape at MBS 2
 EXP=examples/megatron/configs/MI455X/minimax_m3_1_flash-BF16-pretrain.yaml GPUS_PER_NODE=4 PRIMUS_TOTAL_LAYERS=8 GBS=32 MBS=2 \
+    bash examples/megatron/models/minimax-m3/run_minimax_m3_mi455x.sh
+
+# MiniMax-M3.1-Flash with MXFP8 linears and experts on 1 GPU (see MXFP8 on M3.1-Flash)
+EXP=examples/megatron/configs/MI455X/minimax_m3_1_flash-MXFP8-pretrain.yaml GBS=8 MBS=2 \
+    DOCKER_IMAGE=amdprimus/amdprimus:tas-20261208 PRIMUS_SKIP_PIP=1 \
     bash examples/megatron/models/minimax-m3/run_minimax_m3_mi455x.sh
 ```
 
@@ -130,10 +139,18 @@ has; with a FlyDSL that lacks them, building an MSA layer stops with an `ImportE
   which applies the gradient-clip coefficient inside the kernel. `PRIMUS_FUSED_ADAM_BF16_WRITEBACK` and
   `PRIMUS_STATIC_BF16_LOSS_SCALE_CPU` (default: the value of `PRIMUS_FUSED_ADAM_CLIP`) also have it
   write the BF16 parameters and keep the loss scale on the host. Megatron then logs no grad norm. The
-  BF16 writeback needs separate FP32 master parameters, so `PRIMUS_FUSED_ADAM_CLIP=1` also needs
-  `--use_precision_aware_optimizer False`; the run stops at the first step otherwise. At `0` Adam is
-  Primus's Triton AdamW (`use_triton_fused_adam`, on by default), and `--use_triton_fused_adam False`
-  keeps TE's FusedAdam.
+  HIP Adam steps separate FP32 master parameters, which the precision-aware optimizer does not keep
+  (TE stores them as the BF16 parameter plus a 16-bit remainder), so `PRIMUS_FUSED_ADAM_CLIP=1` also
+  needs one of two settings, which exclude each other: `PRIMUS_FUSED_ADAM_MCORE_MASTER=1`, which
+  keeps Megatron's FP32 master shards under the precision-aware optimizer and stops the run when the
+  optimizer config is built if that optimizer is off, or `--use_precision_aware_optimizer False`
+  with `PRIMUS_FUSED_ADAM_MCORE_MASTER` unset. With neither, the run stops at the first step. The
+  M3.1-Flash experiments set these switches, `PRIMUS_FUSED_ADAM_MCORE_MASTER` among them, in their
+  `env:` block, which replaces values from the shell (see HIP Adam on M3.1-Flash), so
+  `--use_precision_aware_optimizer False` there also needs that line of the block changed; the M3
+  experiment has no block. At `0` the optimizer is Primus's
+  `TritonFusedAdam` (`use_triton_fused_adam`, on by default), which runs TE's step when the Adam
+  moments are BF16, as here, and `--use_triton_fused_adam False` keeps TE's FusedAdam.
 - `HIPBLASLT_TUNING_OVERRIDE_FILE` (default: the file in `hipblaslt_tuning/`; empty: hipBLASLt's own
   kernel choice): see hipBLASLt tuning below. A file of your own may be given relative to the current
   directory; the launcher checks that it can be read and mounts it into the container.
@@ -519,17 +536,34 @@ End to end, one GPU, 4 layers, GBS 8, FlyDSL dense attention, alternating:
 
 The launcher sets `HIPBLASLT_TUNING_OVERRIDE_FILE` to
 `hipblaslt_tuning/minimax_m3-gfx1250-hipblaslt_e1e7fdcab9-rocm_10.2.0a20261011.txt` (empty: hipBLASLt's
-own choice). It has one row for each of 88 hipBLASLt GEMM shapes: the 45 of a one-GPU run at MBS 1 and
+own choice). It has one row for each of 97 hipBLASLt GEMM shapes: the 45 of a one-GPU run at MBS 1 and
 sequence 4096, with and without `gradient_accumulation_fusion` into the FP32 `main_grad` of the time, and
 43 added since: the 33 of MBS 2 (8192 tokens per micro-batch) with the fusion, the 9 MBS 1
 weight-gradient GEMMs that the fusion runs with BF16 output and beta 1 now that `main_grad` is BF16, and
 the output layer's weight gradient at MBS 2 without the fusion (6144 x 200192 x 8192, BF16, beta 0),
-the only GEMM of the one-GPU default at MBS 2 that the others did not cover. They cover the dense layers,
+the only GEMM of the one-GPU default at MBS 2 that the others did not cover. The other 9, the last in
+the file, are the output layer's GEMMs at the width it has with the model's tokenizer (200064; mock
+data gives it 200192): copies of the 200192 rows, not searched or timed at 200064 (the end of this
+section has the step time with them). The rows cover the dense layers,
 the attention and indexer projections, the shared experts, the router and the output layer. The experts' grouped GEMM is
 Primus-Turbo's and not in it. With TP 1 every rank of an EP run has the same shapes. hipBLASLt uses a row
 only while its solution index still names the kernel it was tuned with (the file name gives the
 hipBLASLt commit and ROCm version), so other builds and shapes fall back to its default. With Primus's
 own tuning flow (`PRIMUS_HIPBLASLT_TUNING=1`, see `examples/README.md`) the launcher sets no default.
+
+The directory also has the file of hipBLASLt 702906f4c (ROCm 10.4.0a20261215),
+`hipblaslt_tuning/minimax_m3-gfx1250-hipblaslt_702906f4c-rocm_10.4.0a20261215.txt`: 28 rows, the shapes
+of the file above for which a kernel other than that build's own choice is at least 3% faster when the
+GEMM is benchmarked alone. Three of them are output-layer GEMMs at 200064 (the input and the weight
+gradient at MBS 1, the weight gradient at MBS 2), benchmarked at that width with the candidates of the
+200192 search, whose timing columns they keep; for the output layer's other GEMMs at 200064 none of those
+candidates reached 3%. On an image with that build Primus uses the file in place of the launcher's
+default (`hipblaslt_tuning_match_build`, `docs/03-configuration-reference/megatron-parameters.md`), and
+the log line `[Patch:megatron.env.hipblaslt_tuning_match_build]` names it. One GPU, 4 layers, GBS 8,
+against hipBLASLt's own choice, in tokens/s/GPU: MiniMax-M3 on mock data 105,007 -> 108,013 (+2.9%) in
+BF16 and 122,376 -> 125,308 (+2.4%) in MXFP8; MiniMax-M3.1-Flash with the output layer 200064 wide (mock
+data with `--vocab_size 200063`) 102,554 -> 106,291 (+3.6%) and 118,977 -> 122,990 (+3.4%), against
+104,700 and 120,982 without the three 200064 rows.
 
 The file was made by logging the GEMMs of a short one-GPU run with `HIPBLASLT_LOG_MASK=32`, once
 without and once with `--gradient_accumulation_fusion True`, and searching them with
@@ -597,6 +631,26 @@ iterations, one run each:
 
 - At MBS 2 the rows take 25.2 ms (8.1%) off the M3.1-Flash step and 24.4 ms (7.8%) off the M3 step.
 - At MBS 1 the loss is the same to the last digit in all 12 iterations, as with the older image.
+
+With the model's tokenizer the output layer is 200064 wide, and the rows above have it at the 200192 of
+mock data. The last 9 rows are those rows at 200064: the same solutions, copied with the vocabulary
+dimension and the sizes derived from it changed, not searched again, their timing columns the 200192
+rows'. One GPU, M3.1-Flash, 4 layers, MBS 2, GBS 8, fineweb-edu with the model's tokenizer, image
+tas-20261208, the file given by `HIPBLASLT_TUNING_OVERRIDE_FILE`, ms/iter the mean of the last 8 of 100
+iterations, the two files alternated:
+
+| Linears | Rows | ms/iter | tokens/s/GPU | lm loss, iteration 20 / 100 |
+| --- | --- | --- | --- | --- |
+| MXFP8 (MXFP8 on M3.1-Flash) | 88 | 251.9, 252.2, 252.2 | 129,980 | 9.484242 / 6.805119 |
+| MXFP8 (MXFP8 on M3.1-Flash) | 97 | 236.0, 237.9, 237.8 | 138,130 (+6.3%) | 9.484142 / 6.825761 |
+| BF16 | 88 | 309.7 | 105,810 | 9.477986 / 6.819872 |
+| BF16 | 97 | 294.4 | 111,300 (+5.2%) | 9.478143 / 6.825130 |
+
+- The 9 rows take 14.9 ms off the step with the MXFP8 linears and 15.3 ms in BF16. A search at
+  200064 may find faster kernels; none was run.
+- The loss moves with the other kernels' rounding: by 0.001% (MXFP8) and 0.002% (BF16) at iteration
+  20, and by 0.3% and 0.08% at iteration 100. The three runs of each MXFP8 side agree in every digit.
+- No 1500-iteration run with these rows.
 
 ## Turbo RMSNorm in front of the QKV and dense fc1 GEMMs
 
@@ -1068,6 +1122,164 @@ the ranks, at MBS 2. Profiling makes the three steps 664, 626 and 622 ms.
 - MegaMoE's kernels, the router, RCCL and the optimizer do not change. The GPUs are idle for 54 ms of
   the profiled step, against 47 ms before.
 
+## MXFP8 on M3.1-Flash
+
+`examples/megatron/configs/MI455X/minimax_m3_1_flash-MXFP8-pretrain.yaml` is the BF16 M3.1-Flash
+experiment with `fp8: e4m3`, `fp8_recipe: mxfp8`, `use_turbo_gemm: true` and
+`turbo_grouped_gemm_without_padding: true` (see Run). MXFP8 is E4M3 data with one E8M0 scale per 32
+values. Primus-Turbo quantizes the inputs and weights of the linears and runs them on its gfx1250
+MXFP8 GEMMs. Transformer Engine's MXFP8 does not run on gfx1250, so its FP8 autocast stays off and
+the rest of the model is BF16:
+
+- MXFP8: the attention, dense-MLP and shared-expert linears, and the routed experts on the grouped
+  GEMM (one GPU, or MegaMoE off).
+- BF16: the indexer's two projections, the LM head, the embedding, the router, the norms and the MSA
+  kernels, and under MegaMoE (EP 2 to 8) the routed experts too. `turbo_mega_moe_precision: mxfp8`
+  needs a Primus-Turbo whose gfx1250 MXFP8 MegaMoE computes this model's `swigluoai` activation; the
+  images used here have none.
+- The indexer's projections pick the blocks each query reads, so their error changes the selection
+  instead of perturbing a value, and at their width (512 and 128 outputs) quantizing the input costs
+  more than the GEMM saves. In this recipe on gfx1250 they stay Transformer Engine's linear, as in
+  the BF16 run. Their input is detached, and TE's backward leaves out the input-gradient GEMM that
+  Primus-Turbo's linear computes anyway.
+- The dense and shared-expert MLPs keep the `fused_clamped_geglu` kernel of the BF16 run: with TE's
+  autocast off, `linear_fc1` hands the activation a BF16 tensor.
+
+The experiment needs a Primus-Turbo with the gfx1250 MXFP8 GEMMs. The tas-20261201 and tas-20261208
+images have one; the default image was not run.
+
+One GPU, image tas-20261208 (Primus-Turbo 0.7.1.dev70) with `PRIMUS_SKIP_PIP=1`, 4 layers, GBS 8,
+mock data, the launcher's other defaults, 30 iterations. ms/iter is the mean of the last 8; the two
+precisions alternated, one run at a time.
+
+| MBS | Precision | ms/iter | Tokens/s/GPU | Memory | lm loss, iteration 30 |
+| --- | --- | --- | --- | --- | --- |
+| 2 | BF16 | 289.3, 289.9 | 113,252, 113,027 | 159.4 GB | 4.531038 in both |
+| 2 | MXFP8 | 235.0, 234.9 | 139,468, 139,505 | 206.2 GB | 4.617343 in both |
+| 1 | BF16 | 330.4 | 99,184 | 156.5 GB | 4.536699 |
+| 1 | MXFP8 | 277.5 | 118,094 | 203.0 GB | 4.623917 |
+
+- MXFP8 takes 54.7 ms (18.9%) off the step at MBS 2 and 52.9 ms (16.0%) at MBS 1: 23.3% and 19.1%
+  more tokens/s, for 46.8 and 46.5 GB more memory.
+- Each precision repeats its loss to the last digit. After 30 iterations of mock data MXFP8's loss is
+  0.086 above BF16's; the convergence runs below compare the two on real data.
+- With Megatron's eager activation in the dense and shared-expert MLPs and the indexer's projections
+  in MXFP8, the MBS 2 step takes 249.8, 249.2 ms and 211.3 GB. The fused activation alone makes it
+  236.5, 236.8 ms and 206.3 GB, with the loss unchanged to the last digit (4.619335).
+- With the indexer's projections in BF16 on Primus-Turbo's linear, the MBS 2 step takes 236.9,
+  236.7 ms and 210.8 GB, and 278.9 ms at MBS 1, with the losses of the table: of their 4.0 ms a
+  step there, 1.9 ms are the input-gradient GEMMs. On TE's linear they take 2.0 ms, as in the BF16
+  run (2.1 ms); in MXFP8 they took 3.6 ms with their quantization.
+
+Where the step goes: GPU kernel time of one profiled iteration at MBS 2, in ms. The unprofiled
+iterations of the two profiling runs took 286 and 231 ms. BF16's profile is a day older, on the same
+image and on this tree before the two MXFP8 changes above, which a BF16 run does not take.
+
+| Kernels | BF16 | MXFP8 |
+| --- | --- | --- |
+| hipBLASLt GEMMs | 176.1 | 82.8 |
+| Primus-Turbo MXFP8 dense GEMMs | – | 36.1 |
+| expert grouped GEMM (FlyDSL) | 26.9 | 19.9 |
+| MXFP8 quantization | – | 6.4 |
+| torch elementwise kernels, copies and fills | 8.2 | 7.9 |
+| FlyDSL MSA and indexer | 32.5 | 31.1 |
+| optimizer | 17.8 | 17.6 |
+| the other Primus-Turbo and TE kernels | 17.6 | 17.1 |
+| total kernel time | 279.1 | 219.0 |
+
+- The 82.8 ms left on hipBLASLt are the LM head's three GEMMs (80.8 ms) and the indexer's
+  projections (2.0 ms). The other linears' 90.0 ms become 36.1 ms of MXFP8 GEMMs.
+- The experts' forward and input-gradient GEMMs take 5.5 ms instead of 12.3. Their weight-gradient
+  GEMM, which accumulates into the BF16 `main_grad`, takes 14.3 ms instead of 14.6.
+- Quantization costs 6.4 ms in 162 launches; the torch kernels are BF16's 822 launches. The GPU is
+  idle for 31.7 ms of the profiled step against 19.2.
+
+Convergence on real data: fineweb-edu tokenized with the model's tokenizer, real routing, learning
+rate 1.5e-4 with warmup and cosine decay, gradient clipping 1.0, 1500 iterations, 4 layers, MBS 2,
+GBS 8, validation over 16 iterations. The second BF16 run has gradient accumulation fusion off: the
+same model and data on different arithmetic, the spread MXFP8's difference is judged against.
+
+| Validation loss at iteration | 500 | 1000 | 1500 |
+| --- | --- | --- | --- |
+| BF16 | 5.4508 | 4.8357 | 4.5901 |
+| MXFP8 | 5.4478 | 4.8252 | 4.6040 |
+| BF16, gradient accumulation fusion off | 5.4288 | 4.8013 | 4.5705 |
+
+- MXFP8 ends 0.014 above BF16, and the two BF16 runs end 0.020 apart.
+- The MXFP8 run had the indexer's BF16 projections on Primus-Turbo's linear. On TE's linear the
+  30-iteration losses of the table above are the same to the last digit, so it was not repeated.
+- With the indexer's projections in MXFP8 and Megatron's eager activation, on the kernels of PR
+  #1619 before its merge and image tas-20261201, MXFP8 read 5.4486, 4.8300 and 4.6054, and the two
+  BF16 runs 4.5900 and 4.5704 at iteration 1500.
+- On more than one GPU the launcher turns MegaMoE on, so this experiment runs the linears in MXFP8
+  and the routed experts in BF16. HIP Adam on M3.1-Flash has EP4 runs of it on mock data; no
+  convergence run was made there.
+
+## HIP Adam on M3.1-Flash
+
+`minimax_m3_1_flash-BF16-pretrain.yaml` has an `env:` block, which the MXFP8 experiment inherits,
+with `PRIMUS_FUSED_ADAM_CLIP`, `PRIMUS_FUSED_ADAM_MCORE_MASTER`, `PRIMUS_FUSED_ADAM_BF16_GRAD`,
+`PRIMUS_FUSED_ADAM_BF16_WRITEBACK` and `PRIMUS_STATIC_BF16_LOSS_SCALE_CPU` at `1`: Primus's HIP Adam
+as the Kimi K3.1 Pro MI455X config runs it, without that config's expert gradient scale and with the
+loss scale kept on the host, which that config does not set
+(`docs/03-configuration-reference/environment-variables.md` describes the switches). The Adam kernel
+applies the gradient-clip coefficient, reads the BF16 gradient shards and writes the BF16
+parameters, so the step has no clip pass over the gradients, no host sync for the norm and no
+parameter copy. The block replaces values set in the shell; `PRIMUS_FUSED_ADAM_CLIP: "0"` in the
+file runs TE's Adam with Megatron's clip again. In the MXFP8 experiment the patch
+`megatron.optimizer.precision_aware_turbo_mxfp8` leaves the master weights to TE, as in a BF16 run;
+with `PRIMUS_FUSED_ADAM_MCORE_MASTER` the HIP Adam's patch, which is applied after it, puts
+Megatron's FP32 master shards back, so both experiments step the same kind of master weights.
+
+One GPU, image tas-20261208 with `PRIMUS_SKIP_PIP=1`, 4 layers, GBS 8, MBS 2, mock data, the
+launcher's other defaults, 50 iterations. ms/iter is the mean of the last 8. Three runs without the
+block and three with it, alternating, one run at a time.
+
+| Precision | Adam | ms/iter | Memory | lm loss, iteration 50 |
+| --- | --- | --- | --- | --- |
+| BF16 | TE's, Megatron's clip | 291.4, 291.2, 291.2 | 159.4 GB | 1.063464 in all three |
+| BF16 | HIP Adam | 287.9, 287.6, 287.3 | 179.7 GB | 1.063310 in all three |
+| MXFP8 | TE's, Megatron's clip | 236.0, 235.3, 235.8 | 206.2 GB | 1.091456, 1.091456, 1.090415 |
+| MXFP8 | HIP Adam | 231.9, 232.4, 231.9 | 229.6 GB | 1.090904 in all three |
+
+- The HIP Adam takes 3.7 ms (1.3%) off the BF16 step and 3.6 ms (1.5%) off the MXFP8 step.
+- It needs 20.3 GB more in BF16: `PRIMUS_FUSED_ADAM_MCORE_MASTER` keeps an FP32 master shard where
+  TE keeps a 16-bit remainder, 2 bytes more for each of the 10.9 B parameters. That is 21.8e9
+  bytes, the 20.3 GB of the log, whose GB are 2^30 bytes. MXFP8 needs 23.4 GB more; the other
+  3.1 GB were not traced.
+- The loss at iteration 50 moves by 0.01% in BF16 and 0.05% in MXFP8. No convergence run was made.
+  Megatron logs no grad norm.
+- The third MXFP8 run without the block left the loss sequence of the other two at iteration 3; the
+  cause is not known.
+- Not run on real data.
+
+Four GPUs, the same image, measured the same way: 8 layers, EP4 on MegaMoE with BF16 experts, MBS 2,
+GBS 32 (32,768 tokens per GPU and step), mock data, 50 iterations. `dev/mi455x_v10` without the block
+against this tree with it, alternating; the BF16 side with the block ran once.
+
+| Precision | Adam | ms/iter | Tokens/s/GPU | Memory/GPU | lm loss, iteration 50 |
+| --- | --- | --- | --- | --- | --- |
+| MXFP8 | TE's, Megatron's clip | 499.2, 498.2, 500.7 | 65,620 | 204.6 GB | 0.3389699 in all three |
+| MXFP8 | HIP Adam | 495.2, 497.7, 495.9 | 66,030 | 224.8 GB | 0.3392088 in all three |
+| BF16 | TE's, Megatron's clip | 592.1, 590.9, 589.6 | 55,460 | 199.8 GB | 0.3290630, 0.3290630, 0.3290713 |
+| BF16 | HIP Adam | 585.6 | 55,960 | 218.6 GB | 0.3290723 |
+
+- The HIP Adam takes 3.1 ms (0.6%) off the MXFP8 step and 5.3 ms (0.9%) off the BF16 step, the
+  latter from its one run. The three runs of either MXFP8 side spread over 2.5 ms, so that gain is
+  near the run-to-run spread.
+- It needs 20.2 GB more per GPU in MXFP8 and 18.8 GB in BF16. Memory is that of the one rank the
+  log prints.
+- 0 NaN iterations. The loss at iteration 50 moves by 0.07% in MXFP8 and 0.003% in BF16.
+  `PRIMUS_FUSED_ADAM_EXPERT_GRAD_SCALE`, which the Kimi K3.1 Pro config adds for its
+  expert-parallel ranks, is not set.
+- The third BF16 run without the block left the loss sequence of the other two at iteration 20; the
+  cause is not known.
+- With the MegaMoE experts in MXFP8 too (`--turbo_mega_moe_precision mxfp8`, on the branch of
+  Primus-Turbo PR #840), two runs with the block took 428.3 and 428.6 ms/iter (76,480
+  tokens/s/GPU) and 244.6 GB, with 0 NaN iterations and one loss sequence. They were not alternated
+  with runs without the block.
+- Not run at GPU counts other than 1 and 4.
+
 ## How the defaults were chosen
 
 On the older bases dad0a081 and a624bb95 (Megatron-LM d3528a21), one GPU unless noted, with TE's
@@ -1200,9 +1412,11 @@ Do not run:
 - `--gradient_accumulation_fusion True` with `TURBO_GROUPED_GEMM_BACKEND=bf16:flydsl` and a
   Primus-Turbo before 0.7.1, such as the default image's: the launcher stops; see Gradient
   accumulation fusion on one GPU.
-- `--fp8 e4m3 --fp8_recipe blockwise` and `--fp8_recipe mxfp8` stop at TE's arch check (`Device arch
-  gfx94x or gfx95x is required for FP8 block scaling execution.`, `Device arch gfx95x or newer is
-  required for MXFP8 execution.`). TE 2.19.0.dev0 leaves gfx1250 as a TODO until its GEMM is available.
+- `--fp8 e4m3 --fp8_recipe blockwise` and `--fp8_recipe mxfp8` on their own stopped at TE's arch
+  check when this was measured (`Device arch gfx94x or gfx95x is required for FP8 block scaling
+  execution.`, `Device arch gfx95x or newer is required for MXFP8 execution.`). TE 2.19.0.dev0 leaves
+  gfx1250 as a TODO until its GEMM is available. For MXFP8 use the MXFP8 experiment, which runs the
+  linears on Primus-Turbo's GEMMs (see MXFP8 on M3.1-Flash).
 - `--use_turbo_deepep True` and sync-free stages 2 and 3: Known issues.
 - Primus-Turbo attention with its default backend: `invalid argument for fmha_bwd`, so the launcher
   always sets `PRIMUS_TURBO_ATTN_BACKEND`.
@@ -1218,6 +1432,8 @@ Do not run:
 - Pipeline parallel. The launcher allows `PRIMUS_PP`, but no PP run has been done. Tensor parallel
   and context parallel are not implemented for MSA.
 - EP8 and more than one node.
+- MXFP8 on more than one GPU beyond the EP4 runs on mock data in HIP Adam on M3.1-Flash, and MXFP8
+  experts in MegaMoE beyond the two runs there.
 - DeepEP beyond one run per model at EP4 on 64 CUs (tas-20261109 image), and MegaMoE at EP8, where
   the launcher turns it on as well. At EP2 it is measured on 4 layers only (MegaMoE section).
 - `moe_router_triton_gemm` on the 3-dense-layer M3 experiment, at EP4 and at EP2.

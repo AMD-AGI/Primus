@@ -11,10 +11,12 @@ The model implements `VisionModelForTraining`: `forward` returns the loss,
 optimizer groups.
 
 VGGT lives in `primus/backends/vision/vggt_model/`. WorldMirror lives in
-`primus/backends/vision/worldmirror/`. Both are part of this package, the same
-way the diffusion models live under `primus/backends/diffusion/`. There is no
-runtime checkout: the trainer does not import `third_party/` or launch an
-upstream trainer.
+`primus/backends/vision/worldmirror/`. MapAnything lives in
+`primus/backends/vision/mapanything/` (using `uniception` for encoder,
+multi-view transformer, and head primitives). All three are part of this
+package, the same way the diffusion models live under
+`primus/backends/diffusion/`. There is no runtime checkout: the trainer does
+not import `third_party/` or launch an upstream trainer.
 
 Stage 2's Gaussian renderer needs the `gsplat` package. Set
 `VISION_BUILD_GSPLAT=1` and the install hook builds gsplat v1.5.3 the same

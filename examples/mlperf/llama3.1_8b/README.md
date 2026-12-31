@@ -1,5 +1,7 @@
 # LLama3.1 8B MLPerf Pretraining
 
+> **Note for `rocm/primus:v26.11`:** export `PRIMUS_TURBO_FLYDSL_ROPE=0` before running this recipe. With that image the recipe's default Primus-Turbo FlyDSL fused QKV RoPE (`PRIMUS_TURBO_FLYDSL_ROPE=1` in `config_MI355X_1x8x1.sh`) costs milliseconds of host time per call and makes training 1.6–2× slower than on `rocm/primus:v26.10.1` (time to train on MI355X: 122–154 min with the default, 77.3 min with the variable at 0, which uses Transformer Engine's fused RoPE instead). `run_with_docker.sh` passes the exported value into the container; in a manual container, export it before sourcing `config_MI355X_1x8x1.sh`. See the v26.11 known issues in the [release notes](../../../docs/01-getting-started/release-notes.md#rocmprimusv2611).
+
 MLPerf-compliant LLama3.1 8B pretraining using Primus
 
 ## Setup

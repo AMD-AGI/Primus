@@ -20,6 +20,19 @@ it silently: ``bitwise_check`` compares it, before its first use for a group siz
 dtype, with the ``add_`` loop on probes holding every BF16 bit pattern and sums whose
 intermediate rounding matters, and the caller keeps ``add_`` on a mismatch.
 
+``flush_many`` adds the held gradients of many parameters at once: small ones (at most
+``MAX_SMALL`` elements, BF16 or FP32 gradients) with one launch per dtype pair from a table of
+their addresses, one program per parameter, with the same additions and roundings; the
+rest through ``accumulate_``. For norm weights and residual gates that is one launch instead of
+one ``add_`` per parameter (``grad_accum_batch_small``). The table kernel has its own
+``bitwise_check`` against the ``add_`` loop.
+
+``grad_accum_first_write`` (``grad_first_write.py``): under Primus-Turbo's gradient-buffer ownership contract the
+step's first pass over a parameter of at least ``FIRST_WRITE_MIN`` elements starts from +0.0 instead of reading
+``main``: the same bits as the pass over a cleared buffer (``+0.0 + g`` is ``g`` but for ``-0.0``, which becomes
+``+0.0`` either way), with ``main`` neither cleared before nor read (``2k + 4`` bytes per element for an FP32
+buffer and no 4-byte clear). It has its own ``bitwise_check``, against the ``add_`` loop on a cleared buffer.
+
 What the caller that holds gradients (``grouped_grad_accum_patches.py``) assumes beyond that:
 a held gradient is not a tensor that a later backward node of the same micro-batch overwrites in
 place (the hook's ``data_ptr`` guard only sees a storage that comes back in a later micro-batch;
@@ -31,13 +44,14 @@ held gradients added after that write unless the fused path flushes them first, 
 
 from __future__ import annotations
 
-from typing import Sequence
+from functools import partial
+from typing import Dict, Iterable, List, Sequence, Tuple
 
 import torch
 import triton
 import triton.language as tl
 
-from primus.backends.megatron.core.fusions import bitwise_check
+from primus.backends.megatron.core.fusions import bitwise_check, grad_first_write
 
 MAX_GRADS = 8
 _BLOCK = 4096
@@ -49,6 +63,10 @@ MAX_ELEMS = 2**30
 # Attribute of a parameter: the list of its gradients held for a later pass (the DDP hook of
 # grouped_grad_accum_patches.py owns it).
 HELD = "_primus_held_grads"
+# Smallest parameter (elements) whose first pass of a step may replace main_grad (grad_accum_first_write). A
+# smaller one is always added to: the clear and the read a store saves are nothing for it, and its other
+# writers (the table kernel, fused kernels of its own) only add.
+FIRST_WRITE_MIN = 2**20
 
 
 @triton.jit
@@ -58,11 +76,16 @@ def _add1(acc, G, off, m, out_ty: tl.constexpr):
 
 
 @triton.jit
-def _accum(MAIN, G0, G1, G2, G3, G4, G5, G6, G7, n, K: tl.constexpr, BLOCK: tl.constexpr):
+def _accum(
+    MAIN, G0, G1, G2, G3, G4, G5, G6, G7, n, K: tl.constexpr, FIRST: tl.constexpr, BLOCK: tl.constexpr
+):
     off = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     m = off < n
     ty: tl.constexpr = MAIN.dtype.element_ty
-    acc = tl.load(MAIN + off, mask=m, other=0.0).to(tl.float32)
+    if FIRST:
+        acc = tl.zeros([BLOCK], dtype=tl.float32)  # a cleared buffer, not read
+    else:
+        acc = tl.load(MAIN + off, mask=m, other=0.0).to(tl.float32)
     acc = _add1(acc, G0, off, m, ty)
     if K > 1:
         acc = _add1(acc, G1, off, m, ty)
@@ -95,7 +118,7 @@ def can_fuse(main: torch.Tensor, grad: torch.Tensor) -> bool:
     )
 
 
-def _kernel(main: torch.Tensor, grads: Sequence[torch.Tensor]) -> None:
+def _kernel(main: torch.Tensor, grads: Sequence[torch.Tensor], first: bool = False) -> None:
     k = len(grads)
     flat = main.view(-1)
     flat_grads = [g.view(-1) for g in grads]
@@ -104,12 +127,17 @@ def _kernel(main: torch.Tensor, grads: Sequence[torch.Tensor]) -> None:
         n = part.numel()
         ptrs = [g[start : start + MAX_ELEMS] for g in flat_grads]
         ptrs = ptrs + [ptrs[0]] * (MAX_GRADS - k)
-        _accum[(triton.cdiv(n, _BLOCK),)](part, *ptrs, n, K=k, BLOCK=_BLOCK, num_warps=4)
+        _accum[(triton.cdiv(n, _BLOCK),)](part, *ptrs, n, K=k, FIRST=first, BLOCK=_BLOCK, num_warps=4)
 
 
 def _add_loop(main: torch.Tensor, grads: Sequence[torch.Tensor]) -> None:
     for g in grads:
         main.add_(g)  # the DDP hook's statement
+
+
+def _clear_add_loop(main: torch.Tensor, grads: Sequence[torch.Tensor]) -> None:
+    main.zero_()  # the framework's clear of the buffer
+    _add_loop(main, grads)
 
 
 def _probe(k: int, main_dtype, device):
@@ -138,27 +166,42 @@ def _probe(k: int, main_dtype, device):
     return main, grads
 
 
-def _checked(k: int, main_dtype, device) -> bool:
+def _checked(k: int, main_dtype, device, first: bool = False) -> bool:
     def run(fn):
-        main, grads = _probe(k, main_dtype, device)
+        main, grads = _probe(k, main_dtype, device)  # main: for a first pass, what an uncleared buffer holds
         fn(main, grads)
         return [main]
 
+    name, loop = "grouped_grad_accum", _add_loop
+    if first:
+        name, loop = name + "_first_write", _clear_add_loop
     return bitwise_check.passed(
-        "grouped_grad_accum", lambda: run(_kernel), lambda: run(_add_loop), key=(k, str(main_dtype))
+        name, lambda: run(partial(_kernel, first=first)), lambda: run(loop), key=(k, str(main_dtype))
     )
 
 
 def accumulate_(main: torch.Tensor, grads: Sequence[torch.Tensor]) -> None:
     """``for g in grads: main.add_(g)``, in one pass per ``MAX_GRADS`` gradients where every
-    pair passes ``can_fuse`` and the kernel has matched the loop for that count."""
+    pair passes ``can_fuse`` and the kernel has matched the loop for that count. Under the gradient-buffer
+    ownership contract (``grad_first_write``) the step's first pass over a large ``main`` replaces it."""
     grads = list(grads)
+    # the step's first write of a slice the consumer may have left uncleared
+    first = bool(grads) and main.numel() >= FIRST_WRITE_MIN and grad_first_write.due(main)
     while grads:
         chunk, grads = grads[:MAX_GRADS], grads[MAX_GRADS:]
-        if all(can_fuse(main, g) for g in chunk) and _checked(len(chunk), main.dtype, main.device):
-            _kernel(main, chunk)
+        fused = all(can_fuse(main, g) for g in chunk) and _checked(len(chunk), main.dtype, main.device)
+        if first and fused and _checked(len(chunk), main.dtype, main.device, first=True):
+            _kernel(main, chunk, first=True)
+            grad_first_write.record(main)
         else:
-            _add_loop(main, chunk)
+            if first:
+                grad_first_write.clear_if_left(main)  # this pass only adds ...
+                grad_first_write.note_added(main)  # ... so no later pass of the step replaces its sum
+            if fused:
+                _kernel(main, chunk)
+            else:
+                _add_loop(main, chunk)
+        first = False
 
 
 def flush_held(param: torch.Tensor) -> None:
@@ -169,3 +212,122 @@ def flush_held(param: torch.Tensor) -> None:
     if held:
         accumulate_(param.main_grad, held)
         held.clear()
+
+
+# Largest parameter the table kernel takes (elements): one program walks a whole tensor, so a
+# large one would serialize on one compute unit.
+MAX_SMALL = 65536
+_TABLE_BLOCK = 1024
+_ROW = 3 + MAX_GRADS  # main address, element count, gradient count, gradient addresses
+_TL = {torch.float32: tl.float32, torch.bfloat16: tl.bfloat16}
+
+
+@triton.jit
+def _accum_table(TABLE, ROW: tl.constexpr, MAIN_TY: tl.constexpr, GRAD_TY: tl.constexpr, BLOCK: tl.constexpr):
+    row = TABLE + tl.program_id(0) * ROW
+    main = tl.load(row).to(tl.pointer_type(MAIN_TY))
+    n = tl.load(row + 1)
+    k = tl.load(row + 2)
+    for start in range(0, n, BLOCK):
+        off = start + tl.arange(0, BLOCK)
+        m = off < n
+        acc = tl.load(main + off, mask=m, other=0.0).to(tl.float32)
+        for j in range(0, k):
+            g = tl.load(row + 3 + j).to(tl.pointer_type(GRAD_TY))
+            acc = (acc + tl.load(g + off, mask=m, other=0.0).to(tl.float32)).to(MAIN_TY).to(tl.float32)
+        tl.store(main + off, acc.to(MAIN_TY), mask=m)
+
+
+def can_batch(main: torch.Tensor, grads: Sequence[torch.Tensor]) -> bool:
+    """1 to ``MAX_GRADS`` contiguous gradients of one dtype (BF16 / FP32) for a contiguous BF16 /
+    FP32 CUDA buffer view of their size, at most ``MAX_SMALL`` elements."""
+    return (
+        0 < len(grads) <= MAX_GRADS
+        and main.is_cuda
+        and main.dtype in _TL
+        and 0 < main.numel() <= MAX_SMALL
+        and main.is_contiguous()
+        and all(
+            g.device == main.device
+            and g.dtype == grads[0].dtype
+            and g.dtype in _TL
+            and g.numel() == main.numel()
+            and g.is_contiguous()
+            for g in grads
+        )
+    )
+
+
+def _table_kernel(entries: Sequence[Tuple[torch.Tensor, Sequence[torch.Tensor]]]) -> None:
+    """One launch for ``(main, grads)`` entries that share the main dtype, the gradient dtype and
+    the device."""
+    rows = []
+    for main, grads in entries:
+        rows += [main.data_ptr(), main.numel(), len(grads)] + [g.data_ptr() for g in grads]
+        rows += [0] * (MAX_GRADS - len(grads))
+    main0, grads0 = entries[0]
+    table = torch.tensor(rows, dtype=torch.int64, pin_memory=True).to(main0.device, non_blocking=True)
+    _accum_table[(len(entries),)](
+        table,
+        ROW=_ROW,
+        MAIN_TY=_TL[main0.dtype],
+        GRAD_TY=_TL[grads0[0].dtype],
+        BLOCK=_TABLE_BLOCK,
+        num_warps=4,
+    )
+
+
+def _table_probe(main_dtype, grad_dtype, device):
+    """Entries of every gradient count and of the sizes the kernel walks (one element, a partial
+    block, several blocks, the largest taken), with every BF16 bit pattern in an operand."""
+    main_bf16, grads_bf16 = _probe(MAX_GRADS, torch.bfloat16, device)
+    entries = []
+    for k in range(1, MAX_GRADS + 1):
+        n = (MAX_SMALL, 1, 1000, 4097)[k % 4]
+        lo = (k * 4099) % (main_bf16.numel() - n)
+        main = main_bf16[lo : lo + n].to(main_dtype, copy=True)
+        if k == MAX_GRADS:
+            main[1::2] = 0.0  # a freshly zeroed buffer
+        grads = [g[lo : lo + n].to(grad_dtype, copy=True) for g in grads_bf16[:k]]
+        entries.append((main, grads))
+    return entries
+
+
+def _table_checked(main_dtype, grad_dtype, device) -> bool:
+    def run(fn):
+        entries = _table_probe(main_dtype, grad_dtype, device)
+        fn(entries)
+        return [m for m, _ in entries]
+
+    def loop(entries):
+        for main, grads in entries:
+            _add_loop(main, grads)
+
+    return bitwise_check.passed(
+        "grouped_grad_accum_table",
+        lambda: run(_table_kernel),
+        lambda: run(loop),
+        key=(str(main_dtype), str(grad_dtype)),
+    )
+
+
+def flush_many(params: Iterable[torch.Tensor]) -> None:
+    """``flush_held`` for each of ``params``: the small ones with one launch per dtype pair once
+    the table kernel has matched the ``add_`` loop for that pair, the rest one at a time."""
+    groups: Dict[tuple, List[Tuple[torch.Tensor, List[torch.Tensor]]]] = {}
+    for param in dict.fromkeys(params):
+        held = getattr(param, HELD, None)
+        if not held:
+            continue
+        main, grads = param.main_grad, list(held)
+        held.clear()
+        if can_batch(main, grads):
+            groups.setdefault((main.dtype, grads[0].dtype, main.device), []).append((main, grads))
+        else:
+            accumulate_(main, grads)
+    for (main_dtype, grad_dtype, device), entries in groups.items():
+        if len(entries) > 1 and _table_checked(main_dtype, grad_dtype, device):
+            _table_kernel(entries)
+        else:
+            for main, grads in entries:
+                accumulate_(main, grads)

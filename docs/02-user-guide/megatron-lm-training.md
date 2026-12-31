@@ -6,39 +6,40 @@ Training performance validation of the Primus Docker image with the Megatron bac
 
 The Primus framework with the Megatron backend is designed to enable efficient training of large-scale language models on AMD GPUs. By leveraging AMD Instinct™ MI300X/MI350X accelerators, the Primus Megatron framework delivers enhanced scalability, performance, and resource utilization for AI workloads. It is purpose-built to support models like Llama 2, Llama 3/3.1, DeepSeek V2/V3, and Mixtral MoE, enabling developers to train next-generation AI models with greater efficiency. See the GitHub repository at [AMD-AGI/Primus](https://github.com/AMD-AGI/Primus).
 
-The PyTorch for ROCm training Docker image `rocm/primus:v26.10`, available through [Docker Hub](https://hub.docker.com/r/rocm/primus/tags), provides a prebuilt, optimized environment for pretraining a model on the AMD Instinct™ MI300X, MI325X, MI350X, and MI355X GPUs.
+The PyTorch for ROCm training Docker image `rocm/primus:v26.11`, available through [Docker Hub](https://hub.docker.com/r/rocm/primus/tags), provides a prebuilt, optimized environment for pretraining a model on the AMD Instinct™ MI300X, MI325X, MI350X, and MI355X GPUs.
 
-For the full software stack of this image (ROCm, PyTorch, Transformer Engine, Flash Attention, hipBLASLt, Triton, RCCL, and the rest), see [Release notes → `rocm/primus:v26.10`](../01-getting-started/release-notes.md#rocmprimusv2610). The release notes are the single source of truth for image contents, and also cover the previous [`rocm/primus:v26.9`](../01-getting-started/release-notes.md#rocmprimusv269).
+For the full software stack of this image (ROCm, PyTorch, Transformer Engine, Flash Attention, hipBLASLt, Triton, RCCL, and the rest), see [Release notes → `rocm/primus:v26.11`](../01-getting-started/release-notes.md#rocmprimusv2611). The release notes are the single source of truth for image contents, and also cover the previous [`rocm/primus:v26.10`](../01-getting-started/release-notes.md#rocmprimusv2610).
 
 Training is launched with `primus-cli`, the unified Primus CLI that covers direct, container, and Slurm execution from the same YAML configuration. See the [CLI reference](./cli-reference.md).
 
 ---
 
-## Important notes for v26.10
+## Important notes for v26.11
 
 Read this section before starting a training run. It collects the settings this release requires, the architecture-specific tuning, and the known issues. The contents change from release to release, so re-read it when you move to a new image tag.
 
 ### Required settings
 
-**Use the `release/v26.10` branch.** It is the Primus branch matching the `rocm/primus:v26.10` image. The image was built from `b66e63e1` on that branch, and the `/workspace/Primus` copy baked into it is that commit. The branch has moved since: it is now at `582f042d`, which adds a fix to the `tools/perf` benchmark runner (batch sizes written as `${VAR:default}` are resolved, and log names stay filename-safe) ([#1510](https://github.com/AMD-AGI/Primus/pull/1510)). Training code is the same at both commits, but use the checkout rather than the in-image copy. See [Release notes → Primus source for v26.10](../01-getting-started/release-notes.md#primus-source-for-v2610). [Environment setup](#1-environment-setup) has the clone command.
-
-**Do not run an older Primus checkout on this image.** The image's PyTorch build no longer exports `torch.jit.script`, which Megatron-LM uses at import. From `release/v26.10` on, Primus restores it before the Megatron and Megatron Bridge backends import Megatron ([#1457](https://github.com/AMD-AGI/Primus/pull/1457)); without that, every Megatron and Megatron Bridge config fails at import with an `AttributeError`.
+**Use the `release/v26.11` branch.** It is the Primus branch matching the `rocm/primus:v26.11` image. The image was built from `a613be30` on that branch, and the `/workspace/Primus` copy baked into it is that commit. The branch has moved since: it is now at `233e054b`, which changes the MLPerf launchers under `examples/mlperf/` to pass `HF_TOKEN` to their containers by name instead of by value. Training code is the same at both commits, but use the checkout rather than the in-image copy. See [Release notes → Primus source for v26.11](../01-getting-started/release-notes.md#primus-source-for-v2611). [Environment setup](#1-environment-setup) has the clone command.
 
 ### Changes you may need to act on
 
-**Megatron-LM moves to `core_v0.19.2`.** Primus is ported to it ([#1321](https://github.com/AMD-AGI/Primus/pull/1321), [#1370](https://github.com/AMD-AGI/Primus/pull/1370)). Three keys in `trainer_base.yaml` take Megatron 0.19's names (`use_gloo_process_groups`, `fp4_param_gather`, `muon_nesterov`), and `scatter_gather_tensors_in_pipeline` and `tiktoken_special_tokens` are gone; update local configs that set the old keys. Muon on this Megatron needs Emerging-Optimizers v0.3.1. The Muon install hook installs it and upgrades an older copy it finds in the container ([#1388](https://github.com/AMD-AGI/Primus/pull/1388)).
+**The logged loss and time of iteration 2 change.** With `log_interval: 1`, Primus's default, Megatron's log line for iteration 2 averaged iterations 1 and 2, and after a resume from iteration N the line for N+2 averaged N+1 and N+2. Each line now shows its own iteration. Training is unchanged, but logs compared across releases or across a resume differ at that line ([#1629](https://github.com/AMD-AGI/Primus/pull/1629)).
 
-**Megatron uses a Triton fused AdamW by default** (`use_triton_fused_adam: true`). It keeps Transformer Engine `FusedAdam`'s checkpoint state layout and falls back to `FusedAdam` for every path it does not implement. It also steps aside, with a warning, when Transformer Engine is not the active optimizer or when the fused Adam + gradient-clip patch is installed. Set the flag to `false` to keep `FusedAdam` ([#1190](https://github.com/AMD-AGI/Primus/pull/1190)).
+**Energon runs change defaults.** `virtual_epoch_length` now falls back to `0` instead of `1e9`, so no `EpochizeDataset` is added; a dataloader state saved with one in the chain cannot be restored without it. The new key `energon_seed_offset` (default `0`) varies the training data order between runs. Energon loaders can now start their workers with `dataloader_mp_context: forkserver` or `spawn`; runs that register GPU memory for GPU-Direct RDMA need this, because such a process cannot `fork` ([#1598](https://github.com/AMD-AGI/Primus/pull/1598)).
 
-**Muon with Primus Turbo grouped-GEMM experts is rejected at startup.** Muon only orthogonalizes 2-D weights, and Turbo's grouped GEMM trains each expert linear as one stacked 3-D weight, so the routed experts were silently trained with Adam. Any `*muon*` optimizer now stops at argument validation when Turbo grouped experts would be built. Run Muon with `use_turbo_grouped_gemm` off (for the Inkling recipes, `PRIMUS_TURBO=false`); dense models and sequential MoE still run Muon with the Turbo flags ([#1388](https://github.com/AMD-AGI/Primus/pull/1388)).
+**MXFP4 local-spec linears no longer require `PRIMUS_TURBO_GEMM_BACKEND=FP4:AITER`.** A run without it used to stop at model construction; it now trains on the configured FP4 backend without preshuffled operands and logs that once on rank 0. Runs with the setting behave as before ([#1595](https://github.com/AMD-AGI/Primus/pull/1595)).
 
-**The GPT-OSS presets match the published architecture.** `gpt_oss_20B` and `gpt_oss_120B` no longer add a shared expert that GPT-OSS does not have, and take the MLPerf GPT-OSS recipe's RoPE base and router settings ([#1381](https://github.com/AMD-AGI/Primus/pull/1381)). Every GPT-OSS example now trains a different model than in v26.9, and its reported TFLOP/s drops because the shared expert's FLOPs are no longer counted, so compare with older runs by tokens/s. The GPT-OSS example configs also read the same environment variables as the other recipes: `PRIMUS_TEAM`, `PRIMUS_USER`, and `PRIMUS_EXP_NAME` replace `TEAM`, `USER`, and `EXP_NAME`, `workspace` follows `PRIMUS_WORKSPACE`, and the MI355X GPT-OSS recipes default to `amd` / `root` ([#1484](https://github.com/AMD-AGI/Primus/pull/1484)).
+**The native Llama checkpoint converter records the Hugging Face `rope_scaling`.** `native_loader_llama.py` now carries it into the checkpoint args (`use_rope_scaling`, `rope_scaling_factor`) and raises for a `rope_scaling` it cannot represent. Llama 3.x checkpoints converted with earlier releases load without rope scaling; re-convert them to carry it. A HyLo teacher that uses rope scaling must carry `rope_scaling_factor`, or the run stops at startup ([#1541](https://github.com/AMD-AGI/Primus/pull/1541)).
 
-**Checkpoint conversion writes `torch_dist` by default.** The native Hugging Face → Megatron conversion used by the post-train hook (Llama, Qwen3, DeepSeek) wrote a legacy `torch` checkpoint that only loaded at TP 1 / PP 1. It now follows the experiment's `ckpt_format`: `torch_dist` (the SFT default) loads at any TP, PP, or EP, and experiments that set `ckpt_format: torch` keep the legacy layout. The default output directory now names the format, so the first run after upgrading converts once more ([#1406](https://github.com/AMD-AGI/Primus/pull/1406)). The Inkling converter (`tools/checkpoint_conversion/convert_inkling_hf_megatron.py`) also writes `torch_dist` by default; pass `--ckpt-format torch` if you load its output as `torch` ([#1487](https://github.com/AMD-AGI/Primus/pull/1487)).
+**Qwen3.5's MoE experts follow `use_turbo_grouped_gemm`.** The experts of models with an experimental attention variant (gated delta net) silently stayed on Transformer Engine's grouped MLP; they now run Primus Turbo's grouped GEMM. In the Qwen3.5 FP8 recipes, which keep the delayed FP8 recipe, the expert GEMMs therefore move from Transformer Engine FP8 to Primus Turbo BF16; FP8 stays on the Transformer Engine linear layers ([#1465](https://github.com/AMD-AGI/Primus/pull/1465)).
 
-**ZAYA1-8B has new kernel paths, set per recipe.** Flash attention and compiled convolutions for CCA, compiled norm and MoE chains, sort-based expert dispatch, and Primus Turbo grouped-GEMM experts are `Zaya1TransformerConfig` fields, all off by default. The MI355X and MI325X BF16 and FP8 recipes turn them on; the MI300X recipes set none ([#1500](https://github.com/AMD-AGI/Primus/pull/1500), [#1501](https://github.com/AMD-AGI/Primus/pull/1501)). ZAYA1 now rejects `overlap_grad_reduce` when the experts run split, which they do without Turbo grouped GEMM and under any FP8 recipe but tensorwise: an expert that gets no tokens gets no gradient, which stops Megatron's DDP. Every ZAYA1 recipe leaves `overlap_grad_reduce` off ([#1500](https://github.com/AMD-AGI/Primus/pull/1500)).
+**Recipe changes.** Where a recipe's batch sizes changed, its results are not comparable with v26.10 runs of the same file:
 
-**Recipe changes.** The MI355X Llama 3.1 / 3.3 70B recipes train for fewer iterations ([#1306](https://github.com/AMD-AGI/Primus/pull/1306)), and six MI355X MoE recipes no longer build the dataloader attention mask (`create_attention_mask_in_dataloader: false`), which their causal flash attention never reads ([#1321](https://github.com/AMD-AGI/Primus/pull/1321)).
+- MI355X Mixtral 8x7B FP8 trains with micro-batch 4 and global batch 256 instead of 2 and 32, with tensorwise FP8, Primus Turbo DeepEP, the fused grouped MLP, and FlyDSL dense FP8 GEMMs. The first run in a fresh container spends several minutes compiling FlyDSL kernels; later runs reuse the cache ([#1496](https://github.com/AMD-AGI/Primus/pull/1496)).
+- MI325X Mixtral 8x7B BF16 keeps its batch sizes and parallel layout, and overlaps DeepEP's dispatch and combine for one micro-batch with the other's compute (`overlap_moe_expert_parallel_comm` with `turbo_sync_free_moe_stage: 2`), with selective recompute. Its `env:` block sets `PRIMUS_TURBO_ATTN_V3_ATOMIC_FP32: "1"` and expandable segments ([#1622](https://github.com/AMD-AGI/Primus/pull/1622)).
+- MI325X ZAYA1-8B uses micro-batch 352 (BF16) and 264 (FP8) ([#1528](https://github.com/AMD-AGI/Primus/pull/1528)).
+- MI300X Qwen3-30B-A3B and Qwen3.5-35B-A3B turn on Transformer Engine cross-entropy fusion, give DeepEP 160 CUs, and turn on the fused expert activation, which the recipes run with forced balanced routing. For real routing (`moe_router_force_load_balancing: false`), where the fused kernel can recompile on almost every call, set `use_turbo_fused_act_with_probs: false`, as the recipes' comments say ([#1455](https://github.com/AMD-AGI/Primus/pull/1455)).
 
 ### Architecture-specific settings
 
@@ -56,7 +57,7 @@ export PRIMUS_TURBO_ATTN_V3_ATOMIC_FP32=1
 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 ```
 
-The MI325X Llama 3.1 / 3.3 70B BF16 and ZAYA1-8B recipes set it in their `env:` block (`PYTORCH_HIP_ALLOC_CONF`) ([#1318](https://github.com/AMD-AGI/Primus/pull/1318)). The MI300X Llama 3.1 / 3.3 70B recipes leave it commented out and are sized to fit without it, because expandable segments cannot run on hosts with older amdgpu drivers ([#1332](https://github.com/AMD-AGI/Primus/pull/1332))—see the next item. Only enable it on a host whose amdgpu driver supports it.
+The MI325X Llama 3.1 / 3.3 70B BF16, Mixtral 8x7B BF16, and ZAYA1-8B recipes set it in their `env:` block (`PYTORCH_HIP_ALLOC_CONF`) ([#1318](https://github.com/AMD-AGI/Primus/pull/1318), [#1622](https://github.com/AMD-AGI/Primus/pull/1622)). The MI300X Llama 3.1 / 3.3 70B recipes leave it commented out and are sized to fit without it, because expandable segments cannot run on hosts with older amdgpu drivers ([#1332](https://github.com/AMD-AGI/Primus/pull/1332))—see the next item. Only enable it on a host whose amdgpu driver supports it.
 
 A launch hook now checks the setting whenever `expandable_segments:True` is requested, from the environment or from the recipe's `env:` block: the launch fails with an error, rather than silently falling back or hanging, when PyTorch does not apply it or when a first expandable allocation does not finish ([#1257](https://github.com/AMD-AGI/Primus/pull/1257), [#1302](https://github.com/AMD-AGI/Primus/pull/1302)). Primus also warns when `use_turbo_grouped_gemm` is enabled without expandable segments, because Turbo grouped GEMM allocates a few very large gradient buffers per layer that raise peak memory on a fragmented pool ([#1257](https://github.com/AMD-AGI/Primus/pull/1257)).
 
@@ -91,17 +92,20 @@ export HIP_MEM_POOL_USE_VM=0
 
 Expandable segments hang on the same hosts, which is why the preceding launch hook stops the run instead.
 
-**MI355X (gfx950): the Zebra-Llama MLA recipes run MLA attention through Transformer Engine.** On gfx950, this image's Flash Attention build has a much slower backward pass for the MLA layers of the hybrid models than v26.9's. `zebra_llama_mamba_1B`, `zebra_llama_mamba_3B`, `zebra_llama_mamba_8B`, and `zebra_llama_kda_1B` on MI355X therefore set `PRIMUS_FLA_MLA_ATTN: "0"` in their top-level `env:` block, which overrides the image's `PRIMUS_FLA_MLA_ATTN=1`; a `fla_mla_attn` YAML key would not ([#1470](https://github.com/AMD-AGI/Primus/pull/1470)). Keep the setting in configs derived from those recipes. MI300X and MI325X (gfx942) are not affected.
+**MI355X (gfx950): the Zebra-Llama MLA recipes run MLA attention through Transformer Engine.** On gfx950, the Flash Attention build that v26.10 introduced, which this image rebuilds from the same commit, has a much slower backward pass for the MLA layers of the hybrid models than v26.9's. `zebra_llama_mamba_1B`, `zebra_llama_mamba_3B`, `zebra_llama_mamba_8B`, and `zebra_llama_kda_1B` on MI355X therefore set `PRIMUS_FLA_MLA_ATTN: "0"` in their top-level `env:` block, which overrides the image's `PRIMUS_FLA_MLA_ATTN=1`; a `fla_mla_attn` YAML key would not ([#1470](https://github.com/AMD-AGI/Primus/pull/1470)). Keep the setting in configs derived from those recipes. MI300X and MI325X (gfx942) are not affected.
 
 ### Known issues
 
-The v26.10 QA runs found no Megatron-LM issues.
+**Hybrid models train slower than on v26.10.** In the v26.11 QA runs, models with linear-attention or SSM layers (GDN-1B, KDA-1B, the Zebra-Llama KDA, GDN, and Mamba 1B models, and Mamba-370M) ran below their v26.10 throughput on MI300X, MI325X, and MI355X. The cause is the PyTorch version: v26.10 shipped a PyTorch 2.16 pre-release, and the ROCm 10.3 release candidate in this image requires PyTorch 2.15. Dense and MoE transformers are not affected.
 
-**Fixed in v26.10:**
+**Fixed in v26.11:**
 
-- `fp8_recipe: delayed` runs no longer crash early. Prefetched batches could be overwritten while still in use, which faulted in the first backward pass ([#1281](https://github.com/AMD-AGI/Primus/pull/1281)), and with TP 1 and PP 3 or more the middle pipeline stages failed at iteration 1 with `TypeError: 'NoneType' object is not an iterator` ([#1336](https://github.com/AMD-AGI/Primus/pull/1336)).
-- MoE models with `use_turbo_grouped_gemm` now write their experts to `torch_dist` checkpoints in Transformer Engine's per-expert layout. Resuming at a different PP or EP with a fully reshardable optimizer state (`dist_ckpt_optim_fully_reshardable: true`) failed with a `KeyError`, and a checkpoint saved without Turbo failed strict loading into a Turbo model; both now load, in either direction between Turbo and Transformer Engine experts ([#1487](https://github.com/AMD-AGI/Primus/pull/1487)).
-- Supervised fine-tuning without sequence packing now trains on the response tokens. The loss mask was one position off: the first response token was never a target and the token after the response was, so models with a dedicated pad token learned to emit it after every answer. The unpacked path now also appends a supervised EOS, so every tokenizer learns to stop. Unpacked SFT results are not comparable with v26.9 ([#1404](https://github.com/AMD-AGI/Primus/pull/1404)).
+- The fused MoE router gives the expert weights Megatron gives. With `turbo_sync_free_moe_stage` 1 or higher, or `moe_use_fused_router_with_aux_score: true`, the fused router took the softmax over all experts even with `moe_router_pre_softmax: false`, so each token's expert weights summed to well under 1 and training silently converged more slowly. They are now renormalized over the selected experts, which matches Megatron in forward and backward; with group-limited routing (`moe_router_num_groups > 1`) and `pre_softmax: false`, Primus falls back to Megatron's routing. This concerns the softmax routers with `moe_router_pre_softmax: false` (the Mixtral, Qwen3, Qwen3.5, GPT-OSS, and LFM2 example configs) whenever they run these settings; their losses differ from v26.10 runs ([#1495](https://github.com/AMD-AGI/Primus/pull/1495)).
+- Megatron Bridge runs start again. nvidia-resiliency-ext 0.7.1, which the Bridge install hooks install, removed the `nvidia_resiliency_ext.inprocess` package that Megatron Bridge imports, so every Bridge pretraining and SFT run failed at import. Primus now provides that import when the package lacks it, and turning on Bridge's in-process restart raises an error that explains the removal ([#1564](https://github.com/AMD-AGI/Primus/pull/1564), [#1606](https://github.com/AMD-AGI/Primus/pull/1606)).
+- CUDA graphs work with this Megatron. `trainer_base.yaml` now defaults `cuda_graph_scope` to `null` (Megatron treats it as whole-layer capture, like `full`), so setting `cuda_graph_modules` (for example `[attn]`) no longer fails at startup with `cuda_graph_scope and cuda_graph_modules cannot be set together`, and `cuda_graph_impl: local` no longer fails with a `TypeError` on the first step of hybrid and Mamba models ([#1625](https://github.com/AMD-AGI/Primus/pull/1625)). See the [CUDA graph guide](../04-technical-guides/cuda-graphs.md).
+- Deferred output-layer weight gradients are reduced. With `defer_embedding_wgrad_compute`, `overlap_grad_reduce`, and pipeline parallelism, the output layer's weight gradient was computed after its bucket had been reduced, so `output_layer.weight` got a wrong gradient every step. No shipped config sets this combination ([#1362](https://github.com/AMD-AGI/Primus/pull/1362)).
+- DeepSeek-V4 on MI355X: the sparse-MLA attention forward added the attention sink in every KV split instead of once, and rows with few KV entries are now valid inputs. With `PRIMUS_DETERMINISTIC=1`, MI355X and MI350X also turn off Transformer Engine's CK v3 attention forward, which is not run-to-run stable there for MLA head dimensions ([#1473](https://github.com/AMD-AGI/Primus/pull/1473)).
+- Flux on the Megatron backend: the local-spec recipes no longer fail at the first step with a q / k / v dtype mismatch, model construction no longer raises for the default `auto` attention backend, and the first `torch_dist` checkpoint save no longer fails ([#1593](https://github.com/AMD-AGI/Primus/pull/1593)).
 
 ### Registry change
 
@@ -145,10 +149,12 @@ The following models are pre-optimized for performance on the AMD Instinct MI300
 - Qwen3 32B (SFT / LoRA)
 - GPT-OSS-20B
 - GPT-OSS-120B
-- ZAYA1-8B (BF16 and FP8 mock-data recipes on MI300X, MI325X, and MI355X; FP8 and MI325X added in v26.9)
+- ZAYA1-8B (BF16 and FP8 mock-data recipes on MI300X, MI325X, and MI355X; FP8 and MI325X added in v26.9; 4-node and 8-node MI325X and MI355X recipes new in v26.11)
 - GLM-5.3-Flash (from v26.9; MI355X BF16 bring-up recipe—see the [model support matrix](../06-developer-guide/model-support-matrix.md#megatron-model-configs) for its limits)
-- Inkling (new in v26.10; MI355X BF16 and FP8 recipes for the single-node 6-layer Large proxy, plus multi-node recipes for Inkling-Small and the full-depth Large model, which are not covered by this release's QA—see the [model support matrix](../06-developer-guide/model-support-matrix.md#megatron-model-configs))
-- MiniMax-M3.1-Flash (new in v26.10; MI355X BF16 and FP8 recipes and an 8-layer single-node BF16 proxy, not covered by this release's QA—see the [model support matrix](../06-developer-guide/model-support-matrix.md#megatron-model-configs))
+- Inkling (from v26.10; MI355X BF16 and FP8 recipes for the single-node 6-layer Large proxy, plus multi-node recipes for Inkling-Small and the full-depth Large model, which no release's QA has covered yet—see the [model support matrix](../06-developer-guide/model-support-matrix.md#megatron-model-configs))
+- MiniMax-M3.1-Flash (from v26.10; MI355X BF16 and FP8 recipes and an 8-layer single-node BF16 proxy, not covered by the v26.10 or v26.11 QA—see the [model support matrix](../06-developer-guide/model-support-matrix.md#megatron-model-configs))
+- Muse Spark Open 816B-A42B text decoder (new in v26.11; MI300X and MI355X BF16 pretraining recipes and an MI355X SFT recipe—see the [model support matrix](../06-developer-guide/model-support-matrix.md#megatron-model-configs))
+- HyLo distillation of Llama teachers into 1B hybrid students (new in v26.11; MI300X constructor, stage-1 Enhanced-ILD, stage-2 pure-KL SFT, and evaluation recipes for the all-MLA, all-Mamba-2, all-GDN, and 4MLA12GDN students—see [HyLo native training](../04-technical-guides/hybrid-models/hylo-native-training.md))
 
 ---
 
@@ -185,11 +191,11 @@ Use the following instructions to set up the environment, configure the script t
 ```bash
 git clone --recurse-submodules https://github.com/AMD-AGI/Primus.git
 cd Primus
-git checkout release/v26.10
+git checkout release/v26.11
 git submodule update --init --recursive
 ```
 
-That is all the setup required. The following training commands use `primus-cli container`, which starts `rocm/primus:v26.10` for you, mounts this checkout into it at the same path, and runs the training inside. You do not need to `docker run` or `docker exec` by hand, and the `/workspace/Primus` copy baked into the image is not used—see [Release notes → Primus source for v26.10](../01-getting-started/release-notes.md#primus-source-for-v2610).
+That is all the setup required. The following training commands use `primus-cli container`, which starts `rocm/primus:v26.11` for you, mounts this checkout into it at the same path, and runs the training inside. You do not need to `docker run` or `docker exec` by hand, and the `/workspace/Primus` copy baked into the image is not used—see [Release notes → Primus source for v26.11](../01-getting-started/release-notes.md#primus-source-for-v2611).
 
 Container mode also forwards environment variables you export on the host, including `HF_TOKEN`, the gfx942 tuning variables, and the `NCCL_*` networking variables. The forwarded list is `container.options.env` in `runner/.primus.yaml`.
 
@@ -201,12 +207,12 @@ Container mode also forwards environment variables you export on the host, inclu
 If you want an interactive shell — for debugging, or to run `primus-cli direct` yourself — start the container manually and bind your Primus checkout:
 
 ```bash
-docker pull rocm/primus:v26.10
+docker pull rocm/primus:v26.11
 docker run -it --device /dev/dri --device /dev/kfd --device /dev/infiniband \
     --network host --ipc host --group-add video --cap-add SYS_PTRACE \
     --security-opt seccomp=unconfined --privileged \
     -v $PWD:$PWD -w $PWD --shm-size 128G \
-    --name primus_training_env rocm/primus:v26.10
+    --name primus_training_env rocm/primus:v26.11
 ```
 
 Re-enter it later with `docker start primus_training_env && docker exec -it primus_training_env bash`. Inside the container, replace `primus-cli container` with `primus-cli direct` in every command below. Remember to re-export `HF_TOKEN` and any architecture or `NCCL_*` variables, since a manual `docker run` does not forward them.
@@ -250,7 +256,7 @@ export HF_TOKEN=<your_hftoken>
 
 ### 3.1 Single-node training
 
-To run model training on a single node, run the following commands from your `release/v26.10` Primus checkout on the host (recommended). When using `./runner/primus-cli container`, no additional `pip install` step is required.
+To run model training on a single node, run the following commands from your `release/v26.11` Primus checkout on the host (recommended). When using `./runner/primus-cli container`, no additional `pip install` step is required.
 
 #### MI300X performance configs
 
@@ -628,10 +634,10 @@ To run training on multiple nodes, you can use `primus-cli` (recommended) or the
 
 > **Verify NCCL / network env first.** The `primus-cli` launcher script sets sensible `NCCL_*` defaults via `base_env.sh`, but auto-detection can pick the wrong device on multi-NIC nodes. Always confirm `NCCL_IB_HCA`, `NCCL_IB_GID_INDEX`, `NCCL_SOCKET_IFNAME`, and `GLOO_SOCKET_IFNAME` (set to the same value as `NCCL_SOCKET_IFNAME`) are correct for your fabric. If necessary, you can `export` these environment variables before running.
 
-From your `release/v26.10` checkout (see [Environment setup](#1-environment-setup)), export the cluster settings:
+From your `release/v26.11` checkout (see [Environment setup](#1-environment-setup)), export the cluster settings:
 
 ```bash
-export DOCKER_IMAGE=rocm/primus:v26.10
+export DOCKER_IMAGE=rocm/primus:v26.11
 export HF_TOKEN=<your_HF_token>
 export NCCL_IB_HCA=<your_NCCL_IB_HCA> # specify which RDMA interfaces to use for communication
 export NCCL_SOCKET_IFNAME=<your_NCCL_SOCKET_IFNAME> # your network interface
@@ -641,7 +647,7 @@ export NCCL_IB_GID_INDEX=3 # Set InfiniBand GID index for NCCL communication. De
 # On MI300X/MI325X also export the gfx942 tuning variables; see "Architecture-specific settings"
 ```
 
-> **Note:** `release/v26.10` is the branch matching the `rocm/primus:v26.10` image. If you are reproducing published v26.4 numbers instead, use `git checkout 236cfa9` with `rocm/primus:v26.4`—that release is now summarized under [Release notes → Earlier releases](../01-getting-started/release-notes.md#earlier-releases).
+> **Note:** `release/v26.11` is the branch matching the `rocm/primus:v26.11` image. If you are reproducing published v26.4 numbers instead, use `git checkout 236cfa9` with `rocm/primus:v26.4`—that release is now summarized under [Release notes → Earlier releases](../01-getting-started/release-notes.md#earlier-releases).
 
 For clusters using AMD AINIC, set the following environment variables:
 
