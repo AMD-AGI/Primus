@@ -12,6 +12,8 @@ A slot table is an ``[R, B]`` int64 tensor of expert ids (-1: empty slot): rank 
 ``table[d]``, and expert ``e`` is owned by rank ``e // L``.
 """
 
+import os
+import socket
 from abc import ABC, abstractmethod
 from typing import Callable, List, Tuple
 
@@ -24,6 +26,49 @@ class Pending:
 
     def wait(self) -> None:
         pass
+
+
+# EP groups (their global ranks) already connected by connect_across_nodes: once per process, not once per MoE layer
+_connected_groups = set()
+# elements of the float32 message to every peer: 16 MiB, the size the SaFE run (bvxvm) connected with
+CONNECT_ELEMS = 1 << 22
+
+
+def connect_across_nodes(group) -> bool:
+    """When ``group`` spans nodes, connect every pair of its ranks both ways now, with one ``batch_isend_irecv``
+    in the same order on every rank; once per group. Returns whether it connected.
+
+    The slot transfers open new point-to-point pairs whenever a plan puts a replica on a new rank, mid-backward
+    for the gradients; on SaFE (ionic NICs, rocSHMEM in the same process) such a first cross-node connection made
+    during training hangs (owner verdict bvxvm, mi355x/moonep/ep64/tasks/2026-12-29-safe-hostcq.md), and it
+    passes once every pair was connected before training. Within one node nothing is done."""
+    ranks = tuple(dist.get_process_group_ranks(group))
+    if ranks in _connected_groups:
+        return False
+    # a node: host name and (torchrun) global rank // LOCAL_WORLD_SIZE; the group spans nodes if either differs
+    local = os.environ.get("LOCAL_WORLD_SIZE", "").strip()
+    node = (socket.gethostname(), dist.get_rank() // int(local) if local else -1)
+    nodes = [None] * group.size()
+    dist.all_gather_object(nodes, node, group=group)
+    if len(set(nodes)) == 1:
+        _connected_groups.add(ranks)
+        return False
+    me, n = group.rank(), group.size()
+    on_gpu = "nccl" in str(dist.get_backend(group))
+    device = torch.device("cuda", torch.cuda.current_device()) if on_gpu else torch.device("cpu")
+    send = torch.ones(CONNECT_ELEMS, dtype=torch.float32, device=device)
+    recv = {p: torch.empty_like(send) for p in range(n) if p != me}
+    ops = []
+    for p, buf in recv.items():
+        peer = dist.get_global_rank(group, p)
+        ops += [dist.P2POp(dist.isend, send, peer, group=group), dist.P2POp(dist.irecv, buf, peer, group=group)]
+    for req in dist.batch_isend_irecv(ops):
+        req.wait()
+    bad = [p for p, buf in recv.items() if not bool((buf == 1).all())]
+    if bad:
+        raise RuntimeError(f"moe replica: connecting the EP group across nodes, rank {me} got wrong data from {bad}")
+    _connected_groups.add(ranks)
+    return True
 
 
 class SlotTransport(ABC):
@@ -78,6 +123,7 @@ class NcclTransport(SlotTransport):
     def __init__(self, group, num_local_experts: int):
         super().__init__(group.size(), group.rank(), num_local_experts)
         self.group = group
+        connect_across_nodes(group)
 
     def _peer(self, r: int) -> int:
         return dist.get_global_rank(self.group, r)
