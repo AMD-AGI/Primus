@@ -13,8 +13,13 @@ Asking for an undeclared capability fails at config validation with the capabili
 
 Most of what follows was tested on CPU with tiny random-init configs and synthetic data. On MI355X GPUs both models have
 run from random init on synthetic latents: a short smoke run each with every step finite, and a 200-step overfit run on one
-fixed batch in which the loss falls; FLUX.2 Klein also ran with Ulysses context parallelism of 2. Neither has run with
-released weights, and there is no performance claim.
+fixed batch in which the loss falls; FLUX.2 Klein also ran with Ulysses context parallelism of 2. Both have also run with
+released weights (FLUX.2 Klein base 4B, and Mochi-1 with all its blocks): the checkpoints load with no missing and no
+unexpected key, 20 training steps keep the loss and the gradient norm finite, and the forward equals the diffusers
+pipeline's bit for bit in fp32 and in bf16. With the trainer's default precision mode (fp32 weights under bf16 autocast) the
+output differs from the stock bf16 pipeline's by that mode: the stock transformer under the same autocast gives ours bit for
+bit. Those runs feed random numbers as latents and prompt, so their loss says nothing about fit, and there is no
+performance claim.
 
 **`fp8` is not declared for either model.** Both models select the block linears for the FP8 swap (`quant_filters`), and
 that selection is CPU-tested with a fake backend. A gradient and loss check against the real Primus-Turbo FP8 linear on
@@ -73,7 +78,8 @@ Preset: `primus/configs/models/diffusion/mochi_diffusers.yaml` (`model.name: moc
 * The stock network takes `1000 * (1 - sigma)` and predicts `x0 - noise`; the path contract is `sigma` in `[0, 1]`
   (1 = noise) and a `noise - x0` velocity. `predict` converts both. The convention is derived from `pipeline_mochi.py`
   and the scheduler's `invert_sigmas` and checked on CPU against the stock forward with the pipeline's reversed timestep
-  and sign; the stock scheduler step itself is not exercised, and it was not run with released weights. That the samplers need no Mochi code is inferred, not run. The per-sample loss equals
+  and sign, and with released weights the forward equals `MochiPipeline`'s bit for bit; the stock scheduler step itself is not
+  exercised. That the samplers need no Mochi code is inferred, not run. The per-sample loss equals
   the native Mochi loss at equal sigma only: the native port draws sigma from a shifted logit-normal, while this preset
   sets no timestep scheme, so a training run's loss curves are not comparable without matching the scheme.
 * Attention backend: the Mochi attention processor calls `scaled_dot_product_attention` directly and has no
@@ -85,9 +91,9 @@ Preset: `primus/configs/models/diffusion/mochi_diffusers.yaml` (`model.name: moc
 * VAE `scaling_factor`: `normalize_latents` is `(x - mean) * scaling_factor / std` and `denormalize_latents` is
   `x * std / scaling_factor + mean`, the inverse that `MochiPipeline` applies before decoding. `load` reads
   `scaling_factor` from `vae/config.json` of a pipeline directory or hub repo (`vae_scaling_factor`); a bare transformer
-  directory, a random-init model or a VAE config without the key gives 1.0, the diffusers default. Not confirmed (the repo
-  `genmo/mochi-1-preview` is gated, HTTP 401 without a token): the value the released VAE config carries, and that the
-  released scheduler config sets `invert_sigmas: true`.
+  directory, a random-init model or a VAE config without the key gives 1.0, the diffusers default. The released files confirm
+  both points that were open: the released VAE config's `scaling_factor` is that default, and the released scheduler config
+  sets `invert_sigmas: true`.
 * Known perf limit: the stock `MochiAttnProcessor2_0` does a `torch.nonzero` per sample per block, which is a host
   sync each time. That defeats the sync-free loop (it still resolves on under `policy: performance` when nothing else
   pins it off, and `sync_census: error` would raise) and is slow at batch > 1. The processor is correct otherwise; this is a limit of the
@@ -95,10 +101,14 @@ Preset: `primus/configs/models/diffusion/mochi_diffusers.yaml` (`model.name: moc
 * Latents `[B, 12, F, H, W]`, used unpacked. `conditioning`: `encoder_hidden_states` (T5, 4096) and a boolean
   `encoder_attention_mask` (all-ones when the batch has none). `conditioning_adapter(normalize_latents=True)` applies the
   per-channel VAE statistics and the scaling factor to a raw-posterior dataset.
+* Released weights: the repo `genmo/mochi-1-preview`, which the preset names, is gone from the Hub; it is not gated. The Hub
+  answers `Repository not found`, with or without a token, so the preset's default path cannot download it. Set
+  `PRETRAINED_PATH` (or `model.config.load_from_pretrained_path`) to a local directory in the diffusers format (the
+  pipeline directory with `transformer`, `vae` and `model_index.json`). The native Mochi path falls back to a mirror when the
+  Hub fails; this path does not.
 * Random init: as for FLUX.2 (`arch`, `seed`).
 
 ## Not validated
 
-Released weights; ring CP; context parallelism of FLUX.2 on GPUs compared with one process; Mochi-1 at its full
-shape (the GPU smoke run used 8 of its blocks); an FP8 capability for either model; the sync-free limit and any
-performance.
+Ring CP; context parallelism of FLUX.2 on GPUs compared with one process; convergence and fit on real data; an FP8
+capability for either model; the sync-free limit and any performance.
