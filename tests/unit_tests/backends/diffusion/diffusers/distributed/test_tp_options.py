@@ -112,7 +112,11 @@ def test_the_validation_callback_refuses_a_tp_mesh_when_it_begins():
 
     def trainer(tp):
         dims = SimpleNamespace(cp=1, tp=tp)
-        return SimpleNamespace(engine=SimpleNamespace(_pmesh=lambda: SimpleNamespace(dims=dims)))
+        return SimpleNamespace(
+            engine=SimpleNamespace(
+                _pmesh=lambda: SimpleNamespace(dims=dims), _base_model=lambda: SimpleNamespace()
+            )
+        )
 
     _load(primus_diffusion_validation={"every_n_steps": 5})
     with pytest.raises(ValueError, match="tensor parallelism"):
