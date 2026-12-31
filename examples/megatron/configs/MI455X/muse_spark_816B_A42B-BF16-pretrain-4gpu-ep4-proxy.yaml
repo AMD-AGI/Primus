@@ -87,6 +87,10 @@ workspace: ${PRIMUS_WORKSPACE:./output}
 #     gradient reduce-scatter / parameter all-gather are identities: skipped (-3% step time).
 #   - nccl_lazy_init: RCCL communicators at their first collective; the single-rank groups'
 #     are never made, ~80 GiB per GPU less device memory.
+#   - nccl_low_traffic_groups: the groups that carry only a scalar or a few KiB per step (the
+#     distributed optimizer's grad-norm all-reduce, the router expert-bias token counts, the
+#     expert tensor + model parallel group DeepEP uses only at setup) get 2 CTAs: their RCCL
+#     communicators ~0.75 GiB each instead of ~8.9 GiB, ~24 GiB per GPU less device memory.
 #
 # Run (four GPUs):
 #   GPUS_PER_NODE=4 bash ./runner/primus-cli direct -- train pretrain \
@@ -155,6 +159,11 @@ modules:
       # each process group's RCCL communicator at its first collective: the single-rank groups (TP, PP, CP, expert
       # TP / DP) never create one, which leaves room for the micro-batch merges above and the MXFP8 recipe
       nccl_lazy_init: true
+      # 2 CTAs for the groups that carry only a few bytes per step (see the header)
+      nccl_low_traffic_groups:
+        - INTRA_DISTRIBUTED_OPTIMIZER_INSTANCE_GROUP
+        - TENSOR_AND_DATA_PARALLEL_GROUP_WITH_CP
+        - EXPERT_TENSOR_AND_MODEL_PARALLEL_GROUP
       # off: the dense / head wgrads keep the separate add (see the header)
       gradient_accumulation_fusion: false
       # the other parameters' gradients six micro-batches per add, the first pass storing (see the header)

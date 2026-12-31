@@ -130,6 +130,12 @@ ddp_skip_single_rank_grad_reduce: false
 # device memory on gfx1250). null: on for a single gfx1250 GPU only (world size 1); true: on
 # for every GPU and world size; false: off. Validated on one GPU only.
 nccl_lazy_init: null
+# Cap the CTAs (config.max_ctas, which caps the channels) of the NCCL process groups whose Megatron group_desc is
+# listed: for groups that carry only a few bytes per step. On gfx1250 an RCCL communicator of four ranks holds about
+# 8.9 GiB of device memory for its saturated point-to-point channels; capped at 2 CTAs, about 0.75 GiB.
+# null / []: none.
+nccl_low_traffic_groups: null
+nccl_low_traffic_max_ctas: 2
 # DDP head buckets (all off by default).
 # ddp_head_bucket_size > 0: cut the first-forward parameters into DDP buckets of
 # ddp_head_bucket_size, *ramp, *ramp^2, ... elements up to the bucket size, then full
