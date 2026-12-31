@@ -71,8 +71,12 @@ files under `models/<name>/`, a preset, an example config and tests.
 
 ## Tests
 
+Install the pinned dependencies once (`diffusers`, `transformers`, `peft`; `torchao>=0.16` must already be in the
+environment, as in the CI image). The install takes no dependencies, so the image's torch and torchao stay as they are
+(`pip install -r requirements.txt` would replace torchao):
+
 ```bash
-pip install -r primus/backends/diffusion/diffusers/requirements.txt
+pip install --no-deps -c primus/backends/diffusion/diffusers/requirements.txt diffusers transformers peft
 pytest tests/unit_tests/backends/diffusion/diffusers -q
 ```
 
