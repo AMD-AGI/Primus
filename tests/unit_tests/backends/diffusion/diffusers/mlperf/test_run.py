@@ -586,8 +586,8 @@ def test_mllog_file_and_line_name_the_callback(train_ds, val_ds, tmp_path, fresh
 
 
 # ------------------------------------------------------------------------------------------ refusals at setup, before the model is built
-def _setup_trainer(optimizer=None, checkpoint=None, output_dir="/nonexistent/out", module_rank=0):
-    """What ``on_setup`` reads of the trainer: the objective name, the YAML sections and its global rank."""
+def _setup_trainer(optimizer=None, checkpoint=None, output_dir="/nonexistent/out"):
+    """What ``on_setup`` reads of the trainer: the objective name and the YAML sections."""
     import types
 
     sections = {
@@ -598,7 +598,6 @@ def _setup_trainer(optimizer=None, checkpoint=None, output_dir="/nonexistent/out
     return types.SimpleNamespace(
         objective_name="flux_mlperf",
         backend_args=types.SimpleNamespace(sections=sections),
-        module_rank=module_rank,
     )
 
 
@@ -717,18 +716,17 @@ def test_every_rank_refuses_a_log_that_already_holds_a_run_at_setup(tmp_path, fr
     log = tmp_path / "mlperf.log"
     log.write_text(':::MLLOG {"key": "run_start"}\n')
     options.load({SECTION: {**MLPERF, "output_file": str(log)}})
-    for rank in (0, 1, 3):
-        with pytest.raises(ValueError, match=r"already holds a log"):
-            MLPerfCallback().on_setup(_setup_trainer(module_rank=rank))
+    with pytest.raises(ValueError, match=r"already holds a log"):
+        MLPerfCallback().on_setup(_setup_trainer())
     # with a process group the rank does not matter either
     monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
     for rank in (0, 3):
         monkeypatch.setattr(torch.distributed, "get_rank", lambda *a, _r=rank, **k: _r)
         with pytest.raises(ValueError, match=r"already holds a log"):
-            MLPerfCallback().on_setup(_setup_trainer(module_rank=rank))
+            MLPerfCallback().on_setup(_setup_trainer())
     # log_exists: append skips the check on every rank
     options.load({SECTION: {**MLPERF, "output_file": str(log), "log_exists": "append"}})
-    MLPerfCallback().on_setup(_setup_trainer(module_rank=3))
+    MLPerfCallback().on_setup(_setup_trainer())
 
 
 def _mllog_logger():
@@ -821,7 +819,7 @@ def test_a_slow_rank_checks_the_log_before_rank_0_opens_it(
     pytest.importorskip("mlperf_logging")
     path = tmp_path / "mlperf.log"
     order = []
-    _watch_barriers(monkeypatch, order, lambda: MLPerfCallback().on_setup(_setup_trainer(module_rank=1)))
+    _watch_barriers(monkeypatch, order, lambda: MLPerfCallback().on_setup(_setup_trainer()))
 
     def factory(cfg, trainer):
         order.append("open")
@@ -839,7 +837,7 @@ def test_a_slow_rank_checks_the_log_before_rank_0_opens_it(
     assert order == ["barrier", "late rank passed", "open", "barrier"], order
     # a check after rank 0's header would refuse
     with pytest.raises(ValueError, match=r"already holds a log"):
-        MLPerfCallback().on_setup(_setup_trainer(module_rank=1))
+        MLPerfCallback().on_setup(_setup_trainer())
 
 
 def test_log_exists_append_opens_the_log_without_the_barrier_before_it(

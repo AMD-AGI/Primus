@@ -42,7 +42,6 @@ def run(rank, world, port, out, log, log_exists):
     trainer = types.SimpleNamespace(
         objective_name="flux_mlperf",
         backend_args=types.SimpleNamespace(sections={"training": {}, "optimizer": {}, "checkpoint": {}}),
-        module_rank=rank,
     )
     res = {}
     try:
