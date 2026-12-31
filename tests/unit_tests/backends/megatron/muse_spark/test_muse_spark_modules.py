@@ -1068,14 +1068,23 @@ def test_the_moe_layer_gives_the_deepep_dispatcher_the_latent_width(monkeypatch)
 
 @pytest.mark.parametrize("prepares", [True, False])
 def test_the_moe_layer_prepares_the_expert_weights_before_the_dispatch_postprocess(monkeypatch, prepares):
-    """routed_experts_compute: the experts' prepare_before_permute (when they have one) on the dispatched tokens,
-    then MoELayer's routed_experts_compute (dispatch_postprocess + experts) on what it returns."""
+    """routed_experts_compute: MoELayer's routed_experts_compute (dispatch_postprocess + experts) runs inside the
+    experts' prepared_before_permute block (when they have one), on the tokens it yields."""
+    import contextlib
+
     from megatron.core.transformer.moe.moe_layer import MoELayer
 
     seen = []
     experts = _muse_experts()
     if prepares:
-        experts.prepare_before_permute = lambda h: seen.append(("prepare", h)) or h + 1
+
+        @contextlib.contextmanager
+        def prepared_before_permute(h):
+            seen.append(("prepare", h))
+            yield h + 1
+            seen.append(("exit",))
+
+        experts.prepared_before_permute = prepared_before_permute
     layer = _build_moe_layer(monkeypatch, experts, SimpleNamespace(config="orig"))
     monkeypatch.setattr(
         MoELayer, "routed_experts_compute", lambda self, h, p: seen.append(("routed", h, p)) or ("out", None)
@@ -1084,11 +1093,11 @@ def test_the_moe_layer_prepares_the_expert_weights_before_the_dispatch_postproce
 
     assert layer.routed_experts_compute(h, probs) == ("out", None)
     if prepares:
-        assert [s[0] for s in seen] == ["prepare", "routed"] and seen[0][1] is h
+        assert [s[0] for s in seen] == ["prepare", "routed", "exit"] and seen[0][1] is h
         torch.testing.assert_close(seen[1][1], h + 1)
+        assert seen[1][2] is probs
     else:
         assert seen == [("routed", h, probs)]
-    assert seen[-1][2] is probs
 
 
 def test_the_moe_preprocess_norms_the_latent_before_the_dispatch(monkeypatch):

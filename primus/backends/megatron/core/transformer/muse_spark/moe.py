@@ -812,11 +812,13 @@ class MuseSparkMoELayer(MoELayer):
 
     def routed_experts_compute(self, hidden_states: torch.Tensor, probs: torch.Tensor):
         # the experts' weight preparation runs before dispatch_postprocess, whose DeepEP count wait would otherwise
-        # leave it between the wait and the first expert GEMM, with the GPU idle
-        prepare = getattr(self.experts, "prepare_before_permute", None)
-        if prepare is not None:
-            hidden_states = prepare(hidden_states)
-        return super().routed_experts_compute(hidden_states, probs)
+        # leave it between the wait and the first expert GEMM, with the GPU idle (the diagram:
+        # PrimusGroupedMLP.prepared_before_permute)
+        prepared_before_permute = getattr(self.experts, "prepared_before_permute", None)
+        if prepared_before_permute is None:
+            return super().routed_experts_compute(hidden_states, probs)
+        with prepared_before_permute(hidden_states) as hidden_states:
+            return super().routed_experts_compute(hidden_states, probs)
 
     def forward(self, hidden_states, intermediate_tensors=None, padding_mask=None):
         if not self.mega_moe:

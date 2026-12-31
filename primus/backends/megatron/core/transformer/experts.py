@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import contextlib
-from typing import Optional, Tuple, Union
+from typing import NamedTuple, Optional, Tuple, Union
 
 import torch
 import torch.nn.functional as F
@@ -75,6 +75,27 @@ def is_turbo_fused_grouped_mlp_supported() -> Tuple[bool, Optional[str]]:
         return False, "`turbo_fused_grouped_gemm` requires Turbo FP8 (current or mxfp8 scaling) or Turbo FP4."
 
     return True, None
+
+
+def _turbo_fused_grouped_mlp_choice(turbo_fused_grouped_gemm: bool) -> Tuple[bool, Optional[str]]:
+    """Whether :meth:`PrimusGroupedMLP.forward` runs the fused Turbo grouped MLP, and if it was asked for but cannot,
+    why. The one decision both the forward and :meth:`PrimusGroupedMLP.prepared_before_permute` follow."""
+    if not turbo_fused_grouped_gemm:
+        return False, None
+    return is_turbo_fused_grouped_mlp_supported()
+
+
+class _WeightsPreparedBeforePermute(NamedTuple):
+    """The fused grouped MLP's weights, prepared by :meth:`PrimusGroupedMLP.prepared_before_permute` and taken by
+    the next :meth:`PrimusGroupedMLP._forward_with_turbo_fused_grouped_mlp`."""
+
+    w1: object
+    w2: object
+    fuse_wgrad_accum_pattern: Optional[str]
+
+
+# the attribute that hands _WeightsPreparedBeforePermute from prepared_before_permute to the fused forward
+_PREPARED_BEFORE_PERMUTE = "_weights_prepared_before_permute"
 
 
 class PrimusGroupedMLP(TEGroupedMLP):
@@ -298,20 +319,48 @@ class PrimusGroupedMLP(TEGroupedMLP):
         )
         return x, w1, w2, fuse_w1_grad_accum
 
-    def prepare_before_permute(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        """Prepare the fused grouped MLP's weights on the dispatched tokens, before the dispatcher's post-processing
-        (with DeepEP it first waits for the received token counts, and the GPU idles from that wait until the experts'
-        first GEMM is launched). ``forward`` takes the prepared weights; the tokens to permute come back (through the
-        weight-grad bridges). Unchanged tokens when the fused op will not run."""
+    @contextlib.contextmanager
+    def prepared_before_permute(self, hidden_states: torch.Tensor):
+        """Prepare the fused grouped MLP's weights on the dispatched tokens, before the dispatcher's
+        post-processing, and yield the tokens to permute; the experts' forward inside the block takes the weights.
+
+        Without it (DeepEP), step 3 runs where the GPU is already idle::
+
+            dispatch (all-to-all) -> dispatch_postprocess -> experts.forward
+                                      1. wait for received token counts  <- GPU idles from here...
+                                      2. permute tokens by expert
+                                                             3. prepare weights (pre-hooks, prepare_weights, bridges)
+                                                             4. fc1 grouped GEMM                     ... to here
+
+        Step 3 does not need the counts, so it runs here, before step 1. The yielded tokens are the dispatched ones
+        through the weight-grad bridges: identities on the activations, whose backward routes the weights' gradient.
+        Before the permute is as good as after it: the permute's backward carries the tokens' gradient back to them.
+
+        The handoff (:class:`_WeightsPreparedBeforePermute`) lives only inside the block: it is cleared on any exit,
+        and the block fails if the experts' forward did not take it (it then ran without the fused op, or not at
+        all). Yields the tokens unchanged, and prepares nothing, when the forward will not run the fused op
+        (:func:`_turbo_fused_grouped_mlp_choice`) or under ``torch.compile``."""
         if (
             torch.compiler.is_compiling()
-            or not self.turbo_fused_grouped_gemm
-            or not is_turbo_fused_grouped_mlp_supported()[0]
+            or not _turbo_fused_grouped_mlp_choice(self.turbo_fused_grouped_gemm)[0]
         ):
-            return hidden_states
+            yield hidden_states
+            return
+        if self.__dict__.get(_PREPARED_BEFORE_PERMUTE) is not None:
+            raise RuntimeError(
+                "weights prepared before an earlier permute were never taken by the experts' forward"
+            )
         x, w1, w2, fuse = self._prepare_fused_grouped_mlp_weights(hidden_states)
-        self._weights_prepared_before_permute = (w1, w2, fuse)
-        return x
+        self.__dict__[_PREPARED_BEFORE_PERMUTE] = _WeightsPreparedBeforePermute(w1, w2, fuse)
+        try:
+            yield x
+            if self.__dict__.get(_PREPARED_BEFORE_PERMUTE) is not None:
+                raise RuntimeError(
+                    "the experts' forward did not take the weights prepared before the permute "
+                    "(it ran without the fused Turbo grouped MLP, or not at all)"
+                )
+        finally:
+            self.__dict__.pop(_PREPARED_BEFORE_PERMUTE, None)
 
     def _forward_with_turbo_fused_grouped_mlp(
         self,
@@ -336,13 +385,15 @@ class PrimusGroupedMLP(TEGroupedMLP):
                 "Only support fusion of silu and gelu in PrimusGroupedMLP when `turbo_fused_grouped_gemm` is True."
             )
 
-        prepared = self.__dict__.pop("_weights_prepared_before_permute", None)
+        # taken from prepared_before_permute when it ran (its bridges are already on the tokens), else prepared here
+        prepared = self.__dict__.pop(_PREPARED_BEFORE_PERMUTE, None)
         if prepared is None:
             x, w1, w2, fuse_wgrad_accum_pattern = self._prepare_fused_grouped_mlp_weights(
                 permuted_local_hidden_states
             )
         else:
-            x, (w1, w2, fuse_wgrad_accum_pattern) = permuted_local_hidden_states, prepared
+            x = permuted_local_hidden_states
+            w1, w2, fuse_wgrad_accum_pattern = prepared
 
         if PrimusTurboLowPrecisionGlobalStateManager.is_turbo_fp8_enabled():
             from primus_turbo.pytorch.ops.grouped_mlp_fp8 import grouped_mlp_fp8
@@ -417,12 +468,12 @@ class PrimusGroupedMLP(TEGroupedMLP):
         Return:
             output (torch.Tensor): The output of the local experts.
         """
-        if self.turbo_fused_grouped_gemm:
-            supported, reason = is_turbo_fused_grouped_mlp_supported()
-            if supported:
-                return self._forward_with_turbo_fused_grouped_mlp(
-                    permuted_local_hidden_states, tokens_per_expert, permuted_probs
-                )
+        use_fused, reason = _turbo_fused_grouped_mlp_choice(self.turbo_fused_grouped_gemm)
+        if use_fused:
+            return self._forward_with_turbo_fused_grouped_mlp(
+                permuted_local_hidden_states, tokens_per_expert, permuted_probs
+            )
+        if reason is not None:
             global _TURBO_FUSED_GROUPED_GEMM_FALLBACK_WARNED
             if not _TURBO_FUSED_GROUPED_GEMM_FALLBACK_WARNED:
                 warning_rank_0(

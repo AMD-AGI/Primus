@@ -102,8 +102,9 @@ def _fused_mlp_state(events):
 
 
 def test_the_forward_takes_the_weights_prepared_before_the_permute(monkeypatch):
-    """prepare_before_permute runs the hooks and prepare_weights on the dispatched tokens; the next fused forward
-    hands those weights to the op without preparing again, and the one after prepares as before."""
+    """prepared_before_permute runs the hooks and prepare_weights on the dispatched tokens; the fused forward inside
+    the block hands those weights to the op without preparing again, and one after the block prepares as before.
+    """
     from primus.backends.megatron.core.transformer import experts as experts_mod
 
     calls, events = [], []
@@ -133,13 +134,57 @@ def test_the_forward_takes_the_weights_prepared_before_the_permute(monkeypatch):
         "fc2.prepare_weights(grouped_mlp, fc2)",
     ]
 
-    assert PrimusGroupedMLP.prepare_before_permute(mlp, dispatched) is dispatched
-    assert events == prepared
-    events.clear()
-    PrimusGroupedMLP._forward_with_turbo_fused_grouped_mlp(mlp, permuted, lens, None)
-    assert events == [] and calls == [(permuted, "fc1.weight", "fc2.weight", "pattern")]
+    with PrimusGroupedMLP.prepared_before_permute(mlp, dispatched) as tokens:
+        assert tokens is dispatched
+        assert events == prepared
+        events.clear()
+        PrimusGroupedMLP._forward_with_turbo_fused_grouped_mlp(mlp, permuted, lens, None)
+        assert events == [] and calls == [(permuted, "fc1.weight", "fc2.weight", "pattern")]
+    assert experts_mod._PREPARED_BEFORE_PERMUTE not in vars(mlp)
     PrimusGroupedMLP._forward_with_turbo_fused_grouped_mlp(mlp, permuted, lens, None)
     assert events == prepared and len(calls) == 2
+
+
+def test_the_prepared_weights_must_be_taken_inside_the_block_and_never_outlive_it(monkeypatch):
+    """prepared_before_permute fails when the experts' forward did not take the weights (it ran unfused, or not at
+    all), when an earlier block's weights were left behind, and clears them on any exit, an exception included.
+    """
+    from primus.backends.megatron.core.transformer import experts as experts_mod
+
+    monkeypatch.setattr(experts_mod, "is_turbo_fused_grouped_mlp_supported", lambda: (True, None))
+    mlp = _fused_mlp_state([])
+    attr = experts_mod._PREPARED_BEFORE_PERMUTE
+    x = torch.zeros(3, 4)
+
+    with pytest.raises(RuntimeError, match="did not take the weights"):
+        with PrimusGroupedMLP.prepared_before_permute(mlp, x):
+            assert isinstance(vars(mlp)[attr], experts_mod._WeightsPreparedBeforePermute)
+    assert attr not in vars(mlp)
+
+    with pytest.raises(ValueError, match="dispatch failed"):
+        with PrimusGroupedMLP.prepared_before_permute(mlp, x):
+            raise ValueError("dispatch failed")
+    assert attr not in vars(mlp)
+
+    vars(mlp)[attr] = experts_mod._WeightsPreparedBeforePermute("w1", "w2", None)
+    with pytest.raises(RuntimeError, match="never taken"):
+        with PrimusGroupedMLP.prepared_before_permute(mlp, x):
+            pass
+
+
+@pytest.mark.parametrize(
+    "fused, supported, choice",
+    [
+        (False, (True, None), (False, None)),
+        (True, (True, None), (True, None)),
+        (True, (False, "no"), (False, "no")),
+    ],
+)
+def test_the_fused_path_choice_is_shared(monkeypatch, fused, supported, choice):
+    from primus.backends.megatron.core.transformer import experts as experts_mod
+
+    monkeypatch.setattr(experts_mod, "is_turbo_fused_grouped_mlp_supported", lambda: supported)
+    assert experts_mod._turbo_fused_grouped_mlp_choice(fused) == choice
 
 
 @pytest.mark.parametrize("fused, supported", [(False, True), (True, False)])
@@ -152,8 +197,9 @@ def test_nothing_is_prepared_before_the_permute_without_the_fused_op(monkeypatch
     mlp.turbo_fused_grouped_gemm = fused
     x = torch.zeros(3, 4)
 
-    assert PrimusGroupedMLP.prepare_before_permute(mlp, x) is x
-    assert events == [] and not hasattr(mlp, "_weights_prepared_before_permute")
+    with PrimusGroupedMLP.prepared_before_permute(mlp, x) as tokens:
+        assert tokens is x
+    assert events == [] and experts_mod._PREPARED_BEFORE_PERMUTE not in vars(mlp)
 
 
 class _ProbsFusingActivation:
