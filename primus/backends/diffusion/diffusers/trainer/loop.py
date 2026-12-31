@@ -27,16 +27,28 @@ from primus.backends.diffusion.diffusers.protocols import ExtensionPoints
 
 
 class _RngState:
+    """The loop's noise generator and the process-wide generators. The latter feed what the forward pass draws (LoRA
+    dropout, any module with dropout), so a resume continues that stream instead of starting it over. A checkpoint
+    from before the global state was saved has only ``generator``; loading it leaves the global state as it is.
+    """
+
     name = "rng"
 
     def __init__(self, generator: torch.Generator):
         self.generator = generator
 
     def state_dict(self) -> Dict[str, Any]:
-        return {"generator": self.generator.get_state()}
+        state = {"generator": self.generator.get_state(), "torch_cpu": torch.get_rng_state()}
+        if torch.cuda.is_available() and torch.cuda.is_initialized():
+            state["torch_cuda"] = torch.cuda.get_rng_state()
+        return state
 
     def load_state_dict(self, state: Mapping[str, Any]) -> None:
         self.generator.set_state(state["generator"])
+        if "torch_cpu" in state:
+            torch.set_rng_state(state["torch_cpu"])
+        if "torch_cuda" in state and torch.cuda.is_available():
+            torch.cuda.set_rng_state(state["torch_cuda"])
 
 
 class _DataState:
@@ -361,6 +373,9 @@ class TrainerLoop:
                 self.history.pop()
             self.rollbacks += 1
             self.generator.manual_seed(self._seed + 1_000_003 * self.rollbacks)
+            # the restored checkpoint also restored the process-wide generators: a replay would draw the dropout masks
+            # of the window it replaces, so they get a new stream per rollback as well
+            torch.manual_seed(self._seed + 1_000_003 * (self.rollbacks + 1))
             window = (bad_step - ckpt_step) * self.grad_accum
             n_skip = window + (self._dropped_batches - self._dropped_at_checkpoint)
             self._dropped_batches += window

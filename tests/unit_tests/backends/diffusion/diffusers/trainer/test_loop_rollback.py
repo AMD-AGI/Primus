@@ -108,3 +108,17 @@ def test_a_rollback_to_a_later_checkpoint_does_not_count_the_drops_before_it(tmp
     loop, trained, guard = _run(tmp_path, SkippingSource, ga, bad=(first, second), steps=24)
     assert guard.fired == [first, second] and loop.rollbacks == 2
     assert trained == list(range(len(trained)))
+
+
+def test_each_rollback_gives_the_process_wide_generator_a_new_stream(tmp_path, monkeypatch):
+    """Restoring a checkpoint also restores the process-wide generators (the ``rng`` provider holds them), so a replay
+    would draw the dropout masks of the window it replaces. Each rollback reseeds them, as it reseeds the noise.
+    """
+    seeds = []
+    real = torch.manual_seed
+    monkeypatch.setattr(torch, "manual_seed", lambda n: seeds.append(int(n)) or real(n))
+    first, second = 13 - 1, 15 - 1
+    loop, _, guard = _run(tmp_path, CallableSource, 1, bad=(first, second), steps=16)
+    assert loop.rollbacks == 2
+    stream = [n for n in seeds if n >= 1_000_003]  # the engine builder's own seeds are small
+    assert stream == [7 + 1_000_003 * 2, 7 + 1_000_003 * 3]
