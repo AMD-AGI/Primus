@@ -216,6 +216,10 @@ class OnlineEncoderConfig:
 
 
 # ------------------------------------------------------------------------------------------------------ helpers
+#: how many key names the refusal of a mismatched checkpoint lists per kind
+_SHOWN_KEYS = 8
+
+
 def _on_cuda(device: Optional[str]) -> bool:
     return device is not None and torch.device(device).type == "cuda"
 
@@ -224,6 +228,34 @@ def _dtype(name: Optional[str], default: torch.dtype, device: Optional[str]) -> 
     if not _on_cuda(device):
         return torch.float32  # as the AutoModel processors: half precision only on the GPU
     return _DTYPES[name] if name else default
+
+
+def _load_strict(model_cls: Any, cfg: "OnlineEncoderConfig", role: str, subfolder: str, **kwargs: Any) -> Any:
+    """``model_cls.from_pretrained`` on one component of the pipeline, refused when the checkpoint and the model do not
+    have the same keys. Stock ``from_pretrained`` only warns: a key the checkpoint lacks leaves that weight at its
+    random initialisation, and a key the model lacks is dropped, so every sample would be encoded by weights other than
+    the ones that were asked for. The stock Wan 2.2 and FLUX.1 VAEs and text encoders load with neither."""
+    name, kw = cfg.component(role, subfolder)
+    model, info = model_cls.from_pretrained(name, output_loading_info=True, **kw, **kwargs)
+    missing = sorted(info.get("missing_keys") or ())
+    unexpected = sorted(info.get("unexpected_keys") or ())
+    if missing or unexpected:
+        parts = []
+        for keys, what in (
+            (missing, "the model has and the checkpoint lacks"),
+            (unexpected, "the checkpoint has and the model lacks"),
+        ):
+            if keys:
+                more = f", and {len(keys) - _SHOWN_KEYS} more" if len(keys) > _SHOWN_KEYS else ""
+                parts.append(
+                    f"{len(keys)} key(s) {what}: " + ", ".join(repr(k) for k in keys[:_SHOWN_KEYS]) + more
+                )
+        raise ValueError(
+            f"{KEY}: the {role} checkpoint at {cfg.where(role, subfolder)} does not match {model_cls.__name__}: "
+            + "; ".join(parts)
+            + f". The encoder would run with uninitialised or dropped weights. Check {KEY}.model or {KEY}.{role}_path."
+        )  # fmt: skip
+    return model
 
 
 def _frozen(module: torch.nn.Module, device: Optional[str]) -> torch.nn.Module:
@@ -391,8 +423,7 @@ class WanVae:
 
         self.sample = cfg.sample
         self.dtype = _dtype(cfg.vae_dtype, torch.float16, device)
-        name, kw = cfg.component("vae", "vae")
-        self.vae = _frozen(AutoencoderKLWan.from_pretrained(name, torch_dtype=self.dtype, **kw), device)
+        self.vae = _frozen(_load_strict(AutoencoderKLWan, cfg, "vae", "vae", torch_dtype=self.dtype), device)
         _loaded("vae", self.vae, cfg.where("vae", "vae"), self.dtype, device)
 
     def describe(self) -> str:
@@ -426,9 +457,8 @@ class WanText:
         # a fast tokenizer raises "Already borrowed" when two threads use it at once
         self._lock = threading.Lock()
         tname, tkw = cfg.component("tokenizer", "tokenizer")
-        ename, ekw = cfg.component("text_encoder", "text_encoder")
         self.tok = AutoTokenizer.from_pretrained(tname, **tkw)
-        enc = UMT5EncoderModel.from_pretrained(ename, torch_dtype=self.dtype, **ekw)
+        enc = _load_strict(UMT5EncoderModel, cfg, "text_encoder", "text_encoder", torch_dtype=self.dtype)
         shared = getattr(enc, "shared", None)
         embed = getattr(getattr(enc, "encoder", None), "embed_tokens", None)
         if shared is not None and embed is not None and embed.weight.data_ptr() != shared.weight.data_ptr():
@@ -467,8 +497,7 @@ class FluxVae:
         from diffusers import AutoencoderKL
 
         self.dtype = _dtype(cfg.vae_dtype, torch.bfloat16, device)
-        name, kw = cfg.component("vae", "vae")
-        self.vae = _frozen(AutoencoderKL.from_pretrained(name, torch_dtype=self.dtype, **kw), device)
+        self.vae = _frozen(_load_strict(AutoencoderKL, cfg, "vae", "vae", torch_dtype=self.dtype), device)
         _loaded("vae", self.vae, cfg.where("vae", "vae"), self.dtype, device)
 
     def describe(self) -> str:
@@ -503,10 +532,13 @@ class FluxText:
         )
         self.clip_len = cfg.clip_max_length or self.clip_tok.model_max_length
         self.t5_len = cfg.t5_max_length or self.t5_tok.model_max_length
-        cn, cnkw = cfg.component("text_encoder", "text_encoder")
-        tn, tnkw = cfg.component("text_encoder_2", "text_encoder_2")
-        self.clip = _frozen(CLIPTextModel.from_pretrained(cn, torch_dtype=self.dtype, **cnkw), device)
-        self.t5 = _frozen(T5EncoderModel.from_pretrained(tn, torch_dtype=self.dtype, **tnkw), device)
+        self.clip = _frozen(
+            _load_strict(CLIPTextModel, cfg, "text_encoder", "text_encoder", torch_dtype=self.dtype), device
+        )
+        self.t5 = _frozen(
+            _load_strict(T5EncoderModel, cfg, "text_encoder_2", "text_encoder_2", torch_dtype=self.dtype),
+            device,
+        )
         _loaded(
             "text_encoder (CLIP-L)", self.clip, cfg.where("text_encoder", "text_encoder"), self.dtype, device
         )

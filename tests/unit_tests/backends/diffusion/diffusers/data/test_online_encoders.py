@@ -10,6 +10,7 @@ pipeline layout (subfolders ``vae``, ``text_encoder``, ``tokenizer``, ...): conf
 outputs, the load / first-call log lines, the ``online`` source end to end (CPU, no download)."""
 
 import json
+import shutil
 
 import pytest
 
@@ -801,3 +802,54 @@ def test_vae_first_call_lines(pipelines, log):
         torch.zeros(1, 3, 5, 16, 16)
     )
     assert any("first call: FluxVae" in m for m in log) and any("first call: WanVae" in m for m in log)
+
+
+# ------------------------------------------------------------------------------------ strict loading
+_COMPONENTS = [
+    ("wan", "vae", WanVae, "AutoencoderKLWan"),
+    ("wan", "text_encoder", WanText, "UMT5EncoderModel"),
+    ("flux", "vae", FluxVae, "AutoencoderKL"),
+    ("flux", "text_encoder", FluxText, "CLIPTextModel"),
+    ("flux", "text_encoder_2", FluxText, "T5EncoderModel"),
+]
+
+
+def _damaged_pipeline(pipelines, tmp_path, kind, role, how):
+    """A copy of the tiny pipeline whose ``role`` weights lack one tensor (``how="missing"``) or carry one the model has
+    no parameter for (``"extra"``); returns ``(pipeline dir, the key)``."""
+    from safetensors.torch import load_file, save_file
+
+    dst = tmp_path / kind
+    shutil.copytree(pipelines[kind], dst)
+    (weights,) = (dst / role).glob("*.safetensors")
+    tensors = load_file(str(weights))
+    if how == "missing":
+        key = sorted(k for k in tensors if "embed_tokens" not in k and k != "shared.weight")[-1]
+        del tensors[key]
+    else:
+        key = "not_a_weight.bias"
+        tensors[key] = torch.zeros(2)
+    save_file(tensors, str(weights), metadata={"format": "pt"})
+    return str(dst), key
+
+
+@pytest.mark.parametrize("how", ["missing", "extra"])
+@pytest.mark.parametrize("kind,role,builder,cls_name", _COMPONENTS)
+def test_a_component_checkpoint_with_other_keys_than_the_model_is_refused(
+    pipelines, tmp_path, kind, role, builder, cls_name, how
+):
+    pipe, key = _damaged_pipeline(pipelines, tmp_path, kind, role, how)
+    with pytest.raises(ValueError, match="does not match") as err:
+        builder(OnlineEncoderConfig(route=kind, model=pipe), "cpu")
+    msg = str(err.value)
+    assert key in msg and cls_name in msg and f"/{role}" in msg  # the key, the model class and the subfolder
+    assert f"online.{role}_path" in msg
+    assert ("the checkpoint lacks" if how == "missing" else "the model lacks") in msg
+
+
+def test_the_component_path_is_named_in_the_refusal_when_it_is_given_explicitly(pipelines, tmp_path):
+    pipe, key = _damaged_pipeline(pipelines, tmp_path, "wan", "vae", "missing")
+    cfg = OnlineEncoderConfig(route="wan", vae_path=pipe + "/vae")
+    with pytest.raises(ValueError, match="does not match") as err:
+        WanVae(cfg, "cpu")
+    assert key in str(err.value) and pipe + "/vae" in str(err.value)
