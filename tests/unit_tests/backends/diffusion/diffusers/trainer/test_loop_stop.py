@@ -118,3 +118,43 @@ def test_stop_outranks_a_skip_asked_in_the_same_step():
     loop = build_loop(6, ext=ext)
     loop.run(resume=False)
     assert loop.step == 1 and loop.stopped
+
+
+def _final_state(path, step):
+    state = torch.load(os.path.join(path, f"step_{step}", "trainer_state.pt"), weights_only=True)
+    return state["extra"]["providers"]
+
+
+def test_a_stop_hands_the_dropped_steps_batches_and_noise_back_to_the_final_checkpoint(tmp_path):
+    """The guard stops step 4 after its batch was read and its noise drawn. The final save is step 3, so it must hold
+    the data position and generator of a plain 3-step run, not those one step ahead."""
+    ext = ExtensionPoints()
+    ext.add_step_guard(StopAt(4))
+    stopped = build_loop(10, out=tmp_path / "a", ext=ext)
+    stopped.run(resume=False)
+    plain = build_loop(3, out=tmp_path / "b")
+    plain.run(resume=False)
+    a, b = _final_state(tmp_path / "a", 3), _final_state(tmp_path / "b", 3)
+    assert a["data"] == b["data"] and a["data"]["index"] == 3
+    assert torch.equal(a["rng"]["generator"], b["rng"]["generator"])
+
+
+def test_a_run_resumed_after_a_stop_redoes_the_stopped_step(tmp_path):
+    """Resume from the stopped run's final checkpoint with the guard gone: steps 4 to 6 are the uninterrupted run's."""
+    reference = build_loop(6).run(resume=False)
+    ext = ExtensionPoints()
+    ext.add_step_guard(StopAt(4))
+    build_loop(10, out=tmp_path, ext=ext).run(resume=False)
+    resumed = build_loop(6, out=tmp_path)
+    tail = resumed.run(resume=True)
+    assert [m["loss"] for m in tail] == [m["loss"] for m in reference[3:]]
+
+
+def test_no_state_is_collected_per_step_without_a_guard(tmp_path):
+    loop = build_loop(3)
+    calls = []
+    for provider in loop.ext.state_providers.values():
+        real = provider.state_dict
+        provider.state_dict = lambda real=real: calls.append(1) or real()
+    loop.run(resume=False)
+    assert calls == []  # no guard installed: nothing is snapshotted at a step's start

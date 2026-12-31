@@ -13,6 +13,7 @@ checkpoints (data position, RNG, anything a PR registers), model-build hooks ran
 from __future__ import annotations
 
 import contextlib
+import copy
 import logging
 import os
 import re
@@ -146,6 +147,9 @@ class TrainerLoop:
         )
         self.lagged: Optional[Any] = None  #: the ``LaggedMetrics`` of a sync-free run (None: the sync loop)
         self._late_stop: Optional[int] = None  #: step whose lagged loss made a guard answer "stop"
+        #: the noise generator's and the data source's state at the start of the step in progress; taken only while a
+        #: step guard is installed (one may answer "stop"), so a stop can hand the step's batches and noise back
+        self._step_begin_state: Optional[Dict[str, Any]] = None
         self._late_rollback: Optional[int] = None  #: step whose lagged loss made a guard answer "rollback"
         self._late_skip_warned = False
         if self.sync_free:
@@ -156,6 +160,28 @@ class TrainerLoop:
         self._register("rng", _RngState(self.generator))
         if hasattr(data, "state_dict") and hasattr(data, "load_state_dict"):
             self._register("data", _DataState(data))
+
+    #: the providers a step consumes: the noise (and forward-time randomness) it draws and the batches it reads
+    _STEP_PROVIDERS = ("rng", "data")
+
+    def _snapshot_step_begin(self) -> None:
+        """Remember what a step is about to consume, when a guard could stop it. A stop drops the step's gradients
+        and ends the run before the update, so the final checkpoint must not count the batches and noise the dropped
+        step drew: a resume from it would skip them instead of redoing the step."""
+        if not self.ext.step_guards:
+            self._step_begin_state = None
+            return
+        self._step_begin_state = {
+            name: copy.deepcopy(self.ext.state_providers[name].state_dict())
+            for name in self._STEP_PROVIDERS
+            if name in self.ext.state_providers
+        }
+
+    def _hand_back_stopped_step(self) -> None:
+        """After a guard stopped the step: put the providers back to where the step began (see above)."""
+        snapshot, self._step_begin_state = self._step_begin_state, None
+        for name, state in (snapshot or {}).items():
+            self.ext.state_providers[name].load_state_dict(state)
 
     def _register(self, name: str, provider: Any) -> None:
         """Register a loop-owned provider. A previous loop's provider is replaced; a provider registered
@@ -563,6 +589,7 @@ class TrainerLoop:
                 self.step_batches = []
                 exhausted = False
                 self.last_data_wait_s = 0.0
+                self._snapshot_step_begin()
                 for micro in range(self.grad_accum):
                     t_wait = time.perf_counter()
                     try:
@@ -614,6 +641,7 @@ class TrainerLoop:
                 if action == "stop":
                     # e.g. a target was reached: this step's gradients are dropped, no update
                     self.engine.optimizer_zero_grad()
+                    self._hand_back_stopped_step()  # the final save then holds the state a resume redoes the step from
                     self.stopped = True
                     _LOG.info("a step guard asked to stop after step %d: ending the run", self.step)
                     break
