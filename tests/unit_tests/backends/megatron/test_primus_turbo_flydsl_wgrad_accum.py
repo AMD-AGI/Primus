@@ -55,6 +55,7 @@ def kernel_module(monkeypatch):
 
 @pytest.fixture
 def on_gfx1250(monkeypatch):
+    monkeypatch.setattr(ext, "is_gfx950", lambda: False)
     monkeypatch.setattr(ext, "_is_gfx1250", lambda: True)
 
 
@@ -130,11 +131,15 @@ def test_bf16_main_grad_fused_wgrad_matches_the_separate_add(flydsl_pinned):
     """With the FlyDSL backend pinned and a bf16 ``main_grad`` the gate admits, the grouped GEMM's beta=1 wgrad
     over two micro-batches on top of an existing gradient matches the wgrad plus the framework's add."""
     turbo = pytest.importorskip("primus_turbo.pytorch")
-    if not torch.cuda.is_available() or not ext._is_gfx1250():
-        pytest.skip("needs gfx1250")
+    if not torch.cuda.is_available() or not (ext.is_gfx950() or ext._is_gfx1250()):
+        pytest.skip("needs gfx950 or gfx1250")
     G, rows, n, k = 4, 256, 512, 512
     gate = getattr(_installed_kernel_module(), GATE, None)
-    if gate is None or "out_dtype" not in inspect.signature(gate).parameters:
+    if ext.is_gfx950():
+        takes_bf16 = ext._flydsl_gfx950_wgrad_accumulates()
+    else:
+        takes_bf16 = gate is not None and "out_dtype" in inspect.signature(gate).parameters
+    if not takes_bf16:
         pytest.skip("this Primus-Turbo's FlyDSL wgrad does not add into a bf16 main_grad")
     assert ext._bf16_grouped_wgrad_can_accumulate(torch.zeros(G, n, k, dtype=torch.bfloat16, device="cuda"))
     gen = torch.Generator(device="cuda").manual_seed(0)
@@ -168,6 +173,16 @@ def test_bf16_main_grad_fused_wgrad_matches_the_separate_add(flydsl_pinned):
         results[fused] = weight.main_grad
     assert not torch.equal(results[True], initial)
     torch.testing.assert_close(results[True], results[False], rtol=1e-2, atol=5e-3)
+
+
+@pytest.mark.parametrize("accumulates", [True, False])
+def test_gfx950_follows_the_kernel_not_the_gfx1250_gate(monkeypatch, accumulates):
+    monkeypatch.setattr(ext, "is_gfx950", lambda: True)
+    monkeypatch.setattr(ext, "_flydsl_gfx950_wgrad_accumulates", lambda: accumulates)
+    for dtype in (torch.float32, torch.bfloat16):
+        assert ext._flydsl_bf16_wgrad_can_accumulate(torch.zeros(2, 256, 320, dtype=dtype)) is accumulates
+    assert not ext._flydsl_bf16_wgrad_can_accumulate(torch.zeros(2, 256, 320, dtype=torch.float16))
+    assert not ext._flydsl_bf16_wgrad_can_accumulate(None)
 
 
 def test_declines_partial_tiles_and_other_archs(on_gfx1250, monkeypatch):

@@ -138,7 +138,7 @@ from primus.backends.megatron.core.transformer.moe.replica.scheduler import (
     ReplicaScheduler,
     ReplicaSlots,
 )
-from primus.core.utils.gpu_arch import is_gfx1250
+from primus.core.utils.gpu_arch import is_gfx950, is_gfx1250
 from primus.core.utils.module_utils import warning_rank_0
 from primus.core.utils.turbo_capability import turbo_has
 
@@ -420,11 +420,28 @@ def _is_gfx1250() -> bool:
 _BF16_WGRAD_ACCUM_BACKENDS = ("TRITON", "HIPBLASLT")
 
 
+@lru_cache(maxsize=1)
+def _flydsl_gfx950_wgrad_accumulates() -> bool:
+    """Whether this Primus-Turbo's gfx950 FlyDSL wgrad kernel can add into its output."""
+    try:
+        from primus_turbo.flydsl.grouped_gemm.grouped_gemm_bf16_kernel import (
+            grouped_gemm_bf16_variable_k_flydsl_kernel as kernel,
+        )
+    except ImportError:
+        return False
+    return "accumulate" in inspect.signature(kernel).parameters
+
+
 def _flydsl_bf16_wgrad_can_accumulate(main_grad: Optional[torch.Tensor]) -> bool:
-    """FlyDSL's BF16 variable-K wgrad adds into ``main_grad`` on gfx1250 only, into a buffer of whole
-    256 x 256 output tiles that the Primus-Turbo build's accumulate gate admits: an fp32 one, or another
-    dtype (a bf16 one, added in one rounding) from the build whose gate takes ``out_dtype``."""
-    if not (_is_gfx1250() and isinstance(main_grad, torch.Tensor)):
+    """FlyDSL's BF16 variable-K wgrad adds into ``main_grad`` on gfx950 (any size, fp32 or bf16, from the
+    build whose kernel takes ``accumulate``) and on gfx1250, into a buffer of whole 256 x 256 output tiles
+    that the Primus-Turbo build's accumulate gate admits: an fp32 one, or another dtype (a bf16 one, added
+    in one rounding) from the build whose gate takes ``out_dtype``."""
+    if not isinstance(main_grad, torch.Tensor):
+        return False
+    if is_gfx950():
+        return main_grad.dtype in (torch.float32, torch.bfloat16) and _flydsl_gfx950_wgrad_accumulates()
+    if not _is_gfx1250():
         return False
     if main_grad.dim() < 2 or main_grad.shape[-2] % 256 or main_grad.shape[-1] % 256:
         return False

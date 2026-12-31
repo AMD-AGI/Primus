@@ -56,6 +56,15 @@ env:
   # ("HIPBLASLT Error: 6"). Read by the base patch megatron.te.hipblaslt_gemm_workspace
   # (te_patches/hipblaslt_workspace_patches.py); it only enlarges.
   PRIMUS_TE_GEMM_WORKSPACE_MIB: "512"
+  # With turbo_grouped_gemm_wgrad_accum_fusion: a step's first expert weight gradient replaces
+  # main_grad instead of being added to a cleared one.
+  PRIMUS_TURBO_GRAD_OWNERSHIP: "1"
+  PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT: "1"
+  # The gradient clip and the bf16 parameter write inside the Adam kernel, no host wait for the loss
+  # scale. The gradient norm stays on the GPU, so the log does not show it.
+  PRIMUS_FUSED_ADAM_CLIP: "1"
+  PRIMUS_FUSED_ADAM_BF16_WRITEBACK: "1"
+  PRIMUS_STATIC_BF16_LOSS_SCALE_CPU: "1"
 
 modules:
   post_trainer:
@@ -138,8 +147,20 @@ modules:
       # Primus image's Turbo build (no rocSHMEM) turns it back off with a warning. Every
       # Muse Spark example (pretrain, SFT) keeps DeepEP off by default.
       enable_primus_turbo: ${PRIMUS_ENABLE_TURBO:true}
-      use_turbo_attention: false
+      # FlyDSL attention and expert GEMMs, the expert weight gradients added into main_grad by the
+      # GEMM. They need a Primus-Turbo with the gfx950 Muse Spark kernels (AMD-AGI/Primus-Turbo#983);
+      # an older one compiles new expert kernels at every step.
+      use_turbo_attention: true
       use_turbo_grouped_gemm: true
+      turbo_grouped_gemm_backend: bf16:flydsl
+      turbo_grouped_gemm_wgrad_accum_fusion: true
+      # compiled norm / gate regions, fused QK norm + RoPE (TP 1 only, else the separate modules),
+      # Triton logit soft-cap, norm gradients added by their backward kernels or in one batch
+      muse_spark_compile_norms: true
+      muse_spark_norm_wgrad_accum: true
+      muse_spark_fused_qk_norm_rope: true
+      muse_spark_triton_softcap: true
+      grad_accum_batch_small: true
       use_turbo_deepep: ${PRIMUS_USE_TURBO_DEEPEP:false}
       turbo_deepep_num_cu: 32
       turbo_deepep_use_comm_stream: false
