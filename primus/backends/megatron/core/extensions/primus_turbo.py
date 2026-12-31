@@ -666,9 +666,10 @@ def _step_fuse_wgrad_accum_pattern(
     change within a step."""
     pattern = getattr(module, "_step_fuse_wgrad_accum_pattern", _UNRESOLVED)
     if is_first_microbatch or pattern is _UNRESOLVED:
-        pattern = module._step_fuse_wgrad_accum_pattern = _fuse_wgrad_accum_pattern(
-            module.config, weight, grouped
-        )
+        # grouped only when set: a recipe may replace _fuse_wgrad_accum_pattern with a (config, weight) wrapper
+        # (mlperf_llama2_70b's _fuse_wgrad_accum_pattern_if_trainable), which these call sites called that way
+        args = (module.config, weight, True) if grouped else (module.config, weight)
+        pattern = module._step_fuse_wgrad_accum_pattern = _fuse_wgrad_accum_pattern(*args)
     return pattern
 
 

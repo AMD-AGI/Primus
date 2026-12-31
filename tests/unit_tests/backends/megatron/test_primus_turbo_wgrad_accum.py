@@ -34,6 +34,7 @@ from primus.backends.megatron.core.extensions.primus_turbo import (  # noqa: E40
     _bridge_weight_grad,
     _fuse_wgrad_accum_pattern,
     _maybe_create_quantized_weight_buffers,
+    _step_fuse_wgrad_accum_pattern,
     float4_e2m1fn_x2,
 )
 
@@ -280,3 +281,34 @@ def test_bf16_prepare_weights_keeps_ddp_add_where_the_wgrad_cannot_accumulate(mo
     )
     assert prepared is weight
     assert pattern == ("megatron" if can_accumulate else None)
+
+
+def test_step_pattern_takes_a_two_argument_replacement_and_keeps_it_for_the_step(monkeypatch):
+    # a recipe may replace _fuse_wgrad_accum_pattern with a (config, weight) wrapper (mlperf_llama2_70b's
+    # _fuse_wgrad_accum_pattern_if_trainable): the non-grouped call sites call it with two arguments, resolve it on
+    # a step's first micro-batch and reuse it for the later ones
+    calls = []
+
+    def two_args(config, weight):
+        calls.append((config, weight))
+        return f"pattern{len(calls)}"
+
+    monkeypatch.setattr(primus_turbo_ext, "_fuse_wgrad_accum_pattern", two_args)
+    module, weight = SimpleNamespace(config=object()), object()
+    assert _step_fuse_wgrad_accum_pattern(module, weight, True) == "pattern1"
+    assert _step_fuse_wgrad_accum_pattern(module, weight, False) == "pattern1"
+    assert _step_fuse_wgrad_accum_pattern(module, weight, None) == "pattern1"
+    assert calls == [(module.config, weight)]
+    assert _step_fuse_wgrad_accum_pattern(module, weight, True) == "pattern2"
+    # unresolved: the first call resolves even without the first-micro-batch flag
+    assert _step_fuse_wgrad_accum_pattern(SimpleNamespace(config=object()), weight, False) == "pattern3"
+
+
+def test_step_pattern_passes_grouped_through(monkeypatch):
+    seen = []
+    monkeypatch.setattr(
+        primus_turbo_ext, "_fuse_wgrad_accum_pattern", lambda *args: seen.append(args[2:]) or "grouped"
+    )
+    module = SimpleNamespace(config=object())
+    assert _step_fuse_wgrad_accum_pattern(module, object(), True, grouped=True) == "grouped"
+    assert seen == [(True,)]
