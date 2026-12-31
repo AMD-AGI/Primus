@@ -58,9 +58,9 @@ config decides. Preset: `primus/configs/models/diffusion/flux2_klein_diffusers.y
   1-GPU AdamW run. Use the Klein shape for single-GPU runs.
 * Context parallelism uses the stock `_cp_plan` (splits image, text and both id tensors along dim 1: lengths must divide
   by the CP degree). Tested on CPU: gloo Ulysses 2 and 4 against one process, forward output and parameter gradients
-  (`test_cp_flux2.py`). On two GPUs, a tiny random-init model with Ulysses 2 matched one GPU (parameters in fp32, gradient
-  norm in bf16 with the flash backend; a control that has to fail did fail), and a short smoke run with Ulysses 2 had
-  every step finite. Not validated: ring CP, Ulysses 4 on GPUs, context parallelism at full size.
+  (`test_cp_flux2.py`). On two GPUs, a tiny random-init model with Ulysses 2 matched one GPU (compared: the parameters
+  after one step in fp32, and the gradient norm in bf16 with the flash backend; a control that has to fail did fail), and a
+  short smoke run with Ulysses 2 had every step finite. Not validated: ring CP, Ulysses 4 on GPUs, context parallelism at full size.
 * `primus_diffusion_validation.decode` has no family for FLUX.2: `flux` is the FLUX.1 pipeline's decode, and FLUX.2's
   latents are patchified 4x wider with the batch-norm statistics in the VAE. Any `decode` value is refused at the start of
   the run (`validation_decode_families = ()` on the model), not at the first sample. Mochi-1 is the same.
