@@ -344,16 +344,19 @@ _FLYDSL_SWIGLU = []
 
 
 def _flydsl_swiglu_bwd(x):
-    """Primus-Turbo's FlyDSL SwiGLU backward when it takes ``x`` (gfx1250, a supported width), else None."""
+    """Primus-Turbo's FlyDSL SwiGLU backward when it takes ``x`` (gfx950 or gfx1250, a supported width),
+    else None."""
     if not _FLYDSL_SWIGLU:
         kernels = None
         try:
-            from primus.core.utils.gpu_arch import is_gfx1250
+            from primus.core.utils.gpu_arch import is_gfx950, is_gfx1250
 
-            if is_gfx1250():
+            if is_gfx950() or is_gfx1250():
                 from primus_turbo.flydsl.activation import (
                     muse_swiglu_bwd_kernel as kernels,
                 )
+            if is_gfx950() and not hasattr(kernels, "is_gfx950"):
+                kernels = None  # a Primus-Turbo whose kernel is gfx1250's only
         except ImportError:
             kernels = None
         _FLYDSL_SWIGLU.append(kernels)
