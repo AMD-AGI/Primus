@@ -207,7 +207,8 @@ modules:
       muse_spark_router_bf16x3_gemm: true
       # The routed experts as Primus-Turbo Mega MoE (dispatch / combine fused with the expert GEMMs, the post-norm
       # stage2) instead of DeepEP + the grouped GEMM experts; needs a Primus-Turbo with the gfx1250 post-norm stage2.
-      # bf16 experts in both recipes. PRIMUS_MUSE_MEGA_MOE=true to compare the two MoE paths.
+      # bf16 experts here; the MXFP8 recipe runs them in MXFP8 (turbo_mega_moe_precision). PRIMUS_MUSE_MEGA_MOE=true to
+      # compare the two MoE paths.
       muse_spark_mega_moe: ${PRIMUS_MUSE_MEGA_MOE:false}
       # the post-norm stage2 without the fused communication launches (see the header)
       muse_spark_mega_moe_post_norm_overlap: ${PRIMUS_MUSE_MEGA_POST_NORM_OVERLAP:false}

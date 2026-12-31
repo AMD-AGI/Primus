@@ -1,5 +1,6 @@
 # Muse Spark Open 816B-A42B, 4-layer MXFP8 proxy on 4 GPUs (EP 4): the BF16 4-GPU proxy with the MXFP8 recipe and
-# Primus-Turbo GEMM fusions of the MXFP8 1-GPU proxy. With muse_spark_mega_moe the routed experts run bf16 on Mega MoE.
+# Primus-Turbo GEMM fusions of the MXFP8 1-GPU proxy. With muse_spark_mega_moe the routed experts run MXFP8 on Mega MoE
+# too (turbo_mega_moe_precision: mxfp8, below).
 extends:
   - muse_spark_816B_A42B-BF16-pretrain-4gpu-ep4-proxy.yaml
 
