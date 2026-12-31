@@ -337,6 +337,27 @@ def test_loading_a_token_choice_export_is_refused_without_the_router_option_and_
         model.to_token_choice(shared_expert=False)
 
 
+@pytest.mark.parametrize("shared", [True, False])
+def test_the_full_load_is_strict_except_for_a_token_choice_export(fresh_options, tmp_path, shared):
+    """The same directory: with its marker file the router bias keys (and, without a shared expert, the shared-expert keys)
+    are dropped or missing on purpose and ``load`` swaps and reads them back; without the marker it is a stock
+    checkpoint that does not match the model, and the full build refuses it, naming the keys."""
+    import os
+
+    from primus.backends.diffusion.diffusers.models.nucleus_image.model import TC_MARKER
+
+    _load(primus_diffusion_moe=TC)
+    model = _model()
+    model.to_token_choice(top_k=2, shared_expert=shared)
+    model.save_pretrained(tmp_path)
+    got = _loaded(tmp_path)  # the marker is there: loads
+    assert set(got.state_dict()) == set(model.state_dict())
+    os.remove(tmp_path / TC_MARKER)
+    _load()
+    with pytest.raises(ValueError, match=r"does not match .*(e_score_correction_bias|shared_expert)"):
+        _loaded(tmp_path)
+
+
 def test_write_export_writes_the_marker_next_to_the_single_file_export(fresh_options, tmp_path):
     from primus.backends.diffusion.diffusers.export import writer
     from primus.backends.diffusion.diffusers.models.nucleus_image.model import TC_MARKER
