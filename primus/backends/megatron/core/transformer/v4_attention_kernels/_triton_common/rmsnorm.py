@@ -55,6 +55,8 @@ import torch
 import triton
 import triton.language as tl
 
+from primus.backends.megatron.core.extensions._triton.direct_launch import direct_launch
+
 _TORCH_TO_TL_DTYPE = {
     torch.float64: tl.float64,
     torch.float32: tl.float32,
@@ -77,6 +79,7 @@ def _triton_dtype(t: torch.dtype):
 # ---------------------------------------------------------------------------
 
 
+@direct_launch
 @triton.jit
 def _rmsnorm_fwd_kernel(
     X_PTR,  # [N, D] contiguous
@@ -123,6 +126,7 @@ def _rmsnorm_fwd_kernel(
         tl.store(OUT_PTR + row * D + cols, y.to(OUT_DTYPE), mask=mask)
 
 
+@direct_launch
 @triton.jit
 def _rmsnorm_bwd_kernel(
     X_PTR,  # [N, D] contiguous (original input)

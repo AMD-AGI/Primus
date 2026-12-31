@@ -36,6 +36,7 @@ import triton.language as tl
 from torch.autograd.function import once_differentiable
 from triton.language.extra import libdevice
 
+from primus.backends.megatron.core.extensions._triton.direct_launch import direct_launch
 from primus.backends.megatron.core.fusions import bitwise_check
 from primus.backends.megatron.patches.te_patches.cross_entropy_deferred_patches import (
     IGNORE_INDEX,
@@ -130,6 +131,7 @@ def _softcap_dx(g, t3, m, cap, ROUND_DT: tl.constexpr):
     return (g3 * m).to(tl.bfloat16)
 
 
+@direct_launch
 @triton.jit
 def _softcap_tz_kernel(XI, TZ, m, cap, BLOCK: tl.constexpr):
     offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
@@ -148,6 +150,7 @@ def _softcap_fwd_kernel(X, Z, n, m, cap, BLOCK: tl.constexpr):
     tl.store(Z + offs, z.to(tl.bfloat16), mask=mask)
 
 
+@direct_launch
 @triton.jit
 def _softcap_bwd_kernel(X, G, DX, n, m, cap, ROUND_DT: tl.constexpr, BLOCK: tl.constexpr):
     offs = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
@@ -192,6 +195,7 @@ def fused_softcap(x: torch.Tensor, m: float, cap: float) -> torch.Tensor:
     return _FusedSoftcap.apply(x, float(m), float(cap))
 
 
+@direct_launch
 @triton.jit
 def _softcap_ce_stats_kernel(XI, ZT, Y, STATS, LOSS, n_cols, IGNORE: tl.constexpr, BLOCK: tl.constexpr):
     row = tl.program_id(0).to(tl.int64)
@@ -218,6 +222,7 @@ def _softcap_ce_stats_kernel(XI, ZT, Y, STATS, LOSS, n_cols, IGNORE: tl.constexp
     tl.store(LOSS + row, tl.where(y == IGNORE, 0.0, loss))
 
 
+@direct_launch
 @triton.jit
 def _softcap_ce_grad_kernel(
     XI,

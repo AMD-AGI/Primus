@@ -32,7 +32,6 @@ from primus.backends.megatron.training.diffusion.forward_step import (
     EVAL_RNG_OFFSET,
     per_step_cuda_seed,
 )
-from primus.backends.megatron.training.eval_session import begin_eval_session
 
 _UNSET = object()
 
@@ -84,7 +83,7 @@ def _indices(trainer, count, curr_iteration=_UNSET, iteration=0):
 
 def _evaluation(trainer, count, curr_iteration=_UNSET, iteration=0):
     """One whole evaluation: the session the evaluator opens, then its microbatches."""
-    begin_eval_session()
+    eval_session.begin_eval_session()
     return _indices(trainer, count, curr_iteration=curr_iteration, iteration=iteration)
 
 
@@ -262,7 +261,7 @@ class TestForwardStepPassesEvalIndex:
         model = Mock()
         model.training = False
 
-        begin_eval_session()
+        eval_session.begin_eval_session()
         with patch(
             "primus.backends.megatron.training.diffusion.forward_step.flux_forward_step_func",
             side_effect=recording_func,

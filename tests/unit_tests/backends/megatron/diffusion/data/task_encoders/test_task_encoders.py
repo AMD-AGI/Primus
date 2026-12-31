@@ -212,6 +212,16 @@ class TestSidecarTimestep:
         with pytest.raises(FatalSampleError, match="one integer per sample.*'k9'"):
             _sidecar_timestep(self._sample({"key": "k9", "timestep": value}))
 
+    @pytest.mark.parametrize("value", [-5, 8, 2**70], ids=repr)
+    def test_an_integer_outside_the_timestep_range_is_fatal_and_names_the_sample(self, value):
+        """Energon skips a sample that fails with any other error, and 2**70 fails in torch.tensor."""
+        from primus.backends.megatron.data.diffusion.task_encoders.image import (
+            _sidecar_timestep,
+        )
+
+        with pytest.raises(FatalSampleError, match=r"must be in \[0, 7\].*'k9'"):
+            _sidecar_timestep(self._sample({"key": "k9", "timestep": value}))
+
 
 class TestValidationTimestepCollation:
     """Tests for per-sample timestep validation during batching.

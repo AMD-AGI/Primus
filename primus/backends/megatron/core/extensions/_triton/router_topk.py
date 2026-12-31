@@ -28,6 +28,8 @@ import torch
 import triton
 import triton.language as tl
 
+from primus.backends.megatron.core.extensions._triton.direct_launch import direct_launch
+
 
 @triton.jit
 def _pick(M, kk, j):
@@ -35,6 +37,7 @@ def _pick(M, kk, j):
     return tl.sum(tl.where(kk[None, :] == j, M, tl.zeros_like(M)), axis=1)
 
 
+@direct_launch
 @triton.jit
 def _route_fwd_kernel(
     Z,
@@ -123,6 +126,7 @@ def _route_fwd_kernel(
         tl.atomic_add(TPE + top, tl.full([BLOCK_T, K], 1.0, tl.float32), mask=m2, sem="relaxed")
 
 
+@direct_launch
 @triton.jit
 def _route_bwd_kernel(
     Z,
@@ -196,6 +200,7 @@ def _route_bwd_kernel(
     tl.store(DZ + off, dz, mask=m2)
 
 
+@direct_launch
 @triton.jit
 def _count_finish_kernel(SCR, TPE, E: tl.constexpr):
     """``TPE += SCR`` rounded once to TPE's dtype (fp32 counts), then ``SCR = 0`` for the next call."""

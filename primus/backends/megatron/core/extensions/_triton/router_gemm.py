@@ -29,6 +29,7 @@ import torch
 import triton
 import triton.language as tl
 
+from primus.backends.megatron.core.extensions._triton.direct_launch import direct_launch
 from primus.core.utils.gpu_arch import is_gfx1250
 
 _FWD_BLOCK_M, _FWD_BLOCK_K = 32, 64
@@ -69,6 +70,7 @@ def _dw_split_warps(num_experts: int) -> int:
     return 4 if num_experts >= 256 else 8
 
 
+@direct_launch
 @triton.jit
 def _router_fwd_kernel(
     X, W, O, M, sxm, swn, som, K: tl.constexpr, N: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_K: tl.constexpr
@@ -87,6 +89,7 @@ def _router_fwd_kernel(
     tl.store(O + rm[:, None] * som + rn[None, :], acc, mask=mmask[:, None])
 
 
+@direct_launch
 @triton.jit
 def _router_dx_kernel(
     G, W, DX, M, sgm, swn, sdm, N: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_H: tl.constexpr
@@ -128,6 +131,7 @@ def _router_dw_kernel(
     tl.store(P + pid_s * sps + rn[:, None] * spn + rh[None, :], acc)
 
 
+@direct_launch
 @triton.jit
 def _router_split_kernel(G, HI, LO, numel, BLOCK: tl.constexpr):
     """HI, LO (bf16) = the hi + lo pair of G (fp32), formed as the kernels above form it."""
@@ -139,6 +143,7 @@ def _router_split_kernel(G, HI, LO, numel, BLOCK: tl.constexpr):
     tl.store(LO + offs, (g - hi.to(tl.float32)).to(tl.bfloat16), mask=mask)
 
 
+@direct_launch
 @triton.jit
 def _router_dx_split_kernel(
     GH, GL, W, DX, M, sgm, swn, sdm, N: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_H: tl.constexpr
@@ -366,6 +371,7 @@ def _dw_split(hi: torch.Tensor, lo: torch.Tensor, x: torch.Tensor) -> torch.Tens
 # summed in split order (into ``main_grad`` when given).
 
 
+@direct_launch
 @triton.jit
 def _split3_kernel(T, P1, P2, P3, numel, BLOCK: tl.constexpr):
     """P1 + P2 + P3 (bf16) = T (fp32): each piece the bf16 rounding of what the previous ones left."""
@@ -380,6 +386,7 @@ def _split3_kernel(T, P1, P2, P3, numel, BLOCK: tl.constexpr):
     tl.store(P3 + offs, (r - p2.to(tl.float32)).to(tl.bfloat16), mask=mask)
 
 
+@direct_launch
 @triton.jit
 def _router_fwd_w3_kernel(
     X,
@@ -414,6 +421,7 @@ def _router_fwd_w3_kernel(
     tl.store(O + rm[:, None] * som + rn[None, :], acc, mask=mmask[:, None])
 
 
+@direct_launch
 @triton.jit
 def _router_dx_w2_kernel(
     G1, G2, W1, W2, DX, M, sgm, swn, sdm, N: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_H: tl.constexpr
@@ -471,6 +479,7 @@ def _router_dw_g3_kernel(
     tl.store(P + pid_s * sps + rn[:, None] * spn + rh[None, :], acc)
 
 
+@direct_launch
 @triton.jit
 def _router_dw_finish_kernel(P, OUT, splits, numel, ACCUM: tl.constexpr, BLOCK: tl.constexpr):
     """OUT (fp32) = (or +=, with ACCUM) the sum of P[0..splits) in split order."""

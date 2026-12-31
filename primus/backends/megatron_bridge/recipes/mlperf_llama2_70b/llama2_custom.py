@@ -714,10 +714,10 @@ def _install_primus_args_bridge():
 
         if _orig_fuse_pattern is not None:
 
-            def _fuse_wgrad_accum_pattern_if_trainable(config, weight):
+            def _fuse_wgrad_accum_pattern_if_trainable(config, weight, *args, **kwargs):
                 if not hasattr(weight, "main_grad"):
                     return None
-                return _orig_fuse_pattern(config, weight)
+                return _orig_fuse_pattern(config, weight, *args, **kwargs)
 
             primus_turbo_ext._fuse_wgrad_accum_pattern = _fuse_wgrad_accum_pattern_if_trainable
 

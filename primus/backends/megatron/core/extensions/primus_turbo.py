@@ -492,6 +492,48 @@ def _get_dummy_wgrad(shape: list, dtype: torch.dtype, zero=False) -> torch.Tenso
     return _dummy_wgrads[key].detach()
 
 
+class _WeightGradBridge(torch.autograd.Function):
+
+    @staticmethod
+    def forward(ctx, x, weight, quantized_weight, fuse_wgrad_accum):
+        ctx.save_for_backward(weight)
+        ctx.fuse_wgrad_accum = fuse_wgrad_accum
+        ctx.set_materialize_grads(False)
+        return x, quantized_weight
+
+    @staticmethod
+    def backward(ctx, grad_x, grad_quantized_weight):
+        (weight,) = ctx.saved_tensors
+        assert hasattr(weight, "main_grad"), "weight.main_grad should be set before backward pass."
+        assert hasattr(
+            weight, "grad_added_to_main_grad"
+        ), "weight.grad_added_to_main_grad don't have grad_added_to_main_grad attribute."
+
+        if ctx.fuse_wgrad_accum:
+            # The gemm accumulated into main_grad already; grad_quantized_weight is
+            # the dummy it returns in that case and must not be added on top.
+            weight.grad_added_to_main_grad = True
+        else:
+            # Unconditional: this backward runs once per microbatch, while
+            # grad_added_to_main_grad is a per-iteration flag that DDP resets in
+            # zero_grad_buffer() before the microbatch loop. The flag means "main_grad
+            # already owns this gradient, so the AccumulateGrad hook must not add
+            # param.grad on top" -- not "an add already happened". Gating the add on it
+            # lands only the first microbatch and silently drops every later one, and
+            # the dummy wgrad returned below means they are not recoverable from
+            # param.grad either. The fused path above is immune because its beta=1
+            # epilogue accumulates on every microbatch regardless of the flag.
+            if grad_quantized_weight is None:
+                pass
+            elif _is_gfx1250():
+                inplace_add_triton_(weight.main_grad, grad_quantized_weight)
+            else:
+                weight.main_grad.add_(grad_quantized_weight)
+            weight.grad_added_to_main_grad = True
+
+        return grad_x, _get_dummy_wgrad(list(weight.shape), weight.dtype), None, None
+
+
 def _bridge_weight_grad(
     x: torch.Tensor,
     weight: torch.nn.Parameter,
@@ -516,56 +558,13 @@ def _bridge_weight_grad(
     by reading ``grad_added_to_main_grad``.
     """
 
-    class _WeightGradBridge(torch.autograd.Function):
-
-        @staticmethod
-        def forward(ctx, x, weight, quantized_weight, quantized_weight_trans):
-            ctx.save_for_backward(weight)
-            # the transposed copy only feeds the forward GEMM: never a gradient, and autograd would otherwise
-            # allocate and zero a weight-sized one for every backward
-            ctx.set_materialize_grads(False)
-            return x, quantized_weight, quantized_weight_trans
-
-        @staticmethod
-        def backward(ctx, grad_x, grad_quantized_weight, grad_quantized_weight_trans):
-            (weight,) = ctx.saved_tensors
-            assert hasattr(weight, "main_grad"), "weight.main_grad should be set before backward pass."
-            assert hasattr(
-                weight, "grad_added_to_main_grad"
-            ), "weight.grad_added_to_main_grad don't have grad_added_to_main_grad attribute."
-
-            if fuse_wgrad_accum:
-                # The gemm accumulated into main_grad already; grad_quantized_weight is
-                # the dummy it returns in that case and must not be added on top.
-                weight.grad_added_to_main_grad = True
-            else:
-                # Unconditional: this backward runs once per microbatch, while
-                # grad_added_to_main_grad is a per-iteration flag that DDP resets in
-                # zero_grad_buffer() before the microbatch loop. The flag means "main_grad
-                # already owns this gradient, so the AccumulateGrad hook must not add
-                # param.grad on top" -- not "an add already happened". Gating the add on it
-                # lands only the first microbatch and silently drops every later one, and
-                # the dummy wgrad returned below means they are not recoverable from
-                # param.grad either. The fused path above is immune because its beta=1
-                # epilogue accumulates on every microbatch regardless of the flag.
-                if grad_quantized_weight is None:
-                    pass
-                elif _is_gfx1250():
-                    inplace_add_triton_(weight.main_grad, grad_quantized_weight)
-                else:
-                    weight.main_grad.add_(grad_quantized_weight)
-                weight.grad_added_to_main_grad = True
-
-            return grad_x, _get_dummy_wgrad(list(weight.shape), weight.dtype), None, None
-
     assert isinstance(
         weight_buffer, PrimusTurboQuantizedTensorPair
     ), "weight_buffer must be a PrimusTurboQuantizedTensorPair"
     assert weight_buffer.data is not None, "weight_buffer.data must not be None"
 
-    x, quantized_weight, quantized_weight_trans = _WeightGradBridge.apply(
-        x, weight, weight_buffer.data, weight_buffer.data_t
-    )
+    # The transposed copy only feeds the forward GEMM and never takes a gradient, so it stays out of the Function.
+    x, quantized_weight = _WeightGradBridge.apply(x, weight, weight_buffer.data, fuse_wgrad_accum)
 
     if fuse_wgrad_accum:
         # Give the gemm its accumulation target: it resolves main_grad off the pair's
@@ -579,8 +578,7 @@ def _bridge_weight_grad(
         quantized_weight.main_grad = weight.main_grad
         quantized_weight.grad_added_to_main_grad = weight.grad_added_to_main_grad
 
-    # wrapper quantized_weight and quantized_weight_trans into PrimusTurboQuantizedTensorPair
-    return x, PrimusTurboQuantizedTensorPair(data=quantized_weight, data_t=quantized_weight_trans)
+    return x, PrimusTurboQuantizedTensorPair(data=quantized_weight, data_t=weight_buffer.data_t)
 
 
 def _fuse_wgrad_accum_pattern(config, weight: torch.Tensor, grouped: bool = False) -> Optional[str]:
@@ -655,6 +653,48 @@ def _fuse_wgrad_accum_pattern(config, weight: torch.Tensor, grouped: bool = Fals
         return None
 
     return "megatron"
+
+
+_UNRESOLVED = object()
+
+
+def _wgrad_pattern_inputs(weight, grouped: bool) -> tuple:
+    """What :func:`_fuse_wgrad_accum_pattern` reads besides the module's config (fixed for its lifetime): the Turbo
+    FP4 / FP8 switches and quant config, the weight's dtype and its ``main_grad`` / ``grad_added_to_main_grad``.
+    """
+    state = PrimusTurboLowPrecisionGlobalStateManager
+    main_grad = getattr(weight, "main_grad", None)
+    if isinstance(main_grad, torch.Tensor):
+        main_grad = (torch.Tensor, main_grad.dtype, main_grad.is_contiguous())
+    elif main_grad is not None:
+        main_grad = type(main_grad)
+    return (
+        grouped,
+        state.is_turbo_fp4_enabled(),
+        state.is_turbo_fp8_enabled(),
+        state.get_turbo_quant_config(),
+        weight.dtype,
+        main_grad,
+        hasattr(weight, "grad_added_to_main_grad"),
+    )
+
+
+def _step_fuse_wgrad_accum_pattern(
+    module, weight, is_first_microbatch, grouped: bool = False
+) -> Optional[str]:
+    """:func:`_fuse_wgrad_accum_pattern` for ``module``'s ``weight``, kept while what it reads is unchanged
+    (:func:`_wgrad_pattern_inputs`) and resolved again on a step's first micro-batch. The inputs are compared on
+    every call because ``is_first_microbatch`` is only set again each step under Megatron's fp8 / fp4 / kitchen
+    (``set_is_first_microbatch``): a BF16 or Turbo-only FP8 / FP4 module sees it once, on its first forward.
+    """
+    inputs = _wgrad_pattern_inputs(weight, grouped)
+    cached = getattr(module, "_step_fuse_wgrad_accum_pattern", _UNRESOLVED)
+    if is_first_microbatch or cached is _UNRESOLVED or cached[0] != inputs:
+        # grouped only when set: a recipe may replace _fuse_wgrad_accum_pattern with a (config, weight) wrapper
+        # (mlperf_llama2_70b's _fuse_wgrad_accum_pattern_if_trainable), which these call sites called that way
+        args = (module.config, weight, True) if grouped else (module.config, weight)
+        cached = module._step_fuse_wgrad_accum_pattern = (inputs, _fuse_wgrad_accum_pattern(*args))
+    return cached[1]
 
 
 try:
@@ -1629,7 +1669,8 @@ class PrimusTurboLinear(TELinear):
         with quant_context:
             out = self.forward_internal(x, _is_first_microbatch)
 
-        self.is_first_microbatch = False
+        if _is_first_microbatch:
+            self.is_first_microbatch = False
 
         return out
 
@@ -1685,7 +1726,7 @@ class PrimusTurboLinear(TELinear):
                             or quant_config.current_scaling(),
                         )
 
-                    fuse_pattern = _fuse_wgrad_accum_pattern(self.config, weight)
+                    fuse_pattern = _step_fuse_wgrad_accum_pattern(self, weight, is_first_microbatch)
                     x, quantized_weight = _bridge_weight_grad(
                         x,
                         weight,
@@ -1733,7 +1774,7 @@ class PrimusTurboLinear(TELinear):
                             disable_parameter_transpose_cache=self.disable_parameter_transpose_cache,
                         )
 
-                    fuse_pattern = _fuse_wgrad_accum_pattern(self.config, weight)
+                    fuse_pattern = _step_fuse_wgrad_accum_pattern(self, weight, is_first_microbatch)
                     x, quantized_weight = _bridge_weight_grad(
                         x,
                         weight,
@@ -1839,7 +1880,8 @@ class PrimusTurboRowParallelLinear(TERowParallelLinear):
         with quant_context:
             out = self.forward_internal(x, _is_first_microbatch)
 
-        self.is_first_microbatch = False
+        if _is_first_microbatch:
+            self.is_first_microbatch = False
 
         return out
 
@@ -1900,7 +1942,7 @@ class PrimusTurboRowParallelLinear(TERowParallelLinear):
                             or quant_config.current_scaling(),
                         )
 
-                    fuse_pattern = _fuse_wgrad_accum_pattern(self.config, weight)
+                    fuse_pattern = _step_fuse_wgrad_accum_pattern(self, weight, is_first_microbatch)
                     x, quantized_weight = _bridge_weight_grad(
                         x,
                         weight,
@@ -1948,7 +1990,7 @@ class PrimusTurboRowParallelLinear(TERowParallelLinear):
                             disable_parameter_transpose_cache=self.disable_parameter_transpose_cache,
                         )
 
-                    fuse_pattern = _fuse_wgrad_accum_pattern(self.config, weight)
+                    fuse_pattern = _step_fuse_wgrad_accum_pattern(self, weight, is_first_microbatch)
                     x, quantized_weight = _bridge_weight_grad(
                         x,
                         weight,
@@ -2052,7 +2094,8 @@ class PrimusTurboColumnParallelLinear(TEColumnParallelLinear):
         with quant_context:
             out = self.forward_internal(x, _is_first_microbatch)
 
-        self.is_first_microbatch = False
+        if _is_first_microbatch:
+            self.is_first_microbatch = False
 
         return out
 
@@ -2114,7 +2157,7 @@ class PrimusTurboColumnParallelLinear(TEColumnParallelLinear):
                             or quant_config.current_scaling(),
                         )
 
-                    fuse_pattern = _fuse_wgrad_accum_pattern(self.config, weight)
+                    fuse_pattern = _step_fuse_wgrad_accum_pattern(self, weight, is_first_microbatch)
                     x, quantized_weight = _bridge_weight_grad(
                         x,
                         weight,
@@ -2169,7 +2212,7 @@ class PrimusTurboColumnParallelLinear(TEColumnParallelLinear):
                             disable_parameter_transpose_cache=self.disable_parameter_transpose_cache,
                         )
 
-                    fuse_pattern = _fuse_wgrad_accum_pattern(self.config, weight)
+                    fuse_pattern = _step_fuse_wgrad_accum_pattern(self, weight, is_first_microbatch)
                     x, quantized_weight = _bridge_weight_grad(
                         x,
                         weight,
@@ -2280,7 +2323,8 @@ class PrimusTurboLayerNormColumnParallelLinear(TELayerNormColumnParallelLinear):
         with quant_context:
             out = self.forward_internal(x, _is_first_microbatch)
 
-        self.is_first_microbatch = False
+        if _is_first_microbatch:
+            self.is_first_microbatch = False
 
         return out
 
@@ -2366,7 +2410,7 @@ class PrimusTurboLayerNormColumnParallelLinear(TELayerNormColumnParallelLinear):
                             or quant_config.current_scaling(),
                         )
 
-                    fuse_pattern = _fuse_wgrad_accum_pattern(self.config, weight)
+                    fuse_pattern = _step_fuse_wgrad_accum_pattern(self, weight, is_first_microbatch)
                     inp, quantized_weight = _bridge_weight_grad(
                         inp,
                         weight,
@@ -2427,7 +2471,7 @@ class PrimusTurboLayerNormColumnParallelLinear(TELayerNormColumnParallelLinear):
                             disable_parameter_transpose_cache=self.disable_parameter_transpose_cache,
                         )
 
-                    fuse_pattern = _fuse_wgrad_accum_pattern(self.config, weight)
+                    fuse_pattern = _step_fuse_wgrad_accum_pattern(self, weight, is_first_microbatch)
                     inp, quantized_weight = _bridge_weight_grad(
                         inp,
                         weight,
@@ -2816,8 +2860,11 @@ class PrimusTurboGroupedLinear(TEGroupedLinear):
         self._ensure_weight_views()
         weights = self.weights
         is_first_microbatch = self.is_first_microbatch
-        self.is_first_microbatch = False
-        fuse_wgrad_accum_pattern = _fuse_wgrad_accum_pattern(self.config, weights, grouped=True)
+        if is_first_microbatch:
+            self.is_first_microbatch = False
+        fuse_wgrad_accum_pattern = _step_fuse_wgrad_accum_pattern(
+            self, weights, is_first_microbatch, grouped=True
+        )
 
         if PrimusTurboLowPrecisionGlobalStateManager.is_turbo_fp8_enabled():
             quant_config = PrimusTurboLowPrecisionGlobalStateManager.get_turbo_quant_config()

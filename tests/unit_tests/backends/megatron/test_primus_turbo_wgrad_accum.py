@@ -34,6 +34,7 @@ from primus.backends.megatron.core.extensions.primus_turbo import (  # noqa: E40
     _bridge_weight_grad,
     _fuse_wgrad_accum_pattern,
     _maybe_create_quantized_weight_buffers,
+    _step_fuse_wgrad_accum_pattern,
     float4_e2m1fn_x2,
 )
 
@@ -280,3 +281,63 @@ def test_bf16_prepare_weights_keeps_ddp_add_where_the_wgrad_cannot_accumulate(mo
     )
     assert prepared is weight
     assert pattern == ("megatron" if can_accumulate else None)
+
+
+def _pattern_weight(main_grad_dtype=torch.bfloat16):
+    weight = torch.nn.Parameter(torch.zeros(4, 4, dtype=torch.bfloat16))
+    weight.main_grad = torch.zeros(4, 4, dtype=main_grad_dtype)
+    weight.grad_added_to_main_grad = False
+    return weight
+
+
+def test_step_pattern_takes_a_two_argument_replacement_and_keeps_it_while_its_inputs_hold(monkeypatch):
+    # a recipe may replace _fuse_wgrad_accum_pattern with a (config, weight) wrapper (mlperf_llama2_70b's
+    # _fuse_wgrad_accum_pattern_if_trainable): the non-grouped call sites call it with two arguments. The pattern is
+    # kept across micro-batches and resolved again on a step's first one
+    calls = []
+
+    def two_args(config, weight):
+        calls.append((config, weight))
+        return f"pattern{len(calls)}"
+
+    monkeypatch.setattr(primus_turbo_ext, "_fuse_wgrad_accum_pattern", two_args)
+    module, weight = SimpleNamespace(config=object()), _pattern_weight()
+    assert _step_fuse_wgrad_accum_pattern(module, weight, True) == "pattern1"
+    assert _step_fuse_wgrad_accum_pattern(module, weight, False) == "pattern1"
+    assert _step_fuse_wgrad_accum_pattern(module, weight, None) == "pattern1"
+    assert calls == [(module.config, weight)]
+    assert _step_fuse_wgrad_accum_pattern(module, weight, True) == "pattern2"
+    # unresolved: the first call resolves even without the first-micro-batch flag
+    assert _step_fuse_wgrad_accum_pattern(SimpleNamespace(config=object()), weight, False) == "pattern3"
+
+
+def test_step_pattern_is_resolved_again_when_what_it_reads_changes_without_a_first_microbatch(monkeypatch):
+    # BF16 / Turbo-only FP8 / FP4 modules see is_first_microbatch only on their first forward (Megatron sets it
+    # again only under its fp8 / fp4 / kitchen), so a change of the pattern's inputs must not wait for it
+    calls = []
+    monkeypatch.setattr(
+        primus_turbo_ext, "_fuse_wgrad_accum_pattern", lambda config, weight: calls.append(1) or len(calls)
+    )
+    manager = PrimusTurboLowPrecisionGlobalStateManager
+    module, weight = SimpleNamespace(config=object()), _pattern_weight()
+    assert _step_fuse_wgrad_accum_pattern(module, weight, True) == 1
+    assert _step_fuse_wgrad_accum_pattern(module, weight, False) == 1
+    monkeypatch.setattr(manager, "PRIMUS_TURBO_FP8_ENABLED", True)  # the Turbo FP8 switch flips
+    assert _step_fuse_wgrad_accum_pattern(module, weight, False) == 2
+    monkeypatch.setattr(manager, "PRIMUS_TURBO_QUANT_CONFIG", _FakeMXFP4QuantConfig(use_preshuffle=True))
+    assert _step_fuse_wgrad_accum_pattern(module, weight, False) == 3
+    weight.main_grad = torch.zeros(4, 4, dtype=torch.float32)  # main_grad re-set up in another dtype
+    assert _step_fuse_wgrad_accum_pattern(module, weight, False) == 4
+    del weight.main_grad
+    assert _step_fuse_wgrad_accum_pattern(module, weight, False) == 5
+    assert _step_fuse_wgrad_accum_pattern(module, weight, False) == 5
+
+
+def test_step_pattern_passes_grouped_through(monkeypatch):
+    seen = []
+    monkeypatch.setattr(
+        primus_turbo_ext, "_fuse_wgrad_accum_pattern", lambda *args: seen.append(args[2:]) or "grouped"
+    )
+    module = SimpleNamespace(config=object())
+    assert _step_fuse_wgrad_accum_pattern(module, _pattern_weight(), True, grouped=True) == "grouped"
+    assert seen == [(True,)]
