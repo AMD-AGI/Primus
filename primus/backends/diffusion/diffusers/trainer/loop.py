@@ -159,8 +159,10 @@ class TrainerLoop:
         )
         self.lagged: Optional[Any] = None  #: the ``LaggedMetrics`` of a sync-free run (None: the sync loop)
         self._late_stop: Optional[int] = None  #: step whose lagged loss made a guard answer "stop"
-        #: the noise generator's and the data source's state at the start of the step in progress; taken only while a
-        #: step guard is installed (one may answer "stop"), so a stop can hand the step's batches and noise back
+        #: the noise generator's and the data source's state at the start of the step in progress; taken at every step
+        #: while any step guard is installed (one may answer "stop"), so a stop can hand the step's batches and noise
+        #: back. Components install their guards when their module is imported (the loss-spike and the MLPerf stop
+        #: guards do), so a run that loads them takes it at every step; it is small (generator states, a position)
         self._step_begin_state: Optional[Dict[str, Any]] = None
         self._late_rollback: Optional[int] = None  #: step whose lagged loss made a guard answer "rollback"
         self._late_skip_warned = False
@@ -177,9 +179,11 @@ class TrainerLoop:
     _STEP_PROVIDERS = ("rng", "data")
 
     def _snapshot_step_begin(self) -> None:
-        """Remember what a step is about to consume, when a guard could stop it. A stop drops the step's gradients
-        and ends the run before the update, so the final checkpoint must not count the batches and noise the dropped
-        step drew: a resume from it would skip them instead of redoing the step."""
+        """Remember what a step is about to consume, while any step guard is installed (one of them could stop it).
+        A stop drops the step's gradients and ends the run before the update, so the final checkpoint must not count
+        the batches and noise the dropped step drew: a resume from it would skip them instead of redoing the step.
+        The copy is made at every step of such a run, not only of a run that is expected to stop: a guard does not
+        say whether it will, and the copy is small (the generators' states and the data source's position)."""
         if not self.ext.step_guards:
             self._step_begin_state = None
             return
