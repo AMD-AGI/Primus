@@ -1,0 +1,144 @@
+# AutoModel pre_trainer module config — Qwen-Image-2.1 text-to-image pretrain on
+# SYNTHETIC data (Primus backend: automodel).
+#
+# The diffusion recipe schema, wired for Qwen-Image-2.1:
+#   - data.dataloader -> fixed synthetic latents and Qwen3-VL text features, no
+#     dataset or encoder weights needed.
+#   - flow_matching.adapter_type -> qwen_image_21, AutoModel's own adapter. It runs
+#     one transformer call per sample, trimmed to that sample's prompt, so every
+#     rank makes local_batch_size calls per step whatever the prompt lengths.
+#
+# NOTE: do not declare a `model:` block here — it comes from the model preset.
+extends:
+  - ../module_base.yaml
+
+seed: 42
+
+wandb:
+  enable: false
+
+dist_env:
+  backend: nccl
+  timeout_minutes: 30
+
+step_scheduler:
+  global_batch_size: 16
+  local_batch_size: 2
+  ckpt_every_steps: 1000
+  num_epochs: 1000
+  log_remote_every_steps: 1
+  save_checkpoint_every_epoch: false
+
+data:
+  dataloader:
+    _target_: primus.backends.automodel.models.qwen_image_21.data.synthetic.SyntheticQwenImage21DataloaderConfig
+    # A fixed synthetic set, deterministic per index with distinct conditioning,
+    # so a loss that falls is evidence the model is learning these samples.
+    num_samples: 2048
+    in_channels: 64
+    # The res/16 latent grid, which the model takes unpatched: 64 x 64 is 1024 px
+    # and 4096 image tokens. Both sides must be even; override both for another
+    # resolution.
+    grid_h: 64
+    grid_w: 64
+    text_seq_len: 256
+    # null: every prompt is text_seq_len tokens. A smaller value draws each
+    # sample's length from [min_text_seq_len, text_seq_len], as a real cache has.
+    min_text_seq_len: null
+    text_dim: 4096
+    feature_scale: 0.1
+    latent_scale: 1.0
+    seed: 1234
+    # One text buffer for every sample: for throughput runs only, since it removes
+    # the overfit signal.
+    share_text_features: false
+    shuffle: true
+    # Every step gets a full batch, so all ranks make the same number of
+    # transformer calls.
+    drop_last: true
+    num_workers: 2
+    pin_memory: true
+
+optimizer:
+  _target_: torch.optim.AdamW
+  lr: 1e-4
+  weight_decay: 0.01
+  betas: [0.9, 0.999]
+  # fused AdamW (mutually exclusive with foreach).
+  foreach: false
+  fused: true
+
+performance:
+  check_loss: false
+  grad_clip_foreach: true
+
+lr_scheduler:
+  lr_decay_style: cosine
+  lr_warmup_steps: 0
+  min_lr: 1e-6
+
+# The values of AutoModel's Qwen-Image-2.1 finetune recipe, set explicitly. The
+# shift is the released scheduler config's dynamic exponential shift at 1024 px
+# (exp(mu) = 2.0 at 4096 image tokens, from its base 0.5 / max 0.9 shift over 256
+# to 8192 tokens). Other resolutions sample at a different shift, so override it
+# with the grid: 1.71 at 512 px (1024 image tokens).
+flow_matching:
+  adapter_type: qwen_image_21
+  timestep_sampling: logit_normal
+  logit_mean: 0.0
+  logit_std: 1.0
+  flow_shift: 2.0
+  mix_uniform_ratio: 0.0
+  # Qwen-Image-2.1 is sampled without classifier-free guidance. If this is ever
+  # raised, the adapter drops the text of the whole local batch at once and keeps
+  # each prompt's length and mask, so a dropped sample is a run of zero tokens at
+  # its prompt's length, not the empty prompt of unconditional inference.
+  cfg_dropout_prob: 0.0
+  sigma_min: 0.0
+  sigma_max: 1.0
+  num_train_timesteps: 1000
+  i2v_prob: 0.0
+  use_loss_weighting: false
+  log_interval: 100
+  summary_log_interval: 10
+
+fsdp:
+  tp_size: 1
+  # Qwen-Image-2.1 has no context-parallel plan, so cp_size must stay 1.
+  cp_size: 1
+  pp_size: 1
+  dp_replicate_size: 1
+  # dp_size intentionally unset: AutoModel derives it from the world size.
+  defer_fsdp_grad_sync: true
+  # ZeRO-2; `true` for ZeRO-3, which all-gathers every block once per sample,
+  # since the adapter makes one transformer call per sample. With activation
+  # checkpointing on and local_batch_size above 1, `true` adds the all-gathers
+  # but does not lower peak memory.
+  reshard_after_forward: false
+  # NOTE: inert while reshard_after_forward is false.
+  enable_fsdp2_prefetch: true
+  fsdp2_backward_prefetch_depth: 3
+  fsdp2_forward_prefetch_depth: 2
+  reduce_dtype: bfloat16
+  # AutoModel's per-layer compile covers all 32 transformer_blocks. Setting this to
+  # true needs no other change at a fixed prompt length; it is off only because
+  # checkpoint resume and export have been validated in eager mode only. With
+  # ragged prompts (min_text_seq_len below text_seq_len) and whole-block
+  # checkpointing, compile fails at the first backward.
+  enable_compile: false
+  # Checkpoints whole transformer blocks (the Qwen-Image-2.1 sidecar), not just
+  # each block's attention. It trades step time for memory: at the example's
+  # 1024 px and local batch 2 the model also fits on an MI355X with it off, which
+  # saves the recompute. Keep it on for larger batches or resolutions, or on GPUs
+  # with less memory.
+  activation_checkpointing: true
+
+checkpoint:
+  enabled: false
+  # Not optional even with `enabled: false`: the recipe's setup() calls
+  # os.makedirs() on this before it consults `enabled`, so "" aborts the run.
+  checkpoint_dir: /checkpoints/qwen_image_21_synthetic
+  model_save_format: safetensors
+  save_consolidated: final
+  diffusers_compatible: true
+  restore_from: null

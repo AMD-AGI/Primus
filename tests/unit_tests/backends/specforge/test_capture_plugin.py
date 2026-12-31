@@ -26,11 +26,13 @@ from primus.backends.specforge.online_launch import (
 @pytest.fixture
 def recipe(tmp_path):
     root = tmp_path / "SpecForge"
-    (root / "configs").mkdir(parents=True)
-    (root / "configs/draft.json").write_text('{"dflash_config":{"target_layer_ids":[1,8,15,22,29]}}')
+    (root / "specforge/config/draft").mkdir(parents=True)
+    (root / "specforge/config/draft/preset.yaml").write_text(
+        "architectures: [DFlashDraftModel]\nspec_config:\n  target_features: {hidden_size: 2560, target_layer_ids: [1,8,15,22,29]}"
+    )
     config = root / "run.yaml"
     config.write_text(
-        "model:\n  target_model_path: Qwen/Qwen3.5-4B\n  draft_model_config: configs/draft.json\n"
+        "model:\n  target_model_path: Qwen/Qwen3.5-4B\ndraft: specforge/config/draft/preset.yaml\n"
     )
     return SimpleNamespace(
         specforge_root=str(root),
@@ -294,10 +296,11 @@ def test_capture_preflight_checks_transport_only_for_default_entrypoint(
     monkeypatch.setattr(
         stack_preflight.shutil, "which", lambda name: "/bin/mooncake_master" if available else None
     )
-    monkeypatch.setitem(sys.modules, "sglang", SimpleNamespace(__version__="0.5.23"))
+    monkeypatch.setitem(sys.modules, "sglang", SimpleNamespace(__version__="1.0.0"))
     monkeypatch.setitem(sys.modules, "sglang.srt.server_args", SimpleNamespace(ServerArgs=object))
     monkeypatch.setitem(sys.modules, "aiter", SimpleNamespace())
     issues = stack_preflight.collect_issues(recipe, env={})
+    assert any("capture requires draft" in issue for issue in issues) is not custom
     assert bool(probes) is not custom
     assert ("bad plugin" in issues) is not custom
     assert any("mooncake_master is not on PATH" in issue for issue in issues) == (
@@ -355,3 +358,52 @@ def test_online_registration_failure_cleans_up_and_does_not_publish_urls(recipe,
         online_supervisor._start_local_sglang(settings, "192.0.2.1", "192.0.2.2", tmp_path, 0)
     assert stopped == started[::-1]
     assert not online_supervisor.sglang_url_path(str(tmp_path), 0).exists()
+
+
+@pytest.mark.parametrize(
+    "features",
+    [
+        "[",
+        "{}",
+        "{hidden_size: 1, target_layer_ids: []}",
+        "{hidden_size: 1, target_layer_ids: [-1]}",
+        "{hidden_size: 1, target_layer_ids: [1,1]}",
+        "{hidden_size: true, target_layer_ids: [1]}",
+        "{hidden_size: 0, target_layer_ids: [1]}",
+        "{hidden_size: small, target_layer_ids: [1]}",
+    ],
+)
+def test_invalid_draft_rejected(recipe, tmp_path, features):
+    preset = tmp_path / "invalid.yml"
+    preset.write_text("architectures: [DFlashDraftModel]\nspec_config:\n  target_features: " + features)
+    recipe.specforge_overrides = {"draft": str(preset)}
+    with pytest.raises(ValueError, match="target_features|target_layer_ids or hidden_size"):
+        online_settings(recipe, env={})
+
+
+def test_canonical_override_and_local_target_validation(recipe, tmp_path):
+    preset = tmp_path / "eagle.yaml"
+    preset.write_text(
+        "architectures: [Eagle3DraftModel]\nspec_config:\n  target_features: {hidden_size: 64, target_layer_ids: [1,3]}"
+    )
+    recipe.specforge_overrides = {"draft": str(preset), "model.draft_model_config": "ignored.json"}
+    settings = online_settings(recipe, env={})
+    assert settings["capture_layer_ids"] == (1, 3)
+    assert settings["capture_method"] == "eagle3"
+    recipe.specforge_online["target_model_path"] = str(tmp_path)
+    config = tmp_path / "config.json"
+    config.write_text('{"num_hidden_layers": 3}')
+    with pytest.raises(ValueError, match="depth"):
+        online_settings(recipe, env={})
+    config.write_text('{"text_config":{"hidden_size": 32}}')
+    with pytest.raises(ValueError, match="hidden_size"):
+        online_settings(recipe, env={})
+
+
+def test_canonical_checkout_discovery(tmp_path):
+    from primus.backends.specforge.argument_builder import resolve_specforge_root
+
+    (tmp_path / "specforge/config/draft").mkdir(parents=True)
+    (tmp_path / "pyproject.toml").touch()
+    params = SimpleNamespace(specforge_config=str(tmp_path / "examples/run.yaml"))
+    assert resolve_specforge_root(params, env={}) == tmp_path

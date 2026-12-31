@@ -69,21 +69,19 @@ source trees with `--no-deps` (SpecForge also uses `--ignore-requires-python`), 
 tensorboard dependencies, and runs the existing GPU-free smoke checks.
 Changing pins still requires rebuilding and validating the resulting runtime.
 
-On 2026-11-04, this image passed GPU-free build checks and a Primus Qwen3.5-4B
-DFlash online smoke test on MI355X: one capture GPU, one trainer GPU, 55 captured
-samples, and 20 training steps with finite losses. The server advertised the
-plugin backend, and the producer, consumer, and sidecars shut down successfully.
-Offline training also passed two steps using precomputed Qwen3.5-4B features.
-The temporary offline bridge below also passed fresh capture of four shards,
-resume without rewriting them, exact tensor parity between compressed and
-uncompressed output, and two training steps from the freshly captured features.
-This is functional validation; historical performance results predate the migration.
-The tested base-image digest was
-`sha256:4c9b1497e3793b2f5d216440688a53151ad67d656b8dcdc99311e79fbf734577`.
-Only MI355X has been validated with this pin; MI300X/MI325X are unvalidated.
-For another GPU architecture, select a compatible ROCm image with
-AITER and the plugin extension APIs. Stock older images that only support the
-capture patch are incompatible. Prefer an image digest when available.
+The image preloads `libgcc_s.so.1` to prevent a Mooncake TCP client abort
+during shutdown. It also adjusts two SpecForge kernel options at build time.
+For PyTorch before 2.11, it omits the redundant Triton backend selector that
+Inductor emits as an undefined constant. For split attention, it uses IEEE
+dot precision because ROCm Triton rejects TF32 on MI355X. The build checks
+the expected source patterns so upstream changes trigger a review.
+
+The December 15 images use SGLang 1.0.0 on ROCm 7.2.0 for MI30x and MI35x.
+The earlier MI35x build with SpecForge `c08d14d3` passed a single-node Qwen3.5-4B DFlash smoke test on two
+MI355X GPUs. Fresh offline capture retained all 48 examples, and the online
+producer captured 48 prompts without failures. Offline and online training each
+saved a step-2 checkpoint with finite draft weights. This check covers neither
+convergence nor multi-node operation. The MI30x build remains untested.
 
 Primus online mode enables `SPECFORGE_SPEC_CAPTURE=1` in each capture server and
 adds `specforge_spec_capture` to an existing `SGLANG_PLUGINS` allowlist. It sends
@@ -93,35 +91,23 @@ or `DISAGG_SERVER_CAPTURE=patch` setting before migrating. Primus owns the captu
 flags; remove legacy capture flags from `sglang_extra_args`.
 
 Preflight checks plugin capabilities and requires the SGLang version prefix
-`0.5.23`. `PRIMUS_SPECFORGE_PIN_SGLANG` can override that prefix (an empty value
-disables only the version check). Capability checks still apply to online mode.
-Offline training does not require the server capture plugin. Default offline
-capture uses it through the bridge below. The `0.5.23` version prefix alone
-is insufficient: stock `v0.5.23` lacks the forward-observer/deferred-response
-APIs from [SGLang PR #43450](https://github.com/sgl-project/sglang/pull/43450)
-that this pinned nightly includes.
+1.0.0 by default. PRIMUS_SPECFORGE_PIN_SGLANG can override that prefix.
+An empty value disables only the version check. Offline training from existing
+shards needs no capture plugin.
 
-## Temporary offline capture bridge
+## Offline capture
 
-The pinned SpecForge native offline
-adapter requires `parallel_state_wrapper.ParallelState`, which this nightly
-does not provide. Primus therefore defaults capture to
-`primus.backends.specforge.offline_capture`, which replaces the preparation
-script's target factory with its plugin client and Mooncake store. SpecForge
-still owns tokenization, capture layers, loss masks, vocabulary mapping, shard
-writing, compression, and resume. Only the worker's imported preparation module
-is adapted; the SpecForge and SGLang source trees are unchanged.
+Primus starts a loopback Mooncake master and plugin-enabled SGLang server
+for each local TP group. One CPU worker per group runs SpecForge's native
+prepare_hidden_states.py with the server URL and Mooncake environment.
+The server owns TP, so tp_size must divide nproc_per_node on each node.
+Primus closes both services on exit. A custom specforge_capture.script
+continues to bypass the launcher.
 
-Each local TP group owns a loopback SGLang server and Mooncake master. Capture
-reads host tensors, frees the store objects after each batch, and closes sidecars
-on success or failure. TP must fit within one node and divide `nproc_per_node`;
-data parallel capture can span nodes. ROCr allocation masks are preserved.
-An explicit `specforge_capture.script` continues to select a custom script.
-
-Once SpecForge ships native plugin-backed offline preparation, update
-`SPECFORGE_REF`, restore the upstream capture entry point in the argument builder,
-and remove `offline_capture.py` and its bridge tests/help smoke check. No capture
-YAML or shard-format migration should be needed.
+Use the canonical draft YAML preset in the capture and training recipes.
+Replace legacy strategy and draft_model_config capture fields with draft.
+Convert older training weights with SpecForge's scripts/convert_legacy_checkpoint.py
+before importing them through initialization.checkpoint.
 
 ## CI image publication
 

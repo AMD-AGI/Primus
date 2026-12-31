@@ -4,8 +4,8 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""DDP head buckets: a bucket ramp for the first-forward parameters, and their param all-gathers dispatched
-after the optimizer step.
+"""DDP head buckets: a bucket ramp for the first-forward parameters, their param all-gathers dispatched after
+the optimizer step, and (optionally) the head parameters stepped first.
 
 **Head-bucket ramp** (``ddp_head_bucket_size: H``, ``ddp_head_bucket_ramp: r``). Megatron forms buckets
 walking the parameters in reverse (backprop) order and closes one every ``bucket_size`` elements, so the
@@ -37,12 +37,22 @@ dispatched yet. With virtual pipeline stages and ``align_param_gather``, the int
 ``param_sync_func`` asks for each chunk's gathers again before its first forward; a bucket group whose
 after-the-step gather is still outstanding is skipped there (``skip_dispatched_after_step``).
 
+**Head first** (``optimizer_head_first: N``, with the above). The head groups' gathers above still start only
+after the whole optimizer step. With N > 0 the parameters of the first N bucket groups are stepped first,
+their gathers dispatched, then the rest stepped, so the head gathers run under the rest of the step. Adam is
+elementwise, so the update is unchanged; each param group's step counter still advances once per step. Needs
+an optimizer that writes the model parameters itself (the precision-aware optimizer without FP8/NVFP4
+main-param handling), so the head parameters are final before their gather. Composes with
+``PRIMUS_FUSED_ADAM_CLIP=1``: both sub-steps clip with the step's device gradient norm. It helps when the first
+forward's parameter all-gathers are exposed right after the optimizer step; where they are already hidden, the
+second optimizer launch pass is pure cost, so it is opt-in.
+
 **Checkpoints.** The ramp changes the bucket layout. Megatron's per-bucket distributed-optimizer checkpoint
 format (``dist_ckpt_optim_fully_reshardable`` unset or false) records each bucket's size, so a checkpoint
 saved with one ``ddp_head_bucket_size`` / ``ddp_head_bucket_ramp`` (or ``ddp_bucket_size``) fails to load with
 another. Save with ``dist_ckpt_optim_fully_reshardable: true`` to resume across a change.
 
-Both are off by default.
+All three are off by default.
 """
 
 import bisect
@@ -182,8 +192,91 @@ def patch_ddp_head_bucket(ctx: PatchContext) -> None:
 
 
 # ------------------------------------------------------------------------------------------------------------
-# Param gathers after the optimizer step
+# Param gathers after the optimizer step, head first
 # ------------------------------------------------------------------------------------------------------------
+
+
+# Attributes of the inner optimizer set before ``step`` and cleared by it: TE FusedAdam under
+# PRIMUS_FUSED_ADAM_CLIP (te_patches/fused_adam_clip_patches.py) takes the device gradient norm this way.
+_CARRIED_STEP_STATE = ("_primus_clip_norm", "_primus_clip_max_norm", "_primus_grad_prescale")
+
+
+def split_optimizer_step(opt, inner_step, head_ids, between, *args, partition=None, **kwargs):
+    """One optimizer step as two: ``inner_step(*args, **kwargs)`` on the params whose ``id`` is in
+    ``head_ids``, ``between()``, then ``inner_step(*args, **kwargs)`` on the rest; returns the second call's
+    result. Adam is elementwise, so the result is the same as one full step. Each param group's step counter
+    (TE FusedAdam keeps it per group and skips empty groups) advances once, as in one full step, and only if
+    both halves returned: a step that raises leaves the counters as they were.
+
+    Per-step state an optimizer consumes and clears in its ``step`` (``PRIMUS_FUSED_ADAM_CLIP``'s device
+    gradient norm, clip value and gradient prescale, ``_CARRIED_STEP_STATE``) is restored before the second
+    sub-step, so both halves see the same values, as one full step would.
+
+    ``partition`` is an optional dict that keeps each group's head / rest param lists between calls (the
+    groups' param lists do not change from step to step).
+    """
+    saved = [(pg, pg["params"], pg.get("step")) for pg in opt.param_groups]
+    carried = {k: vars(opt)[k] for k in _CARRIED_STEP_STATE if k in vars(opt)}
+    parts = []
+    for pg, ps, _ in saved:
+        cached = partition.get(id(pg)) if partition is not None else None
+        if cached is None or cached[0] is not ps or cached[1] != len(ps):
+            cached = (
+                ps,
+                len(ps),
+                [p for p in ps if id(p) in head_ids],
+                [p for p in ps if id(p) not in head_ids],
+            )
+            if partition is not None:
+                partition[id(pg)] = cached
+        parts.append(cached)
+    done = False
+    try:
+        for (pg, _, _), part in zip(saved, parts):
+            pg["params"] = part[2]
+        inner_step(*args, **kwargs)
+        between()
+        for k, v in carried.items():
+            setattr(opt, k, v)
+        for (pg, _, st), part in zip(saved, parts):
+            pg["params"] = part[3]
+            if st is None:
+                pg.pop("step", None)
+            else:
+                pg["step"] = st
+        result = inner_step(*args, **kwargs)
+        done = True
+        return result
+    finally:
+        for pg, ps, st in saved:
+            pg["params"] = ps
+            if done and ps:
+                pg["step"] = (st or 0) + 1
+            elif st is None:
+                pg.pop("step", None)
+            else:
+                pg["step"] = st
+
+
+def head_first_unsupported_reason(config, inner) -> str:
+    """Why :func:`split_optimizer_step` cannot split this optimizer's step, or ``""``.
+
+    The split rewrites the inner optimizer's ``param_groups`` and per-group ``step`` between two calls, which
+    is right for Transformer Engine's FusedAdam (a per-group step that skips empty groups). Torch Adam / AdamW
+    keep a per-param step and are not supported, nor is an optimizer that keeps its step state elsewhere (e.g.
+    the CPU-offload hybrid optimizer) or one that captures the step in a CUDA graph.
+    """
+    if getattr(config, "optimizer_cpu_offload", False):
+        return "optimizer_cpu_offload (the hybrid CPU/GPU optimizer keeps its own step state)"
+    if getattr(inner, "capturable", False) or getattr(config, "optimizer_cuda_graph", False):
+        return "a capturable optimizer step (optimizer_cuda_graph)"
+    try:
+        from transformer_engine.pytorch.optimizers import FusedAdam
+    except Exception:  # pylint: disable=broad-except
+        return "an optimizer without Transformer Engine (only its FusedAdam is supported)"
+    if not isinstance(inner, FusedAdam):
+        return f"inner optimizer {type(inner).__name__} (supported: Transformer Engine FusedAdam)"
+    return ""
 
 
 def forward_groups(opt, k):
@@ -201,6 +294,21 @@ def forward_groups(opt, k):
             groups = [g for g in reversed(chunk_groups) if any(id(b) in own for b in g.buckets)]
             out += groups if k < 0 else groups[:k]
     return out
+
+
+def head_shard_ids(opt, k):
+    """ids of the optimizer's (shard) params whose model params are in the first ``k`` bucket groups."""
+    head = set()
+    for g in forward_groups(opt, k):
+        head |= g.params
+    ids = set()
+    for models, shards in (
+        (opt.model_float16_groups, opt.shard_float16_groups),
+        (opt.model_fp32_groups, opt.shard_fp32_groups),
+    ):
+        for mg, sg in zip(models, shards):
+            ids.update(id(s) for m, s in zip(mg, sg) if m in head and s is not None)
+    return ids
 
 
 _STALE = [0]
@@ -287,7 +395,12 @@ def quiet_next_dispatched_warning(orig_finish_param_sync):
 def _gather_after_optimizer_enabled(ctx: PatchContext) -> bool:
     args = get_args(ctx)
     n = int(getattr(args, "ddp_param_gather_after_optimizer", 0) or 0)
+    head_first = int(getattr(args, "optimizer_head_first", 0) or 0)
+    if head_first < 0:
+        raise ValueError(f"optimizer_head_first must be 0 (off) or a positive count, got {head_first}")
     if n == 0:
+        if head_first > 0:
+            raise ValueError("optimizer_head_first needs ddp_param_gather_after_optimizer (-1 or >= N)")
         return False
     if n < -1:
         raise ValueError(
@@ -304,6 +417,13 @@ def _gather_after_optimizer_enabled(ctx: PatchContext) -> bool:
         # The MLPerf warmup restores the parameters from a snapshot after its last optimizer step, while that
         # step's param all-gathers may still be writing into the parameter buffer.
         raise ValueError("ddp_param_gather_after_optimizer is not supported with warmup_train_steps > 0")
+    if head_first > 0 and 0 < n < head_first:
+        raise ValueError("optimizer_head_first: N needs ddp_param_gather_after_optimizer -1 or >= N")
+    if head_first > 0:
+        if getattr(args, "optimizer_cpu_offload", False):
+            raise ValueError("optimizer_head_first is not supported with optimizer_cpu_offload")
+        if not getattr(args, "use_precision_aware_optimizer", False):
+            raise ValueError("optimizer_head_first needs use_precision_aware_optimizer: true")
     if getattr(args, "qk_clip", False):
         raise ValueError(
             "ddp_param_gather_after_optimizer is not supported with qk_clip: clip_qk rewrites the QKV weights "
@@ -325,6 +445,7 @@ def patch_param_gather_after_step(ctx: PatchContext) -> None:
 
     args = get_args(ctx)
     n = int(args.ddp_param_gather_after_optimizer)
+    head_first = int(getattr(args, "optimizer_head_first", 0) or 0)
     orig = DistributedOptimizer.step_with_ready_grads
     if getattr(orig, "_primus_param_gather_after_step", False):
         return
@@ -335,6 +456,17 @@ def patch_param_gather_after_step(ctx: PatchContext) -> None:
             raise RuntimeError(
                 "ddp_param_gather_after_optimizer: reuse_grad_buf_for_mxfp8_param_ag is not supported"
             )
+        if head_first > 0 and not getattr(
+            self.config, "use_precision_aware_optimizer_no_fp8_or_ds_fp8", False
+        ):
+            raise RuntimeError(
+                "optimizer_head_first needs the precision-aware optimizer writing the model params itself "
+                "(use_precision_aware_optimizer without FP8/NVFP4 main-param handling): otherwise the head "
+                "params are copied back only after the whole step, after their gathers"
+            )
+        reason = head_first_unsupported_reason(self.config, self.optimizer) if head_first > 0 else ""
+        if reason:
+            raise RuntimeError(f"optimizer_head_first does not support {reason}")
         self._primus_param_gather_after_step_checked = True
 
     def step_with_ready_grads(self):
@@ -347,7 +479,32 @@ def patch_param_gather_after_step(ctx: PatchContext) -> None:
         # be complete first, or it could read or write them concurrently.
         for g in forward_groups(self, -1):
             finish_stale_gather(g)
-        ok = orig(self)
+        if head_first > 0:
+            if getattr(self, "_primus_head_shard_ids", None) is None:
+                self._primus_head_shard_ids = head_shard_ids(self, head_first)
+                self._primus_head_groups = forward_groups(self, head_first)
+                self._primus_head_partition = {}
+            opt = self.optimizer
+            own = vars(opt).get("step")  # an instance-level step (e.g. a compiled one) is restored as it was
+            inner_step = opt.step
+            opt.step = lambda *a, **kw: split_optimizer_step(
+                opt,
+                inner_step,
+                self._primus_head_shard_ids,
+                lambda: dispatch_param_gathers(self._primus_head_groups),
+                *a,
+                partition=self._primus_head_partition,
+                **kw,
+            )
+            try:
+                ok = orig(self)
+            finally:
+                if own is None:
+                    del opt.step
+                else:
+                    opt.step = own
+        else:
+            ok = orig(self)
         if ok:
             dispatch_param_gathers(forward_groups(self, n))
         return ok
@@ -362,4 +519,5 @@ def patch_param_gather_after_step(ctx: PatchContext) -> None:
     log_rank_0(
         "[Patch:megatron.optimizer.param_gather_after_step] dispatching "
         f"{'all' if n < 0 else n} bucket group(s) per model chunk after the step"
+        + (f"; stepping the first {head_first} group(s)' params first" if head_first > 0 else "")
     )

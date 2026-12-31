@@ -9,7 +9,8 @@
 ``PRIMUS_OPTFUSE=1`` (default off) on gfx950. Requires ``PRIMUS_FUSED_ADAM_CLIP=1``,
 ``PRIMUS_FUSED_ADAM_BF16_WRITEBACK=1`` and the fused direct-QDQ de-oscillation
 (``fp4`` + ``weight_deosc`` + ``weight_deosc_fusion`` + ``weight_deosc_direct_qdq``), and refuses
-``PRIMUS_FUSED_ADAM_EXPERT_GRAD_SCALE=1`` (its kernel takes no gradient prescale). Every
+``PRIMUS_FUSED_ADAM_EXPERT_GRAD_SCALE=1`` and ``PRIMUS_FUSED_ADAM_TOKEN_GRAD_SCALE=1`` (its kernel
+takes no gradient prescale) and ``optimizer_head_first`` (a step split in two halves). Every
 requirement is checked when the patch is installed.
 
 Stock tail (after the gradient norm): one Adam pass over the whole FP32 shard
@@ -452,6 +453,12 @@ def _install() -> None:
                     bias_correction,
                     weight_decay,
                 )
+            if float(self._primus_grad_prescale) != 1.0:
+                # Install refuses the switches that set one; the fused kernel applies none.
+                raise RuntimeError(
+                    "PRIMUS_OPTFUSE=1 cannot apply a gradient prescale "
+                    f"({float(self._primus_grad_prescale)}); set PRIMUS_OPTFUSE=0"
+                )
             fused, rest = [], []
             for i, p in enumerate(tensor_lists[1]):
                 (fused if p.data_ptr() in plan else rest).append(i)
@@ -643,17 +650,22 @@ def patch_optfuse(ctx: PatchContext) -> None:
         raise RuntimeError("PRIMUS_OPTFUSE=1 requires PRIMUS_FUSED_ADAM_CLIP=1")
     if os.environ.get("PRIMUS_FUSED_ADAM_BF16_WRITEBACK", "0") != "1":
         raise RuntimeError("PRIMUS_OPTFUSE=1 requires PRIMUS_FUSED_ADAM_BF16_WRITEBACK=1")
-    if os.environ.get("PRIMUS_FUSED_ADAM_EXPERT_GRAD_SCALE", "0") == "1":
-        raise RuntimeError(
-            "PRIMUS_OPTFUSE=1 does not support PRIMUS_FUSED_ADAM_EXPERT_GRAD_SCALE=1 "
-            "(its kernel applies no gradient prescale)"
-        )
+    for name in ("PRIMUS_FUSED_ADAM_EXPERT_GRAD_SCALE", "PRIMUS_FUSED_ADAM_TOKEN_GRAD_SCALE"):
+        if os.environ.get(name, "0") == "1":
+            raise RuntimeError(
+                f"PRIMUS_OPTFUSE=1 does not support {name}=1 (its kernel applies no gradient prescale)"
+            )
     if gfx_arch() != "gfx950":
         raise RuntimeError(f"PRIMUS_OPTFUSE=1 requires gfx950, got {gfx_arch() or 'no GPU'!r}")
     args = get_args(ctx)
     for name in ("fp4", "weight_deosc", "weight_deosc_fusion", "weight_deosc_direct_qdq"):
         if not getattr(args, name, False):
             raise RuntimeError(f"PRIMUS_OPTFUSE=1 requires {name}: true")
+    if int(getattr(args, "optimizer_head_first", 0) or 0) > 0:
+        raise RuntimeError(
+            "PRIMUS_OPTFUSE=1 does not support optimizer_head_first (it steps Adam in two halves; "
+            "set optimizer_head_first: 0)"
+        )
     if not is_primus_turbo_can_patch(ctx):
         raise RuntimeError(
             "PRIMUS_OPTFUSE=1 requires the Primus-Turbo patches (its de-oscillation operators)"

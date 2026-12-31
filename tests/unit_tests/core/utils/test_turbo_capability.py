@@ -5,6 +5,7 @@
 ###############################################################################
 
 import importlib
+import importlib.machinery
 import sys
 
 import pytest
@@ -41,11 +42,25 @@ OLD_LAYOUT = ("flydsl/attention/gfx1250", "flydsl/mega/gfx1250")
 OLD_GROUPED_GEMM = "primus_turbo/flydsl/grouped_gemm/grouped_gemm_bf16_kernel_gfx1250.py"
 
 
+def _supplies_primus_turbo(finder) -> bool:
+    """Whether ``finder``, an import hook other than the sys.path one, resolves ``primus_turbo``.
+    An editable install of Primus-Turbo adds such a hook to sys.meta_path. It maps every
+    ``primus_turbo.*`` name to its own checkout, whatever package was imported, so it would fill in
+    the modules a fake package below leaves out on purpose."""
+    if finder is importlib.machinery.PathFinder or not hasattr(finder, "find_spec"):
+        return False
+    try:
+        return finder.find_spec("primus_turbo", None) is not None
+    except Exception:  # noqa: BLE001  a hook that cannot answer does not supply it
+        return False
+
+
 @pytest.fixture
 def turbo(monkeypatch, tmp_path):
-    """Put a fake Primus-Turbo first on sys.path, in place of an installed one."""
+    """Put a fake Primus-Turbo first on sys.path, in place of an installed one (editable included)."""
     for name in [m for m in sys.modules if m == "primus_turbo" or m.startswith("primus_turbo.")]:
         monkeypatch.delitem(sys.modules, name)
+    monkeypatch.setattr(sys, "meta_path", [f for f in sys.meta_path if not _supplies_primus_turbo(f)])
     monkeypatch.syspath_prepend(str(tmp_path))
     turbo_has.cache_clear()
     yield tmp_path

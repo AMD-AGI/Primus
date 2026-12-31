@@ -21,7 +21,7 @@ def test_data_parallel_ranks_draw_different_noise():
     draws = []
     with torch.random.fork_rng():
         for dp_rank in (0, 1):
-            trainer_module.seed_training_rng_per_dp_rank(1234, dp_rank)
+            trainer_module.seed_training_rng_per_dp_rank(1234, dp_rank, 0)
             draws.append(torch.rand(8))
 
     assert not torch.equal(draws[0], draws[1])
@@ -29,17 +29,24 @@ def test_data_parallel_ranks_draw_different_noise():
 
 def test_the_same_rank_draws_the_same_noise():
     with torch.random.fork_rng():
-        trainer_module.seed_training_rng_per_dp_rank(1234, 3)
+        trainer_module.seed_training_rng_per_dp_rank(1234, 3, 0)
         first = torch.rand(8)
-        trainer_module.seed_training_rng_per_dp_rank(1234, 3)
+        trainer_module.seed_training_rng_per_dp_rank(1234, 3, 0)
         second = torch.rand(8)
 
     assert torch.equal(first, second)
 
 
-def test_the_offset_matches_flux():
-    with torch.random.fork_rng():
-        assert trainer_module.seed_training_rng_per_dp_rank(1234, 2) == 1434
+def _wan_trainer():
+    return SimpleNamespace(
+        _training_rng_seeded=False,
+        _forward_step_count=0,
+        scheduler=None,
+        timestep_window=None,
+        boundary_timestep=None,
+        loss_weighting="uniform",
+        runtime_state=None,
+    )
 
 
 def test_forward_step_seeds_once_from_the_data_parallel_rank(monkeypatch):
@@ -50,25 +57,42 @@ def test_forward_step_seeds_once_from_the_data_parallel_rank(monkeypatch):
     monkeypatch.setattr(
         trainer_module,
         "seed_training_rng_per_dp_rank",
-        lambda seed, dp_rank: seeds.append((seed, dp_rank)) or seed,
+        lambda seed, dp_rank, iteration: seeds.append((seed, dp_rank, iteration)) or seed,
     )
     monkeypatch.setattr(parallel_state, "get_data_parallel_rank", lambda: 3)
-    monkeypatch.setattr(megatron.training, "get_args", lambda: SimpleNamespace(seed=1234))
+    monkeypatch.setattr(megatron.training, "get_args", lambda: SimpleNamespace(seed=1234, iteration=500))
     monkeypatch.setattr(wan_forward_step, "wan_forward_step_func", lambda *a, **k: (None,) * 6 + ({},))
 
-    trainer = SimpleNamespace(
-        _training_rng_seeded=False,
-        _forward_step_count=0,
-        scheduler=None,
-        timestep_window=None,
-        boundary_timestep=None,
-        loss_weighting="uniform",
-        runtime_state=None,
-    )
+    trainer = _wan_trainer()
     model = SimpleNamespace(training=True)
 
     trainer_module.WanPretrainTrainer.forward_step(trainer, iter(()), model)
     trainer_module.WanPretrainTrainer.forward_step(trainer, iter(()), model)
 
-    assert seeds == [(1234, 3)]
+    assert seeds == [(1234, 3, 500)]
     assert trainer._training_rng_seeded is True
+
+
+def test_resumed_forward_step_does_not_replay_step0_draws(monkeypatch):
+    import megatron.training
+    from megatron.core import parallel_state
+
+    monkeypatch.setattr(parallel_state, "get_data_parallel_rank", lambda: 1)
+    monkeypatch.setattr(
+        wan_forward_step,
+        "wan_forward_step_func",
+        lambda *a, **k: (torch.rand(8),) + (None,) * 5 + ({},),
+    )
+
+    def first_step_draws(iteration):
+        monkeypatch.setattr(
+            megatron.training, "get_args", lambda: SimpleNamespace(seed=1234, iteration=iteration)
+        )
+        noise_pred, _ = trainer_module.WanPretrainTrainer.forward_step(
+            _wan_trainer(), iter(()), SimpleNamespace(training=True)
+        )
+        return noise_pred
+
+    with torch.random.fork_rng():
+        assert torch.equal(first_step_draws(0), first_step_draws(0))
+        assert not torch.equal(first_step_draws(0), first_step_draws(500))

@@ -44,6 +44,7 @@ def _convert(hf_dir: Path, output: Path) -> None:
         tensor_parallel_size=1,
         pipeline_parallel_size=1,
         expert_parallel_size=1,
+        ckpt_format="torch",
     )
 
 

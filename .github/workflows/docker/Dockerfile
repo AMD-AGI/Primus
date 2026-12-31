@@ -130,6 +130,12 @@ RUN if [ "$PRIMUS_TURBO_FRAMEWORK" != "JAX" ]; then \
     rm -rf /tmp/rocm-libraries; \
     fi
 
+# GPU_ARCHS above lists both targets for the builds. At run time aiter reads it to
+# tell which GPU it is on, and from a list it takes the last entry, so an MI300X
+# would be treated as gfx950 (gfx950 attention backward settings, bf16 atomics).
+# "native" makes aiter detect the GPU, as in the release images.
+ENV GPU_ARCHS=native
+
 # Set the default working directory
 WORKDIR /opt
 

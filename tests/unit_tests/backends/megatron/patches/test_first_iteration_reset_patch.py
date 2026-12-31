@@ -238,7 +238,13 @@ def test_megatron_training_log_matches_the_fake():
     spec = importlib.util.find_spec("megatron")
     if spec is None or not spec.submodule_search_locations:
         pytest.skip("Megatron-LM is not importable")
-    path = Path(next(iter(spec.submodule_search_locations))) / "training" / "training.py"
+    # ``megatron`` is a namespace package that can span several directories (e.g.
+    # megatron-energon installs megatron/energon into site-packages), so use the one that
+    # holds Megatron-LM's training.py rather than the first.
+    candidates = [Path(p) / "training" / "training.py" for p in spec.submodule_search_locations]
+    path = next((p for p in candidates if p.is_file()), None)
+    if path is None:
+        pytest.skip("Megatron-LM's megatron/training/training.py is not on the path")
     text = path.read_text()
     (fn,) = [
         node

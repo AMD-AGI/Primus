@@ -692,3 +692,19 @@ def test_string_flags_are_parsed_not_truthy():
     )
     with pytest.raises(ValueError, match="use_precision_aware_optimizer"):
         mc._bytes_per_param(SimpleNamespace(use_precision_aware_optimizer="ture", **pa))
+
+
+def test_the_suggested_tp_divides_the_vision_tower():
+    # review of #1659: with the tower, a TP its 16 heads do not split (6 GPUs per node) is not
+    # suggested, since MuseSparkTransformerConfig would refuse it
+    from primus.backends.megatron.core.models.muse_spark.memory_check import (
+        _vision_tp_ok,
+        suggest_layout,
+    )
+    from primus.backends.megatron.core.models.muse_spark.vision_fields import (
+        RELEASED_VISION,
+    )
+
+    assert _vision_tp_ok(RELEASED_VISION, 8) and not _vision_tp_ok(RELEASED_VISION, 6)
+    hint = suggest_layout(_a(muse_spark_vision=True), 288 * 10**9, n_gpus_per_node=6)
+    assert hint is None or hint["tp"] != 6

@@ -216,8 +216,7 @@ def _start_local_sglang(
         for index in range(int(settings["server_count"])):
             gpus = server_gpu_group(settings["server_gpus"], index, int(settings["server_tp"]))
             server_env = capture_server_env(_merge_env(mooncake_env(head_ip, settings, local_ip), gpus))
-            if settings.get("single_node"):
-                server_env.setdefault("MOONCAKE_GLOBAL_SEGMENT_SIZE", str(MOONCAKE_SEGMENT_BYTES))
+            server_env.setdefault("MOONCAKE_GLOBAL_SEGMENT_SIZE", str(MOONCAKE_SEGMENT_BYTES))
             log_path = log_root / f"sglang-server-{capture_rank}-{index}.log"
             proc = _popen(sglang_server_argv(index, settings), server_env, log_path)
             servers.append(proc)

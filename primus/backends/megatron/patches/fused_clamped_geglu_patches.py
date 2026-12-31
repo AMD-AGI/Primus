@@ -13,6 +13,14 @@ With ``fused_clamped_geglu`` Megatron ``MLP``'s eager clamped quick-GEGLU branch
 Only MLPs that reach Megatron's eager GLU branch with ``quick_gelu`` and a clamp bound
 are affected (no TE activation module, no bias-activation fusion, no FP8 / FP4, no
 per-token scale); everything else runs Megatron's forward.
+
+MXFP8 that Primus-Turbo's GEMMs quantize on gfx1250 (``turbo_mxfp8_on_gfx1250``) is the
+exception to "no FP8". TransformerEngine's MXFP8 autocast stays off there
+(``fp8_utils.get_fp8_context``), so ``linear_fc1`` hands the activation a BF16 tensor as in a
+BF16 run: Primus-Turbo's linear quantizes inside its GEMM and returns BF16, and with
+``use_turbo_gemm`` off it is TransformerEngine's linear, which computes BF16. The dense and
+shared-expert MLPs take the kernel too. A ``linear_fc1`` that returns anything but the
+input's dtype stops the run in ``forward`` instead of feeding the kernel.
 """
 
 from __future__ import annotations
@@ -26,6 +34,9 @@ from primus.core.utils.module_utils import log_rank_0
 
 _PATCH_KEY = "megatron.mlp.fused_clamped_geglu"
 _DECISION_LOGGED = False
+# Whether this run's FP8 is MXFP8 quantized by Primus-Turbo's GEMMs on gfx1250, where
+# TransformerEngine's autocast stays off (turbo_mxfp8_on_gfx1250); set each time the patch is applied.
+_TURBO_MXFP8 = False
 
 
 def _mlp_eligible(mlp) -> bool:
@@ -42,7 +53,7 @@ def _mlp_eligible(mlp) -> bool:
         and getattr(cfg, "activation_func_clamp_value", None) is not None
         and not getattr(cfg, "use_te_activation_func", False)
         and not cfg.bias_activation_fusion
-        and not getattr(cfg, "fp8", None)
+        and (not getattr(cfg, "fp8", None) or _TURBO_MXFP8)
         and not getattr(cfg, "fp4", None)
     )
     return mlp._primus_fused_clamped_geglu
@@ -110,6 +121,9 @@ def _install() -> None:
     condition=lambda ctx: bool(getattr(get_args(ctx), "fused_clamped_geglu", False)),
 )
 def patch_fused_clamped_geglu(ctx: PatchContext) -> None:
-    del ctx
+    global _TURBO_MXFP8
+    from primus.backends.megatron.patches.turbo.utils import turbo_mxfp8_on_gfx1250
+
+    _TURBO_MXFP8 = turbo_mxfp8_on_gfx1250(get_args(ctx))
     _install()
     log_rank_0(f"[Patch:{_PATCH_KEY}] installed; the first eligible MLP logs which path it takes")

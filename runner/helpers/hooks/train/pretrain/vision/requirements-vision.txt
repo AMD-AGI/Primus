@@ -6,5 +6,12 @@ safetensors
 lightning>=2.5.0
 lpips
 h5py
-opencv-python
+opencv-python==4.10.0.84
 imageio
+mlperf-logging @ git+https://github.com/mlcommons/logging.git@6.1.0-rc2
+# MapAnything dependencies not pre-installed in rocm/primus:v26.9
+uniception==0.1.7
+python-box
+trimesh
+plyfile
+orjson

@@ -102,7 +102,6 @@ def _stock_adam(ext, c, grad, step, mode, grad_norm, max_norm):
         grad_norm,
         max_norm,
         1.0,
-        0,
     )
 
 

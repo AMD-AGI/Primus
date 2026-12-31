@@ -97,7 +97,11 @@ modules:
       # BF16 gradient buffer and Adam moments, as in the MI455X DeepSeek-V3 recipe. On the
       # one-GPU M3.1-Flash proxy (4 layers, GBS 8): 402 -> 372 ms per step, peak 200 -> 117 GB.
       # Not bit-identical to FP32 main grads (iteration-6 lm loss 11.95907 vs 11.95885).
-      # Needs PRIMUS_FUSED_ADAM_CLIP=0, the launcher's default.
+      # With PRIMUS_FUSED_ADAM_CLIP=1 (Primus's HIP Adam; the launcher's default is 0) these
+      # lines also need PRIMUS_FUSED_ADAM_MCORE_MASTER=1, which in turn needs
+      # use_precision_aware_optimizer and an FP32 main_params_dtype. The M3.1-Flash experiments'
+      # `env:` block sets both switches, so turning use_precision_aware_optimizer off there
+      # needs that block changed too.
       use_precision_aware_optimizer: true
       main_grads_dtype: bf16
       exp_avg_dtype: bf16

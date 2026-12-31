@@ -9,7 +9,9 @@
 * fp32 params in a bf16 model: the optimizer state ids follow the optimizer's real order
   (upstream numbers them from ``float16_groups`` only and maps a state to the wrong param);
 * a non-distributed optimizer checkpoint saved with another number of chained optimizers
-  (expert parallel on / off) loads: single -> chain, chain -> single, else upstream.
+  (expert parallel on / off) loads: single -> chain, chain -> single, else upstream;
+* the distributed optimizer's checkpoint index (``model_param_group_index_map``) follows its
+  param groups' order, fp32 params first (upstream numbers them in grad-buffer order).
 """
 
 from types import SimpleNamespace
@@ -427,6 +429,7 @@ def test_the_copy_runs_the_gtp_backfill_with_the_optimizer_order(monkeypatch):
     [
         "megatron.muse_spark.fp16_optimizer_fp32_param_ckpt",
         "megatron.muse_spark.chained_optimizer_relayout_load",
+        "megatron.muse_spark.dist_optimizer_fp32_param_index",
     ],
 )
 @pytest.mark.parametrize("model_type, expected", [("muse_spark", True), ("glm5_next", False), ("gpt", False)])
@@ -441,3 +444,137 @@ def test_the_patches_are_registered_for_muse_spark_only(name, model_type, expect
         extra={"module_config": SimpleNamespace(params=SimpleNamespace(model_type=model_type))},
     )
     assert bool(registered.condition(ctx)) is expected
+
+
+def _dist_optimizer(precision_aware=False):
+    """A distributed optimizer's checkpoint-side state as Megatron builds it, with upstream's
+    own ``_build_optimizer_group_ranges``: one grad-buffer bucket in the order [w0 (bf16),
+    gate (fp32), w1 (bf16)], and the param group in Megatron's order [gate's shard, main of w0,
+    main of w1] (fp32 shards first). Adam state distinct per param (its own fill value)."""
+    from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
+
+    w0 = torch.nn.Parameter(torch.ones(3, dtype=torch.bfloat16))
+    gate = mark_muse_spark_param(torch.nn.Parameter(torch.ones(2)))
+    w1 = torch.nn.Parameter(torch.ones(5, dtype=torch.bfloat16))
+    order = [w0, gate, w1]
+    main0, main1 = torch.nn.Parameter(torch.zeros(3)), torch.nn.Parameter(torch.zeros(5))
+    gate_shard = gate.detach().view(-1)
+    shard0, shard1 = w0.detach().view(-1), w1.detach().view(-1)
+    inner = torch.optim.Adam([{"params": order}], lr=0.1)  # Megatron's groups hold the model params here
+    gbuf_ranges = [{torch.bfloat16: [{"param_map": {p: None for p in order}}]}]
+    index, _ = DistributedOptimizer._build_optimizer_group_ranges(inner.param_groups, gbuf_ranges)
+    held = [gate_shard, shard0, shard1] if precision_aware else [gate_shard, main0, main1]
+    inner.param_groups[0]["params"] = held
+    for i, p in enumerate(held):
+        inner.state[p] = {"exp_avg": torch.full_like(p, float(i)), "exp_avg_sq": torch.full_like(p, 10.0 + i)}
+    opt = SimpleNamespace(
+        optimizer=inner,
+        config=SimpleNamespace(use_precision_aware_optimizer_no_fp8_or_ds_fp8=precision_aware),
+        model_param_group_index_map=index,
+        model_fp32_groups=[[gate]],
+        shard_fp32_groups=[[gate_shard]],
+        model_float16_groups=[[w0, w1]],
+        shard_float16_groups=[[shard0, shard1]],
+        shard_fp32_from_float16_groups=[[main0, main1]],
+    )
+    return opt, (w0, gate, w1), held
+
+
+def test_upstreams_distributed_index_misses_fp32_params_first():
+    opt, (w0, gate, w1), held = _dist_optimizer()
+    # grad-buffer order: w0 -> 0, but position 0 holds gate's shard
+    assert (
+        opt.model_param_group_index_map[w0] == (0, 0)
+        and opt.optimizer.param_groups[0]["params"][0] is held[0]
+    )
+
+
+@pytest.mark.parametrize("precision_aware", [False, True])
+def test_the_distributed_index_follows_the_optimizer_order(precision_aware):
+    from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
+
+    opt, (w0, gate, w1), held = _dist_optimizer(precision_aware)
+    opt.model_param_group_index_map = patch.optimizer_order_group_index_map(opt)
+    assert opt.model_param_group_index_map == {gate: (0, 0), w0: (0, 1), w1: (0, 2)}
+    if precision_aware:
+        return  # upstream's state lookup then goes through TE's FusedAdam API
+    for model_param, shard in zip((gate, w0, w1), held):
+        tensors = DistributedOptimizer._get_main_param_and_optimizer_states(opt, model_param)
+        assert tensors["param"] is shard
+        assert tensors["exp_avg"] is opt.optimizer.state[shard]["exp_avg"]
+        assert tensors["exp_avg"].numel() == model_param.numel()
+
+
+def test_the_distributed_index_refuses_a_param_without_a_shard():
+    opt, (w0, gate, w1), held = _dist_optimizer()
+    opt.shard_fp32_from_float16_groups = [[torch.zeros(3), held[2]]]  # w0's main copy is not in the group
+    with pytest.raises(ValueError, match="no shard"):
+        patch.optimizer_order_group_index_map(opt)
+
+
+def test_the_distributed_patch_rebuilds_the_index_after_init(monkeypatch):
+    from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
+
+    built = {}
+
+    def fake_init(self):
+        opt, params, _ = _dist_optimizer()
+        self.__dict__.update(vars(opt))
+        built["upstream"] = dict(opt.model_param_group_index_map)
+        built["params"] = params
+
+    monkeypatch.setattr(DistributedOptimizer, "__init__", fake_init)
+    # restored after the test (the patch replaces it too)
+    monkeypatch.setattr(
+        DistributedOptimizer,
+        "load_parameter_state_from_dp_reshardable",
+        DistributedOptimizer.load_parameter_state_from_dp_reshardable,
+    )
+    patch.patch_muse_spark_dist_optimizer_index(None)
+    opt = object.__new__(DistributedOptimizer)
+    opt.__init__()
+    w0, gate, w1 = built["params"]
+    assert opt.model_param_group_index_map == {gate: (0, 0), w0: (0, 1), w1: (0, 2)}
+    # without a Muse Spark param: upstream's index is kept
+    opt = object.__new__(DistributedOptimizer)
+    monkeypatch.setattr(patch, "holds_muse_spark_params", lambda o: False)
+    opt.__init__()
+    assert opt.model_param_group_index_map == built["upstream"]
+
+
+def test_a_restored_fp32_param_is_copied_without_autograd(monkeypatch):
+    """The fp32 param's main param is a view of the model param (a leaf requiring grad):
+    upstream's copy fails outside no_grad; the patched dp_reshardable load runs it under it."""
+    from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
+
+    opt, (w0, gate, w1), held = _dist_optimizer()
+    gate.requires_grad_(True)
+    view = gate.view(-1)[0:2]  # as Megatron's fp32 shard
+    opt.optimizer.state[view] = opt.optimizer.state.pop(held[0])
+    opt.optimizer.param_groups[0]["params"][0] = view  # (held is that list)
+    opt.shard_fp32_groups = [[view]]
+    opt.model_param_group_index_map = patch.optimizer_order_group_index_map(opt)
+    saved = {
+        "param": torch.full((2,), 7.0),
+        "exp_avg": torch.full((2,), 1.0),
+        "exp_avg_sq": torch.full((2,), 2.0),
+    }
+    with pytest.raises(RuntimeError, match="view of a leaf"):
+        DistributedOptimizer._set_main_param_and_optimizer_states(opt, gate, saved)
+
+    def fake_load(self, state_dict):
+        DistributedOptimizer._set_main_param_and_optimizer_states(self, gate, state_dict)
+
+    monkeypatch.setattr(DistributedOptimizer, "__init__", lambda self: None)
+    monkeypatch.setattr(DistributedOptimizer, "load_parameter_state_from_dp_reshardable", fake_load)
+    patch.patch_muse_spark_dist_optimizer_index(None)
+    target = object.__new__(DistributedOptimizer)
+    target.__dict__.update(vars(opt))
+    setattr(target, patch.PATCHED_ATTR, True)
+    target.load_parameter_state_from_dp_reshardable(saved)
+    assert gate.detach().eq(7.0).all() and opt.optimizer.state[view]["exp_avg_sq"].eq(2.0).all()
+    # an optimizer the patch did not touch takes upstream's load unchanged
+    other = object.__new__(DistributedOptimizer)
+    other.__dict__.update(vars(opt))
+    with pytest.raises(RuntimeError, match="view of a leaf"):
+        other.load_parameter_state_from_dp_reshardable(saved)

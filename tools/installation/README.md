@@ -1,8 +1,8 @@
 # Primus environment in a venv (no docker, no sudo)
 
-Reproduces the Primus **v26.10** training image in a Python virtual environment on
+Reproduces the Primus **v26.11** training image in a Python virtual environment on
 a bare-metal host. Derived from
-[`.github/workflows/docker-release/Dockerfile.primus-v26.10`](../../.github/workflows/docker-release/Dockerfile.primus-v26.10),
+[`.github/workflows/docker-release/Dockerfile.primus-v26.11`](../../.github/workflows/docker-release/Dockerfile.primus-v26.11),
 using the same package pins and commits, adapted for the constraints of a machine
 where we have no root.
 
@@ -44,14 +44,14 @@ Both are built from source, as the image has done since v26.8, so there is no
 wheel path and no glibc floor to check. Budget for it: these two are the longest
 stages after aiter.
 
-- **TransformerEngine** is built at commit `b5c00f43…` of `ROCm/TransformerEngine`
-  (reported as `2.21.0.dev0+b5c00f432`).
+- **TransformerEngine** is built at commit `ce0c9601…` of `ROCm/TransformerEngine`
+  (reported as `2.21.0.dev0+ce0c96018`).
   TE's QoLA tool first checks out the aiter commit TE's manifest pins into
   `$WORKSPACE_DIR/deps/te-aiter`, which is kept afterwards (the image keeps
   `/workspace/deps/te-aiter`) and exported as `NVTE_AITER_SOURCE_DIR` by
   `env.sh`. CK fused attention is JIT-compiled at run time (`NVTE_CK_JIT=1`)
   rather than prebuilt into the wheel. `stage_te`
-  applies the same four source patches as the Dockerfile, and on gfx950 it
+  applies the same five source patches as the Dockerfile, and on gfx950 it
   also assembles the backward-attention payload from `mawad-amd/bwd-attn-asm`
   into that tree; on a gfx942-only host that step is skipped, since nothing
   loads it.
@@ -85,11 +85,10 @@ ROCm toolchain inside the venv, so we don't depend on system ROCm or apt.
 ### apex is pinned to what the image resolved
 
 The Dockerfile pins `torch`, `torchaudio` and `torchvision` exactly, but leaves
-apex unpinned, so its version is whatever the nightly index offered on build day.
-`setup.sh` pins it to the version read out of the `rocm/primus:v26.10` image
-(`apex 1.16.0a0+rocm10.3.0a20261123` — a later ROCm 10.3 nightly than the
-image's `10.3.0a20261111` torch set), so a later index cannot hand bare metal a
-different build.
+apex unpinned, so its version is whatever the index offered on build day.
+`setup.sh` pins it to the version read out of the `rocm/primus:v26.11` image
+(`apex 1.15.0+rocm10.3.0rc0`, the same ROCm build as the torch set), so a later
+index cannot hand bare metal a different build.
 
 ## Run it
 
@@ -149,27 +148,35 @@ Optional: `torchrec` (DLRM/recommendation stack).
 
 `te` runs before `flash_attn`, matching the Dockerfile.
 
-## What changed for v26.10
+## What changed for v26.11
 
-- **A ROCm 10.3 nightly.** `rocm-sdk-*` `10.3.0a20261111` and torch
-  `2.16.0a0+rocm10.3.0a20261111` (was `10.2.0a20261020`), from the same
-  `nightly.repo.amd.com` core and pytorch indexes; torchaudio
-  `2.11.0a0+rocm10.3.0a20261111`, torchvision `0.30.0a0+rocm10.3.0a20261111`,
-  apex `1.16.0a0+rocm10.3.0a20261123` (see [above](#apex-is-pinned-to-what-the-image-resolved)).
-- **`torch.jit.script` restored.** The torch 2.16 nightlies drop the public alias,
-  which Megatron-LM and modelopt call at import time; `stage_torch` re-adds it as
-  the image does (`restore_torch_jit_script`) and checks it is callable.
-- **Two new packages, as in the image:** `decord==0.6.0` (video decoding for the
-  diffusion backend; `stage_pydeps`) and `nvidia-modelopt==0.48.0`, which the image
-  appends to Primus' requirements and `stage_primus` installs alongside them.
-- **Updated pins:** Primus `b66e63e1…` (on `release/v26.10`, the commit the
-  Dockerfile pins, now named `PRIMUS_COMMIT` as there), TransformerEngine
-  `b5c00f43…`, aiter `a0c4b69c…` (`amd-aiter 0.1.29`), Primus-Turbo `9ad9d38d…`
-  (`0.6.1.dev27`). `flydsl==0.3.4.1` is unchanged (what the image resolves; see
+- **The ROCm 10.3 release candidate, from new indexes.** `rocm-sdk-*` `10.3.0rc0`
+  (was the `10.3.0a20261111` nightly), from the `rc.repo.amd.com` core and pytorch
+  indexes (was `nightly.repo.amd.com`). The rc build comes with torch
+  `2.15.0+rocm10.3.0rc0` (was `2.16.0a0`), torchaudio `2.11.1+rocm10.3.0rc0`,
+  torchvision `0.29.2+rocm10.3.0rc0` and apex `1.15.0+rocm10.3.0rc0` (see
+  [above](#apex-is-pinned-to-what-the-image-resolved)). The Dockerfile now names the
+  torchaudio and torchvision versions as `TORCHAUDIO_VERSION` / `TORCHVISION_VERSION`
+  without the ROCm suffix; `setup.sh` uses the same names and values.
+- **The `torch.jit.script` restore is gone.** torch 2.15 still exports the alias,
+  and the image no longer patches it, so neither does `stage_torch`.
+- **A fifth TransformerEngine source patch, as in the image:** `comm.cpp` guards its
+  include of the legacy `c10d/ProcessGroupNCCL.hpp`, which newer torch builds no
+  longer ship. It is skipped when the file is absent.
+- **Pinned commits are fetched before checkout**, as the image now does, so a pin
+  still builds after an upstream force-push and fails if the commit is gone.
+- **`CPLUS_INCLUDE_PATH`** is set to `$ROCM_PATH/include/hipccl` by `env.sh`, as in
+  the image: hipcub in this ROCm requires libhipcxx, which the `rocm-sdk-devel` wheel
+  ships off the default include path.
+- **mlflow `3.18.0`** (was `3.17.2`), still `--no-deps`, now with
+  `python-multipart==0.0.34`, which `mlflow-skinny` requires from 3.18.0 on.
+- **The optional `torchrec` stage is pinned to `1.9.2`**, as the image pins it
+  (it was unpinned before).
+- **Updated pins:** Primus `a613be30…` (the commit the Dockerfile pins, on
+  `release/v26.11`), TransformerEngine `ce0c9601…`, aiter `42154d8e…`
+  (`amd-aiter 0.1.31.post1`), Primus-Turbo `cbb35406…` (`0.8.1.dev5`), and
+  `flydsl==0.5.5` (was `0.3.4.1`; what the image resolves, see
   [Fixes applied](#fixes-applied-gotchas-vs-the-dockerfile)).
-- **The image no longer has a Flux stage**, which is where it used to cap
-  `huggingface-hub` below 2. `stage_torchtune` keeps the cap; the image's resolve
-  lands below it anyway (`huggingface-hub 1.33.0`).
 
 ## What is SKIPPED (needs sudo / apt — not reproducible here)
 
@@ -213,8 +220,8 @@ scripts:
   second, statically linked LLVM, so importing it segfaults inside LLVM's static
   initialisers — taking down `torch._dynamo`, `aiter`, `torchao` and `mamba_ssm`
   with it. Since v26.8 it asks for `triton>=3.7.0`, which ROCm's
-  `3.9.0+git…rocm10.3.0a20261111` satisfies, but `stage_turbo` keeps `--no-deps` and
-  supplies the real runtime requirements (`scipy`, `flydsl==0.3.4.1`) explicitly.
+  `3.9.0+git…rocm10.3.0rc0` satisfies, but `stage_turbo` keeps `--no-deps` and
+  supplies the real runtime requirements (`scipy`, `flydsl==0.5.5`) explicitly.
   This is a deliberate, tested deviation from the image.
 - **mamba built with pip, not `python setup.py install`.** The legacy
   `easy_install` path ignores pip-installed packages and re-fetches the *latest*
@@ -242,16 +249,16 @@ scripts:
   Ubuntu 24.04 build that needs `GLIBCXX_3.4.32`, cannot load here, is not
   writable, and otherwise takes precedence. Either problem surfaces as
   `MockGPTDataset failed to build as a mock data generator`.
-- **`flydsl` pinned to the version the image resolves (0.3.4.1 for v26.10).** The
+- **`flydsl` pinned to the version the image resolves (0.5.5 for v26.11).** The
   image gets it through Primus-Turbo's requirements, but Turbo is installed here
   with `--no-deps`, so `stage_turbo` restates the pin. aiter only needs
-  `flydsl.expr.vector` at runtime, and that survived until 0.3.0 removed it —
-  after which aiter prints `ROCm/HIP JIT runtime not available … CK and HIP ops
-  are disabled. Triton ops remain available.` and quietly runs Triton-only.
-  `stage_turbo` checks the symbol afterwards and warns when it is missing (it does
-  not stop: the image makes no such check and ships the same flydsl). With 0.3.4.1
-  the warning is expected, and bare metal matches the image. Workloads that lean
-  on aiter's CK/HIP kernels are the ones that would notice.
+  `flydsl.expr.vector` at runtime; without it (0.3.0 removed it) aiter prints
+  `ROCm/HIP JIT runtime not available … CK and HIP ops are disabled. Triton ops
+  remain available.` and quietly runs Triton-only. `stage_turbo` checks the symbol
+  afterwards and warns when it is missing (it does not stop: the image makes no
+  such check and ships the same flydsl), so either way bare metal matches the
+  image. Workloads that lean on aiter's CK/HIP kernels are the ones that would
+  notice.
 - **The CUDA-only CUTLASS DSL stack is uninstalled after mamba.** `mamba_ssm`
   pins `quack-kernels`, which pulls `nvidia-cutlass-dsl`. Its MLIR Python bindings
   and FlyDSL's (installed with Primus-Turbo) share one process-wide nanobind type
@@ -259,7 +266,7 @@ scripts:
   ([#955](https://github.com/AMD-AGI/Primus/issues/955)). No ROCm path can run
   those kernels, and mamba's `ops/cute/mamba3`, their only importer, degrades
   without them. `stage_mamba` removes `quack-kernels` and `nvidia-cutlass-dsl*`
-  and then checks that `import mamba_ssm` still works. The v26.10 image ships
+  and then checks that `import mamba_ssm` still works. The v26.11 image ships
   neither package either.
 - **`patchelf` from pip**, since the apt one is unavailable.
 - **`libz3.so` from pip** (`z3-solver`, added to `LD_LIBRARY_PATH` by `env.sh`).
@@ -284,15 +291,14 @@ scripts:
   live under `$PRIMUS_BASE` (persistent). Transient build sources go to local
   `/tmp` for speed and are deleted after each build.
 - **Disk**: a full build needs tens of GB.
-- **Index contents move.** v26.10's ROCm and torch set comes from the
-  `nightly.repo.amd.com` indexes, whose builds are dated nightlies rather than the
-  `stable.repo.amd.com` releases v26.8 used. If a pin stops resolving,
+- **Index contents move.** v26.11's ROCm and torch set comes from the
+  `rc.repo.amd.com` indexes (the ROCm 10.3 release candidate), where v26.10 used
+  dated nightlies from `nightly.repo.amd.com`. If a pin stops resolving,
   update the pin block at the top of `setup.sh` as a set — `torch`,
   `amd-torch-device-*`, `rocm-sdk-*`, `torchaudio`, `torchvision`,
-  `amd-torchvision-device-*` must all target the same ROCm nightly
-  (`10.3.0a20261111`). `apex` is the exception: it stays on the later
-  `10.3.0a20261123` nightly build the v26.10 image resolved (see
-  [above](#apex-is-pinned-to-what-the-image-resolved)).
+  `amd-torchvision-device-*` must all target the same ROCm build
+  (`10.3.0rc0`). `apex`, which the image leaves unpinned, resolved to the same
+  build in v26.11 (see [above](#apex-is-pinned-to-what-the-image-resolved)).
 - **GPU arch is auto-detected** (`env.sh` reads `rocminfo`, else the kernel KFD
   sysfs `gfx_target_version`), and `stage_torch` installs the matching device
   wheels for whatever it finds (gfx942 and/or gfx950). To force a target — e.g.

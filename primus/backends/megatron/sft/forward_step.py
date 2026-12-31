@@ -17,7 +17,46 @@ from typing import Any, Callable, Iterator, Tuple
 
 import torch
 
+from primus.backends.megatron.sft.supervised_head import supervised_rows_kwargs
+from primus.backends.megatron.training import token_count
+
 _PRE_FORWARD_CANARY_DONE = False
+
+
+def _image_inputs(batch, nonblocking: bool = False) -> dict:
+    """``{"pixel_values", "image_grid_thw"}`` of an image-QA batch (``sft/image_qa_dataset.py``),
+    or ``{}`` for a text batch. Each sample carries at most one image: ``image_patches`` ``[b]``
+    (its patch count, 0 for no image) and ``image_grid_thw`` ``[b, 3]``. In the fixed layout the
+    default collate stacks ``pixel_values`` ``[b, max_patches, dim]`` (zero-padded): the padding
+    is dropped and the images are concatenated in batch order, which is the order the model
+    fills the image placeholders (batch-major, as HF). In the variable-length layout
+    (``collate_image_qa``) ``pixel_values`` are already that concatenation, ``[patches, dim]``.
+    ``nonblocking`` (``sft_nonblocking_batch``): the patches go to the GPU without waiting for it
+    (:func:`_move_to_runtime_device`); in the fixed layout the padded batch is copied as the data
+    loader pinned it and the padding is dropped on the device."""
+    pv = batch.get("pixel_values")
+    if pv is None:
+        return {}
+    counts = batch["image_patches"].reshape(-1).tolist()
+    grid = batch["image_grid_thw"].reshape(-1, 3)
+    keep = [i for i, n in enumerate(counts) if n]
+    if not keep:
+        return {"pixel_values": None, "image_grid_thw": None}
+    if pv.dim() == 2:
+        if pv.shape[0] != int(sum(counts)):
+            raise ValueError(
+                f"image_qa: pixel_values has {pv.shape[0]} rows, image_patches sum to {int(sum(counts))}"
+            )
+        pixel_values = _move_to_runtime_device(pv, nonblocking)
+    elif nonblocking:
+        on_device = _move_to_runtime_device(pv, True)
+        pixel_values = torch.cat([on_device[i, : int(counts[i])] for i in keep], dim=0)
+    else:
+        pixel_values = _move_to_runtime_device(torch.cat([pv[i, : int(counts[i])] for i in keep], dim=0))
+    return {
+        "pixel_values": pixel_values,
+        "image_grid_thw": grid[keep].long().cpu(),
+    }
 
 
 def _unwrap_to_base(m: Any) -> Any:
@@ -162,9 +201,16 @@ def _pre_forward_canary(model: Any) -> None:
         print(f"[PRE-FORWARD canary] OUTER ERR {type(e).__name__}: {e}", flush=True)
 
 
-def _move_to_runtime_device(tensor: torch.Tensor) -> torch.Tensor:
-    """Move tensors to CUDA when available, keep CPU for unit tests."""
+def _move_to_runtime_device(tensor: torch.Tensor, nonblocking: bool = False) -> torch.Tensor:
+    """Move tensors to CUDA when available, keep CPU for unit tests. ``nonblocking``
+    (``sft_nonblocking_batch``): the copy is queued behind the kernels already launched instead
+    of waited for -- ``.cuda()`` returns only when the stream has drained, which at the first
+    copy of a step is the previous step's optimizer. It takes pinned memory and
+    ``non_blocking=True``: the data loader pins its batches, anything else is pinned here
+    (PyTorch's pinned allocator keeps the block until the copy has run). Same values."""
     if torch.cuda.is_available():
+        if nonblocking and tensor.device.type == "cpu" and tensor.numel():
+            return tensor.pin_memory().cuda(non_blocking=True)
         return tensor.cuda()
     return tensor
 
@@ -236,6 +282,72 @@ def _build_packed_seq_params(
     )
 
 
+LOSS_AVERAGES = ("micro_batch", "token", "sample")
+
+
+def check_loss_average(args) -> str:
+    """``sft_loss_average`` (docs/04-technical-guides/native-sft-lora.md, "Loss averaging"), checked
+    against the settings it needs; returns it."""
+    per_token = bool(getattr(args, "calculate_per_token_loss", False))
+    # unset: what calculate_per_token_loss gives (the behavior before the option)
+    average = getattr(args, "sft_loss_average", None) or ("token" if per_token else "micro_batch")
+    if average not in LOSS_AVERAGES:
+        raise ValueError(f"sft_loss_average: {average!r}, expected one of {', '.join(LOSS_AVERAGES)}")
+    if (average == "micro_batch") == per_token:
+        need = "false" if average == "micro_batch" else "true"
+        raise ValueError(f"sft_loss_average: {average} needs calculate_per_token_loss: {need}")
+    if average == "sample":
+        # Megatron scales these for a token count under calculate_per_token_loss; the sample mean
+        # divides by a sample count, so they would be weighted wrong
+        extra = [
+            name
+            for name, on in (
+                ("moe_aux_loss_coeff", float(getattr(args, "moe_aux_loss_coeff", 0) or 0) > 0),
+                ("moe_z_loss_coeff", float(getattr(args, "moe_z_loss_coeff", 0) or 0) > 0),
+                ("mtp_num_layers", int(getattr(args, "mtp_num_layers", 0) or 0) > 0),
+                ("enable_packed_sequences", bool(getattr(args, "enable_packed_sequences", False))),
+            )
+            if on
+        ]
+        if extra:
+            raise ValueError(f"sft_loss_average: sample does not support {', '.join(extra)}")
+    return average
+
+
+def masked_loss(losses: torch.Tensor, loss_mask: torch.Tensor, average: str = "micro_batch", cp_group=None):
+    """The masked loss of one micro-batch, as Megatron's loss function returns it: ``(loss, count,
+    report)``. ``losses`` are the per-token losses and ``loss_mask`` the supervised tokens
+    (``[batch, seq]``, or flat). ``micro_batch`` / ``token``: ``loss`` is the summed token loss and
+    ``count`` the token count (Megatron divides by it per micro-batch, or by its global sum).
+    ``sample``: ``loss`` is the sum over samples of each sample's mean token loss and ``count`` the
+    number of samples with a supervised token, so Megatron's per-token path divides by the global
+    sample count. ``report`` is ``[summed token loss, token count]`` in every mode (the logged
+    ``lm loss``). With context parallelism (``cp_group``), each rank holds a shard of the sequence:
+    counts and reports are summed over the group and ``loss`` is scaled by its size, to cancel the
+    averaging Megatron's DDP does over the data-parallel-with-context-parallel group."""
+    mask = loss_mask.float()
+    losses = losses.float().view(mask.shape)
+    token_loss = losses * mask
+    tokens = mask.sum().to(torch.int)
+    report = torch.stack([token_loss.sum().detach(), tokens.float()])
+    if cp_group is not None:
+        torch.distributed.all_reduce(report, group=cp_group)
+    if average == "sample":
+        rows = mask.view(mask.shape[0], -1) if mask.dim() > 1 else mask.view(1, -1)
+        sums = token_loss.view(rows.shape).sum(1)
+        counts = rows.sum(1).detach()
+        if cp_group is not None:
+            torch.distributed.all_reduce(counts, group=cp_group)  # a sample's tokens on every shard
+        loss = (sums / counts.clamp(min=1)).sum()
+        count = (counts > 0).sum().to(torch.int)
+    else:
+        loss = token_loss.sum()
+        count = report[1].to(torch.int)
+    if cp_group is not None:
+        loss = loss * cp_group.size()
+    return loss, count, report
+
+
 def create_sft_forward_step() -> Callable:
     """
     Create and return the forward_step function for SFT training.
@@ -279,10 +391,13 @@ def create_sft_forward_step() -> Callable:
             # Return None and a no-op loss function for iteration completion
             return None, lambda output: _empty_loss_result()
 
-        # Extract tensors from batch
-        tokens = _move_to_runtime_device(batch["input_ids"]).long()
-        labels = _move_to_runtime_device(batch["labels"]).long()
-        loss_mask = _move_to_runtime_device(batch["loss_mask"]).float()
+        # Extract tensors from batch. sft_nonblocking_batch: with copies the host does not wait
+        # for (and, further down, the model's own reads of the token ids from their host copy)
+        nonblocking = bool(getattr(args, "sft_nonblocking_batch", False))
+        to_device = partial(_move_to_runtime_device, nonblocking=nonblocking)
+        tokens = to_device(batch["input_ids"]).long()
+        labels = to_device(batch["labels"]).long()
+        loss_mask = to_device(batch["loss_mask"]).float()
         packed_seq_params = batch.get("packed_seq_params")
 
         # Ensure proper shapes [batch, seq]
@@ -294,6 +409,21 @@ def create_sft_forward_step() -> Callable:
             loss_mask = loss_mask.unsqueeze(0)
 
         batch_size, seq_len = tokens.size()
+        lengths = batch.get("length")
+        if lengths is not None and getattr(model, "training", True):
+            # a data path that gives the samples' own lengths (image_qa): the log's unpadded throughput
+            consumed = getattr(args, "consumed_train_samples", 0) or 0
+            token_count.add(tokens.numel(), int(lengths.sum()), consumed)
+        images = _image_inputs(batch, nonblocking)
+        if images.get("pixel_values") is not None and (
+            getattr(args, "use_legacy_models", False) or return_schedule_plan
+        ):
+            # those paths call the model without the images: refuse instead of training on the
+            # placeholders' raw token ids
+            raise NotImplementedError(
+                "image-QA SFT (pixel_values) runs through the model's own forward only: not with "
+                "use_legacy_models or a schedule plan (overlap_moe_expert_parallel_comm)"
+            )
 
         # Sequence-packing attention isolation:
         #   The "correct" way to keep attention from leaking across packed
@@ -336,7 +466,7 @@ def create_sft_forward_step() -> Callable:
         #     because tokens in different sub-samples could share the same
         #     position id, making relative-distance computation meaningless.
         if use_packed_attention and "position_ids" in batch:
-            position_ids = _move_to_runtime_device(batch["position_ids"]).long()
+            position_ids = to_device(batch["position_ids"]).long()
             if position_ids.dim() == 1:
                 position_ids = position_ids.unsqueeze(0)
         else:
@@ -350,6 +480,8 @@ def create_sft_forward_step() -> Callable:
         # slicing the 0..seq_len-1 stream is exactly what RoPE and the window-validity mask
         # need on this rank.
         cp_group = _sft_get_cp_group()
+        if cp_group is not None and images:
+            raise NotImplementedError("image-QA SFT (pixel_values) needs context_parallel_size 1")
         if cp_group is not None:
             cp_size, cp_rank = cp_group.size(), cp_group.rank()
             if seq_len % cp_size != 0:
@@ -366,6 +498,8 @@ def create_sft_forward_step() -> Callable:
         # attention_mask: None for causal mask (standard GPT autoregressive)
         attention_mask = None
 
+        loss_average = getattr(args, "sft_loss_average", None) or "micro_batch"
+
         # Create loss function following Megatron-Bridge pattern
         def loss_func(loss_mask: torch.Tensor, output_tensor: torch.Tensor, model=None) -> Tuple:
             """
@@ -381,7 +515,8 @@ def create_sft_forward_step() -> Callable:
             Returns:
                 Tuple of (loss, num_tokens, metrics_dict):
                 - loss: Summed loss for backpropagation
-                - num_tokens: Number of non-masked tokens for proper averaging
+                - num_tokens: Number of non-masked tokens for proper averaging (the
+                  number of samples under sft_loss_average: sample)
                 - metrics_dict: Dictionary with reporting metrics for logging
 
             Note:
@@ -389,42 +524,15 @@ def create_sft_forward_step() -> Callable:
                 The training loop will use num_tokens to properly average loss
                 across different micro-batches and data-parallel ranks.
             """
-            # Model returns per-token losses, flatten for processing
-            losses = output_tensor.view(-1).float()
-            loss_mask = loss_mask.view(-1).float()
-
-            # Apply mask: only compute loss on response tokens (mask=1)
-            # Instruction tokens (mask=0) are ignored
-            loss = torch.sum(losses * loss_mask)
-
-            # Count number of non-masked tokens
-            # This is crucial for proper loss averaging across micro-batches
-            num_tokens = loss_mask.sum().clone().detach().to(torch.int)
-
-            # Context parallel: each rank saw only its shard. Sum both the loss and the
-            # token count across the CP group so every rank reports the FULL sequence's
-            # numbers -- otherwise the logged loss is a per-shard partial and the
-            # normalisation by num_tokens is wrong. The gradient is unaffected by this
-            # reduction: it is applied to detached copies for reporting, while `loss`
-            # itself is scaled by cp_size to cancel the averaging that Megatron's DDP
-            # performs over the data-parallel-with-context-parallel group.
-            cp_group_loss = _sft_get_cp_group()
-            if cp_group_loss is not None:
-                summed = torch.stack([loss.detach().float(), num_tokens.float()])
-                torch.distributed.all_reduce(summed, group=cp_group_loss)
-                loss_report, tokens_report = summed[0], summed[1].to(torch.int)
-                loss = loss * cp_group_loss.size()
-            else:
-                loss_report, tokens_report = loss.clone().detach(), num_tokens
-
-            # Create reporting loss for logging
-            # Format: [loss_value, num_tokens] concatenated
-            # This allows Megatron to compute proper weighted average across DP ranks
-            reporting_loss = torch.cat([loss_report.view(1), tokens_report.view(1)])
-
-            # Return standard Megatron loss function signature
-            # (loss, num_tokens, metrics_dict)
-            return (loss, tokens_report, {"lm loss": reporting_loss})
+            # Mask to the response tokens and average as sft_loss_average says (masked_loss): the
+            # count is the divisor Megatron uses (tokens, or samples for "sample"); the reported
+            # [loss, tokens] gives the token-weighted lm loss across micro-batches and DP ranks.
+            # Under context parallelism the counts and the report are summed over the CP group and
+            # the loss scaled by its size (masked_loss).
+            loss, count, reporting_loss = masked_loss(
+                output_tensor, loss_mask, loss_average, _sft_get_cp_group()
+            )
+            return (loss, count, {"lm loss": reporting_loss})
 
         _pre_forward_canary(model)
 
@@ -451,9 +559,20 @@ def create_sft_forward_step() -> Callable:
         model_kwargs = {
             "labels": labels,
             "loss_mask": loss_mask,
+            **images,
         }
         if packed_seq_params is not None:
             model_kwargs["packed_seq_params"] = packed_seq_params
+        if cp_group is None:
+            # sft_supervised_rows_head: the LM head and the loss on the supervised positions only;
+            # the row index comes from the host copy of the mask (no device sync)
+            base = _unwrap_to_base(model)
+            host_mask = batch["loss_mask"].reshape(batch_size, seq_len)
+            model_kwargs.update(supervised_rows_kwargs(args, base, host_mask, to_device))
+            if nonblocking and getattr(base, "takes_host_input_ids", False):
+                # a model that reads the token ids on the host (Muse Spark's image merge) gets
+                # the data loader's copy: nothing is read back from the device
+                model_kwargs["host_input_ids"] = batch["input_ids"].reshape(batch_size, seq_len)
 
         output_tensor = model(tokens, position_ids, attention_mask, **model_kwargs)
 

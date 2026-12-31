@@ -17,9 +17,10 @@ model:
     loss_preset: geometry
     # The paper initializes stage 1 from VGGT. Those tensors use different module
     # names, so point PRETRAINED_PATH at the file from
-    # examples/vision/convert_vggt_to_worldmirror.py. Unset, this loads the
-    # released WorldMirror checkpoint instead.
-    pretrained: ${PRETRAINED_PATH:tencent/HunyuanWorld-Mirror}
+    # examples/vision/convert_vggt_to_worldmirror.py. There is no default: the
+    # released tencent/HunyuanWorld-Mirror weights are already fully trained, so
+    # they must be asked for by name. 'random' starts from random weights.
+    pretrained: ${PRETRAINED_PATH:}
     freeze_params: []
     pretrained_lr: 2.0e-5
     backbone_lr: 1.0e-4
