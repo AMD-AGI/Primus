@@ -534,6 +534,7 @@ the same clips, and `sample: true` is refused on the `flux` route, whose objecti
 tiling or slicing; the first `frames` frames of a clip, not an even spread; FLUX caches `mean` / `logvar`), for the
 defaults (FLUX `t5_max_length` is the tokenizer's 512, the MLPerf Flux data use 256; Wan `text_max_length` is 226) and for
 multi-rank runs (give `model` as a local directory, not a Hub id). Every rank loads its own copy of the encoders.
+The reader refuses a caption that is not a string (a `null` would be encoded as the prompt "None"), naming the line and file.
 
 ## Samplers, DPO and weight export
 

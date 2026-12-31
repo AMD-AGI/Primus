@@ -70,6 +70,9 @@ AutoModel; the MLPerf Flux data (``flux_precomputed``) use 256, so set ``t5_max_
 Multi-rank runs. Every rank loads its own copy of the components. Give ``model`` as a local directory: with a Hub id all
 ranks call ``from_pretrained`` at the same time and race on the Hub cache (download once, or point at the snapshot).
 
+Reader: the captions file holds one ``{"file", "caption"}`` per line and the caption must be a string (a ``null`` would
+reach the text encoder as the prompt "None"); a line that is not is refused with its number and file.
+
 Each route logs one INFO line when its encoders are loaded and :class:`~.online.OnlineEncodingSource` one on the first
 encode call. The in-tree Wan route does not change the options of the generic source: ``reader`` / ``vae`` /
 ``text_encoder`` callables, when given, still replace the role.
@@ -255,10 +258,18 @@ class MediaReader:
     def __init__(self, directory: str, captions: str, frames: int, height: int, width: int, n_clips: int = 0):
         caps = {}
         with open(captions) as f:
-            for line in f:
+            for number, line in enumerate(f, 1):
                 if line.strip():
                     r = json.loads(line)
-                    caps[os.path.basename(r["file"])] = r["caption"]
+                    file, caption = r.get("file"), r.get("caption")
+                    if not isinstance(file, str):
+                        raise ValueError(f"{captions} line {number}: file must be a string, got {file!r}")
+                    if not isinstance(caption, str):
+                        raise ValueError(
+                            f"{captions} line {number} ({file}): the caption must be a string, got "
+                            f"{type(caption).__name__} ({caption!r})"
+                        )
+                    caps[os.path.basename(file)] = caption
         ext = VIDEO_EXT + IMAGE_EXT
         names = sorted(n for n in os.listdir(directory) if n.lower().endswith(ext) and n in caps)
         if n_clips:

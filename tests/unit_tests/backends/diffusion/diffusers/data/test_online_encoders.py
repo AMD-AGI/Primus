@@ -430,6 +430,50 @@ def test_media_reader_scales_crops_and_fingerprints(clips):
         encoders.MediaReader(clips + "/none", clips + "/captions.jsonl", 1, 8, 8)
 
 
+def test_media_reader_refuses_a_caption_that_is_not_a_string(tmp_path, clips):
+    """A ``null`` caption used to reach the text encoder as the prompt "None"."""
+    lines = (tmp_path / "captions.jsonl").read_text().splitlines()
+    for bad, shown in ((None, "NoneType"), (5, "int"), (["w1"], "list")):
+        rec = {"file": "/orig/c2.png", "caption": bad}
+        (tmp_path / "bad.jsonl").write_text("\n".join([*lines[:2], json.dumps(rec), lines[3]]) + "\n")
+        with pytest.raises(
+            ValueError, match=rf"bad.jsonl line 3 \(/orig/c2.png\): the caption must be a string.*{shown}"
+        ):
+            encoders.MediaReader(clips, str(tmp_path / "bad.jsonl"), 1, 16, 16)
+    (tmp_path / "bad.jsonl").write_text(json.dumps({"file": "/orig/c0.png"}) + "\n")  # no caption key at all
+    with pytest.raises(ValueError, match=r"line 1 \(/orig/c0.png\): the caption must be a string"):
+        encoders.MediaReader(clips, str(tmp_path / "bad.jsonl"), 1, 16, 16)
+    (tmp_path / "bad.jsonl").write_text(json.dumps({"caption": "w1"}) + "\n")
+    with pytest.raises(ValueError, match=r"line 1: file must be a string"):
+        encoders.MediaReader(clips, str(tmp_path / "bad.jsonl"), 1, 16, 16)
+    empty = {"file": "/orig/c0.png", "caption": ""}  # an empty caption is a caption
+    (tmp_path / "ok.jsonl").write_text(json.dumps(empty) + "\n")
+    assert encoders.MediaReader(clips, str(tmp_path / "ok.jsonl"), 1, 16, 16).read(0)["prompt"] == ""
+
+
+def test_the_online_source_refuses_a_prompt_that_is_not_a_string(opts):
+    from primus.backends.diffusion.diffusers.data.online import OnlineEncodingSource
+
+    class Reader:
+        shapes = [(16, 16, 1)] * 2
+
+        def read(self, i):
+            return {"pixels": torch.zeros(3, 1, 16, 16), "prompt": [None, "w1"][i], "video_path": f"v{i}.png"}
+
+    class Vae:
+        def encode(self, pixels):
+            return torch.zeros(pixels.shape[0], 4, 1, 2, 2)
+
+    class Text:
+        def encode(self, prompts):
+            raise AssertionError("the prompts must be refused before they are encoded")
+
+    opts(batch_size=2, prefetch=0, shuffle=False, bucketing="none", sync_shapes=False)
+    src = OnlineEncodingSource(Reader(), Vae(), Text(), DataConfig.from_options(), device="cpu")
+    with pytest.raises(ValueError, match=r"sample 0 \(v0.png\) has a prompt that is not a string: NoneType"):
+        next(iter(src))
+
+
 def test_announce_falls_back_to_logging(monkeypatch, caplog):
     import primus.core.utils.module_utils as mu
 
