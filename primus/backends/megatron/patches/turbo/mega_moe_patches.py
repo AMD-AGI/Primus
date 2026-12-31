@@ -32,7 +32,7 @@ def _is_turbo_mega_moe_can_patch(ctx: PatchContext) -> bool:
       - primus_turbo package is installed
       - enable_primus_turbo == True
       - use_turbo_mega_moe == True
-      - 1 < expert_model_parallel_size <= 8
+      - 1 <= expert_model_parallel_size <= 8
         (EP group must fit in one node; EP=1 keeps stock MoELayer)
     """
     args = get_args(ctx)
@@ -41,7 +41,8 @@ def _is_turbo_mega_moe_can_patch(ctx: PatchContext) -> bool:
     # The fused all-to-all rides intra-node peer transfers, so the EP group has to fit in one node.
     ep_size = int(getattr(args, "expert_model_parallel_size", 1))
 
-    return use_turbo_mega_moe and bf16 and 1 < ep_size <= 8 and is_primus_turbo_can_patch(ctx)
+    # EP=1 allowed (DP-only MegaMoE; Qwen case 28-32).
+    return use_turbo_mega_moe and bf16 and 1 <= ep_size <= 8 and is_primus_turbo_can_patch(ctx)
 
 
 def _is_turbo_mega_moe_layer_patched(ctx: PatchContext) -> bool:
