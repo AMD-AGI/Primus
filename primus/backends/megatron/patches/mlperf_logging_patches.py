@@ -445,8 +445,8 @@ def patch_mlperf_logging(ctx: PatchContext):
     _evaluated = set()
     # Megatron evaluates again after the loop when the last step was an eval step. Other
     # benchmarks skip those calls: one eval_accuracy per step, nothing after run_stop. Flux
-    # keeps its behaviour (every call evaluates); its early stop clears do_valid, so it does not
-    # evaluate after run_stop.
+    # keeps its behaviour (every call evaluates until run_stop); after run_stop the guard below
+    # returns without evaluating, whatever the call site.
     _skip_repeats = mlperf_logger.benchmark != "flux1"
 
     def _mlperf_evaluate_and_print_results(*eval_args, **eval_kwargs):
@@ -459,12 +459,16 @@ def patch_mlperf_logging(ctx: PatchContext):
 
         # The run is over and run_stop is EXACTLY_ONE, so an evaluation reaching
         # here is outside the measured region and contributes nothing to the
-        # submission. Clearing do_valid on convergence means nothing should get
-        # this far; this makes "the log ends at run_stop" hold structurally
-        # rather than by call ordering, for whatever call site comes next. The
-        # evaluation itself still runs: only the records are withheld.
+        # submission. Clearing do_valid keeps pretrain's post-loop validation
+        # from calling at all; this guard covers every other call after
+        # run_stop (the test-set evaluation, an aborted run, a failed
+        # clearing), so "no evaluation after run_stop" holds structurally
+        # rather than by call ordering. Neither the evaluation nor its records
+        # happen; Megatron's callers (train() in the loop, pretrain() after it)
+        # ignore the return value.
         if mlperf_logger.run_stopped:
-            return _orig_eval(*eval_args, **eval_kwargs)
+            log_rank_0(f"[MLPerf] run_stop already logged; skipping the evaluation at step {iteration}")
+            return None
 
         mlperf_logger.on_validation_start(iteration)
 
@@ -580,9 +584,9 @@ def patch_mlperf_logging(ctx: PatchContext):
                     megatron_args.train_iters = iteration
                     # Breaking the loop returns into pretrain(), which runs one
                     # more validation whenever do_valid is set. That evaluation
-                    # is past run_stop: its records, and a second run_stop if it
-                    # also meets the target, would follow the run_stop that ended
-                    # the run, and run_stop is EXACTLY_ONE.
+                    # is past run_stop, which is EXACTLY_ONE: one of the two early
+                    # returns at the top of the wrapper would skip it, and clearing
+                    # do_valid saves the call.
                     megatron_args.do_valid = False
                 except Exception:
                     logger.warning("Could not set args.train_iters/do_valid for early stop")

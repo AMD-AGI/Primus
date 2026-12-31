@@ -288,7 +288,8 @@ val_num_workers: 0
 #                 fixed timestep, so MLPerf recipes use this.
 #   equidistant - inject t = index % 8 within each validation batch when the batch has no
 #                 'timestep' field. Meant for datasets with no per-sample timestep, and it
-#                 covers all eight only when the validation batch width is a multiple of 8.
+#                 covers the eight equally often only when the validation batch width is a
+#                 multiple of 8 (a width below 8 never reaches the higher ones).
 # A 'timestep' field in the batch is used under either setting. Under mlperf_mode with
 # evaluation on, anything but dataset is refused at startup.
 eval_timestep_source: equidistant
