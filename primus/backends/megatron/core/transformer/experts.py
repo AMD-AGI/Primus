@@ -298,6 +298,21 @@ class PrimusGroupedMLP(TEGroupedMLP):
         )
         return x, w1, w2, fuse_w1_grad_accum
 
+    def prepare_before_permute(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        """Prepare the fused grouped MLP's weights on the dispatched tokens, before the dispatcher's post-processing
+        (with DeepEP it first waits for the received token counts, and the GPU idles from that wait until the experts'
+        first GEMM is launched). ``forward`` takes the prepared weights; the tokens to permute come back (through the
+        weight-grad bridges). Unchanged tokens when the fused op will not run."""
+        if (
+            torch.compiler.is_compiling()
+            or not self.turbo_fused_grouped_gemm
+            or not is_turbo_fused_grouped_mlp_supported()[0]
+        ):
+            return hidden_states
+        x, w1, w2, fuse = self._prepare_fused_grouped_mlp_weights(hidden_states)
+        self._weights_prepared_before_permute = (w1, w2, fuse)
+        return x
+
     def _forward_with_turbo_fused_grouped_mlp(
         self,
         permuted_local_hidden_states: torch.Tensor,
@@ -321,9 +336,13 @@ class PrimusGroupedMLP(TEGroupedMLP):
                 "Only support fusion of silu and gelu in PrimusGroupedMLP when `turbo_fused_grouped_gemm` is True."
             )
 
-        x, w1, w2, fuse_wgrad_accum_pattern = self._prepare_fused_grouped_mlp_weights(
-            permuted_local_hidden_states
-        )
+        prepared = self.__dict__.pop("_weights_prepared_before_permute", None)
+        if prepared is None:
+            x, w1, w2, fuse_wgrad_accum_pattern = self._prepare_fused_grouped_mlp_weights(
+                permuted_local_hidden_states
+            )
+        else:
+            x, (w1, w2, fuse_wgrad_accum_pattern) = permuted_local_hidden_states, prepared
 
         if PrimusTurboLowPrecisionGlobalStateManager.is_turbo_fp8_enabled():
             from primus_turbo.pytorch.ops.grouped_mlp_fp8 import grouped_mlp_fp8

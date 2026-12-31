@@ -4,6 +4,7 @@
 # See LICENSE for license information.
 ###############################################################################
 
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -83,6 +84,76 @@ def test_fused_grouped_mlp_runs_linear_pre_hooks_before_preparing_weights():
         "fc2.prepare_weights(grouped_mlp, fc2)",
     ]
     assert out == (x, "fc1.weight", "fc2.weight", "pattern")
+
+
+def _fused_mlp_state(events):
+    mlp = SimpleNamespace(
+        linear_fc1=_FakeGroupedLinear("fc1", events),
+        linear_fc2=_FakeGroupedLinear("fc2", events),
+        turbo_fused_grouped_gemm=True,
+        activation_func=torch.nn.functional.silu,
+        activation_recompute=False,
+        config=SimpleNamespace(gated_linear_unit=True, activation_func_clamp_value=None),
+    )
+    mlp._prepare_fused_grouped_mlp_weights = lambda x: PrimusGroupedMLP._prepare_fused_grouped_mlp_weights(
+        mlp, x
+    )
+    return mlp
+
+
+def test_the_forward_takes_the_weights_prepared_before_the_permute(monkeypatch):
+    """prepare_before_permute runs the hooks and prepare_weights on the dispatched tokens; the next fused forward
+    hands those weights to the op without preparing again, and the one after prepares as before."""
+    from primus.backends.megatron.core.transformer import experts as experts_mod
+
+    calls, events = [], []
+    manager = SimpleNamespace(
+        is_turbo_fp8_enabled=lambda: True, get_turbo_quant_config=lambda: SimpleNamespace(data=lambda: "cfg")
+    )
+
+    def op(x, w1, w2, lens, **kw):
+        calls.append((x, w1, w2, kw["fuse_wgrad_accum_pattern"]))
+        return x
+
+    monkeypatch.setitem(
+        sys.modules,
+        "primus.backends.megatron.core.extensions.primus_turbo",
+        SimpleNamespace(PrimusTurboLowPrecisionGlobalStateManager=manager),
+    )
+    monkeypatch.setitem(
+        sys.modules, "primus_turbo.pytorch.ops.grouped_mlp_fp8", SimpleNamespace(grouped_mlp_fp8=op)
+    )
+    monkeypatch.setattr(experts_mod, "is_turbo_fused_grouped_mlp_supported", lambda: (True, None))
+    mlp = _fused_mlp_state(events)
+    dispatched, permuted, lens = torch.zeros(3, 4), torch.ones(5, 4), torch.tensor([2, 3])
+    prepared = [
+        "fc1.pre_hook",
+        "fc2.pre_hook",
+        "fc1.prepare_weights(grouped_mlp, fc1)",
+        "fc2.prepare_weights(grouped_mlp, fc2)",
+    ]
+
+    assert PrimusGroupedMLP.prepare_before_permute(mlp, dispatched) is dispatched
+    assert events == prepared
+    events.clear()
+    PrimusGroupedMLP._forward_with_turbo_fused_grouped_mlp(mlp, permuted, lens, None)
+    assert events == [] and calls == [(permuted, "fc1.weight", "fc2.weight", "pattern")]
+    PrimusGroupedMLP._forward_with_turbo_fused_grouped_mlp(mlp, permuted, lens, None)
+    assert events == prepared and len(calls) == 2
+
+
+@pytest.mark.parametrize("fused, supported", [(False, True), (True, False)])
+def test_nothing_is_prepared_before_the_permute_without_the_fused_op(monkeypatch, fused, supported):
+    from primus.backends.megatron.core.transformer import experts as experts_mod
+
+    events = []
+    monkeypatch.setattr(experts_mod, "is_turbo_fused_grouped_mlp_supported", lambda: (supported, None))
+    mlp = _fused_mlp_state(events)
+    mlp.turbo_fused_grouped_gemm = fused
+    x = torch.zeros(3, 4)
+
+    assert PrimusGroupedMLP.prepare_before_permute(mlp, x) is x
+    assert events == [] and not hasattr(mlp, "_weights_prepared_before_permute")
 
 
 class _ProbsFusingActivation:

@@ -1066,6 +1066,31 @@ def test_the_moe_layer_gives_the_deepep_dispatcher_the_latent_width(monkeypatch)
     assert dispatcher.config.hidden_size == 8 and dispatcher.config.layernorm_epsilon == 1e-5
 
 
+@pytest.mark.parametrize("prepares", [True, False])
+def test_the_moe_layer_prepares_the_expert_weights_before_the_dispatch_postprocess(monkeypatch, prepares):
+    """routed_experts_compute: the experts' prepare_before_permute (when they have one) on the dispatched tokens,
+    then MoELayer's routed_experts_compute (dispatch_postprocess + experts) on what it returns."""
+    from megatron.core.transformer.moe.moe_layer import MoELayer
+
+    seen = []
+    experts = _muse_experts()
+    if prepares:
+        experts.prepare_before_permute = lambda h: seen.append(("prepare", h)) or h + 1
+    layer = _build_moe_layer(monkeypatch, experts, SimpleNamespace(config="orig"))
+    monkeypatch.setattr(
+        MoELayer, "routed_experts_compute", lambda self, h, p: seen.append(("routed", h, p)) or ("out", None)
+    )
+    h, probs = torch.zeros(3, 4), torch.rand(3, 2)
+
+    assert layer.routed_experts_compute(h, probs) == ("out", None)
+    if prepares:
+        assert [s[0] for s in seen] == ["prepare", "routed"] and seen[0][1] is h
+        torch.testing.assert_close(seen[1][1], h + 1)
+    else:
+        assert seen == [("routed", h, probs)]
+    assert seen[-1][2] is probs
+
+
 def test_the_moe_preprocess_norms_the_latent_before_the_dispatch(monkeypatch):
     # preprocess: fc1_latent_proj -> pre_expert_norm -> dispatch_preprocess (HF order)
     from primus.backends.megatron.core.transformer.muse_spark.centered_norm import (
