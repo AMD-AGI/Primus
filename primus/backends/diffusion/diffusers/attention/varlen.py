@@ -83,8 +83,11 @@ def enabled() -> bool:
 
 
 # --------------------------------------------------------------------------- setup validation
-def validate_options(sections: Dict[str, Any]) -> None:
-    """Refuse the combinations v1 does not support (options only; called from the trainer's option checks)."""
+def validate_options(sections: Dict[str, Any], pp_degree: Optional[int] = None) -> None:
+    """Refuse the combinations v1 does not support (options only; called from the trainer's option checks).
+
+    ``pp_degree`` is the pipeline degree of the run when it is not ``parallelism.pp_size``: a slice run has ``pp_size: 1`` and
+    plays one rank of an emulated pipeline, which refuses what a real pipeline refuses."""
     if not enabled():
         return
     parallelism = sections.get("parallelism") or {}
@@ -108,6 +111,11 @@ def validate_options(sections: Dict[str, Any]) -> None:
             raise ValueError(
                 f"{SECTION}.enable is not supported with pipeline or expert parallelism (parallelism.{key}: {value}) in v1"
             )
+    if pp_degree is not None and pp_degree > 1:
+        raise ValueError(
+            f"{SECTION}.enable is not supported with pipeline or expert parallelism (a slice run of a pipeline of "
+            f"{pp_degree}: primus_diffusion_pp.virtual) in v1"
+        )
     if (options.integer(f"{VALIDATION_SECTION}.every_n_steps", 0) or 0) > 0:
         raise ValueError(
             f"{SECTION}.enable is not supported with {VALIDATION_SECTION}.every_n_steps > 0 in v1: validation sampling "

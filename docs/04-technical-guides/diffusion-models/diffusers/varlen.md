@@ -121,4 +121,5 @@ to the checkpoint itself instead of to the model:
   a 1F1B-like interleave on CPU, and the GPU AC run. `fsdp.py` is outside this change.
 
 Until then `validate_options` refuses `pp_size`/`pipeline*`/`ep*` > 1 with varlen
-(`test_the_pp_refusal_stays_until_the_state_is_bound_per_forward`).
+(`test_the_pp_refusal_stays_until_the_state_is_bound_per_forward`), and a slice run of an emulated pipeline
+(`primus_diffusion_pp.virtual`, `pp_size: 1`) alike: the trainer hands it the emulated degree.

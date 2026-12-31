@@ -193,8 +193,14 @@ def wan_key_refusals() -> "tuple[KeyRefusal, ...]":
     )
 
 
-def refuse_keys(rows: "tuple[KeyRefusal, ...]", parallelism: Any, lora_on: bool) -> None:
-    """Raise ``ValueError`` for the first key in ``rows`` that is on with LoRA or with a refused parallelism axis."""
+def refuse_keys(
+    rows: "tuple[KeyRefusal, ...]", parallelism: Any, lora_on: bool, pp_degree: "int | None" = None
+) -> None:
+    """Raise ``ValueError`` for the first key in ``rows`` that is on with LoRA or with a refused parallelism axis.
+
+    ``pp_degree`` is the pipeline degree of the run when it is not ``parallelism.pp_size`` (``DiffusersTrainer._pipeline_degree``:
+    a slice run has ``pp_size: 1`` and plays one rank of an emulated pipeline, which refuses what a real pipeline refuses).
+    """
     for row in rows:
         if not row.on():
             continue
@@ -204,11 +210,17 @@ def refuse_keys(rows: "tuple[KeyRefusal, ...]", parallelism: Any, lora_on: bool)
                 + (f": {row.lora_why}" if row.lora_why else "")
             )
         for axis in row.axes:
-            if int(parallelism.get(axis, 1) or 1) > 1:
+            degree, where = int(parallelism.get(axis, 1) or 1), f"parallelism.{axis} > 1"
+            if axis == "pp_size" and pp_degree is not None and pp_degree > degree:
+                degree, where = (
+                    pp_degree,
+                    f"a slice run of a pipeline of {pp_degree}: primus_diffusion_pp.virtual",
+                )
+            if degree > 1:
                 name, reasons = _REFUSED_AXES[axis]
                 why = reasons.get(row.family)
                 raise ValueError(
-                    f"{row.key} is not supported with {name} parallelism (parallelism.{axis} > 1) yet"
+                    f"{row.key} is not supported with {name} parallelism ({where}) yet"
                     + (f": {why}" if why else "")
                 )
 
@@ -707,7 +719,10 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
             # refuses a compile mode with a keep key and LoRA (the hook needs Inductor options, which a mode excludes)
             selective_ac.kept_output_compile_kwargs(compile_config.compile_kwargs())
         selective_ac.keep_options()  # keep_* without activation_checkpointing (ignored by the hook) fails here
-        refuse_keys(wan_key_refusals(), parallelism, lora_on)
+        pipeline = DiffusersTrainer._pipeline_degree(
+            args
+        )  # a slice run has pp_size 1 and the emulated degree here
+        refuse_keys(wan_key_refusals(), parallelism, lora_on, pipeline)
         if options.string("primus_diffusion_flux.fused_qk_norm_rope_tables", "") and not options.flag(
             "primus_diffusion_flux.fused_qk_norm_rope", False
         ):  # read by name, like the keys below; only the main key reads the table dtype, so it would be ignored
@@ -737,7 +752,7 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
 
             fused_linear1.check_options()  # the keys it needs, the recipe it is wired for
         # packed variable-length batches: the v1 refusals (CP, PP/EP, compile, fp8, sources without a text mask)
-        varlen.validate_options(args.sections)
+        varlen.validate_options(args.sections, pipeline)
         from primus.backends.diffusion.diffusers.data.synthetic import validate_for_run
 
         validate_for_run(args.sections["data"])  # the synthetic_latents shape, or a stray synthetic mapping
