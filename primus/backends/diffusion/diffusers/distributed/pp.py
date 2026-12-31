@@ -189,7 +189,7 @@ def validate_pp(
     if keep_attention or keep_ffn_up:
         raise ValueError(
             f"{where} is refused with keep_self_attention_outputs / keep_ffn_up_outputs: the selective-AC rule counts "
-            "GEMMs by block depth and is not validated under a stage forward (plain AC and "
+            "GEMMs by call depth and is not validated under a stage forward (plain AC and "
             "activation_checkpointing_skip_last_blocks, counted over all blocks, are allowed)"
         )
     if data_source == "online":

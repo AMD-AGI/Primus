@@ -318,11 +318,11 @@ def test_each_unsupported_pair_is_a_setup_error(fresh_options, kw, match):
                     "activation_checkpointing": True,
                 }
             },
-            "keep_",
+            "GEMMs by call depth",
         ),
         (
             {"primus_diffusion_parallel": {"keep_ffn_up_outputs": True, "activation_checkpointing": True}},
-            "keep_",
+            "GEMMs by call depth",
         ),
     ],
 )
