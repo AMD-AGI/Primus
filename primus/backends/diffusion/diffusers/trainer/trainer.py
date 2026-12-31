@@ -672,13 +672,20 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
     def train(self):
         """Run the loop. An exception that carries an integer ``exit_status`` (the persisting loss spike, whose
         status tells the restart wrapper that a relaunch cannot help) ends the process with that status instead of
-        the interpreter's 1; every other exception, and the loop's own cleanup before it, are unchanged."""
+        the interpreter's 1. The runtime lets a ``SystemExit`` pass without its error cleanup, so this method runs
+        ``cleanup(on_error=True)`` itself first (the parallel mesh and the process group it created); a cleanup
+        that fails is logged and does not change the status. Every other exception is raised as it was, and the
+        runtime cleans up after it."""
         try:
             self._train()
         except Exception as exc:
             status = getattr(exc, "exit_status", None)
             if isinstance(status, int) and not isinstance(status, bool):
                 _LOG.error("%s: ending the process with exit status %d", exc, status)
+                try:
+                    self.cleanup(on_error=True)
+                except Exception as cleanup_exc:  # noqa: BLE001 - the exit status is what the wrapper reads
+                    _LOG.warning("cleanup before exit status %d failed: %r", status, cleanup_exc)
                 raise SystemExit(status) from exc
             raise
 
