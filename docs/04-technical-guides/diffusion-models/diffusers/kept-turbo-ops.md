@@ -142,7 +142,7 @@ comparison exists.
 `ffn_down_fused` and `keep_ffn_up_outputs` are not validated with tensor or pipeline parallelism. Under pipeline
 parallelism `ffn_down_fused` is refused at setup (a row of the table below: a stage forward walks only its slice of
 `model.blocks`, which may hold placeholders) and `keep_ffn_up_outputs` by the pipeline-parallel setup itself (the
-selective-AC rule counts GEMMs by block depth). Under tensor parallelism both are refused at build, on the DTensor
+`kept_linear` routing is not validated under a stage forward). Under tensor parallelism both are refused at build, on the DTensor
 weights (the fused op takes plain bf16 weights; the kept linear is not validated on DTensor weights).
 
 `keep_qkv_outputs` and `fused_qkv` are refused at setup with context, tensor and pipeline parallelism (and `ffn_down_fused` with context
