@@ -132,7 +132,6 @@ def test_online_config_validation():
     assert (c.route, c.text_max_length, c.t5_max_length) == ("wan", 100, None)
     assert c.sample is False  # the default is the posterior mean, as AutoModel
     assert OnlineEncoderConfig.from_mapping({"route": "wan", "sample": True}).sample is True
-    assert OnlineEncoderConfig.from_mapping({"route": "flux", "sample": False}).sample is False
     for bad, msg in (
         ({"model": "m"}, "route"),
         ({"route": "hunyuan"}, "route"),
@@ -142,6 +141,7 @@ def test_online_config_validation():
         ({"route": "flux", "size": True}, ">= 1"),
         ({"route": "wan", "sample": "yes"}, "true or false"),
         ({"route": "flux", "sample": True}, "route: wan"),
+        ({"route": "flux", "sample": False}, "sample are for route: wan"),
     ):
         with pytest.raises(ValueError, match=msg):
             OnlineEncoderConfig.from_mapping(bad)
@@ -585,14 +585,47 @@ def test_wan_route_refuses_unnormalized_latents(pipelines, clips, opts):
     build_parts(DataConfig(normalize_latents=True), {}, "cpu", route="wan")
 
 
+def test_each_route_refuses_the_options_of_the_other_route():
+    """``route: flux`` used to accept (and ignore) the Wan reader and text keys, ``route: wan`` the FLUX ones."""
+    flux_ok = {
+        "t5_max_length": 256,
+        "clip_max_length": 77,
+        "size": 16,
+        "text_encoder_2_path": "/t5",
+        "tokenizer_2_path": "/t5",
+    }
+    wan_ok = {"text_max_length": 100, "frames": 5, "height": 16, "width": 32, "sample": True}
+    shared = {"model": "m", "vae_path": "/v", "text_encoder_path": "/t", "tokenizer_path": "/k", "vae_dtype": "fp32",
+              "text_dtype": "bf16", "clips_dir": "/c", "captions": "/c.jsonl", "n_clips": 2}  # fmt: skip
+    for kind, own, other in (("wan", wan_ok, flux_ok), ("flux", flux_ok, wan_ok)):
+        cfg = OnlineEncoderConfig.from_mapping(
+            {"route": kind, **shared, **{k: v for k, v in own.items() if k != "sample" or kind == "wan"}}
+        )
+        assert cfg.route == kind and cfg.n_clips == 2
+        for key, value in other.items():
+            with pytest.raises(
+                ValueError, match=rf"option\(s\) {key} are for route: {'flux' if kind == 'wan' else 'wan'};"
+            ):
+                OnlineEncoderConfig.from_mapping({"route": kind, key: value})
+    with pytest.raises(
+        ValueError, match=r"option\(s\) frames, height are for route: wan; route: flux does not read them"
+    ):
+        OnlineEncoderConfig.from_mapping({"route": "flux", "height": 480, "frames": 81})
+    with pytest.raises(ValueError, match="unknown"):  # a misspelt name is still reported as unknown
+        OnlineEncoderConfig.from_mapping({"route": "flux", "hight": 480})
+
+
 def test_sizes_must_be_positive_and_wan_frames_4k_plus_1():
-    for k in ("text_max_length", "t5_max_length", "clip_max_length", "frames", "height", "width", "size"):
-        with pytest.raises(ValueError, match=k):
-            OnlineEncoderConfig.from_mapping({"route": "flux", k: 0})
+    for kind, keys in (
+        ("wan", ("text_max_length", "frames", "height", "width")),
+        ("flux", ("t5_max_length", "clip_max_length", "size")),
+    ):
+        for k in keys:
+            with pytest.raises(ValueError, match=rf"{k} must be an integer >= 1"):
+                OnlineEncoderConfig.from_mapping({"route": kind, k: 0})
     assert OnlineEncoderConfig.from_mapping({"route": "flux", "n_clips": 0}).n_clips == 0
     with pytest.raises(ValueError, match="4k"):
         OnlineEncoderConfig.from_mapping({"route": "wan", "frames": 80})
-    assert OnlineEncoderConfig.from_mapping({"route": "flux", "frames": 4}).frames == 4  # only Wan is 4k + 1
 
 
 def test_reader_sizes_must_be_multiples_of_16():

@@ -70,6 +70,9 @@ AutoModel; the MLPerf Flux data (``flux_precomputed``) use 256, so set ``t5_max_
 Multi-rank runs. Every rank loads its own copy of the components. Give ``model`` as a local directory: with a Hub id all
 ranks call ``from_pretrained`` at the same time and race on the Hub cache (download once, or point at the snapshot).
 
+Options: each route has its own list (``ROUTE_ONLY``); an option of the other route is refused, not ignored, and a
+misspelt name is refused as before.
+
 Reader: the captions file holds one ``{"file", "caption"}`` per line and the caption must be a string (a ``null`` would
 reach the text encoder as the prompt "None"); a line that is not is refused with its number and file.
 
@@ -98,6 +101,12 @@ KEY = SECTION + ".online"
 ROUTES = ("wan", "flux")
 VIDEO_EXT = (".mp4", ".mov", ".avi", ".mkv", ".webm")
 IMAGE_EXT = (".png", ".jpg", ".jpeg", ".webp")
+#: The options only one route reads; every other option is shared. The reader and the text and VAE classes of the other
+#: route never look at them, so an option listed here for the other route is refused instead of ignored.
+ROUTE_ONLY = {
+    "wan": ("sample", "text_max_length", "frames", "height", "width"),
+    "flux": ("t5_max_length", "clip_max_length", "text_encoder_2_path", "tokenizer_2_path", "size"),
+}
 _DTYPES = {
     "bfloat16": torch.bfloat16, "bf16": torch.bfloat16, "float16": torch.float16, "fp16": torch.float16,
     "float32": torch.float32, "fp32": torch.float32,
@@ -145,6 +154,13 @@ class OnlineEncoderConfig:
             raise ValueError(f"unknown {KEY} option(s): {', '.join(unknown)}; known: {sorted(known)}")
         if raw.get("route") not in ROUTES:
             raise ValueError(f"{KEY}.route must be one of {ROUTES}, got {raw.get('route')!r}")
+        other_route = "flux" if raw["route"] == "wan" else "wan"
+        wrong = sorted(set(raw) & set(ROUTE_ONLY[other_route]))
+        if wrong:
+            raise ValueError(
+                f"{KEY} option(s) {', '.join(wrong)} are for route: {other_route}; route: {raw['route']} does not read "
+                f"them (it reads: {', '.join(sorted(known - set(ROUTE_ONLY[other_route])))})"
+            )
         for k in ("vae_dtype", "text_dtype"):
             if raw.get(k) is not None and raw[k] not in _DTYPES:
                 raise ValueError(f"{KEY}.{k} must be one of {sorted(_DTYPES)}, got {raw[k]!r}")
