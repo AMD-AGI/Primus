@@ -15,7 +15,9 @@ The timestep is cast to the activation dtype inside the stock forward, as in bf1
 Only the plain text-to-image checkpoint is supported; Edit and Layered variants are rejected in ``load``.
 
 Stock diffusers computes the last block's text stream but drops its output, so ``transformer_blocks[-1]``'s
-``attn.to_add_out`` and ``txt_mlp`` get no gradient. That is expected, not a bug.
+``attn.to_add_out`` and ``txt_mlp`` get no gradient. That is expected, not a bug. The text query of that block's
+attention (``attn.add_q_proj``, ``attn.norm_added_q``) is in the graph but gets a gradient of exactly zero, because the
+dropped text rows carry no gradient: :meth:`grad_zero_prefixes` declares those.
 """
 
 from __future__ import annotations
@@ -108,6 +110,15 @@ class PrimusQwenImageTransformer(PrimusDiffusionModel, QwenImageTransformer2DMod
         """Modules of the last block whose output stock diffusers drops: no gradient reaches them."""
         last = f"transformer_blocks.{self.config.num_layers - 1}"
         return (f"{last}.attn.to_add_out", f"{last}.txt_mlp")
+
+    def grad_zero_prefixes(self):
+        """Modules of the last block that are in the graph but get a gradient of exactly zero by construction (a
+        zero tensor, not ``None``): the joint attention drops the text output rows, so the text query's gradient is
+        zero and flows back through ``add_q_proj`` and ``norm_added_q``. Declared apart from
+        :meth:`grad_free_prefixes` because these modules still run their backward (the FLOPs count keeps them at 3x)
+        and sit in the graph (DDP needs no ``find_unused_parameters`` for them)."""
+        last = f"transformer_blocks.{self.config.num_layers - 1}"
+        return (f"{last}.attn.add_q_proj", f"{last}.attn.norm_added_q")
 
     def _flops_rules(self, latents, conditioning):
         img = latents.shape[1]
