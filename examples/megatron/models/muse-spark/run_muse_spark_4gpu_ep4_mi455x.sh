@@ -24,7 +24,8 @@
 # Primus-Turbo: megamoe's merged expert wgrads need AMD-AGI/Primus-Turbo#895; the FlyDSL norm / SwiGLU backward
 # kernels come with AMD-AGI/Primus-Turbo#896 (without them the compiled backward runs); deepep's faster notify and
 # sync-free permute come with AMD-AGI/Primus-Turbo#897 / #898. See README.md.
-# MBS defaults to 2 and GBS to 48, the MAIDAS projection's Config 1 (6 micro-batches per GPU at MBS 2, 12 at MBS 1).
+# GBS defaults to 48, the MAIDAS projection's Config 1; MBS to 3 with deepep (4 micro-batches per GPU) and to 2 with
+# megamoe / alltoall (6, the expert-parameter gradients added six micro-batches at a time).
 # Extra Megatron overrides go in EXTRA_ARGS.
 set -euo pipefail
 
@@ -34,7 +35,6 @@ cd "${REPO}"
 
 export MOE=${MOE:-deepep}
 export DTYPE=${DTYPE:-BF16}
-export MBS=${MBS:-2}
 export GBS=${GBS:-48}
 export TRAIN_ITERS=${TRAIN_ITERS:-40}
 export DOCKER_IMAGE=${DOCKER_IMAGE:-amdprimus/amdprimus:tas-20261109-triton-83c9228329}
@@ -48,7 +48,7 @@ if [ "${PRIMUS_LAUNCHER}" = "container" ]; then
            HSA_COREDUMP_PATTERN; do
     if [ -n "${!v+x}" ]; then ENV_ARGS+=(-e "${v}"); fi
   done
-  echo "[muse-spark] launching MOE=${MOE} DTYPE=${DTYPE} MBS=${MBS} in ${DOCKER_IMAGE}"
+  echo "[muse-spark] launching MOE=${MOE} DTYPE=${DTYPE} MBS=${MBS:-per MOE} in ${DOCKER_IMAGE}"
   # Same runtime options as `primus-cli container` (runner/.primus.yaml).
   exec docker run --rm --name "muse-spark-mi455x-$$" \
     --ipc host --network host --privileged --group-add video \
@@ -74,9 +74,9 @@ export GPUS_PER_NODE=4
 export HIP_VISIBLE_DEVICES=${HIP_VISIBLE_DEVICES:-0,1,2,3}
 
 case "${MOE}" in
-  alltoall) MOE_ARGS=(--use_turbo_deepep False) ;;
-  deepep) MOE_ARGS=() ;;
-  megamoe) MOE_ARGS=(--muse_spark_mega_moe True --use_turbo_deepep False) ;;
+  alltoall) MOE_ARGS=(--use_turbo_deepep False --grad_accum_group 6) && export MBS=${MBS:-2} ;;
+  deepep) MOE_ARGS=() && export MBS=${MBS:-3} ;;
+  megamoe) MOE_ARGS=(--muse_spark_mega_moe True --use_turbo_deepep False --grad_accum_group 6) && export MBS=${MBS:-2} ;;
   *)
     echo "[muse-spark] unknown MOE=${MOE}, expected alltoall, deepep or megamoe" >&2
     exit 1
