@@ -14,7 +14,8 @@ on:
       - "v*"
   pull_request:
     # labeled: adding 'ci:gpu' starts GPU unit-test jobs.
-    types: [opened, synchronize, reopened, ready_for_review, labeled]
+    # closed: every job is skipped, but the run cancels the PR's earlier one (concurrency below).
+    types: [opened, synchronize, reopened, ready_for_review, labeled, closed]
   schedule:
     # Saturday 18:00 UTC (Sunday 02:00 UTC+8) — the weekend full run. Kept far
     # from Primus-Benchmark's daily 16:00 UTC cron; it also uses other runners.
@@ -77,6 +78,7 @@ env:
 
 jobs:
   specforge-image-gate-tests:
+    if: github.event.action != 'closed'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -87,6 +89,7 @@ jobs:
         run: python3 -m unittest discover -s tests/scripts -p test_specforge_image_changes.py
 
   code-lint:
+    if: github.event.action != 'closed'
     runs-on: ubuntu-latest
     strategy:
       matrix:
@@ -138,7 +141,7 @@ jobs:
   # Flag PRs that introduce known-vulnerable dependencies. Warn-only during
   # burn-in; drop warn-only to turn it into a hard gate once the team is ready.
   dependency-review:
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request' && github.event.action != 'closed'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -823,6 +826,7 @@ jobs:
           IN
 
   gfx950-scope:
+    if: github.event.action != 'closed'
     runs-on: ubuntu-latest
     permissions:
       pull-requests: read
@@ -1434,7 +1438,7 @@ jobs:
     needs: [run-unittest-torch, run-unittest-torch-gfx950, run-unittest-jax, run-unittest-jax-gfx950]
     # Same ci:gpu gate as GPU UT.
     if: >-
-      always() &&
+      always() && github.event.action != 'closed' &&
       (github.event_name != 'pull_request' ||
        (!github.event.pull_request.draft &&
         contains(github.event.pull_request.labels.*.name, 'ci:gpu')))

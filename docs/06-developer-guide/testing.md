@@ -174,6 +174,8 @@ From `.github/workflows/ci.yaml`:
 
 The torch job picks its tier from `PRIMUS_CI_FULL` and prints the resolved tier in the job summary. See [Test tiers](#test-tiers-slim-on-prs-full-on-weekends).
 
+Pushing to a PR, merging it or closing it cancels its earlier CI run.
+
 The **`build-docker`** job builds images after lint passes. **`run-unittest-torch`** and **`run-unittest-torch-gfx950`** depend on **`build-docker`** and run inside the image it built; **`run-unittest-jax`** depends only on **`code-lint`**, and **`run-unittest-jax-gfx950`** on **`code-lint`** and `gfx950-scope`.
 
 ## 6. Pre-commit hooks
