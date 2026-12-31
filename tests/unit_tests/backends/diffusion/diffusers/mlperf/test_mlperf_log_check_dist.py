@@ -16,6 +16,7 @@ import pytest
 
 pytest.importorskip("torch")
 pytest.importorskip("mlperf_logging")
+# requires-diffusers: collected only when diffusers imports (see conftest.py)
 import torch.multiprocessing as mp  # noqa: E402
 
 from tests.unit_tests.backends.diffusion.diffusers.mlperf import (  # noqa: E402
