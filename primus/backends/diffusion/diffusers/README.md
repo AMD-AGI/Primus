@@ -474,6 +474,14 @@ data-parallel rank), except without `sync_shapes` and `carry_leftovers`, where t
 `dp_size` and the position is remapped from the consumed global offset `position * dp_size_old` (exact when it is a
 multiple of the new `dp_size`, else it raises).
 
+**Forward randomness.** The model and the LoRA adapters are initialised with one seed on every rank, so the replicas
+agree. After the engine is built, the trainer seeds the process-wide generators with
+`training.seed + dp_rank` plus a fixed offset: what the forward pass draws (LoRA dropout, any module with dropout) differs
+between data-parallel ranks and is shared by the ranks of a context-parallel group. The `rng` state of a checkpoint
+holds that stream (CPU, and CUDA once it is initialised) next to the noise generator, in the file of one rank of each
+context-parallel group, so a resume continues the stream of the rank that wrote it; a checkpoint from before that
+holds the noise generator only and loads as it did, leaving the process-wide generators as they were seeded.
+
 **End of data.** With `epochs > 0` the source ends; the loop treats that as a clean end of run (an incomplete gradient
 accumulation is dropped, then the final save and export run). A rollback whose skipped window reaches the end ends the
 run cleanly at the checkpoint step.
