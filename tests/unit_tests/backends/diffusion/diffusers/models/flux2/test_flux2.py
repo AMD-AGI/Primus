@@ -546,3 +546,52 @@ def test_released_klein_4b_shape_builds_on_the_meta_device():
         3e9 < sum(p.numel() for p in m.parameters()) < 5e9
     )  # a 4B-class model (read off the shape, not a checkpoint)
     assert sum(1 for n, p in m.named_parameters() if n.startswith("transformer_blocks.")) > 0
+
+
+def _validation_trainer(model, **section):
+    """What ``ValidationSampler.on_train_begin`` reads of a trainer: the engine's mesh and base model."""
+    from types import SimpleNamespace
+
+    from primus.backends.diffusion.diffusers import components, options
+    from primus.backends.diffusion.diffusers.generate.validation import SECTION
+
+    components.load_all()
+    options.load({SECTION: {"every_n_steps": 2, "pipeline_path": "/unused", **section}})
+    options.validate()
+    return SimpleNamespace(engine=SimpleNamespace(_pmesh=lambda: None, _base_model=lambda: model))
+
+
+@pytest.mark.parametrize("decode", ["flux", "wan"])
+def test_validation_decode_is_refused_at_the_start_for_flux2(fresh_options, decode):
+    """FLUX.2 has no decode family (``flux`` is the FLUX.1 pipeline): the run is refused at the start, not with a VAE
+    shape error at the first validation sample."""
+    from primus.backends.diffusion.diffusers.generate.validation import (
+        ValidationSampler,
+    )
+
+    with pytest.raises(
+        ValueError, match=rf"decode: {decode} is not supported for PrimusFlux2Transformer.*none"
+    ):
+        ValidationSampler().on_train_begin(_validation_trainer(tiny(), decode=decode))
+
+
+def test_validation_without_decode_is_accepted_for_flux2(fresh_options):
+    from primus.backends.diffusion.diffusers.generate.validation import (
+        ValidationSampler,
+    )
+
+    ValidationSampler().on_train_begin(_validation_trainer(tiny()))  # latent files only
+
+
+@pytest.mark.parametrize("family", ["wan", "flux"])
+def test_validation_decode_is_still_accepted_for_the_models_without_a_declaration(fresh_options, family):
+    from primus.backends.diffusion.diffusers.generate.validation import (
+        ValidationSampler,
+    )
+    from primus.backends.diffusion.diffusers.models.flux.model import (
+        PrimusFluxTransformer,
+    )
+    from tests.unit_tests.backends.diffusion.diffusers.fixtures import tiny_models as tm
+
+    model = tm.tiny_wan() if family == "wan" else PrimusFluxTransformer(**tm.FLUX_CONFIG)
+    ValidationSampler().on_train_begin(_validation_trainer(model, decode=family))

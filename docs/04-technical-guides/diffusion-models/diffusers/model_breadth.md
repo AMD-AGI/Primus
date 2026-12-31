@@ -58,6 +58,9 @@ config decides. Preset: `primus/configs/models/diffusion/flux2_klein_diffusers.y
   (`test_cp_flux2.py`). On two GPUs, a tiny random-init model with Ulysses 2 matched one GPU (parameters in fp32, gradient
   norm in bf16 with the flash backend; a control that has to fail did fail), and a short smoke run with Ulysses 2 had
   every step finite. Not validated: ring CP, Ulysses 4 on GPUs, context parallelism at full size.
+* `primus_diffusion_validation.decode` has no family for FLUX.2: `flux` is the FLUX.1 pipeline's decode, and FLUX.2's
+  latents are patchified 4x wider with the batch-norm statistics in the VAE. Any `decode` value is refused at the start of
+  the run (`validation_decode_families = ()` on the model), not at the first sample. Mochi-1 is the same.
 * Context parallelism with fp32 block parameters under bf16 autocast needs `primus_diffusion_attention.backend: flash`.
   With the native `sdpa` backend, diffusers' `_native_attention_backward_op` (0.43.0) re-runs
   `scaled_dot_product_attention` on the saved q, k, v in the backward pass, outside the forward's autocast, and the fp32

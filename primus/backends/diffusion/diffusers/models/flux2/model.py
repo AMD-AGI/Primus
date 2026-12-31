@@ -61,6 +61,9 @@ class PrimusFlux2Transformer(PrimusDiffusionModel, Flux2Transformer2DModel):
         fp8=True,
         lora=True,
     )
+    # No ``primus_diffusion_validation.decode`` family: ``flux`` is the FLUX.1 pipeline's decode (a 16-channel VAE on
+    # unpacked latents), while FLUX.2's latents are patchified 4x wider with the batch-norm statistics kept in the VAE.
+    validation_decode_families = ()
 
     def check_context_parallel(self, ulysses_degree, ring_degree=1, autocast_dtype=None):
         """Refuse context parallelism with fp32 block parameters, bf16 autocast and the native sdpa backend, which

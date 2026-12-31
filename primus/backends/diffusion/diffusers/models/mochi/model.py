@@ -100,6 +100,9 @@ class PrimusMochiTransformer(PrimusDiffusionModel, MochiTransformer3DModel):
     capabilities = Capabilities(
         lora=True,
     )
+    # No ``primus_diffusion_validation.decode`` family: ``wan`` loads ``WanPipeline`` and its 16-channel VAE, Mochi-1's
+    # latents have 12 channels and its own VAE.
+    validation_decode_families = ()
     # The attention processor calls torch SDPA directly: with the backend key unset the run uses sdpa.
     attention_dispatch = False
     # ``scaling_factor`` of the VAE config; set by ``load`` from a pipeline directory.

@@ -462,3 +462,23 @@ def test_adapter_reads_the_in_tree_text_mask_key():
     mask = torch.tensor([[1, 1, 1, 0, 0]] * 2, dtype=torch.bool)
     _, cond = ad.adapt({**raw, "text_mask": mask})
     assert torch.equal(cond["encoder_attention_mask"], mask)
+
+
+@pytest.mark.parametrize("decode", ["flux", "wan"])
+def test_validation_decode_is_refused_at_the_start_for_mochi(fresh_options, decode):
+    """Mochi-1 has no decode family (``wan`` is the Wan pipeline, ``flux`` the FLUX.1 one): refused at the start, not at
+    the first validation sample."""
+    from types import SimpleNamespace
+
+    from primus.backends.diffusion.diffusers import components, options
+    from primus.backends.diffusion.diffusers.generate.validation import (
+        SECTION,
+        ValidationSampler,
+    )
+
+    components.load_all()
+    options.load({SECTION: {"every_n_steps": 2, "pipeline_path": "/unused", "decode": decode}})
+    options.validate()
+    trainer = SimpleNamespace(engine=SimpleNamespace(_pmesh=lambda: None, _base_model=lambda: tiny()))
+    with pytest.raises(ValueError, match=rf"decode: {decode} is not supported for PrimusMochiTransformer"):
+        ValidationSampler().on_train_begin(trainer)

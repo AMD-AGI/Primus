@@ -174,7 +174,20 @@ class ValidationSampler(BaseStepCallback):
                 "the sampler would run this one expert over the whole noise schedule, where the other expert's range "
                 f"is not its own. Set {SECTION}.every_n_steps: 0"
             )
+        self._check_decode(trainer.engine._base_model())
         self._fixed = load_conditioning(self.cfg.conditioning_path) if self.cfg.conditioning_path else None
+
+    def _check_decode(self, model: Any) -> None:
+        """Refuse a ``decode`` family the model says it has no decode path for (an optional ``validation_decode_families``
+        tuple on the model; a model without it is accepted as before), at the start of the run instead of at the first sample.
+        """
+        decode = self.cfg.decode
+        families = getattr(model, "validation_decode_families", None)
+        if decode and families is not None and decode not in families:
+            raise ValueError(
+                f"{SECTION}.decode: {decode} is not supported for {type(model).__name__} (decode families it supports: "
+                f"{', '.join(families) or 'none'}). Leave {SECTION}.decode unset to write the latent files only"
+            )
 
     # ------------------------------------------------------------------------------------------ sampling
     def on_step_end(self, trainer: Any, step: int, metrics: dict) -> None:
