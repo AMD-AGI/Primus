@@ -16,6 +16,9 @@ import pytest
 pytest.importorskip("torch")
 # requires-diffusers: collected only when diffusers imports (see conftest.py)
 
+from primus.backends.diffusion.diffusers.distributed.mesh import (  # noqa: E402
+    ParallelDims,
+)
 from tests.unit_tests.backends.diffusion.diffusers.resilience.helpers import (  # noqa: E402
     build_engine,
 )
@@ -44,7 +47,7 @@ def events(monkeypatch):
 def _save(tmp_path, with_provider_file):
     eng = build_engine()
     if with_provider_file:  # one data-parallel rank of a mesh writes its provider state
-        mesh = SimpleNamespace(rank=0, dims=SimpleNamespace(cp=1), dp_rank=0, dp_size=1)
+        mesh = SimpleNamespace(rank=0, dims=ParallelDims(1, 1, 1), dp_rank=0, dp_size=1)
         eng._pmesh = lambda: mesh
     path = tmp_path / "step_1"
     eng.save_checkpoint(
