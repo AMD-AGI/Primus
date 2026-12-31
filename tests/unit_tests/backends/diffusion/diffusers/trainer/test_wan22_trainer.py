@@ -134,6 +134,43 @@ def test_trains_only_inside_the_expert_window_with_finite_loss(
     assert isinstance(final, PrimusWan22A14BTransformer) and final.stage == stage
 
 
+def test_init_gives_each_data_parallel_rank_its_own_forward_stream_after_the_build(
+    tmp_path, fresh_options, tiny_source, monkeypatch
+):
+    """The weights and adapters are built from one seed on every rank; the stream the steps draw from (LoRA dropout) is
+    seeded afterwards, once per data-parallel rank."""
+    from primus.backends.diffusion.diffusers.engine import DiffusersEngine
+
+    events = []
+    real_seed, real_init = torch.manual_seed, DiffusersEngine.initialize
+    monkeypatch.setattr(torch, "manual_seed", lambda n: events.append(("seed", int(n))) or real_seed(n))
+    monkeypatch.setattr(
+        DiffusersEngine, "initialize", lambda self: events.append(("initialize",)) or real_init(self)
+    )
+    t = _trainer(
+        _args(tmp_path, HIGH_NOISE, training={"steps": 3, "seed": 5, "output_dir": str(tmp_path / "o")})
+    )
+    t.setup()
+    t.init()
+    after_build = events[events.index(("initialize",)) + 1 :]
+    assert after_build == [("seed", 5 + 1_000_003 + t.pmesh.dp_rank)]
+    assert t.pmesh.dp_rank == 0
+
+
+def test_the_forward_stream_seed_follows_the_data_parallel_rank():
+    import types
+
+    seeds = []
+    fake = types.SimpleNamespace(pmesh=types.SimpleNamespace(dp_rank=3))
+    real = torch.manual_seed
+    try:
+        torch.manual_seed = lambda n: seeds.append(int(n))
+        DiffusersTrainer._seed_forward_randomness(fake, 5)
+    finally:
+        torch.manual_seed = real
+    assert seeds == [5 + 1_000_003 + 3]
+
+
 def test_wan_reference_profile_is_refused(tmp_path, fresh_options, tiny_source):
     args = _args(tmp_path, HIGH_NOISE, primus_diffusion_objective={"profile": "wan_reference"})
     with pytest.raises(ValueError, match="Wan 2.1 T2V"):

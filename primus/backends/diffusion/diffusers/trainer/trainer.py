@@ -540,6 +540,7 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
         )  # same on every rank: LoRA init agrees across replicas
         self.engine = DiffusersEngine(model, cfg)
         self.engine.initialize()
+        self._seed_forward_randomness(int(training.get("seed", 0)))
         self._decide_sync_free()
         self._record_engine_decisions()
         assert_sharded(self.engine, self.pmesh)
@@ -589,6 +590,17 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
         )
         self.loop.run_config = {"model": dict(args.model or {}), "stage": args.stage, **sections}
         self._resume = bool(ckpt.get("resume", True))
+
+    def _seed_forward_randomness(self, seed: int) -> None:
+        """Seed the process-wide generators for the steps. The init above used the same seed on every rank, so the
+        weights and the LoRA adapters agree across replicas. What the forward pass draws from them during training
+        (LoRA dropout, any module with dropout) must not: with one seed every data-parallel rank would draw the same
+        masks. Each data-parallel rank gets its own stream; the ranks of a context-parallel group share ``dp_rank``,
+        so they share it, as they share the noise. The loop checkpoints this stream with the noise generator.
+        """
+        import torch
+
+        torch.manual_seed(int(seed) + 1_000_003 + self.pmesh.dp_rank)
 
     def _decide_sync_free(self) -> None:
         """``primus_diffusion_perf.sync_free`` against what the built engine can do (the resolved ``optimizer.impl`` may
