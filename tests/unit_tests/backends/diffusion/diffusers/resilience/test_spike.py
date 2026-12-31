@@ -408,3 +408,21 @@ def test_a_rollback_keeps_the_configured_window_when_the_checkpoint_holds_a_larg
     # over the saved 40 (a higher level on a falling loss) would let it pass
     newest = median(v for _, v in g.history)
     assert g.is_spike(1.1 * 2.0 * newest)
+
+
+@pytest.mark.parametrize("action", ["rollback", "skip"])
+def test_a_persisting_spike_carries_the_status_the_restart_wrapper_reads_as_final(action):
+    from primus.backends.diffusion.diffusers.resilience import restart
+    from primus.backends.diffusion.diffusers.resilience.spike import (
+        LossSpikeGuard,
+        PersistingLossSpike,
+    )
+
+    guard = LossSpikeGuard(factor=2.0, action=action, min_steps=2, max_rollbacks=1, max_consecutive_skips=1)
+    for step in (1, 2, 3):
+        assert guard.check(None, step, 1.0) is None
+    with pytest.raises(RuntimeError, match="persists") as excinfo:
+        for step in range(4, 12):
+            guard.check(None, step, 100.0)
+    assert isinstance(excinfo.value, PersistingLossSpike)
+    assert excinfo.value.exit_status == restart.NO_RETRY_EXIT_CODE == 87
