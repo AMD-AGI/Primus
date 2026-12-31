@@ -306,7 +306,7 @@ ONE_EXPERT_INDEXES = [
 def test_a_subfolder_that_is_the_other_experts_is_refused(tmp_path, stage, sub, index):
     """An explicit ``subfolder`` skipped the stage-to-folder mapping: ``stage: low_noise`` with ``subfolder:
     transformer`` loaded the high-noise weights and trained them as the low-noise expert, with nothing to say so.
-    It is refused when the pipeline's ``model_index.json`` lists a ``transformer_2`` and when nothing readable says
+    It is refused when the pipeline's ``model_index.json`` lists a ``transformer_2`` with a class and when nothing readable says
     that the pipeline has one expert (a hub id has no local index to read); the message does not say what the path
     is."""
     _stock_pipeline(tmp_path)
