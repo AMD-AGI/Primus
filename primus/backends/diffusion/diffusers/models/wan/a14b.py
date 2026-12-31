@@ -233,10 +233,17 @@ class PrimusWan22A14BTransformer(PrimusWanTransformer):
         for other, name in SUBFOLDER.items():
             # a pipeline whose index is readable and lists no second expert has no other expert: explicit wins
             if explicit == name and other != stage and _reads_two_experts(index) is not False:
+                remote = (
+                    ""
+                    if os.path.isdir(str(path))
+                    else " The path is not a local directory, so its model_index.json cannot be read here; a "
+                    "local copy of a pipeline whose index lists no second expert loads this subfolder as given."
+                )
                 raise ValueError(
                     f"model.config.subfolder {explicit!r} is the folder of the {other} expert in a Wan 2.2 A14B "
                     f"pipeline, but model.config.stage is {stage}: it would train the {other} weights as the "
-                    f"{stage} expert. Remove subfolder (the stage picks {SUBFOLDER[stage]!r}) or set stage: {other}"
+                    f"{stage} expert. Remove subfolder (the stage picks {SUBFOLDER[stage]!r}) or set stage: "
+                    f"{other}." + remote
                 )
         subfolder = resolve_subfolder(path, config.get("subfolder"))
         named = None if subfolder else _stock_expert_stage(str(path))
