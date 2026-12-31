@@ -16,7 +16,8 @@ outputs to split and gather) and routes attention through the backend's CP path.
 Attention must run on a CP-capable backend (the Primus-Turbo override of ``diffusers_backend`` serves
 ``flash_attn_usp_func``); the native SDPA backend also supports Ulysses. Ring backward is broken in older
 diffusers; it is used only when ``parallelism.ring_degree`` > 1 is set. The trainer's ``setup()`` rejects ring_degree > 1 with
-FP8 attention (no FP8 ring kernel) and ring_degree < 1.
+FP8 attention (no FP8 ring kernel) and with the native sdpa backend (diffusers' ring needs ``return_lse``, which that backend
+does not serve), and ring_degree < 1.
 
 Mesh: the CP groups are the ``ring`` and ``ulysses`` axes of the trainer's main device mesh
 (``distributed/mesh.py``: ``(dp_replicate, dp_shard, ring, ulysses)``), which is passed to diffusers' ``ContextParallelConfig``;
