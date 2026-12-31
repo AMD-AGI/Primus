@@ -55,8 +55,9 @@ config decides. Preset: `primus/configs/models/diffusion/flux2_klein_diffusers.y
   1-GPU AdamW run. Use the Klein shape for single-GPU runs.
 * Context parallelism uses the stock `_cp_plan` (splits image, text and both id tensors along dim 1: lengths must divide
   by the CP degree). Tested on CPU: gloo Ulysses 2 and 4 against one process, forward output and parameter gradients
-  (`test_cp_flux2.py`). On GPUs there is a short smoke run with Ulysses 2 (every step finite), not compared with one GPU.
-  Not validated: ring CP, a GPU comparison with one process.
+  (`test_cp_flux2.py`). On two GPUs, a tiny random-init model with Ulysses 2 matched one GPU (parameters in fp32, gradient
+  norm in bf16 with the flash backend; a control that has to fail did fail), and a short smoke run with Ulysses 2 had
+  every step finite. Not validated: ring CP, Ulysses 4 on GPUs, context parallelism at full size.
 * Context parallelism with fp32 block parameters under bf16 autocast needs `primus_diffusion_attention.backend: flash`.
   With the native `sdpa` backend, diffusers' `_native_attention_backward_op` (0.43.0) re-runs
   `scaled_dot_product_attention` on the saved q, k, v in the backward pass, outside the forward's autocast, and the fp32
@@ -117,5 +118,5 @@ Preset: `primus/configs/models/diffusion/mochi_diffusers.yaml` (`model.name: moc
 
 ## Not validated
 
-Ring CP; context parallelism of FLUX.2 on GPUs compared with one process; convergence and fit on real data; an FP8
+Ring CP; Ulysses 4 and full-size context parallelism of FLUX.2 on GPUs; convergence and fit on real data; an FP8
 capability for Mochi-1, and FP8 attention for FLUX.2; the sync-free limit and any performance.
