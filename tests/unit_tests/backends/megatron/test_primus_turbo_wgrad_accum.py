@@ -240,6 +240,7 @@ def test_flydsl_bf16_wgrad_accumulates_only_where_turbo_admits_main_grad(
     monkeypatch, gfx1250, turbo_has_it, gate_takes_out_dtype, shape, dtype, asked, expected
 ):
     queries = []
+    monkeypatch.setattr(primus_turbo_ext, "is_gfx950", lambda: False)
     monkeypatch.setattr(primus_turbo_ext, "_is_gfx1250", lambda: gfx1250)
     monkeypatch.setattr(
         primus_turbo_ext, "turbo_has", lambda feature, arch: queries.append((feature, arch)) or turbo_has_it
