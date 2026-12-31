@@ -17,6 +17,7 @@ This is the MaxText counterpart of ``TorchTitanAdapter``. It is responsible for:
 
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -59,6 +60,10 @@ class MaxTextAdapter(BackendAdapter):
         from primus.backends.maxtext.env_spec import maxtext_env_defaults
 
         return maxtext_env_defaults()
+
+    def prepare_backend(self, config: Any):
+        _bind_one_gpu_per_process()
+        super().prepare_backend(config)
 
     def setup_backend_path(self, backend_path=None) -> str:
         """
@@ -136,3 +141,28 @@ class MaxTextAdapter(BackendAdapter):
             warning_rank_0(f"MaxTextAdapter: Failed to detect MaxText version: {exec}")
 
         return "unknown"
+
+
+def _bind_one_gpu_per_process() -> None:
+    """Under torchrun (one process per GPU, used for Primus-Turbo DeepEP), give each JAX process its GPU.
+
+    Runs before JAX is imported. Each process sees only its GPU (HIP_VISIBLE_DEVICES), and MaxText's GPU
+    distributed init gets the torchrun world as its processes (NNODES/NODE_RANK) with the JAX coordinator on
+    MASTER_PORT + 1 (torchrun's own store listens on MASTER_PORT).
+    """
+    if "TORCHELASTIC_RUN_ID" not in os.environ or "LOCAL_RANK" not in os.environ:
+        return
+    local_rank = int(os.environ["LOCAL_RANK"])
+    visible = os.environ.get("HIP_VISIBLE_DEVICES") or os.environ.get("CUDA_VISIBLE_DEVICES")
+    devices = visible.split(",") if visible else [str(i) for i in range(local_rank + 1)]
+    os.environ["HIP_VISIBLE_DEVICES"] = devices[local_rank]
+    # MaxText would pass CUDA_VISIBLE_DEVICES to jax.distributed.initialize as local device ids
+    os.environ.pop("CUDA_VISIBLE_DEVICES", None)
+    os.environ["NNODES"] = os.environ["WORLD_SIZE"]
+    os.environ["NODE_RANK"] = os.environ["RANK"]
+    os.environ["JAX_COORDINATOR_IP"] = os.environ.get("MASTER_ADDR", "localhost")
+    os.environ["JAX_COORDINATOR_PORT"] = str(int(os.environ.get("MASTER_PORT", "29500")) + 1)
+    log_rank_0(
+        f"[Primus:MaxTextAdapter] torchrun launch: one GPU per JAX process ({os.environ['WORLD_SIZE']} processes, "
+        f"coordinator {os.environ['JAX_COORDINATOR_IP']}:{os.environ['JAX_COORDINATOR_PORT']})"
+    )

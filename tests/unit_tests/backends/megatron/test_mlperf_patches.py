@@ -17,6 +17,8 @@ import types
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import pytest
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
@@ -262,7 +264,13 @@ class TestLoggingPatchMonkeyPatching:
 class TestTrainingLogFirstCall:
     """Verify INIT_STOP + RUN_START fire on first post-warmup training_log."""
 
-    def test_first_call_emits_init_stop_run_start(self, monkeypatch):
+    @pytest.mark.parametrize("call_time_hook", [False, True])
+    def test_first_call_emits_init_stop_run_start(self, monkeypatch, call_time_hook):
+        """With call_time_hook, the hook registered for light_log_sync_events (which writes training_log a step
+        late) opens the timed region at the call itself; the deferred training_log must not emit it again."""
+        from primus.backends.megatron.patches.training_log import training_log_args
+
+        monkeypatch.setattr(training_log_args, "CALL_TIME_HOOKS", [])
         mt, args = _install_fake_megatron(monkeypatch)
 
         monkeypatch.setattr(
@@ -334,6 +342,15 @@ class TestTrainingLogFirstCall:
         patch_mlperf_logging(ctx)
 
         emitted_events.clear()
+
+        if call_time_hook:
+            assert len(training_log_args.CALL_TIME_HOOKS) == 1
+            training_log_args.CALL_TIME_HOOKS[0]()
+            assert [e[1] for e in emitted_events][:2] == ["init_stop", "run_start"]
+            training_log_args.CALL_TIME_HOOKS[0]()  # idempotent
+            mt.training_log({"loss": 0.5}, {}, 1e-4, 1, 1.0, False, False, 0.0, None, 0, None)
+            assert [e[1] for e in emitted_events].count("run_start") == 1
+            return
 
         # First call should emit INIT_STOP + RUN_START
         mt.training_log({"loss": 0.5}, {}, 1e-4, 1, 1.0, False, False, 0.0, None, 0, None)
@@ -446,6 +463,366 @@ class TestConvergenceDetection:
         )
 
         assert megatron_args.train_iters == 512
+
+
+class TestAccuracyTarget:
+    """mlperf_target_accuracy: eval_accuracy is the evaluation patch's args._eval_accuracy and the
+    run converges when it reaches the target; mlperf_benchmark names the benchmark."""
+
+    def test_accuracy_target_and_benchmark(self, monkeypatch):
+        import sys as _sys
+
+        mt, megatron_args = _install_fake_megatron(monkeypatch)
+        monkeypatch.setattr(
+            "primus.backends.megatron.patches.mlperf_logging_patches.log_rank_0", lambda *a, **k: None
+        )
+        mllogger = MagicMock()
+        mllog = MagicMock()
+        mllog.get_mllogger.return_value = mllogger
+        mllog.constants = SimpleNamespace(
+            **{
+                k: k.lower()
+                for k in (
+                    "INIT_START INIT_STOP RUN_START RUN_STOP SUBMISSION_BENCHMARK SUBMISSION_ORG "
+                    "SUBMISSION_DIVISION SUBMISSION_PLATFORM SUBMISSION_STATUS SEED GLOBAL_BATCH_SIZE "
+                    "TRAIN_SAMPLES EVAL_SAMPLES GRADIENT_ACCUMULATION_STEPS OPT_NAME OPT_BASE_LR "
+                    "EVAL_ACCURACY EVAL_START EVAL_STOP EPOCH_START BLOCK_START BLOCK_STOP"
+                ).split()
+            }
+        )
+        pkg = MagicMock()
+        pkg.mllog = mllog
+        monkeypatch.setitem(_sys.modules, "mlperf_logging", pkg)
+        monkeypatch.setitem(_sys.modules, "mlperf_logging.mllog", mllog)
+        monkeypatch.setenv("RANK", "0")
+        monkeypatch.setenv("MLLOG_OUTPUT_FILE", "")
+        accuracies = iter([0.3, 0.55])
+
+        def inner_eval(*a, **k):  # the image-QA eval patch, inside the logger's wrapper
+            megatron_args._eval_accuracy = next(accuracies)
+
+        mt.evaluate_and_print_results = inner_eval
+        from primus.backends.megatron.patches.mlperf_logging_patches import (
+            patch_mlperf_logging,
+        )
+
+        megatron_args.train_iters = 5000
+        patch_mlperf_logging(
+            _make_ctx(
+                mlperf_mode=True,
+                mlperf_target_accuracy=0.5,
+                mlperf_benchmark="muse_spark_open",
+                mlperf_train_samples=34602,
+                mlperf_eval_samples=5000,
+                data_parallel_size=4,
+            )
+        )
+        events = lambda key: [
+            c.kwargs.get("value") for c in mllogger.event.call_args_list if c.kwargs.get("key") == key
+        ]
+        assert events("submission_benchmark") == ["muse_spark_open"] and events("target_accuracy") == [0.5]
+        assert events("train_samples") == [34602] and events("eval_samples") == [5000]
+        assert events("gradient_accumulation_steps") == [2]  # 512 / (64 x 4 data-parallel ranks)
+        mt.evaluate_and_print_results("p", None, None, [MagicMock()], 100, None, MagicMock())
+        assert megatron_args.train_iters == 5000 and events("eval_accuracy") == [0.3]
+        mt.evaluate_and_print_results("p", None, None, [MagicMock()], 200, None, MagicMock())
+        assert megatron_args.train_iters == 200 and events("eval_accuracy") == [0.3, 0.55]
+        assert [
+            c.kwargs.get("value") for c in mllogger.end.call_args_list if c.kwargs.get("key") == "run_stop"
+        ] == ["success"]
+        # nothing after run_stop (Megatron's evaluation after the loop)
+        mt.evaluate_and_print_results("p", None, None, [MagicMock()], 200, None, MagicMock())
+        assert events("eval_accuracy") == [0.3, 0.55]
+
+    def test_the_last_step_without_the_target_aborts_once(self, monkeypatch):
+        import sys as _sys
+
+        mt, megatron_args = _install_fake_megatron(monkeypatch)
+        monkeypatch.setattr(
+            "primus.backends.megatron.patches.mlperf_logging_patches.log_rank_0", lambda *a, **k: None
+        )
+        mllogger, mllog, pkg = MagicMock(), MagicMock(), MagicMock()
+        mllog.get_mllogger.return_value = mllogger
+        mllog.constants = MagicMock()
+        mllog.constants.EVAL_ACCURACY, mllog.constants.RUN_STOP = "eval_accuracy", "run_stop"
+        pkg.mllog = mllog
+        monkeypatch.setitem(_sys.modules, "mlperf_logging", pkg)
+        monkeypatch.setitem(_sys.modules, "mlperf_logging.mllog", mllog)
+        monkeypatch.setenv("RANK", "0")
+        monkeypatch.setenv("MLLOG_OUTPUT_FILE", "")
+
+        def inner_eval(*a, **k):
+            megatron_args._eval_accuracy = 0.1
+
+        mt.evaluate_and_print_results = inner_eval
+        from primus.backends.megatron.patches.mlperf_logging_patches import (
+            patch_mlperf_logging,
+        )
+
+        megatron_args.train_iters = 300
+        # the image-QA benchmark: Megatron's evaluation after the loop is skipped (Flux evaluates it)
+        patch_mlperf_logging(
+            _make_ctx(mlperf_mode=True, mlperf_target_accuracy=0.9, mlperf_benchmark="muse_spark_open")
+        )
+        # pipeline parallel: rank 0 sees no loss; the throughput still counts the consumed samples
+        mt.training_log({}, {}, 1e-5, 100)
+        for _ in range(2):  # the last eval step, then Megatron's evaluation after the loop
+            mt.evaluate_and_print_results("p", None, None, [MagicMock()], 300, None, MagicMock())
+        acc = [c for c in mllogger.event.call_args_list if c.kwargs.get("key") == "eval_accuracy"]
+        stops = [
+            c.kwargs.get("value") for c in mllogger.end.call_args_list if c.kwargs.get("key") == "run_stop"
+        ]
+        assert len(acc) == 1 and stops == ["aborted"] and megatron_args.train_iters == 300
+        thr = [
+            c.kwargs.get("value")
+            for c in mllogger.event.call_args_list
+            if c.kwargs.get("key") == "throughput"
+        ]
+        assert thr and thr[0] > 0
+
+
+def _mlperf_with_fake_logger(monkeypatch):
+    """The fake Megatron and a MagicMock mllogger (as test_the_last_step_without_the_target_aborts_once)."""
+    import sys as _sys
+
+    mt, megatron_args = _install_fake_megatron(monkeypatch)
+    monkeypatch.setattr(
+        "primus.backends.megatron.patches.mlperf_logging_patches.log_rank_0", lambda *a, **k: None
+    )
+    mllogger, mllog, pkg = MagicMock(), MagicMock(), MagicMock()
+    mllog.get_mllogger.return_value = mllogger
+    mllog.constants = MagicMock()
+    mllog.constants.EVAL_ACCURACY, mllog.constants.RUN_STOP = "eval_accuracy", "run_stop"
+    pkg.mllog = mllog
+    monkeypatch.setitem(_sys.modules, "mlperf_logging", pkg)
+    monkeypatch.setitem(_sys.modules, "mlperf_logging.mllog", mllog)
+    monkeypatch.setenv("RANK", "0")
+    monkeypatch.setenv("MLLOG_OUTPUT_FILE", "")
+    return mt, megatron_args, mllogger
+
+
+def _run_stops(mllogger):
+    return [c.kwargs.get("value") for c in mllogger.end.call_args_list if c.kwargs.get("key") == "run_stop"]
+
+
+def test_the_image_qa_loss_metric_aborts_at_the_last_step(monkeypatch):
+    # QUALITY_METRIC=val_loss: a run that reaches train_iters above the target ends with run_stop aborted
+    mt, megatron_args, mllogger = _mlperf_with_fake_logger(monkeypatch)
+
+    def inner_eval(*a, **k):
+        megatron_args._eval_val_loss = 0.5
+
+    mt.evaluate_and_print_results = inner_eval
+    from primus.backends.megatron.patches.mlperf_logging_patches import (
+        patch_mlperf_logging,
+    )
+
+    megatron_args.train_iters = 300
+    patch_mlperf_logging(
+        _make_ctx(
+            mlperf_mode=True,
+            target_val_loss=0.21,
+            mlperf_target_accuracy=None,
+            mlperf_benchmark="muse_spark_open",
+        )
+    )
+    mt.evaluate_and_print_results("p", None, None, [MagicMock()], 270, None, MagicMock())
+    assert _run_stops(mllogger) == []  # not the last step: the run goes on
+    for _ in range(2):  # the last eval step, then Megatron's evaluation after the loop
+        mt.evaluate_and_print_results("p", None, None, [MagicMock()], 300, None, MagicMock())
+    assert _run_stops(mllogger) == ["aborted"]
+
+
+@pytest.mark.parametrize("benchmark, calls", [("flux1", 2), ("muse_spark_open", 1)])
+def test_repeated_evaluations_are_skipped_except_for_flux(monkeypatch, benchmark, calls):
+    # Megatron's evaluation after the loop at the same step: skipped for the image-QA benchmark,
+    # evaluated as before for Flux
+    mt, megatron_args, mllogger = _mlperf_with_fake_logger(monkeypatch)
+    seen = []
+    mt.evaluate_and_print_results = lambda *a, **k: seen.append(a[4])
+    from primus.backends.megatron.patches.mlperf_logging_patches import (
+        patch_mlperf_logging,
+    )
+
+    megatron_args.train_iters = 1000
+    patch_mlperf_logging(_make_ctx(mlperf_mode=True, mlperf_benchmark=benchmark))
+    for _ in range(2):
+        mt.evaluate_and_print_results("p", None, None, [MagicMock()], 100, None, MagicMock())
+    assert seen == [100] * calls
+
+
+def _flux_run_with_eval_loss(monkeypatch, loss, train_iters=5000):
+    """A Flux MLPerf run whose every evaluation reports ``loss``; returns (megatron, args, mllogger)."""
+    from primus.backends.megatron.patches.mlperf_logging_patches import (
+        patch_mlperf_logging,
+    )
+
+    mt, megatron_args, mllogger = _mlperf_with_fake_logger(monkeypatch)
+    mt.evaluate = lambda *a, **k: ({"loss": loss},)
+    mt.evaluate_and_print_results = lambda *a, **k: mt.evaluate(*a, **k)
+    megatron_args.train_iters = train_iters
+    patch_mlperf_logging(_make_ctx(mlperf_mode=True, target_val_loss=0.586))
+    return mt, megatron_args, mllogger
+
+
+def _evaluate_at(mt, iteration):
+    mt.evaluate_and_print_results(
+        f"iteration {iteration}", lambda: None, None, [MagicMock()], iteration, None, MagicMock()
+    )
+
+
+def _records(mllogger):
+    """Every MLLOG record emitted so far, as (call kind, key)."""
+    return [
+        (kind, call.kwargs.get("key"))
+        for kind, mock in (("start", mllogger.start), ("end", mllogger.end), ("event", mllogger.event))
+        for call in mock.call_args_list
+    ]
+
+
+def _count_evaluations(mt):
+    """Replace the fake ``evaluate`` with one that records each call; returns the record list.
+
+    It returns what Megatron's ``evaluate`` and the other fakes here return: a tuple whose first
+    item is the loss dict.
+    """
+    calls = []
+    mt.evaluate = lambda *a, **k: (calls.append(1), ({"loss": 0.500},))[1]
+    return calls
+
+
+class _DoValidCannotBeCleared(SimpleNamespace):
+    """Megatron args whose ``do_valid`` stays set: the early stop's clearing of it raises.
+
+    ``clear_attempts`` records the value of each attempt to set it.
+    """
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.clear_attempts = []
+
+    @property
+    def do_valid(self):
+        return True
+
+    @do_valid.setter
+    def do_valid(self, value):
+        self.clear_attempts.append(value)
+        raise RuntimeError("do_valid is read-only")
+
+
+class TestEvaluationAfterRunStop:
+    """The submission log ends at run_stop, and a converged run does not evaluate again.
+
+    Breaking out of the loop on convergence returns into pretrain(), which
+    validates once more whenever do_valid is set. That evaluation's records, and
+    a second run_stop if it also meets the target, would follow the run_stop that
+    ended the run.
+
+    Flux does not skip a repeated iteration, so every call after run_stop reaches
+    the run_stop guard whatever its iteration; test_a_skipped_evaluation_is_logged
+    pins that the guard is what returns.
+    """
+
+    def test_convergence_clears_do_valid(self, monkeypatch):
+        mt, megatron_args, _ = _flux_run_with_eval_loss(monkeypatch, 0.500)
+        assert megatron_args.do_valid is True
+
+        _evaluate_at(mt, 512)
+
+        assert megatron_args.do_valid is False
+
+    def test_a_missed_target_leaves_do_valid_alone(self, monkeypatch):
+        """A run still in progress must keep evaluating."""
+        mt, megatron_args, _ = _flux_run_with_eval_loss(monkeypatch, 0.900)
+
+        _evaluate_at(mt, 512)
+
+        assert megatron_args.do_valid is True
+        assert megatron_args.train_iters == 5000
+
+    def test_an_evaluation_after_run_stop_emits_no_records(self, monkeypatch):
+        mt, _, mllogger = _flux_run_with_eval_loss(monkeypatch, 0.500)
+        _evaluate_at(mt, 512)
+        assert _run_stops(mllogger) == ["success"]
+        emitted = _records(mllogger)
+
+        _evaluate_at(mt, 1024)
+
+        assert _records(mllogger) == emitted
+
+    def test_a_skipped_evaluation_is_logged(self, monkeypatch):
+        import primus.backends.megatron.patches.mlperf_logging_patches as patches_module
+
+        mt, _, _ = _flux_run_with_eval_loss(monkeypatch, 0.500)
+        _evaluate_at(mt, 512)
+        messages = []
+        monkeypatch.setattr(patches_module, "log_rank_0", lambda message, *a, **k: messages.append(message))
+
+        _evaluate_at(mt, 1024)
+
+        assert messages == ["[MLPerf] run_stop already logged; skipping the evaluation at step 1024"]
+
+    def test_a_second_run_stop_is_never_emitted(self, monkeypatch):
+        """run_stop is EXACTLY_ONE, and the repeat evaluation also converges."""
+        mt, _, mllogger = _flux_run_with_eval_loss(monkeypatch, 0.500)
+
+        _evaluate_at(mt, 512)
+        _evaluate_at(mt, 1024)
+
+        assert _run_stops(mllogger) == ["success"]
+
+    def test_no_evaluation_runs_after_run_stop(self, monkeypatch):
+        """The guard returns before the evaluation, as the repeat-skip branch does."""
+        mt, _, _ = _flux_run_with_eval_loss(monkeypatch, 0.500)
+        _evaluate_at(mt, 512)
+
+        calls = _count_evaluations(mt)
+        result = mt.evaluate_and_print_results(
+            "p", lambda: None, None, [MagicMock()], 1024, None, MagicMock()
+        )
+
+        assert calls == [] and result is None
+
+    @pytest.mark.parametrize("post_stop_iteration", [512, 1024])
+    def test_no_evaluation_runs_when_clearing_do_valid_failed(self, monkeypatch, post_stop_iteration):
+        """Clearing do_valid only logs a warning when it fails; the guard still holds.
+
+        512 is the call Megatron makes after the loop, at the iteration that stopped the run.
+        """
+        import sys
+
+        import primus.backends.megatron.patches.mlperf_logging_patches as patches_module
+
+        mt, megatron_args, mllogger = _flux_run_with_eval_loss(monkeypatch, 0.500)
+        stuck = _DoValidCannotBeCleared(**{k: v for k, v in vars(megatron_args).items() if k != "do_valid"})
+        monkeypatch.setattr(sys.modules["megatron.training"], "get_args", lambda: stuck)
+        logged = []
+        monkeypatch.setattr(patches_module.logger, "warning", lambda message, *a, **k: logged.append(message))
+
+        _evaluate_at(mt, 512)
+        assert _run_stops(mllogger) == ["success"] and stuck.do_valid is True
+        assert stuck.clear_attempts == [False]
+        assert logged == ["Could not set args.train_iters/do_valid for early stop"]
+        emitted = _records(mllogger)
+        calls = _count_evaluations(mt)
+        _evaluate_at(mt, post_stop_iteration)
+
+        assert calls == [] and _records(mllogger) == emitted
+        assert stuck.clear_attempts == [False]  # still the one attempt: the guard does not retry
+
+    def test_an_aborted_run_also_closes_the_log(self, monkeypatch):
+        """``converged`` would miss this; the guard keys on run_stop having fired."""
+        mt, megatron_args, mllogger = _flux_run_with_eval_loss(monkeypatch, 0.900, train_iters=300)
+        megatron_args._eval_val_loss = 0.900  # the image-QA loss metric's last step ends the run
+        _evaluate_at(mt, 300)
+        assert _run_stops(mllogger) == ["aborted"]
+        emitted = _records(mllogger)
+        calls = _count_evaluations(mt)
+
+        _evaluate_at(mt, 600)
+
+        assert _records(mllogger) == emitted and calls == []
 
 
 # ============================================================================

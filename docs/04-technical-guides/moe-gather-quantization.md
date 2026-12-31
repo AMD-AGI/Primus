@@ -39,6 +39,14 @@ On gfx1250 the fused grouped MXFP8 MLP takes the same handoff: `fp8: e4m3` and
 `fp8_recipe: mxfp8` replace the `fp4` pair, with a Primus-Turbo whose `grouped_mlp_fp8`
 exports `CONSUMES_PERMUTE_SEAM_MXFP8`. Any other MXFP8 setup is refused.
 
+A module between the experts and the unpermute receives the deferred unpermute gradient
+first. Muse Spark's per-expert post norm is one (`post_expert_norm_probs`, the routing
+probability applied after it): its Triton backward reads the deferred gradient's rows
+straight from the unpermuted gradient through the permute's destination-to-source map, so
+no permuted gradient is materialized there either. The Muse Spark MXFP8 1-GPU proxy
+(`examples/megatron/configs/MI455X/muse_spark_816B_A42B-MXFP8-pretrain-1gpu-proxy.yaml`)
+runs both directions. Its experts call the fused grouped MLP with unit probabilities.
+
 Set `moe_backward_permute_quant_fusion: false` for forward-only fusion. Both fusion arguments are false
 by default; they are not a general-purpose replacement for every permutation
 consumer. The forward placeholder has no activation values until its registered

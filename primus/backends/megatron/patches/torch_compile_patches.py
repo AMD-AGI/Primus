@@ -14,6 +14,26 @@ to apply torch.compile after model setup.
 from primus.core.patches import PatchContext, get_args, register_patch
 from primus.core.utils.module_utils import log_rank_0
 
+# torch_compile keys that switch on a ``torch._inductor.config`` option of the same name.
+INDUCTOR_OPTIONS = ("coordinate_descent_tuning", "combo_kernels")
+
+
+def apply_inductor_options(torch_compile_config) -> list:
+    """Turn on the Inductor options set to true under ``torch_compile``; return their names.
+
+    An option left false is not touched, so PyTorch's own setting (its default, or ``TORCHINDUCTOR_*`` in the
+    environment) stays as it was. Inductor's config is process-wide, so an option turned on here also applies
+    to anything else compiled in the process, such as a compiled optimizer step.
+    """
+    import torch._inductor.config as inductor_config
+
+    enabled = []
+    for name in INDUCTOR_OPTIONS:
+        if getattr(torch_compile_config, name, False):
+            setattr(inductor_config, name, True)
+            enabled.append(name)
+    return enabled
+
 
 @register_patch(
     "megatron.training.torch_compile",
@@ -32,11 +52,16 @@ def patch_setup_model_and_optimizer_for_torch_compile(ctx: PatchContext):
     Patch Megatron's setup_model_and_optimizer to apply torch.compile after model setup.
 
     Behavior:
+        - Turns on the Inductor options set under torch_compile (coordinate_descent_tuning, combo_kernels)
         - Wraps setup_model_and_optimizer() to call apply_torch_compile_if_enabled()
           after model is created and wrapped
         - If compilation fails, exception propagates (fails entire setup)
         - Works for both FSDP2 and non-FSDP2 paths
     """
+    enabled = apply_inductor_options(getattr(get_args(ctx), "torch_compile", None))
+    if enabled:
+        log_rank_0(f"[Patch:megatron.training.torch_compile] Inductor options on: {', '.join(enabled)}")
+
     try:
         from megatron.training import training
 

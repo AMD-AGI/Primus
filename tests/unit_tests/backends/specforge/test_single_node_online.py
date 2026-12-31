@@ -247,9 +247,13 @@ def test_stale_run_is_rejected_before_launch(setup, harness):
     assert (root / "old-state").read_text() == "preserve"
 
 
+@pytest.mark.parametrize("single_node", [True, False], ids=["single-node", "multi-node"])
 @pytest.mark.parametrize("configured,expected", [(None, str(32 << 30)), (str(64 << 30), str(64 << 30))])
-def test_capture_storage_segment(setup, monkeypatch, configured, expected):
-    _, settings = setup
+def test_capture_storage_segment(setup, monkeypatch, configured, expected, single_node):
+    params, settings = setup
+    if not single_node:
+        params.specforge_online["single_node"] = False
+        settings = online_settings(params, env={})
     seen = []
     if configured is None:
         monkeypatch.delenv("MOONCAKE_GLOBAL_SEGMENT_SIZE", raising=False)

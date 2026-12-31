@@ -20,6 +20,12 @@ MaxText MoE patches (ROCm/maxtext release/v26.10).
   ``use_ragged_sort`` (non-zero ``group_offset``) for both the turbo GEMM and the
   ``jax.lax.ragged_dot`` fallback. The kernel wrapper lives in
   ``primus.backends.maxtext.kernels.turbo_grouped_gemm``.
+- ``maxtext.moe.turbo_deepep``: Primus-Turbo DeepEP dispatch/combine
+  (``use_turbo_deepep_dispatch``) in place of the ``ragged_all_to_all`` exchange of
+  expert parallelism in ``RoutedMoE.sparse_matmul`` (single node, one GPU per process).
+  Ports the idea of ROCm/maxtext 1c5729088 (feature/primus-turbo-gmm-deepep-integration)
+  to the current ``route()`` / ``_moe_body()`` structure; the implementation lives in
+  ``primus.backends.maxtext.kernels.turbo_deepep``.
 """
 
 import functools
@@ -27,6 +33,7 @@ import inspect
 
 from primus.backends.maxtext.patches._source_patch_utils import (
     any_in_source,
+    get_source,
     rewrite_source,
 )
 from primus.core.patches import PatchContext, register_patch
@@ -215,3 +222,114 @@ def patch_turbo_grouped_gemm(ctx: PatchContext) -> None:
     moe.turbo_grouped_gemm = turbo_grouped_gemm
     rewrite_source(moe.RoutedMoE, "sparse_matmul", [(_GMM_ANCHOR, _GMM_NEW)])
     log_rank_0(f"{prefix} RoutedMoE.sparse_matmul supports use_turbo_grouped_gemm.")
+
+
+# ---------------------------------------------------------------------------
+# Primus-Turbo DeepEP dispatch/combine
+# ---------------------------------------------------------------------------
+
+_DEEPEP_ROUTE_ANCHOR = """\
+      if self.config.use_ring_of_experts:
+        return roe_ag_and_route(
+"""
+
+_DEEPEP_ROUTE_NEW = (
+    """\
+      if self.config.use_turbo_deepep_dispatch and num_ep > 1:
+        return turbo_deepep.route(
+            self,
+            x,
+            logits,
+            pre_bias_logits,
+            rngs,
+            input_ids=input_ids,
+            forced_routed_experts=forced_routed_experts,
+            force_dropless=force_dropless,
+            per_expert_scale=per_expert_scale,
+            mesh_axis_names=bias_update_axis_names,
+            compute_lb_loss=not use_megatron_seq_aux_loss,
+        )
+"""
+    + _DEEPEP_ROUTE_ANCHOR
+)
+
+_DEEPEP_COMBINE_ANCHOR = """\
+      if self.get_expert_parallelism_size() > 1:
+        original_inputs_first_dim = batch_size * sequence_length * self.config.num_experts_per_tok
+"""
+
+_DEEPEP_COMBINE_NEW = (
+    """\
+      if isinstance(route_metadata, turbo_deepep.DeepEPRouteMetadata):
+        output = turbo_deepep.combine(self, intermediate_output, routing, route_metadata, batch_size, sequence_length)
+        return (
+            output,
+            routing.lb_loss,
+            routing.bias_updates,
+            routing.has_overflow,
+            routing.required_rbf,
+            routing.max_load_ratio,
+            (w0, w1, wo),
+        )
+
+"""
+    + _DEEPEP_COMBINE_ANCHOR
+)
+
+
+_DEEPEP_ACT_ANCHOR = """\
+      intermediate_layer = self.apply_ffn_activation(output0, output1)
+"""
+
+_DEEPEP_ACT_NEW = (
+    _DEEPEP_ACT_ANCHOR
+    + """\
+      if isinstance(route_metadata, turbo_deepep.DeepEPRouteMetadata):
+        # The grouped GEMMs leave the buffer-padding rows uninitialized (fp8 forward output, bf16/fp8 lhs
+        # gradient). Zero them here, in the activation fusion: the next GEMM's per-tensor fp8 scale and the
+        # gradient flowing back into the up-projection then never see garbage. On the fused-permute path the
+        # routing weights are applied here too (before the down projection).
+        intermediate_layer = turbo_deepep.activation_epilogue(intermediate_layer, routing, route_metadata)
+"""
+)
+
+
+@register_patch(
+    patch_id="maxtext.moe.turbo_deepep",
+    backend="maxtext",
+    phase="setup",
+    description="Primus-Turbo DeepEP dispatch/combine (use_turbo_deepep_dispatch) for expert parallelism in RoutedMoE.sparse_matmul",
+    condition=lambda ctx: True,
+)
+def patch_turbo_deepep(ctx: PatchContext) -> None:
+    del ctx
+    prefix = "[Patch:maxtext.moe.turbo_deepep]"
+    moe = _import_moe(prefix)
+    if moe is None:
+        return
+    if any_in_source(moe.RoutedMoE, "sparse_matmul", ["use_turbo_deepep_dispatch"]):
+        log_rank_0(
+            f"{prefix} RoutedMoE.sparse_matmul already supports use_turbo_deepep_dispatch; not patched."
+        )
+        return
+
+    from primus.backends.maxtext.kernels import turbo_deepep
+
+    source = get_source(moe.RoutedMoE, "sparse_matmul")
+    if any(source.count(a) != 1 for a in (_DEEPEP_ROUTE_ANCHOR, _DEEPEP_ACT_ANCHOR, _DEEPEP_COMBINE_ANCHOR)):
+        # An older MaxText (e.g. the image's ROCm/maxtext fork) without route()/_moe_body(): DeepEP is
+        # unavailable there, and the config validation rejects use_turbo_deepep_dispatch=True.
+        warning_rank_0(f"{prefix} RoutedMoE.sparse_matmul has no route()/_moe_body() anchors; not patched.")
+        return
+    moe.turbo_deepep = turbo_deepep
+    turbo_deepep.PATCHED = True
+    rewrite_source(
+        moe.RoutedMoE,
+        "sparse_matmul",
+        [
+            (_DEEPEP_ROUTE_ANCHOR, _DEEPEP_ROUTE_NEW),
+            (_DEEPEP_ACT_ANCHOR, _DEEPEP_ACT_NEW),
+            (_DEEPEP_COMBINE_ANCHOR, _DEEPEP_COMBINE_NEW),
+        ],
+    )
+    log_rank_0(f"{prefix} RoutedMoE.sparse_matmul supports use_turbo_deepep_dispatch.")

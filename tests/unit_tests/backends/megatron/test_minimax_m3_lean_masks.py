@@ -275,6 +275,8 @@ def test_dispatchers_check_once_per_shape_and_fall_back(monkeypatch):
             assert _same([got_dk], [want_dk])
         names = sorted(name for name, _ in bitwise_check._results)
         assert names == [
+            # the lean scoring kernel in use offers msa_index_tile_major, which checks itself too
+            "msa_index_tile_major index_block_max",
             "msa_lean_masks dK/dV",
             "msa_lean_masks dQ",
             "msa_lean_masks forward",

@@ -9,10 +9,12 @@
 # The mlperf backend of run_batch.sh: MLPerf Training benchmarks to their
 # quality target, each through its own examples/mlperf/<benchmark>/
 # run_with_docker.sh, one trial per repetition. The catalog lists the
-# experiment YAML the benchmark's config_<GPU>_1x8x1.sh runs, e.g.
+# experiment YAML the benchmark's config_<GPU>_1x8x<n>.sh runs (its EXP; <n>
+# is 1 for most recipes, 32 for flux1), e.g.
 #   MI355X:
 #     mlperf:
 #       - examples/mlperf/llama3.1_8b/configs/MI355X/llama3.1_8B-pretrain-FP4.yaml
+#       - examples/mlperf/flux1/flux.1_schnell_t2i-pretrain.yaml
 # so each benchmark has a unique name in the results. The result is the time
 # to train (MLLOG run_start to run_stop) and whether the run converged.
 #
@@ -21,6 +23,7 @@
 #   * the image's own Primus-Turbo and RCCL (PRIMUS_TURBO_REF="",
 #     PRIMUS_REBUILD_RCCL=0), no host tuning (RUN_RUNTIME_TUNABLES=0,
 #     CLEAR_CACHES=0);
+#   * the checkout's Primus (PRIMUS_HOST), not the image's;
 #   * the container labelled like every container of the batch, under a
 #     name of its own, and without --privileged unless MLPERF_PRIVILEGED=1;
 #   * the MLPerf compliance checker on the trial's log (MLPERF_CHECK_COMPLIANCE).
@@ -32,7 +35,13 @@
 #                       Llama 3.1 tokenizer (see their README.md)
 #   llama2              llama2_70b: packed GovReport and the Megatron checkpoint
 #   dlrm_data           dlrm_v4: Yambda-5b (mounted read-only)
-# A missing dataset refuses the batch before anything launches.
+#   flux1               flux1: cc12m_preprocessed, coco_preprocessed and
+#                       empty_encodings (2.4 TB)
+# A missing dataset refuses the batch before anything launches, except flux1's,
+# which the runner fills once, and later batches reuse: copied from
+# MLPERF_FLUX1_SOURCE (a complete copy elsewhere, e.g. on shared storage) by
+# the recipe's resumable stage script, or downloaded with
+# MLPERF_FLUX1_DOWNLOAD=1 by the recipe's download script.
 #
 # Callers source lib/common.sh, lib/run.sh and lib/control.sh first.
 ###############################################################################
@@ -46,19 +55,32 @@ MLPERF_MAX_RUN_SECONDS="${MLPERF_MAX_RUN_SECONDS:-14400}"
 MLPERF_MAX_IDLE_SECONDS="${MLPERF_MAX_IDLE_SECONDS:-3600}"
 MLPERF_PRIVILEGED="${MLPERF_PRIVILEGED:-0}"
 MLPERF_CHECK_COMPLIANCE="${MLPERF_CHECK_COMPLIANCE:-1}"
+MLPERF_FLUX1_SOURCE="${MLPERF_FLUX1_SOURCE:-}"
+MLPERF_FLUX1_DOWNLOAD="${MLPERF_FLUX1_DOWNLOAD:-0}"
 
 PERF_MLPERF_COUNT=0   # mlperf configs in the batch
 PERF_MLPERF_ACTIVE="" # "<config> <start>" while a trial is in flight (interrupt handler)
 
-# The benchmark of an mlperf config (examples/mlperf/<benchmark>/configs/...),
-# or nothing for any other config.
+# The benchmark of an mlperf config (examples/mlperf/<benchmark>/configs/...,
+# or a YAML in the recipe's own folder, as flux1's), or nothing for any other
+# config.
 perf_mlperf_benchmark() {
     local rel="${1#"$PRIMUS_PATH"/}"
-    [[ "$rel" =~ ^examples/mlperf/([^/]+)/configs/ ]] && echo "${BASH_REMATCH[1]}"
+    [[ "$rel" =~ ^examples/mlperf/([^/]+)/(configs/|[^/]+\.ya?ml$) ]] && echo "${BASH_REMATCH[1]}"
 }
 
+# The system (DGXSYSTEM) <benchmark> runs on this node: its first
+# config_<GPU>_<NNODES>x<GPUS_PER_NODE>x<n>.sh (<n> is 1 for most recipes, 32
+# for flux1), or <n> = 1 when it has none.
 perf_mlperf_dgxsystem() {
-    echo "${GPU}_${NNODES}x${GPUS_PER_NODE}x1"
+    local base="${GPU}_${NNODES}x${GPUS_PER_NODE}x" cfg
+    for cfg in "$PRIMUS_PATH/examples/mlperf/${1:-}/config_$base"*.sh; do
+        [ -f "$cfg" ] || continue
+        cfg="${cfg##*/config_}"
+        echo "${cfg%.sh}"
+        return
+    done
+    echo "${base}1"
 }
 
 # The data directories of <benchmark>: "DATADIR MODELDIR" (MODELDIR may be empty).
@@ -67,7 +89,24 @@ perf_mlperf_data_dirs() {
         llama3.1_8b|gpt_oss_20b) echo "$MLPERF_DATA_ROOT/c4/data $MLPERF_DATA_ROOT/c4/model" ;;
         llama2_70b) echo "$MLPERF_DATA_ROOT/llama2" ;;
         dlrm_v4) echo "$MLPERF_DATA_ROOT/dlrm_data" ;;
+        flux1) echo "$MLPERF_DATA_ROOT/flux1" ;;
     esac
+}
+
+# Whether <dir> holds a whole Hugging Face Arrow dataset: its state.json and
+# one set of shards, data-<i>-of-<n>.arrow for every i < n, none of them empty.
+# A shard cut short mid-file is not caught here (the stage script copies to
+# .part first, so it leaves none).
+perf_mlperf_arrow_complete() {
+    local dir="$1" shards total expected i
+    [ -f "$dir/state.json" ] || return 1
+    shards=$(find "$dir" -maxdepth 1 -name 'data-*-of-*.arrow' -size +0 -printf '%f\n' 2>/dev/null | sort)
+    total=$(sed -n '1s/^data-[0-9]*-of-\([0-9][0-9]*\)\.arrow$/\1/p' <<< "$shards")
+    [ -n "$total" ] || return 1
+    expected=$(for ((i = 0; i < 10#$total; i++)); do
+        printf 'data-%0*d-of-%s.arrow\n' "${#total}" "$i" "$total"
+    done)
+    [ "$shards" = "$expected" ]
 }
 
 # What <benchmark>'s data must contain; prints the first thing missing.
@@ -96,20 +135,54 @@ perf_mlperf_missing_data() {
         dlrm_v4)
             [ -n "$(ls -A "$datadir" 2>/dev/null)" ] || echo "$datadir"
             ;;
+        flux1)
+            for f in cc12m_preprocessed coco_preprocessed; do
+                perf_mlperf_arrow_complete "$datadir/$f" || { echo "$datadir/$f (all its shards)"; return; }
+            done
+            for f in t5_empty.npy clip_empty.npy; do
+                [ -f "$datadir/empty_encodings/$f" ] || { echo "$datadir/empty_encodings/$f"; return; }
+            done
+            ;;
     esac
 }
 
+# Whether the runner can fill <benchmark>'s missing data: flux1 only, from
+# MLPERF_FLUX1_SOURCE or with MLPERF_FLUX1_DOWNLOAD=1 (see the top).
+perf_mlperf_can_fill() {
+    [ "$1" = flux1 ] && { [ -n "$MLPERF_FLUX1_SOURCE" ] || [ "$MLPERF_FLUX1_DOWNLOAD" = 1 ]; }
+}
+
+# Fill <benchmark>'s missing data once, for this batch and the later ones.
+# Returns the copy's or download's exit status.
+perf_mlperf_fill_data() {
+    local benchmark="$1" datadir scripts="$PRIMUS_PATH/examples/mlperf/$1/scripts"
+    datadir=$(perf_mlperf_data_dirs "$benchmark")
+    if [ -n "$MLPERF_FLUX1_SOURCE" ]; then
+        echo "[INFO] mlperf/flux1: copying the dataset from $MLPERF_FLUX1_SOURCE to $datadir (once; resumable)"
+        DATADIR="$MLPERF_FLUX1_SOURCE" FLUX_LOCAL_DATADIR="$datadir" bash "$scripts/stage_dataset_local.sh"
+    else
+        echo "[INFO] mlperf/flux1: downloading the dataset (2.4 TB) to $datadir (once)"
+        PREPROCESSED_PATH="$datadir" bash "$scripts/download_ref_data.sh"
+    fi
+}
+
 # The experiment YAML <benchmark>'s system config runs (its EXP default), relative to the checkout.
+# The config sets it, or the config_common.sh it sources (flux1), as a path under ${PRIMUS_PATH}
+# or under /workspace/code, where flux1's launcher mounts the recipe's folder.
 perf_mlperf_exp() {
-    local cfg
-    cfg="$PRIMUS_PATH/examples/mlperf/$1/config_$(perf_mlperf_dgxsystem).sh"
+    local dir="$PRIMUS_PATH/examples/mlperf/$1" exp
     # shellcheck disable=SC2016  # the config's literal ${PRIMUS_PATH} / ${EXP:-...}
-    sed -n 's/^export EXP=["]*\(\${EXP:-\)*\${PRIMUS_PATH}\/\([^}"]*\)}*["]*$/\2/p' "$cfg" 2>/dev/null | head -1
+    exp=$(sed -n 's/^export EXP=["]*\(\${EXP:-\)*\(\${PRIMUS_PATH}\/[^}"]*\|\/workspace\/code\/[^}"]*\)}*["]*$/\2/p' \
+        "$dir/config_$(perf_mlperf_dgxsystem "$1").sh" "$dir/config_common.sh" 2>/dev/null | head -1)
+    case "$exp" in
+        /workspace/code/*) echo "examples/mlperf/$1/${exp#/workspace/code/}" ;;
+        *) echo "${exp#\$\{PRIMUS_PATH\}/}" ;;
+    esac
 }
 
 # Checked before anything launches. Sets PERF_MLPERF_COUNT.
 perf_mlperf_prepare() {
-    local f benchmark bad=0 missing exp cfg
+    local f benchmark bad=0 missing exp cfg rc to_fill=()
     PERF_MLPERF_COUNT=0
     for f in ${CONFIG_FILES[@]+"${CONFIG_FILES[@]}"}; do
         [ -n "$(perf_mlperf_benchmark "$f")" ] && PERF_MLPERF_COUNT=$((PERF_MLPERF_COUNT + 1))
@@ -136,7 +209,7 @@ perf_mlperf_prepare() {
     for f in ${CONFIG_FILES[@]+"${CONFIG_FILES[@]}"}; do
         benchmark=$(perf_mlperf_benchmark "$f")
         [ -n "$benchmark" ] || continue
-        cfg="$PRIMUS_PATH/examples/mlperf/$benchmark/config_$(perf_mlperf_dgxsystem).sh"
+        cfg="$PRIMUS_PATH/examples/mlperf/$benchmark/config_$(perf_mlperf_dgxsystem "$benchmark").sh"
         if [ ! -f "$PRIMUS_PATH/examples/mlperf/$benchmark/run_with_docker.sh" ] || [ ! -f "$cfg" ]; then
             echo "[ERROR] mlperf/$benchmark: needs examples/mlperf/$benchmark/run_with_docker.sh and $(basename "$cfg") (GPU=$GPU)." >&2
             bad=$((bad + 1))
@@ -152,10 +225,26 @@ perf_mlperf_prepare() {
         fi
         if [ "$DRY_RUN" != 1 ]; then
             missing=$(perf_mlperf_missing_data "$benchmark")
-            if [ -n "$missing" ]; then
+            if [ -n "$missing" ] && perf_mlperf_can_fill "$benchmark"; then
+                to_fill+=( "$benchmark" )
+            elif [ -n "$missing" ]; then
                 echo "[ERROR] mlperf/$benchmark: data not staged under MLPERF_DATA_ROOT=$MLPERF_DATA_ROOT: missing $missing" >&2
+                [ "$benchmark" = flux1 ] &&
+                    echo "        Set MLPERF_FLUX1_SOURCE=<a complete copy> to copy it there, or MLPERF_FLUX1_DOWNLOAD=1 to download it (2.4 TB), once." >&2
                 bad=$((bad + 1))
             fi
+        fi
+    done
+    [ "$bad" -eq 0 ] || return 1
+
+    # The fills take minutes to hours: only once every other check passed.
+    for benchmark in ${to_fill[@]+"${to_fill[@]}"}; do
+        perf_mlperf_fill_data "$benchmark"
+        rc=$?
+        missing=$(perf_mlperf_missing_data "$benchmark")
+        if [ "$rc" -ne 0 ] || [ -n "$missing" ]; then
+            echo "[ERROR] mlperf/$benchmark: filling $(perf_mlperf_data_dirs "$benchmark") failed (exit $rc)${missing:+; still missing $missing}. The next batch tries again." >&2
+            bad=$((bad + 1))
         fi
     done
     [ "$bad" -eq 0 ] || return 1
@@ -164,13 +253,24 @@ perf_mlperf_prepare() {
 # After extract_config_fields: the config's own framework stays in
 # MLPERF_FRAMEWORK, FRAMEWORK becomes mlperf and MODEL the benchmark.
 perf_mlperf_fields() {
-    local benchmark
+    local benchmark cfg v
     benchmark=$(perf_mlperf_benchmark "$1")
     [ -n "$benchmark" ] || return 1
     MLPERF_FRAMEWORK="$FRAMEWORK"
     FRAMEWORK="$PERF_MLPERF_BACKEND"
     MODEL="$benchmark"
     STEPS="to the quality target"
+    # A YAML that takes its batch from the environment (flux1) leaves only its
+    # fallback in MBS / GBS: the system config's LOCAL_BATCH_SIZE and
+    # GLOBAL_BATCH_SIZE are the ones the recipe runs.
+    cfg="$PRIMUS_PATH/examples/mlperf/$benchmark/config_$(perf_mlperf_dgxsystem "$benchmark").sh"
+    # shellcheck disable=SC2016  # the config's literal ${LOCAL_BATCH_SIZE:-...}
+    v=$(sed -n 's/^export LOCAL_BATCH_SIZE=\(\${LOCAL_BATCH_SIZE:-\)*\([0-9][0-9]*\)}*$/\2/p' "$cfg" 2>/dev/null | head -1)
+    [ -n "$v" ] && MBS="$v"
+    # shellcheck disable=SC2016
+    v=$(sed -n 's/^export GLOBAL_BATCH_SIZE=\(\${GLOBAL_BATCH_SIZE:-\)*\([0-9][0-9]*\)}*$/\2/p' "$cfg" 2>/dev/null | head -1)
+    [ -n "$v" ] && GBS="$v"
+    return 0
 }
 
 # Where repetition <rep> of the current config keeps the recipe's LOGDIR.
@@ -186,7 +286,7 @@ perf_mlperf_launch_argv() {
     read -r datadir modeldir <<< "$(perf_mlperf_data_dirs "$benchmark")"
     name=$(sanitize "primus-perf-mlperf-$(id -un)-${BATCH_TS}-$$")
     env=( CONT="${DOCKER_IMAGE:-}" CONT_NAME="$name" CONT_LABEL="${PERF_LABEL_KEY}=${PERF_LABEL_VALUE}"
-          PRIVILEGED="$MLPERF_PRIVILEGED" DGXSYSTEM="$(perf_mlperf_dgxsystem)" NEXP=1 SEED="$MLPERF_SEED"
+          PRIVILEGED="$MLPERF_PRIVILEGED" DGXSYSTEM="$(perf_mlperf_dgxsystem "$benchmark")" NEXP=1 SEED="$MLPERF_SEED"
           DATADIR="$datadir" LOGDIR="$(perf_mlperf_logdir "$rep")" DATESTAMP="$BATCH_TS"
           PRIMUS_HOST="$PRIMUS_PATH" PRIMUS_TURBO_REF= PRIMUS_REBUILD_RCCL=0
           RUN_RUNTIME_TUNABLES=0 CLEAR_CACHES=0 INTERACTIVE=0 CHECK_COMPLIANCE="$MLPERF_CHECK_COMPLIANCE" )
@@ -288,7 +388,7 @@ perf_mlperf_finalize() {
 # The batch configuration lines for this backend.
 perf_mlperf_config_lines() {
     [ "$PERF_MLPERF_COUNT" -gt 0 ] || return 0
-    echo "# MLPerf       : $PERF_MLPERF_COUNT benchmark(s), $(perf_mlperf_dgxsystem), seed $MLPERF_SEED, one trial per rep"
+    echo "# MLPerf       : $PERF_MLPERF_COUNT benchmark(s), ${GPU} ${NNODES}x${GPUS_PER_NODE}, seed $MLPERF_SEED, one trial per rep"
     echo "#   Data root  : $MLPERF_DATA_ROOT"
     echo "#   Run limits : $(perf_mlperf_limits_text)"
     echo "#   Container  : privileged=$MLPERF_PRIVILEGED, image's Primus-Turbo and RCCL, compliance check=$MLPERF_CHECK_COMPLIANCE"

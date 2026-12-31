@@ -3,10 +3,8 @@
 # Image: docs/04-technical-guides/specforge/runtime-image.md
 # primus-cli sketch: docs/04-technical-guides/specforge/running.md
 #
-# Still SpecForge's scripts/prepare_hidden_states.py under the hood. Primus
-# owns paths, GPU count, the DFlash filter, and a temporary plugin capture
-# transport. SpecForge owns preprocessing and shard writing. Remove the bridge
-# once upstream supports plugin-backed offline capture.
+# Primus launches local SGLang and Mooncake services for the native
+# SpecForge offline client, then filters the resulting DFlash shards.
 #
 #   export CAPTURE_DATA_PATH=/path/to/sharegpt.jsonl
 #   export OUTPUT_DIR=/path/to/run
@@ -34,8 +32,7 @@ modules:
 
       specforge_capture:
         target_model_path: ${TARGET_MODEL:Qwen/Qwen3.5-4B}
-        strategy: dflash
-        draft_model_config: configs/qwen3.5-4b-dflash.json
+        draft: specforge/config/draft/presets/qwen3.5-4b-dflash.yaml
         trust_remote_code: true
         data_path: ${CAPTURE_DATA_PATH}
         output_path: ${OUTPUT_DIR}/hidden_states_raw

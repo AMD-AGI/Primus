@@ -1371,17 +1371,36 @@ class BaseWanTrainer:
         raise NotImplementedError
 
 
+# One H2D copy stream per device, shared by every epoch. torch.cuda.Stream() takes the next of 32 round-robin
+# pool streams, so creating one per epoch eventually returns a stream that another component already owns.
+_FLUX_H2D_STREAMS: dict = {}
+
+
 def _flux_h2d_prefetch(loader, device):
-    """Yield loader's batches with the next batch's pinned tensors already on device."""
+    """Yield loader's batches with the next batch's pinned tensors already on device.
+
+    Copies run on one persistent per-device stream, ordered after the compute stream by wait_stream.
+    """
     device = torch.device(device)
     if os.getenv("FLUX_BATCH_PREFETCH", "0") != "1" or device.type != "cuda" or not torch.cuda.is_available():
         yield from loader
         return
-    stream = torch.cuda.Stream(device=device)
+    if device.index is None:
+        device = torch.device("cuda", torch.cuda.current_device())
+    key = (device.type, device.index)
+    stream = _FLUX_H2D_STREAMS.get(key)
+    if stream is None:
+        stream = _FLUX_H2D_STREAMS[key] = torch.cuda.Stream(device=device)
 
     def stage(batch):
         if not isinstance(batch, dict):
             return batch, None
+        # The caching allocator reuses a freed block only on the stream it was allocated on. If this stream
+        # shares a pool slot with another component's stream (e.g. the FSDP reduce-scatter stream; same
+        # physical stream), the copies can get blocks that the host freed while the compute stream may still
+        # use them, so order the copies after the compute stream. Residual limit, not fixed here: the wait
+        # covers only the compute stream; a block of the shared pool still in use on any other stream is not.
+        stream.wait_stream(torch.cuda.current_stream(device))
         with torch.cuda.stream(stream):
             staged = {
                 k: (

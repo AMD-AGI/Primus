@@ -54,6 +54,7 @@ time.
 """
 from __future__ import annotations
 
+import functools
 import logging
 import os
 from typing import Optional
@@ -180,6 +181,9 @@ def install(exp_root: Optional[str] = None) -> bool:
         target_optimizer = optimizers[-1]
         orig_opt_step = target_optimizer.step
 
+        # functools.wraps: code that looks through the instance's step to the optimizer's own (clip_in_adam's fold
+        # check) sees AdamW's step behind this pass-through wrapper
+        @functools.wraps(orig_opt_step)
         def opt_step_and_prof(*args, **kwargs):
             ret = orig_opt_step(*args, **kwargs)
             prof.step()

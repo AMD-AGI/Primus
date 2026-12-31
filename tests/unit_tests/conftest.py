@@ -27,6 +27,13 @@ if _XDIST_WORKER:
         int(_XDIST_WORKER[2:]) % int(os.environ.get("PYTEST_XDIST_WORKER_COUNT", 8))
     )
 
+# Inductor compiles in the process that asks, not in forked compile workers: a worker
+# forked while another thread held a lock can block on it forever, and the test then
+# waits on its kernel until pytest-timeout. Set in the environment so the processes
+# tests start (mp.spawn, torchrun) compile in-process too; _compile_in_process below
+# covers this process if torch read its config before this line ran.
+os.environ.setdefault("TORCHINDUCTOR_COMPILE_THREADS", "1")
+
 # A test module that starts processes, opens a process group or reaches past one
 # GPU runs in the --dist-only pass, not one per xdist worker.
 _MULTI_PROCESS = re.compile(
@@ -98,6 +105,19 @@ def _restore_builtin_print():
     yield
     if builtins.print is not _PRISTINE_PRINT:
         builtins.print = _PRISTINE_PRINT
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _compile_in_process():
+    """No forked Inductor compile workers in this process (see TORCHINDUCTOR_COMPILE_THREADS above).
+    Session-scoped so module-scoped fixtures that compile are covered as well."""
+    try:
+        import torch._inductor.config as inductor_config
+    except ImportError:  # a lane without torch
+        yield
+        return
+    with inductor_config.patch(compile_threads=1):
+        yield
 
 
 @functools.lru_cache(maxsize=None)

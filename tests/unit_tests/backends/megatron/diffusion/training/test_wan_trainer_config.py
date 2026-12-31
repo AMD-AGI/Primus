@@ -4,9 +4,9 @@
 """
 The WAN trainer has to hand the model config the precision recipe it was given.
 
-The MXFP4 local linears run their preshuffle-contract check only when
-``config.fp4 == "mxfp4"``, so collapsing the YAML value to ``True`` turned the
-check off for every WAN MXFP4 run.
+The MXFP4 local linears log the preshuffle-off note only when
+``config.fp4 == "mxfp4"``, so collapsing the YAML value to ``True`` silenced
+the note for every WAN MXFP4 run.
 
 The attention layout is threaded the same way, and the trainer logs which
 attention kernels the resulting config will run.
@@ -41,7 +41,7 @@ def test_fp4_recipe_value_reaches_the_model_config():
 
 @pytest.mark.parametrize("fp4", ["e2m1", "nvfp4", True])
 def test_fp4_other_than_mxfp4_is_rejected(fp4):
-    """Any fp4 value builds the MXFP4 linears, which check their preshuffle contract only for "mxfp4"."""
+    """Any fp4 value builds the MXFP4 linears, which log the preshuffle-off note only for "mxfp4"."""
     with pytest.raises(ValueError, match="set fp4: mxfp4"):
         _build(fp4=fp4, fp4_recipe="mxfp4")
 

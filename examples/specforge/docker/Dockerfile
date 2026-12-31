@@ -28,6 +28,38 @@ WORKDIR /workspace/SpecForge
 RUN python -m pip install -e . --no-deps --ignore-requires-python \
     && python -m pip install -e plugins/sglang-spec-capture --no-deps
 
+# Mooncake's bundled libunwind can abort on TCP client teardown when
+# resolving C++ exceptions. Use the system GCC unwinder before native imports.
+ENV LD_PRELOAD=libgcc_s.so.1${LD_PRELOAD:+:${LD_PRELOAD}}
+
+# Older ROCm Torch forwards BACKEND as an unquoted Triton constexpr.
+# Omit the redundant TRITON selection on those builds, keeping FlexAttention.
+RUN python - <<'PY'
+from pathlib import Path
+import torch
+from packaging.version import Version
+
+if Version(torch.__version__).release[:2] < (2, 11):
+    path = Path("specforge/modeling/draft/layers/attention/backends/flex.py")
+    source = path.read_text()
+    option = 'kernel_options={"BACKEND": self.kernel_backend}'
+    if source.count(option) != 2:
+        raise RuntimeError("Recheck SpecForge FlexAttention for the pinned ROCm Torch")
+    path.write_text(source.replace(option, option + ' if self.kernel_backend != "TRITON" else {}'))
+
+# MI355X Triton rejects the TF32 dot precision even for BF16 inputs.
+# Use the supported IEEE mode in both halves of the split attention kernel.
+path = Path("specforge/modeling/draft/layers/attention/block_merge.py")
+source = path.read_text()
+for tensor in ("query", "q_use"):
+    option = f'input_precision="ieee" if {tensor}.dtype == torch.float32 else "tf32"'
+    if source.count(option) != 1:
+        raise RuntimeError("Recheck SpecForge block merge dot precision on ROCm")
+    source = source.replace(option, 'input_precision="ieee"')
+path.write_text(source)
+
+PY
+
 # This checkout, not the published primus wheel (that wheel has no SpecForge backend).
 WORKDIR /opt/primus
 COPY pyproject.toml LICENSE README.md primus_cli.py /opt/primus/

@@ -160,5 +160,27 @@ class AutoModelPretrainTrainer(BaseTrainer):
         if self._recipe is None:
             raise RuntimeError("AutoModelPretrainTrainer.init() must be called before train().")
         log_rank_0("Executing AutoModel diffusion pretrain...")
+        self._log_model_tflops()
         self._recipe.run_train_validation_loop()
         log_rank_0("AutoModel diffusion pretrain completed.")
+
+    def _log_model_tflops(self):
+        """Log the per-sample model FLOP count once, before the loop (``[PERF]`` line).
+
+        Here rather than in a wrapper around the upstream loop: the recipe's model and
+        dataloader config exist after ``setup()``, the setting is read for this job,
+        and the line is written once, on rank 0. A failure is a warning, never an error.
+        """
+        try:
+            from primus.backends.automodel.patches import (
+                model_tflops_patches as model_tflops,
+            )
+
+            if not model_tflops.enabled():
+                return
+            line = model_tflops.perf_line(self._recipe)
+        except Exception as exc:  # noqa: BLE001 -- a measurement line never ends a run
+            warning_rank_0(f"AutoModelPretrainTrainer: no [PERF] line: {exc}")
+            return
+        if line:
+            log_rank_0(line)

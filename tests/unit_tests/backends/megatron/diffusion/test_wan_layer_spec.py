@@ -28,6 +28,9 @@ from tests.utils import skip_if_no_cuda
 
 skip_if_no_cuda()
 
+from primus.backends.megatron.core.extensions.primus_turbo_local_spec import (  # noqa: E402
+    InputDtypeRMSNorm,
+)
 from primus.backends.megatron.core.models.diffusion.wan.checkpoint_converter import (  # noqa: E402
     expected_mcore_keys,
 )
@@ -74,7 +77,11 @@ def test_qk_norm_is_rms_norm_without_bias(transformer_impl):
     for attn_name in ("self_attention", "cross_attention"):
         attn = getattr(model.decoder.layers[0], attn_name)
         for norm in (attn.q_layernorm, attn.k_layernorm):
-            assert type(norm).__name__ == "RMSNorm", f"{attn_name}: got {type(norm).__name__}"
+            # The local spec builds torch.nn.RMSNorm through a subclass (input dtype under autocast).
+            assert type(norm).__name__ in (
+                "RMSNorm",
+                "InputDtypeRMSNorm",
+            ), f"{attn_name}: got {type(norm).__name__}"
             params = {name for name, _ in norm.named_parameters()}
             assert params == {"weight"}, f"{attn_name}: unexpected params {params}"
 
@@ -88,7 +95,11 @@ def test_qk_norm_uses_backend_native_kernel(transformer_impl):
     if transformer_impl == "transformer_engine":
         assert origin.startswith("transformer_engine"), origin
     else:
-        assert origin.startswith("torch."), origin
+        # InputDtypeRMSNorm lives in Primus but derives from torch.nn.RMSNorm; plain
+        # torch.nn.RMSNorm would return fp32 under bf16 autocast.
+        q_norm = model.decoder.layers[0].self_attention.q_layernorm
+        assert isinstance(q_norm, torch.nn.RMSNorm), origin
+        assert type(q_norm) is InputDtypeRMSNorm, origin
 
 
 def test_blocks_are_transformer_layers():

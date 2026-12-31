@@ -663,8 +663,12 @@ def install_gauc_patch() -> None:
         return
     orig = gauc.get_auc_states
 
+    # torchrec >= 1.10 passes max_num_candidates (None unless the caller sets
+    # it) as a keyword; an explicit value is already sync-free in torchrec.
     @torch.compiler.disable
-    def get_auc_states(labels, predictions, weights, num_candidates):
+    def get_auc_states(labels, predictions, weights, num_candidates, max_num_candidates=None):
+        if max_num_candidates is not None:
+            return orig(labels, predictions, weights, num_candidates, max_num_candidates=max_num_candidates)
         max_length = host_max_candidates(num_candidates)
         if max_length is None:
             return orig(labels, predictions, weights, num_candidates)

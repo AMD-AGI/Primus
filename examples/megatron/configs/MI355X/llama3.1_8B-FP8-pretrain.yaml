@@ -21,7 +21,10 @@ modules:
       log_avg_reset_interval: 50
 
       train_iters: 50
-      micro_batch_size: 6
+      # MBS=6 has run out of memory in nightly CI since the 11-24 image
+      # (TE/aiter/torch update): 242 GiB allocated, 11.75 GiB short on 12-07.
+      # MBS=4 matches the BF16 config; GBS stays 384.
+      micro_batch_size: 4
       global_batch_size: 384
 
       seq_length: 8192

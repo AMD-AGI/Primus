@@ -3,6 +3,12 @@ user_name: ${PRIMUS_USER:root}
 exp_name: ${PRIMUS_EXP_NAME:mixtral_8x22B_v0.1-pretrain}
 workspace: ${PRIMUS_WORKSPACE:./output}
 
+env:
+  # The aiter assembly attention backward with fp32 atomics (Primus's base_env.sh sets 0, which on gfx942 with this
+  # head dim and the sbhd GQA layout falls back to the slower CK backward).
+  PRIMUS_TURBO_ATTN_V3_ATOMIC_FP32: "1"
+  PYTORCH_HIP_ALLOC_CONF: "expandable_segments:True"
+
 modules:
   pre_trainer:
     config: pre_trainer.yaml
@@ -43,7 +49,7 @@ modules:
       expert_model_parallel_size: 8
       overlap_grad_reduce: true
       overlap_param_gather: true
-      gradient_accumulation_fusion: false
+      gradient_accumulation_fusion: true
 
       # data
       mock_data: true
@@ -73,7 +79,11 @@ modules:
       # Turbo
       enable_primus_turbo: true
       use_turbo_attention: true
-      use_turbo_grouped_gemm: false
+      use_turbo_grouped_gemm: true
+      use_turbo_fused_act_with_probs: true
+      moe_use_fused_router_with_aux_score: true
+      moe_permute_fusion: true
+      create_attention_mask_in_dataloader: false
 
 
       # deepep
@@ -82,9 +92,20 @@ modules:
       moe_router_dtype: fp32
 
       # 64 or 80 for ep8, 32 for ep16-64 is best practice
-      turbo_deepep_num_cu: 80
+      # 48 with the expert all-to-all overlapped below (80 without): the other micro-batch's compute takes the rest
+      turbo_deepep_num_cu: 48
       turbo_deepep_use_comm_stream: false
 
       # sync-free moe support stage 1-2, 0 means not use sync-free moe
       # stage 2 is recommended for better performance
-      turbo_sync_free_moe_stage: 1
+      turbo_sync_free_moe_stage: 2
+
+      # The DeepEP dispatch and combine of one micro-batch overlap the other's compute (combined 1F1B); the two
+      # micro-batches in flight fit with the MoE activation and the norms recomputed.
+      overlap_moe_expert_parallel_comm: true
+      recompute_granularity: selective
+      recompute_modules: [moe_act, layernorm]
+
+      # Python's automatic garbage collection pauses a step now and then: off, and no periodic collection either.
+      manual_gc: true
+      manual_gc_interval: 0

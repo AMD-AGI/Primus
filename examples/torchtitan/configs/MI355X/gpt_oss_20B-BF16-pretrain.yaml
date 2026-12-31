@@ -23,7 +23,9 @@ modules:
         warmup_steps: 10
 
       training:
-        local_batch_size: 8
+        # 8 runs out of memory in nightly CI: 243 GiB allocated, 12.27 GiB
+        # short on 12-07.
+        local_batch_size: 6
         seq_len: 4096
         max_norm: 1.0            # grad norm clipping
         steps: 50

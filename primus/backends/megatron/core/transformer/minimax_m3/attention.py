@@ -96,11 +96,21 @@ _MSA_FUSIONS = (
 #   msa_select_skip_fill: with msa_fused_select_plan and forced blocks, the scoring kernel's
 #     output tables are left unfilled; the forced-block boost writes -inf after each query's
 #     own block, and nothing reads the argmax there (index_select.py).
+#   msa_index_tile_major: with msa_lean_masks, the indexer's scoring kernel forms a block's
+#     scores tile by tile for all index heads instead of head by head, so a tile's K operands die
+#     after use: 256 instead of 496 VGPRs, no s_set_vgpr_msb mode switches (index_block_max.py).
 #   msa_owner_carry / msa_two_tile_slots: with msa_shared_tile_staging, the forward carries each
 #     step's tile owner in its loop state and keeps one LDS slot for K and one for V (68 KB of
 #     LDS instead of 140 KB) (msa_token_fwd_w32.py).
 #   msa_walk_one_wave: the aligned walk's Triton kernel with one wave per program.
 #   msa_dkdv_two_token_steps: the dK/dV kernel takes two tokens per step instead of four.
+#   msa_dkdv_direct_lse: with msa_dkdv_two_token_steps and msa_lean_masks, the dK/dV kernel
+#     loads each lane's LSE / delta values straight from their buffers instead of staging them
+#     in an LDS table that every lane reads back (80 instead of 88 LDS loads and no LDS store
+#     per step); compared with the two-token kernel without it (msa_token_bwd_w32.py).
+#   msa_dkdv_k_in_regs: on that kernel, two of each wave's four K fragments stay in registers
+#     instead of being re-read from LDS every step (76 instead of 80 LDS loads per step);
+#     compared with the kernel without it (msa_token_bwd_w32.py).
 # The same terms summed in another order, so the last bits differ from the replaced path's:
 #   msa_aligned_block_walk: with msa_shared_tile_staging, the forward and dQ kernels walk a
 #     token's blocks in an order aligned with its neighbours', so a workgroup stages a common
@@ -113,12 +123,15 @@ _MSA_FUSIONS = (
 #     so dK/dV and index dK partials are summed over other groups of entries.
 _MSA_GFX1250_PATHS = (
     "msa_lean_masks",
+    "msa_index_tile_major",
     "msa_select_plan_wide",
     "msa_select_skip_fill",
     "msa_owner_carry",
     "msa_two_tile_slots",
     "msa_walk_one_wave",
     "msa_dkdv_two_token_steps",
+    "msa_dkdv_direct_lse",
+    "msa_dkdv_k_in_regs",
     "msa_aligned_block_walk",
     "msa_index_dk_scatter",
     "msa_indexer_loss_one_pass",
@@ -346,9 +359,9 @@ class MinimaxSparseAttention(SelfAttention):
         return {"owner_carry": True, "two_tile_slots": True}
 
     def _dkdv_two_token_steps(self) -> dict:
-        """``msa_dkdv_two_token_steps``: the keyword argument that turns it on for the MSA
-        backward, or none off gfx1250."""
-        return {"dkdv_two_token_steps": True} if self._gfx1250 else {}
+        """``msa_dkdv_two_token_steps`` and, on top of it, ``msa_dkdv_direct_lse``: the keyword
+        arguments that turn them on for the MSA backward, or none off gfx1250."""
+        return {"dkdv_two_token_steps": True, "dkdv_direct_lse": True} if self._gfx1250 else {}
 
     def _loss_one_pass(self) -> bool:
         """``msa_indexer_loss_one_pass``: whether ``msa_core`` asks the one-pass kernels for the

@@ -133,10 +133,20 @@ except (ImportError, ModuleNotFoundError):
 from primus.backends.megatron.core.extensions._triton.inplace_add import (
     inplace_add_triton_,
 )
+from primus.backends.megatron.core.transformer.moe.replica.routing import ReplicaRouter
+from primus.backends.megatron.core.transformer.moe.replica.scheduler import (
+    ReplicaScheduler,
+    ReplicaSlots,
+)
 from primus.core.utils.gpu_arch import is_gfx1250
 from primus.core.utils.module_utils import warning_rank_0
+from primus.core.utils.turbo_capability import turbo_has
 
 _dummy_wgrads = {}
+
+# Call signatures the xAttention kernels have served, each logged once: turbo_attention_backend
+# being xattention does not show that a model's attention actually goes through this class.
+_xattention_served = set()
 
 # A fused RMSNorm producer attaches raw MXFP4 buffers to its (deliberately
 # unwritten) BF16 autograd carrier. The next ColumnParallelLinear consumes the
@@ -284,6 +294,38 @@ def _apply_turbo_grouped_gemm_backend_env() -> None:
         warning_rank_0(f"Primus-Turbo grouped gemm backend is set to {backend}")
 
 
+# turbo_attention_backend value that PrimusTurboAttention serves itself, on xAttention's kernels: it
+# is not (yet) one of Primus-Turbo's attention backends.
+XATTENTION_BACKEND = "xattention"
+
+
+def _turbo_attention_backend() -> str:
+    """``turbo_attention_backend`` as configured, ``default`` when unset."""
+    return str(getattr(get_args(), "turbo_attention_backend", None) or "default").strip()
+
+
+@lru_cache(maxsize=1)
+def _apply_turbo_attention_backend_env() -> None:
+    """Publish ``turbo_attention_backend``; see :func:`_apply_turbo_gemm_backend_env`.
+
+    ``default`` leaves ``PRIMUS_TURBO_ATTN_BACKEND`` as the environment has it, and so does
+    ``xattention``, which Primus-Turbo does not dispatch.
+    """
+    backend = _turbo_attention_backend()
+    if backend.lower() not in ("default", XATTENTION_BACKEND):
+        _set_turbo_env("PRIMUS_TURBO_ATTN_BACKEND", backend)
+        warning_rank_0(f"Primus-Turbo attention backend is set to {backend}")
+
+
+@lru_cache(maxsize=1)
+def _warn_xattention_bf16() -> None:
+    warning_rank_0(
+        "turbo_attention_backend: xattention runs bf16 attention (enable_turbo_attention_float8 is off). "
+        "xAttention's bf16 backward has an open issue that returns wrong gradients in a small share of calls "
+        "(see xattention_attention.py): watch the loss and the NaN count of this run."
+    )
+
+
 def _is_gfx1250() -> bool:
     """Return True iff the local GPU is a gfx1250 device (:func:`primus.core.utils.gpu_arch.is_gfx1250`).
 
@@ -299,25 +341,63 @@ _BF16_WGRAD_ACCUM_BACKENDS = ("TRITON", "HIPBLASLT")
 
 
 def _flydsl_bf16_wgrad_can_accumulate(main_grad: Optional[torch.Tensor]) -> bool:
-    """FlyDSL's BF16 variable-K wgrad adds into ``main_grad`` on gfx1250 only, into an fp32 buffer of whole
-    256 x 256 output tiles, from the Primus-Turbo build that exports its accumulate gate."""
-    if not (_is_gfx1250() and isinstance(main_grad, torch.Tensor) and main_grad.dtype == torch.float32):
+    """FlyDSL's BF16 variable-K wgrad adds into ``main_grad`` on gfx1250 only, into a buffer of whole
+    256 x 256 output tiles that the Primus-Turbo build's accumulate gate admits: an fp32 one, or another
+    dtype (a bf16 one, added in one rounding) from the build whose gate takes ``out_dtype``."""
+    if not (_is_gfx1250() and isinstance(main_grad, torch.Tensor)):
         return False
     if main_grad.dim() < 2 or main_grad.shape[-2] % 256 or main_grad.shape[-1] % 256:
         return False
+    # A build that says it has the gate but does not export it fails here instead of quietly
+    # keeping the separate add.
+    if not turbo_has("grouped_gemm.flydsl.bf16.wgrad_accum", "gfx1250"):
+        return False
+    from primus_turbo.flydsl.grouped_gemm.grouped_gemm_bf16_kernel_gfx1250 import (
+        grouped_gemm_bf16_variable_k_accum_supported as gate,
+    )
+
+    rows, cols = main_grad.shape[-2], main_grad.shape[-1]
+    if main_grad.dtype == torch.float32:
+        return bool(gate(rows, cols))
+    if "out_dtype" not in inspect.signature(gate).parameters:
+        return False
+    return bool(gate(rows, cols, out_dtype=main_grad.dtype))
+
+
+def _turbo_grouped_gemm_takes_segments() -> bool:
+    """Whether Primus-Turbo's BF16 ``grouped_gemm`` takes the weights as a list of segments, run in one launch
+    (an MoE layer's own experts and its replica slots, ``moe_replica_planner``)."""
     try:
-        from primus_turbo.flydsl.grouped_gemm.grouped_gemm_bf16_kernel_gfx1250 import (  # noqa: F401
-            grouped_gemm_bf16_variable_k_accum_supported,
+        from primus_turbo.pytorch.kernels.grouped_gemm.grouped_gemm_impl import (  # noqa: F401
+            grouped_gemm_segments_impl,
         )
     except ImportError:
         return False
     return True
 
 
+def _require_turbo_grouped_gemm_segments() -> None:
+    if not _turbo_grouped_gemm_takes_segments():
+        raise RuntimeError(
+            "moe_replica_planner needs a Primus-Turbo whose grouped_gemm takes the weights in segments "
+            "(AMD-AGI/Primus-Turbo#675); rebuild Primus-Turbo from a commit that has it, or unset "
+            "moe_replica_planner"
+        )
+
+
 def _grouped_wgrad_accum_fusion(config) -> bool:
     """``turbo_grouped_gemm_wgrad_accum_fusion``, where null follows ``gradient_accumulation_fusion``."""
     try:
         flag = getattr(get_args(), "turbo_grouped_gemm_wgrad_accum_fusion", None)
+    except AssertionError:  # Megatron's args are not initialized (e.g. a unit test)
+        flag = None
+    return bool(getattr(config, "gradient_accumulation_fusion", False) if flag is None else flag)
+
+
+def _low_precision_wgrad_accum_fusion(config) -> bool:
+    """``turbo_gemm_wgrad_accum_fusion``, where null follows ``gradient_accumulation_fusion``."""
+    try:
+        flag = getattr(get_args(), "turbo_gemm_wgrad_accum_fusion", None)
     except AssertionError:  # Megatron's args are not initialized (e.g. a unit test)
         flag = None
     return bool(getattr(config, "gradient_accumulation_fusion", False) if flag is None else flag)
@@ -441,6 +521,9 @@ def _bridge_weight_grad(
         @staticmethod
         def forward(ctx, x, weight, quantized_weight, quantized_weight_trans):
             ctx.save_for_backward(weight)
+            # the transposed copy only feeds the forward GEMM: never a gradient, and autograd would otherwise
+            # allocate and zero a weight-sized one for every backward
+            ctx.set_materialize_grads(False)
             return x, quantized_weight, quantized_weight_trans
 
         @staticmethod
@@ -465,7 +548,9 @@ def _bridge_weight_grad(
                 # the dummy wgrad returned below means they are not recoverable from
                 # param.grad either. The fused path above is immune because its beta=1
                 # epilogue accumulates on every microbatch regardless of the flag.
-                if _is_gfx1250():
+                if grad_quantized_weight is None:
+                    pass
+                elif _is_gfx1250():
                     inplace_add_triton_(weight.main_grad, grad_quantized_weight)
                 else:
                     weight.main_grad.add_(grad_quantized_weight)
@@ -503,8 +588,9 @@ def _fuse_wgrad_accum_pattern(config, weight: torch.Tensor, grouped: bool = Fals
 
     Fusion has the wgrad GEMM accumulate straight into ``weight.main_grad`` through a
     beta=1 epilogue, replacing the separate elementwise add the framework would run
-    over the whole gradient buffer. It is driven by ``gradient_accumulation_fusion``, and for the
-    grouped-GEMM experts (``grouped``) by ``turbo_grouped_gemm_wgrad_accum_fusion``.
+    over the whole gradient buffer. It is driven by ``gradient_accumulation_fusion``, for the
+    grouped-GEMM experts (``grouped``) by ``turbo_grouped_gemm_wgrad_accum_fusion``, and for the dense
+    GEMMs that quantize (Turbo FP8 / FP4) by ``turbo_gemm_wgrad_accum_fusion``.
 
     Only the BF16/FP16 GEMMs, the FP8 current-scaling (tensorwise) ones, and
     non-preshuffled MXFP4 GEMMs (FlyDSL ``gemm_fp4_accum_impl``) carry that
@@ -517,15 +603,17 @@ def _fuse_wgrad_accum_pattern(config, weight: torch.Tensor, grouped: bool = Fals
     forwarded onto the buffer by :func:`_bridge_weight_grad`, which also stands its own
     accumulation down so the two never both write ``main_grad``.
     """
-    enabled = (
-        _grouped_wgrad_accum_fusion(config)
-        if grouped
-        else getattr(config, "gradient_accumulation_fusion", False)
-    )
+    turbo_fp4_enabled = PrimusTurboLowPrecisionGlobalStateManager.is_turbo_fp4_enabled()
+    low_precision = turbo_fp4_enabled or PrimusTurboLowPrecisionGlobalStateManager.is_turbo_fp8_enabled()
+    if grouped:
+        enabled = _grouped_wgrad_accum_fusion(config)
+    elif low_precision:
+        enabled = _low_precision_wgrad_accum_fusion(config)
+    else:
+        enabled = getattr(config, "gradient_accumulation_fusion", False)
     if not enabled:
         return None
 
-    turbo_fp4_enabled = PrimusTurboLowPrecisionGlobalStateManager.is_turbo_fp4_enabled()
     if turbo_fp4_enabled:
         quant_config = PrimusTurboLowPrecisionGlobalStateManager.get_turbo_quant_config()
         # FlyDSL MXFP4 already has a beta=1 wgrad epilogue. AITER/preshuffled
@@ -1211,6 +1299,44 @@ class PrimusTurboAttention(te.pytorch.DotProductAttention):
                 if self.config.context_parallel_size > 1
                 else primus_turbo_torch.ops.flash_attn_func
             )
+        # turbo_attention_backend: one of Primus-Turbo's own backends (published to the env var it
+        # dispatches on), or xattention, which runs here: the op takes this rank's SBHD q/k/v as
+        # they are (TP only), bf16 or, with enable_turbo_attention_float8, per-tensor FP8.
+        _apply_turbo_attention_backend_env()
+        self.xattention_op = None
+        if _turbo_attention_backend().lower() == XATTENTION_BACKEND:
+            option = f"turbo_attention_backend: {XATTENTION_BACKEND}"
+            if self.config.context_parallel_size > 1:
+                raise NotImplementedError(f"{option} does not support context parallel (CP > 1)")
+            if self.offload:
+                raise NotImplementedError(f"{option} does not support attention offload")
+            from primus.backends.megatron.core.extensions.xattention_attention import (
+                XAttentionOp,
+                check_head_dims,
+                check_precision,
+            )
+
+            xattention_precision = "fp8" if self.use_fp8_attention else "bf16"
+            try:
+                check_precision(xattention_precision)
+            except NotImplementedError as e:
+                raise NotImplementedError(
+                    f"{option} with enable_turbo_attention_float8: {bool(self.use_fp8_attention)} asks for "
+                    f"{xattention_precision} attention: {e}"
+                ) from e
+            # Multi-latent attention passes its own k and v head dims; fail here and not in the first forward.
+            if k_channels is not None and v_channels is not None:
+                check_head_dims(k_channels, k_channels, v_channels, xattention_precision)
+            else:
+                check_head_dims(*(self.config.kv_channels,) * 3, xattention_precision)
+            if xattention_precision == "bf16":
+                _warn_xattention_bf16()
+            self.xattention_op = XAttentionOp(
+                precision=xattention_precision,
+                ds_guard=getattr(args, "xattention_fp8_ds_guard", "sync"),
+                ds_headroom=getattr(args, "xattention_fp8_ds_headroom", 8.0),
+                name=f"attention layer {layer_number}",
+            )
         if pg_collection is None:
             # For backward compatibility, remove in v0.14 and raise error
             # raise ValueError("TEDotProductAttention was called without ProcessGroupCollection")
@@ -1356,6 +1482,37 @@ class PrimusTurboAttention(te.pytorch.DotProductAttention):
         query = query.contiguous()
         key = key.contiguous()
         value = value.contiguous()
+
+        if self.xattention_op is not None:
+            if qkv_format != "sbhd":
+                raise NotImplementedError(
+                    f"turbo_attention_backend: {XATTENTION_BACKEND} takes sbhd q/k/v, got {qkv_format}"
+                )
+            served = (
+                tuple(query.shape),
+                tuple(key.shape),
+                causal,
+                tuple(window_size),
+                sink_tensor is not None,
+            )
+            if served not in _xattention_served:
+                _xattention_served.add(served)
+                warning_rank_0(
+                    f"xAttention ({self.xattention_op.precision}) serves attention: q {served[0]}, k/v {served[1]} "
+                    f"(sbhd), causal={causal}, window_size={served[3]}, sink={served[4]}; first seen at layer "
+                    f"{self.layer_number}"
+                )
+            o = self.xattention_op(
+                query,
+                key,
+                value,
+                softmax_scale=self.softmax_scale,
+                causal=causal,
+                window_size=window_size,
+                deterministic=self.deterministic_mode,
+                sink=sink_tensor,
+            )
+            return o.view(o.shape[0], o.shape[1], -1)
 
         if qkv_format == "sbhd":
             query = query.permute(1, 0, 2, 3)
@@ -2521,6 +2678,8 @@ class PrimusTurboGroupedLinear(TEGroupedLinear):
 
         tp_size = get_pg_size(self._tp_group)
         assert tp_size == 1, "PrimusTurboGroupedLinear only supports tensor parallel size = 1"
+        # set by attach_replica (the megatron.moe.replica_attach patch) when the MoE layer replicates experts
+        self._replica_slots = None
 
         w0 = self.weight0
         buffer = torch.empty(
@@ -2566,6 +2725,7 @@ class PrimusTurboGroupedLinear(TEGroupedLinear):
 
         self.register_buffer("quantized_weight_buffer", None, persistent=False)
         self.register_buffer("quantized_weight_t_buffer", None, persistent=False)
+        self.cache_quantized_weights = getattr(args, "turbo_grouped_gemm_cache_quantized_weights", True)
 
     def _ensure_weight_views(self) -> None:
         """Register per-expert weight{i} views after DDP param-buffer remap."""
@@ -2661,7 +2821,8 @@ class PrimusTurboGroupedLinear(TEGroupedLinear):
 
         if PrimusTurboLowPrecisionGlobalStateManager.is_turbo_fp8_enabled():
             quant_config = PrimusTurboLowPrecisionGlobalStateManager.get_turbo_quant_config()
-            if get_num_microbatches() == 1:
+            # Without the cache the op quantizes the bf16 weights itself on every call, as with one micro-batch.
+            if get_num_microbatches() == 1 or not getattr(self, "cache_quantized_weights", True):
                 return x, weights, fuse_wgrad_accum_pattern
             if is_first_microbatch:
                 (
@@ -2739,6 +2900,9 @@ class PrimusTurboGroupedLinear(TEGroupedLinear):
             m_splits = m_splits.to(x.device)
 
         x, weights, fuse_wgrad_accum_pattern = self.prepare_weights(x)
+        weights, m_splits, fuse_wgrad_accum_pattern = self._with_replica_segments(
+            weights, m_splits, fuse_wgrad_accum_pattern
+        )
 
         if PrimusTurboLowPrecisionGlobalStateManager.is_turbo_fp8_enabled():
             quant_config = PrimusTurboLowPrecisionGlobalStateManager.get_turbo_quant_config()
@@ -2772,8 +2936,48 @@ class PrimusTurboGroupedLinear(TEGroupedLinear):
                 trans_b=True,
                 fuse_bgrad_accum_pattern=fuse_wgrad_accum_pattern,
             )
+            if self._replica_slots is not None:
+                out = self._replica_slots.restore_before_backward(out)
 
         return out, None
+
+    def attach_replica(self, sched: ReplicaScheduler) -> None:
+        """This expert linear also computes the replica slots of ``sched``'s MoE layer; allocates them on the
+        device Megatron trains on (the weights may still be on the host). Marks the weights as a replica owner
+        for the ``megatron.moe.replica_ddp`` patch."""
+        _require_turbo_grouped_gemm_segments()
+        self._replica_slots = ReplicaSlots(sched, self.weights, torch.cuda.current_device())
+        self.weights.moe_replica_owner = True
+
+    def _with_replica_segments(self, weights, m_splits, fuse_wgrad_accum_pattern):
+        """Dynamic expert replication: the weight operand of this micro-batch with the replica slots
+        (``ReplicaSlots.weight_segments``); unchanged without replication. What depends on Primus-Turbo is
+        decided here: which precisions take weight segments, and whether the slots' ``main_grad`` can take
+        the fused wgrad accumulation."""
+        slots = self._replica_slots
+        if slots is None:
+            return weights, m_splits, fuse_wgrad_accum_pattern
+        if (
+            PrimusTurboLowPrecisionGlobalStateManager.is_turbo_fp8_enabled()
+            or PrimusTurboLowPrecisionGlobalStateManager.is_turbo_fp4_enabled()
+        ):
+            raise NotImplementedError(
+                "moe replica supports BF16 experts only: the slots hold BF16 weights and the FP8 / FP4 "
+                "grouped GEMMs of Primus-Turbo take no weight segments (validate_moe_replica rejects "
+                "this at startup)"
+            )
+        # one launch, one accumulation pattern: with replicas, fuse only if the slots' main_grad can take it
+        # too
+        if (
+            slots.sched.has_replicas
+            and fuse_wgrad_accum_pattern is not None
+            and not _bf16_grouped_wgrad_can_accumulate(slots.main_grad)
+        ):
+            fuse_wgrad_accum_pattern = None
+        weights, m_splits = slots.weight_segments(
+            weights, m_splits, fused=fuse_wgrad_accum_pattern is not None
+        )
+        return weights, m_splits, fuse_wgrad_accum_pattern
 
 
 class PrimusTurboColumnParallelGroupedLinear(PrimusTurboGroupedLinear):
@@ -2904,7 +3108,8 @@ class PrimusTurboDeepEPTokenDispatcher(MoETokenDispatcher):
 
         # enable sync-free moe to elimiate deepep cpu busy-wait
         num_worst_tokens, permute_max_token_num = 0, 0
-        if args.turbo_sync_free_moe_stage > 1:
+        # turbo_deepep_worst_case_recv: the worst-case receive buffers of stage 2 without its fused router
+        if args.turbo_sync_free_moe_stage > 1 or getattr(args, "turbo_deepep_worst_case_recv", False):
             if args.sequence_parallel:
                 seq_length = args.seq_length // self.tp_size
             else:
@@ -2927,8 +3132,13 @@ class PrimusTurboDeepEPTokenDispatcher(MoETokenDispatcher):
                 pad_multiple = 32
 
         use_turbo_grouped_gemm = args.use_turbo_grouped_gemm
+        # dynamic expert replication: the DeepEP dispatcher sees R * (L + B) physical experts, so the
+        # experts get tokens_per_expert (m_splits) with L + B groups per rank, the own experts and then
+        # the replica slots (ReplicaSlots.weight_segments)
+        self.router = ReplicaRouter.from_args(args, config.num_moe_experts, self.ep_group, self.tp_size)
+        self.replica = self.router.scheduler if self.router is not None else None
         self.deepep_dispatcher = primus_turbo_torch.modules.DeepEPTokenDispatcher(
-            num_experts=config.num_moe_experts,
+            num_experts=self.router.num_physical if self.router is not None else config.num_moe_experts,
             router_topk=config.moe_router_topk,
             ep_group=self.ep_group,
             tp_group=self.tp_group,
@@ -3008,12 +3218,36 @@ class PrimusTurboDeepEPTokenDispatcher(MoETokenDispatcher):
         # type "uniform" keeps token_indices=None and relies on the router's upstream
         # random-logits balancing.
         token_indices = None
-        if self.moe_router_force_load_balancing and self.moe_router_force_load_balancing_type == "even":
+        # Experts the router computed with the probs (ascending: what DeepEP's stable sort of the map gives),
+        # so DeepEP gathers the probs without sorting the routing map (Muse Spark's fused top-k routing).
+        # Not with expert replication: its routes are remapped to the physical experts below.
+        precomputed = getattr(routing_map, "_primus_dispatch_topk", None)
+        if precomputed is not None and self.deepep_dispatcher.tp_size == 1 and self.router is None:
+            token_indices = precomputed[0]
+        force_even = (
+            self.moe_router_force_load_balancing and self.moe_router_force_load_balancing_type == "even"
+        )
+        if (
+            token_indices is not None
+            and not force_even
+            and len(precomputed) > 4
+            and precomputed[4] is probs
+            and self.deepep_dispatcher.capacity_factor is None
+        ):
+            # their probs from the routing kernel too: no gather from the dense probs (and no scatter back)
+            self.deepep_dispatcher.hidden_shape = hidden_states.shape
+            self.deepep_dispatcher.token_indices = token_indices
+            return hidden_states, precomputed[3]
+        if force_even:
             token_indices = (
                 torch.arange(num_tokens * self.config.moe_router_topk, device=hidden_states.device).view(
                     num_tokens, self.config.moe_router_topk
                 )
                 % self.config.num_moe_experts
+            )
+        if self.router is not None:
+            hidden_states, routing_map, probs, token_indices = self.router.routes(
+                hidden_states, routing_map, probs, token_indices, self.config.moe_router_topk
             )
 
         hidden_states, probs = self.deepep_dispatcher._pre_dispatch(

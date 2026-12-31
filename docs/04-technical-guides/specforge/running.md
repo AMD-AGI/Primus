@@ -9,15 +9,12 @@
 
 `offline` train is `specforge train` on pre-captured hidden states. `online`
 train is live Mooncake + SGLang capture plus `--role producer` / `--role
-consumer`. Capture uses SpecForge's preparation and shard writer through a
-temporary Primus plugin transport; it is a separate mode from training.
+consumer`. Offline capture runs the native SpecForge client against local services started by Primus.
 
 Build the image first: [runtime image](runtime-image.md). Inside the container,
 Primus is `/opt/primus` and SpecForge is `/workspace/SpecForge`.
 
-The default plugin image also supports offline capture through Primus's temporary
-compatibility module. Existing capture YAML and output formats remain unchanged.
-See [offline capture compatibility](runtime-image.md#temporary-offline-capture-bridge).
+See [offline capture](runtime-image.md#offline-capture) for service and TP layout.
 
 ## Launch with `primus-cli`
 
@@ -99,6 +96,10 @@ Single-node services communicate over loopback. Capture storage defaults to a
 `MOONCAKE_GLOBAL_SEGMENT_SIZE` overrides this default.
 With `SERVER_COUNT * SERVER_TP` capture GPUs and `NPROC_PER_NODE` trainer GPUs,
 request their **sum** from Slurm. GPU IDs refer to devices visible inside the container.
+For a two-GPU allocation with a scheduler-provided `ROCR_VISIBLE_DEVICES` mask,
+keep that mask and set `GPUS_PER_NODE=2` inside the container. If you set
+`HIP_VISIBLE_DEVICES` or `CUDA_VISIBLE_DEVICES`, use logical IDs `0,1` within
+the mask. The default eight-device list can fail SGLang preflight.
 
 Primus treats successful consumer completion as training completion and stops
 the producer and sidecars. A producer that finishes first gives the consumer a

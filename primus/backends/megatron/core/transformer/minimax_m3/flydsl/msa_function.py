@@ -10,6 +10,7 @@ import torch
 
 from primus.backends.megatron.core.transformer.minimax_m3.flydsl.msa_token_bwd import (
     build_block_plan,
+    decide_dq_from_ds,
     msa_token_bwd,
 )
 from primus.backends.megatron.core.transformer.minimax_m3.flydsl.msa_token_fwd import (
@@ -38,9 +39,27 @@ class _MSAAttention(torch.autograd.Function):
         dq_early_issue=False,
         two_tile_slots=False,
         dkdv_two_token_steps=False,
+        dkdv_direct_lse=False,
     ):
         # lse / slot_lse never carry a gradient: don't materialise zeros for them
         ctx.set_materialize_grads(False)
+        if dq_from_ds and not torch.is_inference_mode_enabled():
+            # msa_dq_from_ds: the backward's first-call comparison, taken while only the forward's
+            # tensors are held; also under no_grad, the first pass of full recompute
+            decide_dq_from_ds(
+                q,
+                k,
+                block_table,
+                softmax_scale,
+                block_size,
+                walk_slots=walk_slots,
+                shared_tiles=shared_tiles,
+                step_mask_skip=step_mask_skip,
+                ds_chunk_store=ds_chunk_store,
+                dq_early_issue=dq_early_issue,
+                dkdv_two_token_steps=dkdv_two_token_steps,
+                dkdv_direct_lse=dkdv_direct_lse,
+            )
         outs = msa_token_fwd(
             q,
             k,
@@ -66,6 +85,7 @@ class _MSAAttention(torch.autograd.Function):
         ctx.ds_chunk_store = ds_chunk_store
         ctx.dq_early_issue = dq_early_issue
         ctx.dkdv_two_token_steps = dkdv_two_token_steps
+        ctx.dkdv_direct_lse = dkdv_direct_lse
         ctx.mark_non_differentiable(*outs[1:])
         return outs
 
@@ -90,8 +110,10 @@ class _MSAAttention(torch.autograd.Function):
             ds_chunk_store=ctx.ds_chunk_store,
             dq_early_issue=ctx.dq_early_issue,
             dkdv_two_token_steps=ctx.dkdv_two_token_steps,
+            dkdv_direct_lse=ctx.dkdv_direct_lse,
         )
-        return dq, dk, dv, None, None, None, None, None, None, None, None, None, None, None, None, None, None
+        none = (None,) * 15  # one per non-tensor / non-differentiable forward argument
+        return (dq, dk, dv) + none
 
 
 def msa_attention(
@@ -113,6 +135,7 @@ def msa_attention(
     dq_early_issue=False,
     two_tile_slots=False,
     dkdv_two_token_steps=False,
+    dkdv_direct_lse=False,
 ):
     """Differentiable MSA over ``[S, B, H, 128]`` q/k/v.
 
@@ -132,6 +155,8 @@ def msa_attention(
     ``dq_from_ds`` (``msa_dq_from_ds``, ``msa_bwd_store_ds``; ``msa_token_bwd``): the backward takes dQ
     from the dK/dV kernel's dS. With a ``walk_table`` it needs ``walk_slots``, the int32 slot of
     each walk position in ``block_table``; without them the backward keeps the reference dQ kernel.
+    The first forward of a shape (outside inference mode) takes the backward's first-call
+    comparison (``decide_dq_from_ds``).
 
     ``owner_carry`` (``msa_owner_carry``) and ``ds_chunk_store`` (``msa_ds_chunk_store``, with
     ``dq_from_ds``): the forward / the dS stores with fewer scalar table loads and buffer
@@ -142,6 +167,10 @@ def msa_attention(
 
     ``dkdv_two_token_steps`` (``msa_dkdv_two_token_steps``): the backward's dK/dV kernel takes two
     tokens per step instead of four; same bits, checked on the first call for a shape.
+
+    ``dkdv_direct_lse`` (``msa_dkdv_direct_lse``, with ``dkdv_two_token_steps``): that kernel loads
+    LSE / delta straight from their buffers instead of staging them in LDS; same bits, checked on
+    the first call for a shape (``msa_token_bwd``).
 
     ``two_tile_slots`` (``msa_two_tile_slots``, with ``owner_carry``): the forward with two LDS
     tile slots per wave instead of four; same bits (``msa_token_fwd_wave32``).
@@ -186,4 +215,5 @@ def msa_attention(
         bool(dq_early_issue) and bool(dq_from_ds),
         bool(two_tile_slots) and bool(owner_carry),
         bool(dkdv_two_token_steps),
+        bool(dkdv_direct_lse) and bool(dkdv_two_token_steps),
     )

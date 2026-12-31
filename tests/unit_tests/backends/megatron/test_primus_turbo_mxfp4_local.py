@@ -41,11 +41,8 @@ def _make_mxfp4_transformer_config(**overrides):
 def _pin_fp4_aiter(monkeypatch):
     """Pin the FP4 GEMM backend to AITER with autotune off for MXFP4 module tests.
 
-    MXFP4 module __init__ runs _assert_preshuffle_contract, which requires the
-    FP4 GEMM backend pinned to AITER with autotune off (the only config under
-    which _enable_preshuffle() is True). Pinning it in-code lets the
-    module-instantiation tests reach the real path instead of failing the
-    contract; monkeypatch auto-restores on teardown so the .apply-direct tests
+    That is the only config under which _enable_preshuffle() is True, so the
+    module-instantiation tests run the AITER preshuffle fast path; monkeypatch auto-restores on teardown so the .apply-direct tests
     keep their default (preshuffle=False) dispatch. Also clears any baked-empty
     PRIMUS_TURBO_GEMM_BACKEND so the in-code pin is authoritative (mirrors
     test_native_fp8_layout.py).
@@ -715,3 +712,262 @@ class TestMXFP4BF16Forward:
 
         expected = torch.nn.functional.linear(x, linear.weight) + linear.bias
         assert torch.equal(output, expected)
+
+
+# ---------------------------------------------------------------------------
+# Without the AITER pin: canonical operands on the configured FP4 backend
+# ---------------------------------------------------------------------------
+
+
+class TestMXFP4LinearWithoutAiterPin(PrimusUT):
+    """The MXFP4 linears build and train with any FP4 backend, not only with FP4:AITER.
+
+    They used to raise in __init__ unless PRIMUS_TURBO_GEMM_BACKEND=FP4:AITER was set, which kept
+    every other FP4 GEMM backend (FlyDSL, the tilescale kernel, hipBLASLt) off the MXFP4 local
+    spec. Without the pin the preshuffle fast path is off and the operands are canonical.
+    """
+
+    @pytest.fixture(autouse=True)
+    def setup_parallel(self, init_parallel_state, monkeypatch):
+        import megatron.training.global_vars as gvars
+
+        dummy_args = SimpleNamespace(
+            rank=0,
+            world_size=1,
+            tensor_model_parallel_size=1,
+            pipeline_model_parallel_size=1,
+            global_batch_size=1,
+            micro_batch_size=1,
+            data_parallel_size=1,
+            rampup_batch_size=None,
+            decrease_batch_size_if_needed=False,
+        )
+        monkeypatch.setattr(gvars, "_GLOBAL_ARGS", dummy_args)
+        if os.environ.get("PRIMUS_TURBO_GEMM_BACKEND", None) is not None:
+            monkeypatch.delenv("PRIMUS_TURBO_GEMM_BACKEND", raising=False)
+        monkeypatch.delenv("PRIMUS_TURBO_AUTO_TUNE", raising=False)
+        from primus_turbo.pytorch.core.backend import GlobalBackendManager
+
+        monkeypatch.setattr(GlobalBackendManager, "_gemm_backend", {})
+        monkeypatch.setattr(GlobalBackendManager, "_auto_tune", False)
+        _drop_turbo_env_cache()
+        yield
+        monkeypatch.undo()
+        _drop_turbo_env_cache()
+
+    # name -> (layer, m, k, n, config overrides). The padded shapes have a K that is no multiple of
+    # 128 and an M that fills no tile (M=200 against 128/256-row tiles).
+    _CASES = {
+        "column": ("column", 256, 512, 512, {}),
+        "row": ("row", 256, 512, 512, {}),
+        "column_fp8_backward": ("column", 256, 512, 512, {"mxfp4_backward_precision": "fp8"}),
+        "row_fp8_backward": ("row", 256, 512, 512, {"mxfp4_backward_precision": "fp8"}),
+        "column_bf16_forward": ("column", 256, 512, 512, {"mxfp4_forward_precision": "bf16"}),
+        "row_bf16_forward": ("row", 256, 512, 512, {"mxfp4_forward_precision": "bf16"}),
+        "column_padded": ("column", 200, 352, 384, {}),
+        "row_padded": ("row", 200, 352, 384, {}),
+    }
+
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA")
+    @requires_mxfp4
+    def test_builds_and_trains(self):
+        # PrimusUT is a unittest.TestCase: no pytest parametrization, so the cases and backends run in
+        # turn, and every failure is collected so one failing case does not hide the others.
+        failures = []
+        for name, (layer, m, k, n, overrides) in self._CASES.items():
+            try:
+                self._check_case(layer, m, k, n, overrides)
+            except Exception as e:  # noqa: BLE001 - report every case
+                failures.append(f"{name}: {type(e).__name__}: {e}")
+        assert not failures, "\n".join(failures)
+
+    def _check_case(self, layer, m, k, n, overrides):
+        ref, weight = self._builds_and_trains(None, layer, m, k, n, overrides)
+        outs = {
+            backend: self._builds_and_trains(backend, layer, m, k, n, overrides, weight)[0]
+            for backend in ("FLYDSL", "HIPBLASLT")
+        }
+        # Same input, same weight, same canonical operands: the backends differ only in the GEMM,
+        # so they agree far more closely than MXFP4 agrees with the bf16 product.
+        ref = ref.float()
+        for backend, out in outs.items():
+            rel = (out.float() - ref).norm() / ref.norm()
+            assert rel < 0.02, f"MXFP4 forward on {backend} differs from the default backend by {rel:.4f}"
+
+    def _builds_and_trains(self, backend, layer, m, k, n, overrides, weight=None):
+        from primus_turbo.pytorch.core.backend import (
+            BackendType,
+            GlobalBackendManager,
+            PrecisionType,
+        )
+
+        from primus.backends.megatron.core.extensions import (
+            primus_turbo_mxfp4_local as mod,
+        )
+
+        # set_gemm_backend keeps its value, so clear the table before every run: otherwise a pin
+        # from an earlier run leaks into the next "default backend" run. (The fixture's
+        # monkeypatch.undo restores the original table.)
+        GlobalBackendManager._gemm_backend = {}
+        if backend is not None:
+            GlobalBackendManager.set_gemm_backend(BackendType[backend], PrecisionType.FP4)
+        else:
+            assert PrecisionType.FP4 not in (GlobalBackendManager._gemm_backend or {}), "FP4 pin active"
+            choice = GlobalBackendManager.get_gemm_backend(PrecisionType.FP4)
+            assert getattr(choice, "backend", choice) is None, f"default run is pinned to {choice}"
+        config = _make_mxfp4_transformer_config()
+        for key, value in overrides.items():
+            setattr(config, key, value)
+        common = dict(
+            input_size=k,
+            output_size=n,
+            config=config,
+            init_method=_init_method(),
+            bias=False,
+            skip_bias_add=False,
+            is_expert=False,
+        )
+        if layer == "column":
+            linear = mod.MXFP4ColumnParallelLinear(gather_output=False, **common).cuda()
+        else:
+            linear = mod.MXFP4RowParallelLinear(input_is_parallel=True, **common).cuda()
+        assert linear._preshuffle is False
+        if weight is not None:  # Megatron's init draws from its own RNG tracker: share the first weight
+            with torch.no_grad():
+                linear.weight.copy_(weight)
+
+        torch.manual_seed(0)
+        x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        out, _ = linear(x)
+        assert out.shape == (m, n)
+        ref = x.detach().float() @ linear.weight.detach().float().t()
+        rel = (out.float() - ref).norm() / ref.norm()
+        limit = 0.01 if overrides.get("mxfp4_forward_precision") == "bf16" else 0.25
+        assert rel < limit, f"forward off by {rel:.3f} (relative) on backend {backend}"
+        out.float().pow(2).sum().backward()
+        assert torch.isfinite(x.grad).all() and x.grad.abs().sum() > 0
+        assert torch.isfinite(linear.weight.grad).all() and linear.weight.grad.abs().sum() > 0
+        return out.detach(), linear.weight.detach().clone()
+
+
+def _drop_turbo_env_cache():
+    """A Primus-Turbo with ``primus_turbo.common.envs`` caches each variable at its first read; drop the
+    two backend variables so an earlier cached value (e.g. ``FP4:AITER``) does not leak into these tests
+    (older Primus-Turbo reads ``os.environ`` each time)."""
+    try:
+        from primus_turbo.common import envs
+    except ImportError:
+        return
+    envs.reset_cache("PRIMUS_TURBO_GEMM_BACKEND", "PRIMUS_TURBO_AUTO_TUNE")
+
+
+# ---------------------------------------------------------------------------
+# _enable_preshuffle() against the installed Primus-Turbo's own env parsing
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="importing primus_turbo needs a GPU")
+@pytest.mark.parametrize(
+    "env, auto_tune, expected",
+    [
+        ("FP4:AITER", None, True),
+        ("aiter", None, True),
+        ("FP4:AITER", "1", False),
+        ("FP4:HIPBLASLT", None, False),
+        ("FP4:AUTOTUNE", None, False),
+        (None, None, False),
+    ],
+)
+def test_enable_preshuffle_reads_env(monkeypatch, env, auto_tune, expected):
+    """The AITER pin (and only it, with autotune off) turns the preshuffle fast path on."""
+    from primus_turbo.pytorch.core.backend import GlobalBackendManager
+
+    from primus.backends.megatron.core.extensions.primus_turbo_mxfp4_local import (
+        _enable_preshuffle,
+    )
+
+    monkeypatch.setattr(GlobalBackendManager, "_gemm_backend", None)
+    monkeypatch.setattr(GlobalBackendManager, "_auto_tune", None)
+    for key, value in (("PRIMUS_TURBO_GEMM_BACKEND", env), ("PRIMUS_TURBO_AUTO_TUNE", auto_tune)):
+        if value is None:
+            monkeypatch.delenv(key, raising=False)
+        else:
+            monkeypatch.setenv(key, value)
+    _drop_turbo_env_cache()
+    try:
+        assert _enable_preshuffle() is expected
+    finally:
+        monkeypatch.undo()
+        _drop_turbo_env_cache()
+
+
+# ---------------------------------------------------------------------------
+# The preshuffle-off note: a warning, once, only for mxfp4 without preshuffle
+# ---------------------------------------------------------------------------
+
+
+def test_preshuffle_off_note_warns_once_only_for_mxfp4_without_preshuffle(monkeypatch):
+    from primus.backends.megatron.core.extensions import primus_turbo_mxfp4_local as mod
+    from primus.core.utils import module_utils
+
+    calls = []
+    monkeypatch.setattr(module_utils, "warning_rank_0", lambda msg, *a, **k: calls.append(msg))
+    monkeypatch.setattr(mod, "_PRESHUFFLE_OFF_LOGGED", False)
+
+    mod._note_preshuffle_off(SimpleNamespace(fp4="mxfp4"), True)
+    mod._note_preshuffle_off(SimpleNamespace(fp4="e2m1"), False)
+    mod._note_preshuffle_off(SimpleNamespace(), False)
+    assert calls == []
+
+    mod._note_preshuffle_off(SimpleNamespace(fp4="mxfp4"), False)
+    mod._note_preshuffle_off(SimpleNamespace(fp4="mxfp4"), False)
+    assert len(calls) == 1
+    assert "preshuffle fast path is off" in calls[0]
+
+
+def test_preshuffle_off_note_names_the_backend_in_use(monkeypatch):
+    from primus.backends.megatron.core.extensions import primus_turbo_mxfp4_local as mod
+    from primus.core.utils import module_utils
+
+    calls = []
+    monkeypatch.setattr(module_utils, "warning_rank_0", lambda msg, *a, **k: calls.append(msg))
+    monkeypatch.setattr(mod, "_PRESHUFFLE_OFF_LOGGED", False)
+    monkeypatch.setattr(
+        mod.GlobalBackendManager,
+        "get_gemm_backend",
+        staticmethod(lambda precision: SimpleNamespace(backend=SimpleNamespace(name="HIPBLASLT"))),
+    )
+
+    mod._note_preshuffle_off(SimpleNamespace(fp4="mxfp4"), False)
+    assert len(calls) == 1
+    assert "HIPBLASLT" in calls[0]
+
+
+def _label_warning(monkeypatch, choice, global_auto_tune=False):
+    from primus.backends.megatron.core.extensions import primus_turbo_mxfp4_local as mod
+    from primus.core.utils import module_utils
+
+    calls = []
+    monkeypatch.setattr(module_utils, "warning_rank_0", lambda msg, *a, **k: calls.append(msg))
+    monkeypatch.setattr(mod, "_PRESHUFFLE_OFF_LOGGED", False)
+    monkeypatch.setattr(mod.GlobalBackendManager, "get_gemm_backend", staticmethod(lambda p: choice))
+    monkeypatch.setattr(mod.GlobalBackendManager, "auto_tune_enabled", staticmethod(lambda: global_auto_tune))
+    mod._note_preshuffle_off(SimpleNamespace(fp4="mxfp4"), False)
+    assert len(calls) == 1
+    return calls[0]
+
+
+def test_preshuffle_off_note_names_default_backend_without_pin(monkeypatch):
+    msg = _label_warning(monkeypatch, None)
+    assert "HIPBLASLT" in msg
+    assert "no FP4 pin" in msg
+
+
+def test_preshuffle_off_note_says_autotuned(monkeypatch):
+    # Per-op FP4:AUTOTUNE gives BackendChoice(backend=None, auto_tune=True).
+    msg = _label_warning(monkeypatch, SimpleNamespace(backend=None, auto_tune=True))
+    assert "autotuned" in msg
+    assert "HIPBLASLT" not in msg
+    # Global PRIMUS_TURBO_AUTO_TUNE=1 with no pin at all.
+    msg = _label_warning(monkeypatch, None, global_auto_tune=True)
+    assert "autotuned" in msg

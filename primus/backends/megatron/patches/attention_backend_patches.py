@@ -25,6 +25,10 @@ backend should *win* over them rather than assert against them:
   (fill only the *unset* vars, so the baked ``NVTE_FLASH_ATTN=0`` is respected).
 * an explicit backend -> force exactly its ``NVTE_*_ATTN`` combination,
   overriding whatever the image baked in.
+
+Primus's ``DiffusionModule`` (Flux) carries its own copy of the same check as a
+``_set_attention_backend`` method, so it gets the same treatment; the Flux
+example configs otherwise fail at model construction on the Primus images.
 """
 
 import os
@@ -54,6 +58,10 @@ def patch_attention_backend(ctx: PatchContext):
     )
     from megatron.core.transformer.enums import AttnBackend
 
+    from primus.backends.megatron.core.models.common.diffusion_module.diffusion_module import (
+        DiffusionModule,
+    )
+
     # (NVTE_FLASH_ATTN, NVTE_FUSED_ATTN, NVTE_UNFUSED_ATTN) for each explicit backend.
     explicit_envs = {
         AttnBackend.flash: ("1", "0", "0"),
@@ -74,10 +82,11 @@ def patch_attention_backend(ctx: PatchContext):
             os.environ[name] = value
         return False
 
-    if hasattr(LanguageModule, "_set_attention_backend"):
-        if getattr(LanguageModule, "_primus_attention_backend_patched", False):
+    def _wrap_set_attention_backend_method(cls) -> None:
+        """Route ``cls._set_attention_backend`` through ``_apply_rocm_envs``."""
+        if cls.__dict__.get("_primus_attention_backend_patched", False):
             return
-        original_set_attention_backend = LanguageModule._set_attention_backend
+        original_set_attention_backend = cls._set_attention_backend
 
         def _set_attention_backend(self):
             backend = self.config.attention_backend
@@ -86,8 +95,14 @@ def patch_attention_backend(ctx: PatchContext):
                 return
             original_set_attention_backend(self)
 
-        LanguageModule._set_attention_backend = _set_attention_backend
-        LanguageModule._primus_attention_backend_patched = True
+        cls._set_attention_backend = _set_attention_backend
+        cls._primus_attention_backend_patched = True
+
+    # Primus's diffusion base class keeps its own copy of the check on every Megatron version.
+    _wrap_set_attention_backend_method(DiffusionModule)
+
+    if hasattr(LanguageModule, "_set_attention_backend"):
+        _wrap_set_attention_backend_method(LanguageModule)
     else:
         # Megatron-LM main: a free function in transformer.utils, imported by name into
         # language_module / vision_module. Explicit backends pre-set the vars it asserts
@@ -97,19 +112,18 @@ def patch_attention_backend(ctx: PatchContext):
         import megatron.core.transformer.utils as transformer_utils
 
         original_fn = transformer_utils.set_attention_backend
-        if getattr(original_fn, "_primus_attention_backend_patched", False):
-            return
+        if not getattr(original_fn, "_primus_attention_backend_patched", False):
 
-        def set_attention_backend(config):
-            if _apply_rocm_envs(config.attention_backend):
-                return
-            original_fn(config)
+            def set_attention_backend(config):
+                if _apply_rocm_envs(config.attention_backend):
+                    return
+                original_fn(config)
 
-        set_attention_backend._primus_attention_backend_patched = True
-        transformer_utils.set_attention_backend = set_attention_backend
-        for module in list(sys.modules.values()):
-            if getattr(module, "__dict__", {}).get("set_attention_backend") is original_fn:
-                module.set_attention_backend = set_attention_backend
+            set_attention_backend._primus_attention_backend_patched = True
+            transformer_utils.set_attention_backend = set_attention_backend
+            for module in list(sys.modules.values()):
+                if getattr(module, "__dict__", {}).get("set_attention_backend") is original_fn:
+                    module.set_attention_backend = set_attention_backend
 
     log_rank_0(
         "[Patch:megatron.attention_backend.rocm_safe] attention_backend now overrides baked NVTE_*_ATTN"

@@ -1,5 +1,5 @@
 #!/bin/bash
-# Host-side MLPerf DLRMv4 launcher (Primus + Docker, one node).
+# Host-side MLPerf DLRMv4 launcher (one Docker container per node).
 #
 # Starts one long-lived rocm/primus container, then runs NEXP timed trials in it
 # (examples/mlperf/dlrm_v4/run_and_time.sh), each with its own MLPerf log.
@@ -16,7 +16,7 @@
 #   bash examples/mlperf/dlrm_v4/run_with_docker.sh
 #
 # Options (environment):
-#   CONT=rocm/primus:v26.9  DGXSYSTEM=MI355X_1x8x1  NEXP=1
+#   CONT=rocm/primus:v26.10  DGXSYSTEM=MI355X_1x8x1  NEXP=1
 #   SEED=<n>                 the same seed for every trial (default: random per trial)
 #   CHECK_COMPLIANCE=1       run the MLPerf compliance checker on each trial's log
 #   PRIVILEGED=1             --privileged (also flushes the global page cache;
@@ -30,7 +30,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PRIMUS_HOST="${PRIMUS_HOST:-$(cd "${SCRIPT_DIR}/../../.." && pwd)}"
 
 : "${DGXSYSTEM:=MI355X_1x8x1}"
-: "${CONT:=rocm/primus:v26.9}"
+: "${CONT:=rocm/primus:v26.10@sha256:74f3095af3b6c6f0268c16e2d939a692499b00c136cd7dd94eb7847a7427cdcf}"
 : "${DATADIR:?Set DATADIR to the yambda-5b dataset root}"
 : "${LOGDIR:?Set LOGDIR to a writable results directory}"
 : "${NEXP:=1}"
@@ -44,6 +44,10 @@ PRIMUS_HOST="${PRIMUS_HOST:-$(cd "${SCRIPT_DIR}/../../.." && pwd)}"
 readonly _config_file="${SCRIPT_DIR}/config_${DGXSYSTEM}.sh"
 if [[ ! -f "${_config_file}" ]]; then
     echo "[ERROR] Config not found: ${_config_file} (set DGXSYSTEM correctly)" >&2
+    exit 1
+fi
+if [[ ! -f "${PRIMUS_HOST}/primus-cli" || ! -d "${PRIMUS_HOST}/primus" ]]; then
+    echo "[ERROR] PRIMUS_HOST must be a Primus source checkout: ${PRIMUS_HOST}" >&2
     exit 1
 fi
 if [[ ! -d "${DATADIR}/processed_5b" ]]; then
@@ -68,9 +72,42 @@ _exec_env=()
 for v in "${_config_env[@]}"; do
     _exec_env+=("--env=${v}")
 done
+# A multi-node config is still launched once on EACH host. Keep the caller's
+# rendezvous rather than silently using the isolated config shell's defaults.
+for _key in NODE_RANK MASTER_ADDR MASTER_PORT; do
+    if [[ -n "${!_key:-}" ]]; then
+        _exec_env+=("--env=${_key}=${!_key}")
+    fi
+done
+if [[ -z "${NODE_RANK:-}" && -n "${SLURM_NODEID:-}" ]]; then
+    _exec_env+=("--env=NODE_RANK=${SLURM_NODEID}")
+fi
 for v in ${EXTRA_ENV}; do
     _exec_env+=("--env=${v}")
 done
+_nodes=1 _rank='' _master=localhost _config_seed=''
+for v in "${_exec_env[@]}"; do
+    case "$v" in
+        --env=NNODES=*) _nodes=${v#--env=NNODES=} ;;
+        --env=NODE_RANK=*) _rank=${v#--env=NODE_RANK=} ;;
+        --env=MASTER_ADDR=*) _master=${v#--env=MASTER_ADDR=} ;;
+        --env=SEED=*) _config_seed=${v#--env=SEED=} ;;
+    esac
+done
+if [[ ! "$_nodes" =~ ^[1-9][0-9]*$ ]]; then
+    echo "[ERROR] NNODES must be a positive integer" >&2
+    exit 1
+fi
+if [[ "$_nodes" -gt 1 ]]; then
+    if [[ ! "$_rank" =~ ^[0-9]+$ || "$_rank" -ge "$_nodes" || -z "$_master" || "$_master" == localhost || "$_master" == 127.0.0.1 || "$_master" == ::1 ]]; then
+        echo "[ERROR] Multi-node: run one launcher per host with unique NODE_RANK and common MASTER_ADDR/MASTER_PORT" >&2
+        exit 1
+    fi
+    if [[ -z "${SEED:-$_config_seed}" ]]; then
+        echo "[ERROR] Multi-node trials need the same explicit SEED on every node" >&2
+        exit 1
+    fi
+fi
 
 _run_opts=(
     --rm --init --detach
@@ -114,7 +151,7 @@ for _i in $(seq 1 "${NEXP}"); do
     echo "============================================"
     echo "Beginning trial ${_i} of ${NEXP}"
     echo "============================================"
-    _seed="${SEED:-$(( (RANDOM << 15) | RANDOM ))}"
+    _seed="${SEED:-${_config_seed:-$(( (RANDOM << 15) | RANDOM ))}}"
     _mllog="/results/mlperf_${DATESTAMP}_${_i}.log"
     set +e
     docker exec "${_exec_env[@]}" --env="SEED=${_seed}" --env="MLPERF_LOG_PATH=${_mllog}" \

@@ -79,12 +79,26 @@ lr_warmup_fraction: null
 lr_warmup_iters: 0
 lr_warmup_samples: 0
 lr_warmup_init: 0.0
+# MLPerf Flux reference warmup (Primus patch; it applies to any Megatron model that sets it):
+# lr = peak * (step + 1) / lr_warmup_iters for the 0-indexed step below lr_warmup_iters, as the
+# reference's torchtitan LambdaLR. Megatron's stock warmup runs the first step at lr 0 and lags
+# the reference by one step; nemo_aligned_lr_warmup is (step + 1) / (warmup + 1). Refused with
+# nemo_aligned_lr_warmup, with rampup_batch_size, with lr_warmup_init other than 0, and with no
+# warmup configured (lr_warmup_iters 0, lr_warmup_samples 0 and lr_warmup_fraction null or 0: the
+# patched warmup branch would never run). False keeps Megatron's warmup.
+reference_lr_warmup: false
 min_lr: 2.5e-5
 lr_wsd_decay_style: exponential
 lr_wsd_decay_samples: null
 lr_wsd_decay_iters: null
 head_lr_mult: 1.0
 weight_decay: 0.01
+# MLPerf Flux reference weight decay (Primus patch): decay every parameter, as the reference's
+# single AdamW group does. Megatron's standard overrides skip biases and 1-D parameters (for
+# Flux: the linear, AdaLN-modulation and embedder biases and the QK-norm weights); this drops
+# that skip and keeps every other override (e.g. decoupled_lr). False keeps Megatron's skip.
+# No effect with the FSDP2 custom optimizers, which do not read those overrides.
+reference_weight_decay: false
 start_weight_decay: null
 end_weight_decay: null
 weight_decay_incr_style: constant
@@ -156,6 +170,16 @@ async_save: null
 ckpt_fully_parallel_load: false
 ckpt_assume_constant_structure: false
 dist_ckpt_strictness: assume_ok_unexpected
+# Dataloader state across a resume. Megatron saves each data-parallel rank's
+# dataloader state under `dataloader_save` at every checkpoint (dataloaders with
+# save_state(), e.g. Energon). With `require_dataloader_restore: true` a resumed
+# Energon run restores that state and fails if it is missing or was saved under
+# another data-parallel layout; the key needs `dataloader_save`. Only with the
+# key is the saved state wrapped in a topology envelope (without it the state is
+# the plain Energon state). All segments of a job need the key: a state saved
+# without it cannot be restored with it.
+dataloader_save: null # str
+require_dataloader_restore: false
 
 # distributed arguments
 overlap_p2p_comm: true
@@ -235,6 +259,40 @@ overlap_moe_expert_parallel_comm: false
 
 train_iters: null
 eval_iters: 32
+# Evaluation batch shape; null uses global_batch_size / micro_batch_size.
+# eval_global_batch_size must be divisible by eval_micro_batch_size x data-parallel size
+# (Megatron checks this at startup).
+# With dataloader_type: cyclic the shuffled validation order depends on the
+# microbatch size, so a different eval_micro_batch_size can read other samples.
+# An eval_micro_batch_size different from micro_batch_size is rejected at startup
+# with turbo_sync_free_moe_stage >= 2, tp_comm_overlap or cuda_graph_impl local /
+# transformer_engine (their buffers are sized from micro_batch_size at init).
+eval_global_batch_size: null # int
+eval_micro_batch_size: null # int
+# Size the evaluation by samples rather than iterations. Must be a positive multiple
+# of eval_global_batch_size; any other value is refused at startup with the nearest
+# reachable counts. eval_iters is then eval_budget_samples / eval_global_batch_size,
+# so the budget stays correct when the batch size changes. It overrides eval_iters,
+# including eval_iters: 0. Leave null to keep using eval_iters directly.
+eval_budget_samples: null
+# Dataloader workers for Energon validation only. Energon splits each rank's batch
+# quota (eval_iters x microbatches per iteration) across its workers; when that does
+# not divide evenly, the workers with the shorter quota silently leave the tail of
+# their slice unread. 0 reads every sample of the evaluation budget; a larger value
+# that would give some worker a partial microbatch quota is refused at startup for
+# Energon validation.
+val_num_workers: 0
+# Where per-sample validation timesteps come from (Flux).
+#   dataset     - the validation batch must carry a 'timestep' field and a batch without
+#                 one is an error. The MLPerf validation split pairs every image with one
+#                 fixed timestep, so MLPerf recipes use this.
+#   equidistant - inject t = index % 8 within each validation batch when the batch has no
+#                 'timestep' field. Meant for datasets with no per-sample timestep, and it
+#                 covers the eight equally often only when the validation batch width is a
+#                 multiple of 8 (a width below 8 never reaches the higher ones).
+# A 'timestep' field in the batch is used under either setting. Under mlperf_mode with
+# evaluation on, anything but dataset is refused at startup.
+eval_timestep_source: equidistant
 full_validation: false
 multiple_validation_sets: false
 eval_interval: 2000
@@ -435,7 +493,8 @@ flash_decode: false
 enable_cuda_graph: false
 cuda_graph_warmup_steps: 3 # int
 external_cuda_graph: false
-cuda_graph_scope: full # full, attn
+# deprecated name of cuda_graph_modules; null so that cuda_graph_modules can be set
+cuda_graph_scope: null
 inference_max_requests: 8 # int
 inference_max_seq_length: 2560 # int, (prefill + decode)
 

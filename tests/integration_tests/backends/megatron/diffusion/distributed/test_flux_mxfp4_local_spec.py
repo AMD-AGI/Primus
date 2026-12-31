@@ -43,21 +43,16 @@ class TestFluxMXFP4LocalSpec(PrimusUT):
     def _pin_fp4_aiter(self, monkeypatch):
         """Pin the FP4 GEMM backend to AITER with autotune off.
 
-        MXFP4 module ``__init__`` runs ``_assert_preshuffle_contract``, which
-        requires the FP4 GEMM backend pinned to AITER with autotune off (the
-        only config under which ``_enable_preshuffle()`` is True). Without this,
-        Flux construction raises ``RuntimeError`` before the model is built.
-        Mirrors ``_pin_fp4_aiter`` in the unit MXFP4 tests
+        That is the only config under which ``_enable_preshuffle()`` is True,
+        so the Flux model runs the AITER preshuffle fast path. Mirrors ``_pin_fp4_aiter`` in the unit MXFP4 tests
         (test_primus_turbo_mxfp4_local.py); monkeypatch auto-restores on
         teardown. Also clears any baked-empty ``PRIMUS_TURBO_GEMM_BACKEND`` so
         the in-code pin is authoritative.
 
-        Use a ``defaultdict(None)`` rather than a bare ``{FP4: AITER}`` so that
-        the hybrid (FP4 fwd / FP8 bwd) test's FP8 lookup falls back to the
-        default backend instead of raising ``KeyError`` -- ``get_gemm_backend``
-        indexes ``_gemm_backend[precision]`` directly when it is non-None.
+        Pins through ``set_gemm_backend()`` so the table holds whatever this
+        Turbo's dispatcher reads; other precisions stay unpinned, so the hybrid (FP4 fwd / FP8
+        bwd) test's FP8 lookup falls back to the default backend.
         """
-        import collections
         import os
 
         from primus_turbo.pytorch.core.backend import (
@@ -68,11 +63,10 @@ class TestFluxMXFP4LocalSpec(PrimusUT):
 
         if os.environ.get("PRIMUS_TURBO_GEMM_BACKEND", None) == "":
             monkeypatch.delenv("PRIMUS_TURBO_GEMM_BACKEND", raising=False)
-        pinned = collections.defaultdict(lambda: None)
-        if GlobalBackendManager._gemm_backend:
-            pinned.update(GlobalBackendManager._gemm_backend)
-        pinned[PrecisionType.FP4] = BackendType.AITER
-        monkeypatch.setattr(GlobalBackendManager, "_gemm_backend", pinned)
+        monkeypatch.setattr(
+            GlobalBackendManager, "_gemm_backend", dict(GlobalBackendManager._gemm_backend or {})
+        )
+        GlobalBackendManager.set_gemm_backend(BackendType.AITER, PrecisionType.FP4)
         monkeypatch.setattr(GlobalBackendManager, "_auto_tune", False)
 
     def _make_mxfp4_config(self, **overrides):

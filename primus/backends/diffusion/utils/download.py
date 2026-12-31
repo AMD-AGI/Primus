@@ -164,6 +164,91 @@ def _on_rank0_then_others(download):
     return result
 
 
+MIRROR_URL_ENV = "PRIMUS_HF_MIRROR_URL"
+MIRROR_SAS_ENV = "PRIMUS_HF_MIRROR_SAS"
+MIRROR_MANIFEST = "manifest.sha256"
+
+
+def _mirror_url(base: str, relative: str) -> str:
+    from urllib.parse import quote
+
+    url = f"{base.rstrip('/')}/{quote(relative)}"
+    sas = os.environ.get(MIRROR_SAS_ENV, "").lstrip("?")
+    return f"{url}?{sas}" if sas else url
+
+
+def _mirror_manifest(base: str, repo_id: str) -> list[tuple[str, str]]:
+    """``(sha256, relative path)`` for every file the mirror holds for ``repo_id``."""
+    import urllib.request
+
+    with urllib.request.urlopen(_mirror_url(base, f"{repo_id}/{MIRROR_MANIFEST}"), timeout=60) as response:
+        text = response.read().decode()
+    entries = []
+    for line in text.splitlines():
+        if line.strip():
+            digest, relative = line.strip().split(None, 1)
+            entries.append((digest.lower(), relative.lstrip("*").strip()))
+    return entries
+
+
+def _sha256(path: Path) -> str:
+    import hashlib
+
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for block in iter(lambda: handle.read(16 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def _mirror_snapshot(repo_id: str, allow_patterns: list[str] | None) -> str:
+    """Fetch ``repo_id`` from our blob mirror into ``<cache>/mirror/<repo_id>``.
+
+    The mirror keeps a repo the hub no longer serves (genmo/mochi-1-preview
+    disappeared on 2026-12-07) at ``<mirror>/<repo_id>/<path>``, listed with
+    sha256 sums in ``<repo_id>/manifest.sha256``. Every file is checked against
+    its sum, so a damaged or swapped blob fails here instead of in training.
+    """
+    import fnmatch
+    import urllib.request
+
+    base = os.environ[MIRROR_URL_ENV]
+    entries = _mirror_manifest(base, repo_id)
+    if allow_patterns:
+        entries = [e for e in entries if any(fnmatch.fnmatch(e[1], p) for p in allow_patterns)]
+    if not entries:
+        raise FileNotFoundError(f"mirror has no files for {repo_id} matching {allow_patterns}")
+    root = huggingface_home() / "mirror" / repo_id
+    for digest, relative in entries:
+        target = (root / relative).resolve()
+        if Path(relative).is_absolute() or not target.is_relative_to(root.resolve()):
+            raise ValueError(f"mirror path escapes the repository cache: {relative!r}")
+        if target.is_file() and _sha256(target) == digest:
+            continue
+        target.parent.mkdir(parents=True, exist_ok=True)
+        import tempfile
+
+        with tempfile.NamedTemporaryFile(
+            dir=target.parent, prefix=target.name + ".", suffix=".part", delete=False
+        ) as handle:
+            partial = Path(handle.name)
+        try:
+            _log(f"Downloading {repo_id}/{relative} from the mirror")
+            with urllib.request.urlopen(_mirror_url(base, f"{repo_id}/{relative}"), timeout=600) as response:
+                with partial.open("wb") as handle:
+                    for block in iter(lambda: response.read(16 << 20), b""):
+                        handle.write(block)
+            actual = _sha256(partial)
+            if actual != digest:
+                raise ValueError(
+                    f"mirror copy of {repo_id}/{relative} has sha256 {actual}, manifest says {digest}"
+                )
+            partial.replace(target)
+        finally:
+            partial.unlink(missing_ok=True)
+    return str(root)
+
+
 def _snapshot(
     repo_id: str,
     *,
@@ -180,7 +265,17 @@ def _snapshot(
             kwargs["revision"] = revision
         if allow_patterns:
             kwargs["allow_patterns"] = allow_patterns
-        return snapshot_download(**kwargs)
+        try:
+            return snapshot_download(**kwargs)
+        except Exception as error:
+            if not os.environ.get(MIRROR_URL_ENV):
+                raise
+            # The mirror holds one copy per repo, not per revision.
+            _log(f"Hugging Face download of {repo_id} failed ({error!r}); trying the mirror")
+            try:
+                return _mirror_snapshot(repo_id, allow_patterns)
+            except Exception as mirror_error:
+                raise mirror_error from error
 
     return _on_rank0_then_others(download)
 

@@ -50,6 +50,8 @@ from primus.backends.megatron.core.transformer.minimax_m3.flydsl.msa_token_bwd i
     _tr16,
 )
 from primus.backends.megatron.core.transformer.minimax_m3.flydsl.msa_token_fwd import (
+    MAX_BUFFER_BYTES,
+    check_buffer_bytes,
     kernel_name,
 )
 from primus.backends.megatron.core.transformer.minimax_m3.flydsl.msa_w32 import (
@@ -69,7 +71,23 @@ TKEYS = 16  # keys per MFMA tile
 _ROW_EPT = 2
 
 
-def _build_index_block_max_w32(num_heads: int, index_dim: int, block_size: int, mask_skip: bool = False):
+def _slice_rsrc(T_, b, h, H, S, NB):
+    """Buffer descriptor of the (batch ``b``, head ``h``) slice of a ``[B, H, S, NB]`` 4-byte table,
+    based at its first record (64-bit address) and ``S * NB`` records long: the stores' 32-bit
+    offsets stay inside the slice, and a masked lane's parked offset (``0x7FFFFFFF``) falls off it
+    whatever the size of the whole table. :func:`index_block_max` keeps a slice under 2 GiB."""
+    slice_bytes = S * NB * fx.Index(4)
+    return buffer_ops.create_buffer_resource(
+        T_,
+        max_size=False,
+        num_records_bytes=_raw(slice_bytes),
+        base_byte_offset=(b * fx.Index(H) + fx.Index(h)) * slice_bytes,
+    )
+
+
+def _build_index_block_max_w32(
+    num_heads: int, index_dim: int, block_size: int, mask_skip: bool = False, tile_major: bool = False
+):
     """Same contract as ``build_index_block_max``, on the wave32 WMMA layout.
 
     Four waves still cover 64 queries. Each wave is 32 lanes: lanes 0..15 and
@@ -86,6 +104,24 @@ def _build_index_block_max_w32(num_heads: int, index_dim: int, block_size: int, 
     work-group's first query is fully visible to all its queries, so its scores skip the causal
     compare and select (which would keep them): a work-group-uniform scalar branch inside the
     existing loop, outside its two barriers; the trip count and the barriers are unchanged.
+
+    ``tile_major`` (``msa_index_tile_major``): a block's scores are formed tile by tile (16 keys)
+    for all index heads, instead of head by head over all tiles. The K operands of a tile do not
+    depend on the head; in head-major order the compiler loads each once and keeps all of a
+    block's ``block_size / 16 * index_dim / 32`` operands (256 VGPRs at block 128, dim 128) live
+    across the heads next to the Q operands: 496 VGPRs, which on gfx1250 means a
+    ``s_set_vgpr_msb`` mode switch around most instructions (over 800 in the block loop) and two
+    instead of four waves per SIMD. Tile-major, a tile's operands die after its heads: the kernel
+    is compiled with ``waves_per_eu`` 4 and fits 256 VGPRs without mode switches. Compiled and
+    checked (device-less ISA) at index dim 128, block 128: one and two heads take 178 / 215 VGPRs
+    and no scratch; four heads take all 256 and 52 bytes of scratch (ten scratch instructions
+    per block iteration of 128 WMMAs, in the unmasked arm). Other head counts or dims may meet
+    the budget with more scratch (correct, possibly slower); the first-call check does not time.
+    Per head the same WMMAs accumulate in the same order and the running max /
+    argmax sees the same scores in the same order (tiles ascending, keys ascending), so both
+    outputs keep every bit. The loop, its trip count and its two barriers are unchanged; only the
+    order of the arithmetic inside an iteration and the place of the output stores (after the
+    block's last tile) change.
     """
     elem = fx.BFloat16
     H, DI = num_heads, index_dim
@@ -105,7 +141,7 @@ def _build_index_block_max_w32(num_heads: int, index_dim: int, block_size: int, 
 
     @flyc.kernel(
         known_block_size=[threads, 1, 1],
-        name=kernel_name("msa_index_block_max_w32", "lean" if mask_skip else ""),
+        name=kernel_name("msa_index_block_max_w32", "lean" if mask_skip else "", "tm" if tile_major else ""),
     )
     def k_fn(
         Q: fx.Tensor,
@@ -141,9 +177,9 @@ def _build_index_block_max_w32(num_heads: int, index_dim: int, block_size: int, 
         k_rsrc = buffer_ops.create_buffer_resource(
             K, max_size=False, num_records_bytes=_raw(Sn * Bn * fx.Index(DI * 2))
         )
-        out_bytes = _raw(Bn * fx.Index(H) * Sn * NBn * fx.Index(4))
-        bmax_rsrc = buffer_ops.create_buffer_resource(BMAX, max_size=False, num_records_bytes=out_bytes)
-        arg_rsrc = buffer_ops.create_buffer_resource(ARG, max_size=False, num_records_bytes=out_bytes)
+
+        def out_rsrc(T_, b_, h_):
+            return _slice_rsrc(T_, b_, h_, H, Sn, NBn)
 
         c_neg_inf = fx.Float32(float("-inf"))
         t = qg * fx.Index(QPG) + wave * fx.Index(QPW) + lo
@@ -210,40 +246,56 @@ def _build_index_block_max_w32(num_heads: int, index_dim: int, block_size: int, 
 
             key0_i32 = fx.Int32(key0)
 
+            def k_operand(kt, ks):
+                row = (fx.Index(kt * TKEYS) + lo) * fx.Index(STR) + fx.Index(ks * 32)
+                row = row + half * fx.Index(16)
+                return cat_bf16_16(
+                    Vec.load(v8, lds_k, [row]),
+                    Vec.load(v8, lds_k, [row + fx.Index(8)]),
+                )
+
+            def fold_tile(masked, kt, acc, mx, am):
+                # the tile's 8 scores of this lane into the head's running max / argmax
+                for i in range_constexpr(8):
+                    key = key0_i32 + fx.Int32(half) * fx.Int32(8) + fx.Int32(kt * TKEYS + i)
+                    v = fx.Float32(_raw(Vec(acc)[i]))
+                    if const_expr(masked):
+                        ok = ArithValue(
+                            arith.AndIOp(
+                                _raw(ArithValue(key <= t_i32)), _raw(ArithValue(key < fx.Int32(S)))
+                            ).result
+                        )
+                        v = fx.Float32(ok.select(_raw(v), _raw(c_neg_inf)))
+                    gt = ArithValue(v > mx)
+                    mx = fx.Float32(gt.select(_raw(v), _raw(mx)))
+                    am = fx.Int32(gt.select(_raw(key), _raw(am)))
+                return mx, am
+
             def score_block(masked):
-                for h in range_constexpr(H):
-                    mx = c_neg_inf
-                    am = fx.Int32(-1)
+                best = [(c_neg_inf, fx.Int32(-1)) for _ in range_constexpr(H)]
+                if const_expr(tile_major):
+                    # tile by tile: the tile's K operands serve every head, then die
                     for kt in range_constexpr(KT):
+                        a_ks = [k_operand(kt, ks) for ks in range_constexpr(KSI)]
+                        for h in range_constexpr(H):
+                            acc = Vec.filled(8, 0.0, fx.Float32)
+                            for ks in range_constexpr(KSI):
+                                acc = wmma_f32_16x16x32_bf16(a_ks[ks], q_packs[h][ks], acc)
+                            best[h] = fold_tile(masked, kt, acc, best[h][0], best[h][1])
+                for h in range_constexpr(H):
+                    mx, am = best[h]
+                    for kt in range_constexpr(0 if tile_major else KT):
                         acc = Vec.filled(8, 0.0, fx.Float32)
                         for ks in range_constexpr(KSI):
-                            row = (fx.Index(kt * TKEYS) + lo) * fx.Index(STR) + fx.Index(ks * 32)
-                            row = row + half * fx.Index(16)
-                            a_k = cat_bf16_16(
-                                Vec.load(v8, lds_k, [row]),
-                                Vec.load(v8, lds_k, [row + fx.Index(8)]),
-                            )
-                            acc = wmma_f32_16x16x32_bf16(a_k, q_packs[h][ks], acc)
-                        for i in range_constexpr(8):
-                            key = key0_i32 + fx.Int32(half) * fx.Int32(8) + fx.Int32(kt * TKEYS + i)
-                            v = fx.Float32(_raw(Vec(acc)[i]))
-                            if const_expr(masked):
-                                ok = ArithValue(
-                                    arith.AndIOp(
-                                        _raw(ArithValue(key <= t_i32)), _raw(ArithValue(key < fx.Int32(S)))
-                                    ).result
-                                )
-                                v = fx.Float32(ok.select(_raw(v), _raw(c_neg_inf)))
-                            gt = ArithValue(v > mx)
-                            mx = fx.Float32(gt.select(_raw(v), _raw(mx)))
-                            am = fx.Int32(gt.select(_raw(key), _raw(am)))
+                            acc = wmma_f32_16x16x32_bf16(k_operand(kt, ks), q_packs[h][ks], acc)
+                        mx, am = fold_tile(masked, kt, acc, mx, am)
                     mx, am = crossgrp_argmax(mx, am)
-                    out = ((b * fx.Index(H) + fx.Index(h)) * Sn + t) * NBn + kb
+                    out = t * NBn + kb
                     buffer_ops.buffer_store(
-                        mx, bmax_rsrc, out * fx.Index(4), mask=_raw(write_ok), offset_is_bytes=True
+                        mx, out_rsrc(BMAX, b, h), out * fx.Index(4), mask=_raw(write_ok), offset_is_bytes=True
                     )
                     buffer_ops.buffer_store(
-                        am, arg_rsrc, out * fx.Index(4), mask=_raw(write_ok), offset_is_bytes=True
+                        am, out_rsrc(ARG, b, h), out * fx.Index(4), mask=_raw(write_ok), offset_is_bytes=True
                     )
 
             if const_expr(mask_skip):
@@ -276,7 +328,13 @@ def _build_index_block_max_w32(num_heads: int, index_dim: int, block_size: int, 
             stream=stream,
         )
 
-    launch.compile = lambda *a: flyc.compile(launch, *a)
+    def _compile(*a):
+        if not tile_major:
+            return flyc.compile(launch, *a)
+        with CompilationContext.compile_hints({"waves_per_eu": 4}):
+            return flyc.compile(launch, *a)
+
+    launch.compile = _compile
     return launch
 
 
@@ -328,9 +386,9 @@ def build_index_block_max(num_heads: int, index_dim: int, block_size: int):
         k_rsrc = buffer_ops.create_buffer_resource(
             K, max_size=False, num_records_bytes=_raw(Sn * Bn * fx.Index(DI * 2))
         )
-        out_bytes = _raw(Bn * fx.Index(H) * Sn * NBn * fx.Index(4))
-        bmax_rsrc = buffer_ops.create_buffer_resource(BMAX, max_size=False, num_records_bytes=out_bytes)
-        arg_rsrc = buffer_ops.create_buffer_resource(ARG, max_size=False, num_records_bytes=out_bytes)
+
+        def out_rsrc(T_, b_, h_):
+            return _slice_rsrc(T_, b_, h_, H, Sn, NBn)
 
         c_neg_inf = fx.Float32(float("-inf"))
         pair_ty = ir.Type.parse("!llvm.struct<(i32, i32)>")
@@ -437,12 +495,12 @@ def build_index_block_max(num_heads: int, index_dim: int, block_size: int):
                         mx = fx.Float32(gt.select(_raw(v), _raw(mx)))
                         am = fx.Int32(gt.select(_raw(key), _raw(am)))
                 mx, am = crossgrp_argmax(mx, am)
-                out = ((b * fx.Index(H) + fx.Index(h)) * Sn + t) * NBn + kb
+                out = t * NBn + kb
                 buffer_ops.buffer_store(
-                    mx, bmax_rsrc, out * fx.Index(4), mask=_raw(write_ok), offset_is_bytes=True
+                    mx, out_rsrc(BMAX, b, h), out * fx.Index(4), mask=_raw(write_ok), offset_is_bytes=True
                 )
                 buffer_ops.buffer_store(
-                    am, arg_rsrc, out * fx.Index(4), mask=_raw(write_ok), offset_is_bytes=True
+                    am, out_rsrc(ARG, b, h), out * fx.Index(4), mask=_raw(write_ok), offset_is_bytes=True
                 )
             yield []
 
@@ -1421,8 +1479,22 @@ FILL_POISON_SCORE = float("nan")
 FILL_POISON_KEY = -2
 
 
+def index_tile_major_eligible(mask_skip: bool) -> bool:
+    """``msa_index_tile_major``: whether the scoring kernel that walks a block tile by tile may
+    stand in for the head-major one. It is offered for the kernel variant it was compiled, tested
+    and timed for (the gfx1250 kernel with ``msa_lean_masks`` in use): a rule on the kernel
+    variant alone, the same at every S, B and input, decided before any buffer or kernel is
+    made."""
+    return bool(mask_skip)
+
+
 def index_block_max(
-    q: torch.Tensor, k: torch.Tensor, block_size: int = 128, mask_skip: bool = False, fill=True
+    q: torch.Tensor,
+    k: torch.Tensor,
+    block_size: int = 128,
+    mask_skip: bool = False,
+    fill=True,
+    tile_major: bool = True,
 ):
     """Per-block max of ``q . k`` over each query's causal keys.
 
@@ -1432,6 +1504,11 @@ def index_block_max(
             work-group sees in full skips the per-key causal compare and select
             (``_build_index_block_max_w32``). The first call for a shape compares every bit of
             both outputs with the kernel without it and keeps that kernel on a mismatch.
+        tile_major: with ``mask_skip`` in use (``msa_index_tile_major``; on unless a caller, such
+            as a test's reference run, turns it off): that kernel forms a block's scores tile by
+            tile for all heads (``_build_index_block_max_w32``, 256 instead of 496 VGPRs). Same
+            scores, same max / argmax order per head; the first call for a shape compares every
+            bit of both outputs with the kernel without it and keeps that kernel on a mismatch.
 
         fill: True writes -inf / -1 into both outputs before the kernel, which itself writes
             every (query, block) with ``block <= query // block_size`` and, depending on the
@@ -1449,8 +1526,15 @@ def index_block_max(
     assert q.dtype == torch.bfloat16 and k.dtype == torch.bfloat16
     q, k = q.contiguous(), k.contiguous()
     n_blocks = -(-S // block_size)
+    check_buffer_bytes(q=q, k=k)
+    slice_bytes = S * n_blocks * 4
+    assert slice_bytes < MAX_BUFFER_BYTES, (
+        f"index_block_max: one (batch, head) slice of the block tables is {slice_bytes} bytes "
+        f"(S={S}, block_size={block_size}); the kernels address a slice with 32-bit offsets, "
+        f"so it must stay under {MAX_BUFFER_BYTES}"
+    )
 
-    def run(skip, fill=True):
+    def run(skip, fill=True, tm=False):
         shape = (B, H, S, n_blocks)
         if fill is True:
             block_max = torch.full(shape, float("-inf"), dtype=torch.float32, device=q.device)
@@ -1463,9 +1547,15 @@ def index_block_max(
             argmax = torch.empty(shape, dtype=torch.int32, device=q.device)
         args = (q, k, block_max, argmax, int(S), int(B), int(n_blocks), torch.cuda.current_stream())
         key = (H, DI, block_size, "mask_skip") if skip else (H, DI, block_size)
+        if tm:
+            key = key + ("tile_major",)
         fn = _CACHE.get(key)
         if fn is None:
-            if skip:
+            if tm:
+                fn = _build_index_block_max_w32(H, DI, block_size, mask_skip=True, tile_major=True).compile(
+                    *args
+                )
+            elif skip:
                 fn = _build_index_block_max_w32(H, DI, block_size, mask_skip=True).compile(*args)
             else:
                 fn = build_index_block_max(H, DI, block_size).compile(*args)
@@ -1483,4 +1573,15 @@ def index_block_max(
             lambda: run(False),
             key=(S, B, H, DI, block_size),
         )
-    return run(skip, fill)
+    tm = False
+    # msa_index_tile_major: for the lean kernel in use, compared with that kernel
+    if tile_major and index_tile_major_eligible(skip):
+        from primus.backends.megatron.core.fusions import bitwise_check
+
+        tm = bitwise_check.passed(
+            "msa_index_tile_major index_block_max",
+            lambda: run(True, True, True),
+            lambda: run(True, True, False),
+            key=(S, B, H, DI, block_size),
+        )
+    return run(skip, fill, tm)

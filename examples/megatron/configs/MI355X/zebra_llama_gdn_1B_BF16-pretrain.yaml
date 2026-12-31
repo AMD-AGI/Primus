@@ -26,9 +26,11 @@ modules:
       log_avg_reset_interval: 50
 
       train_iters: 50
-      # MI355X max batch (8 GPUs): MBS=21, GBS=168, 96.1% mem (↑ from MBS=4)
-      micro_batch_size: 21
-      global_batch_size: 168
+      # MBS=21 (GBS=168) was tuned to 96.1% memory and has run out of memory in
+      # nightly CI since the 11-24 image (TE/aiter/torch update): 247 GiB
+      # allocated, 5.25 GiB short on 12-07. MBS=18 leaves headroom.
+      micro_batch_size: 18
+      global_batch_size: 144
 
       seq_length: 8192
       max_position_embeddings: 8192

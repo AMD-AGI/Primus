@@ -71,7 +71,7 @@ class TestSubmodulesSurface:
 
 
 @pytest.fixture
-def _tp1_distributed():
+def _tp1_distributed(tmp_path):
     """1-rank torch.distributed (gloo) with Megatron model-parallel state."""
     import os
 
@@ -82,13 +82,13 @@ def _tp1_distributed():
         yield
         return
 
-    os.environ.setdefault("MASTER_ADDR", "127.0.0.1")
-    os.environ.setdefault("MASTER_PORT", "29539")
     os.environ.setdefault("WORLD_SIZE", "1")
     os.environ.setdefault("RANK", "0")
     os.environ.setdefault("LOCAL_RANK", "0")
 
-    dist.init_process_group(backend="gloo", world_size=1, rank=0)
+    dist.init_process_group(
+        backend="gloo", store=dist.FileStore(str(tmp_path / "store"), 1), world_size=1, rank=0
+    )
     try:
         parallel_state.initialize_model_parallel(
             tensor_model_parallel_size=1,

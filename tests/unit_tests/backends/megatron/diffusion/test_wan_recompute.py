@@ -159,7 +159,7 @@ def test_recompute_matches_plain_forward_under_mxfp4(
 
     for module in (fp4_utils, transformer_block):
         monkeypatch.setattr(module, "get_fp4_context", get_fp4_context)
-    # The MXFP4 linears' preshuffle contract needs the FP4 GEMM on AITER.
+    # Pin FP4 to AITER so the linears take the preshuffle path this test exercises.
     monkeypatch.delenv("PRIMUS_TURBO_GEMM_BACKEND", raising=False)
     monkeypatch.setattr(GlobalBackendManager, "_gemm_backend", None)
     GlobalBackendManager.set_gemm_backend(BackendType.AITER, PrecisionType.FP4)

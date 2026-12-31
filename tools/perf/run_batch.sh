@@ -5,7 +5,7 @@
 #
 # Purpose:
 #   Run a batch of Primus training benchmarks (Megatron, Megatron Bridge,
-#   TorchTitan, MaxText, MaxDiffusion, diffusion, recommendation), and optionally the DLRM
+#   TorchTitan, MaxText, MaxDiffusion, diffusion, recommendation, automodel), and optionally the DLRM
 #   benchmarks of diffusion_bench/, and collect the results in a single
 #   directory with enough metadata that a reviewer can reproduce or audit each
 #   run from the logs alone.
@@ -55,6 +55,17 @@
 #   generates the data for the run's length once, under
 #   $DATA_PATH/dlrm_v4_synthetic (11 GB for 200 steps of 8 x 1024 samples), and
 #   later runs reuse it. TRAIN_STEPS is not applied.
+#
+# AutoModel (BACKEND=...,automodel, single node only):
+#   FLUX.1-schnell and Wan T2V pretraining on synthetic data through AutoModel's
+#   diffusion recipe, from the catalog's examples/automodel/configs/MI355X/
+#   diffusion/*.yaml. Each run installs the third_party/Automodel submodule into
+#   its container, so the submodule must be checked out (the batch refuses
+#   otherwise). The models' Hugging Face config files are downloaded into
+#   $DATA_PATH/huggingface/hub (the backend skips the weights of a model it
+#   initialises randomly); what the batch downloaded is removed at its end.
+#   TRAIN_STEPS is not applied.
+#   AUTOMODEL_KEEP_HF_CACHE=1     keep those downloads for the next batch
 #
 # Diffusion and DLRM (BACKEND=...,diffusion_dlrm, catalog mode only):
 #   Not a catalog backend. Adding it to BACKEND runs diffusion_bench/
@@ -147,6 +158,7 @@
 #   maxtext                    : --steps N
 #   maxdiffusion               : --max_train_steps N  (NOT --steps; ignored if used)
 #   recommendation             : none; TRAIN_STEPS is not applied
+#   automodel                  : none; TRAIN_STEPS is not applied
 #
 # Per-config behaviour:
 #   The script runs each config NUM_REPS times (default 1). For every run it
@@ -331,7 +343,7 @@ shopt -s nullglob
 # directory of YAMLs (CONFIG_DIR). EXTRA_ENV, missing paths and duplicates are
 # all reported here, before anything launches.
 if ! check_batch_inputs || ! perf_check_run_limits || ! perf_prepare_data_path || ! perf_prepare_diffusion_cache ||
-    ! perf_dd_prepare || ! perf_mlperf_prepare; then
+    ! perf_check_automodel_checkout || ! perf_automodel_hf_prepare || ! perf_dd_prepare || ! perf_mlperf_prepare; then
     exit "$PERF_EXIT_REFUSED"
 fi
 
@@ -441,6 +453,9 @@ perf_write_batch_snapshots "$RESULT_DIR" "$BATCH_TS" "${DOCKER_IMAGE:-}"
     echo "# DATA_PATH    : $PERF_DATA_CHECK"
     if [ -n "$PERF_DIFFUSION_CACHE" ]; then
         echo "# Diffusion HF : $PERF_DIFFUSION_CACHE_CHECK"
+    fi
+    if perf_batch_has_framework automodel; then
+        echo "# AutoModel HF : $PERF_AUTOMODEL_HF_TEXT"
     fi
     if perf_uses_containers; then
         echo "# Label        : ${PERF_LABEL_KEY}=${PERF_LABEL_VALUE}"
@@ -600,6 +615,9 @@ if [ "$PERF_DD_RUNS" -gt 0 ]; then
         perf_dd_report_steps "$result_file"
     done
 fi
+
+# What the automodel runs downloaded into the Hugging Face cache (lib/control.sh).
+perf_automodel_hf_cleanup
 
 BATCH_END=$(date '+%Y-%m-%d %H:%M:%S %Z')
 BATCH_END_TS=$(date +%s)

@@ -20,11 +20,18 @@ import torch
 import torch.nn as nn
 
 from primus.backends.megatron.diffusion_trainer import DiffusionPretrainTrainer
+from primus.backends.megatron.training.diffusion.rng import (
+    seed_training_rng_per_dp_rank,
+)
 from primus.backends.megatron.training.diffusion.schedulers import (
     FlowMatchEulerDiscreteScheduler,
 )
 from primus.backends.megatron.training.diffusion.timestep_sampling import (
     create_timestep_sampler,
+)
+from primus.backends.megatron.training.eval_timesteps import (
+    EQUIDISTANT_TIMESTEPS,
+    EVAL_TIMESTEP_SOURCES,
 )
 from primus.core.utils.module_utils import log_rank_0
 
@@ -104,6 +111,25 @@ class FluxPretrainTrainer(DiffusionPretrainTrainer):
         self.per_step_rng_reseed = getattr(params, "per_step_rng_reseed", False)
         self.nemo_chimera_init = getattr(params, "nemo_chimera_init", False)
 
+        # single_block_reference_init takes its Xavier bounds from the single blocks' weight
+        # shapes, which tensor parallelism shards. Flux does not support pipeline parallelism at
+        # all, and the key picks the single blocks by their position in the whole model. FluxConfig
+        # is never given either size, so the refusal has to be made here, from the arguments.
+        if getattr(params, "single_block_reference_init", False):
+            tp_size = getattr(params, "tensor_model_parallel_size", 1) or 1
+            pp_size = getattr(params, "pipeline_model_parallel_size", 1) or 1
+            if tp_size != 1:
+                raise ValueError(
+                    f"single_block_reference_init requires tensor_model_parallel_size=1 (got {tp_size}): "
+                    "the Xavier bounds come from the weight shapes, which tensor parallelism shards."
+                )
+            if pp_size != 1:
+                raise ValueError(
+                    f"single_block_reference_init requires pipeline_model_parallel_size=1 (got {pp_size}): "
+                    "Flux does not support pipeline parallelism, and the single blocks are selected by "
+                    "their position in the whole model."
+                )
+
         # These come from the 'overrides' section in the YAML
         self.use_guidance_embed = getattr(params, "guidance_embed", False)
         self.guidance_scale = getattr(params, "guidance_scale", 3.5)
@@ -151,6 +177,16 @@ class FluxPretrainTrainer(DiffusionPretrainTrainer):
         else:
             log_rank_0(f"VAE latent mode: presampled (stored latents used directly)")
 
+        # Validated here rather than at the first forward so a typo fails at
+        # startup instead of after the first eval_interval steps.
+        self.eval_timestep_source = getattr(params, "eval_timestep_source", EQUIDISTANT_TIMESTEPS)
+        if self.eval_timestep_source not in EVAL_TIMESTEP_SOURCES:
+            raise ValueError(
+                f"eval_timestep_source must be one of {list(EVAL_TIMESTEP_SOURCES)}, "
+                f"got '{self.eval_timestep_source}'"
+            )
+        log_rank_0(f"Validation timestep source: {self.eval_timestep_source}")
+
         log_rank_0(f"Guidance embedding: {self.use_guidance_embed}")
         log_rank_0(f"Scheduler shift: {self.scheduler_shift}")
         log_rank_0(f"Dynamic shifting: {self.use_dynamic_shifting}")
@@ -190,6 +226,7 @@ class FluxPretrainTrainer(DiffusionPretrainTrainer):
                 f"CFG dropout: loaded real empty encodings from {encodings_dir}, "
                 f"t5={self.empty_t5_encodings.shape}, clip={self.empty_clip_encodings.shape}"
             )
+            self._make_empty_encodings_resident(params)
         elif getattr(params, "mock_data", False):
             image_size = getattr(getattr(params, "mock_dataset", None), "params", None)
             image_size = getattr(image_size, "image_size", 256) if image_size is not None else 256
@@ -200,6 +237,7 @@ class FluxPretrainTrainer(DiffusionPretrainTrainer):
             self.empty_t5_encodings = torch.randn(t5_seq_len, 1, context_dim)
             self.empty_clip_encodings = torch.randn(vec_in_dim)
             log_rank_0("CFG dropout: using torch.randn() empty encodings (mock_data mode)")
+            self._make_empty_encodings_resident(params)
         else:
             data_path = getattr(params, "data_path", "<not set>")
             if isinstance(data_path, list):
@@ -217,6 +255,43 @@ class FluxPretrainTrainer(DiffusionPretrainTrainer):
             )
 
         log_rank_0(f"CFG dropout prob: {self.cfg_dropout_prob}")
+
+    def _make_empty_encodings_resident(self, params):
+        """Move the empty encodings onto the device in their final dtype.
+
+        These are plain trainer attributes rather than registered buffers, so nothing
+        else ever moves them, and the CFG dropout branch in forward_step would
+        otherwise copy them host-to-device on every step. Under CUDA graph capture that
+        copy is fatal: an unpinned host-to-device copy inside the captured region
+        raises "Cannot copy between CPU and CUDA tensors during CUDA graph capture".
+        Landing them here in the compute dtype makes the `.to(...)` in forward_step an
+        identity.
+        """
+        # Same defaults the FluxConfig is built with (bf16 unless the config says
+        # otherwise), so this is forward_step's compute dtype (model.config.bf16 / fp16).
+        if getattr(params, "bf16", True):
+            dtype = torch.bfloat16
+        elif getattr(params, "fp16", False):
+            dtype = torch.float16
+        else:
+            dtype = None
+
+        # This runs in __init__, before Megatron's initialize calls
+        # torch.cuda.set_device(args.local_rank), so the current device is still cuda:0 on every
+        # local rank. Use the device that call will select: on cuda:0 the encodings would be
+        # copied across GPUs every step, and with the tensor-register allocator hook on
+        # (TORCH_NCCL_USE_TENSOR_REGISTER_ALLOCATOR_HOOK), ProcessGroupNCCL rejects the foreign
+        # segment at communicator init.
+        local_rank = os.environ.get("LOCAL_RANK")
+        device = torch.device(
+            "cuda", int(local_rank) if local_rank is not None else torch.cuda.current_device()
+        )
+        self.empty_t5_encodings = self.empty_t5_encodings.to(device=device, dtype=dtype)
+        self.empty_clip_encodings = self.empty_clip_encodings.to(device=device, dtype=dtype)
+        log_rank_0(
+            f"CFG dropout: empty encodings resident on {self.empty_t5_encodings.device} "
+            f"as {self.empty_t5_encodings.dtype}"
+        )
 
     @staticmethod
     def _discover_empty_encodings(params) -> "str | None":
@@ -260,6 +335,8 @@ class FluxPretrainTrainer(DiffusionPretrainTrainer):
 
         On the first call, sets a per-DP-rank random seed so that each data-parallel
         rank independently samples timesteps and noise (matching NeMo's approach).
+        The seed also depends on the resume iteration, so a resumed run does not
+        replay the step-0 draws.
 
         Args:
             data_iterator: Data iterator
@@ -273,13 +350,14 @@ class FluxPretrainTrainer(DiffusionPretrainTrainer):
             from megatron.core import parallel_state
             from megatron.training import get_args
 
-            seed = get_args().seed
+            args = get_args()
             dp_rank = parallel_state.get_data_parallel_rank()
-            per_rank_seed = seed + 100 * dp_rank
-            torch.manual_seed(per_rank_seed)
-            torch.cuda.manual_seed(per_rank_seed)
+            per_rank_seed = seed_training_rng_per_dp_rank(args.seed, dp_rank, args.iteration)
             self._training_rng_seeded = True
-            log_rank_0(f"Per-DP-rank training seed: {per_rank_seed} " f"(base={seed}, dp_rank={dp_rank})")
+            log_rank_0(
+                f"Per-DP-rank training seed: {per_rank_seed} "
+                f"(base={args.seed}, dp_rank={dp_rank}, iteration={args.iteration})"
+            )
 
         return super().forward_step(data_iterator, model, return_schedule_plan=return_schedule_plan)
 
@@ -578,6 +656,11 @@ class FluxPretrainTrainer(DiffusionPretrainTrainer):
         config_params["adaln_always_jit_fuser"] = getattr(
             params,
             "adaln_always_jit_fuser",
+            False,
+        )
+        config_params["single_block_reference_init"] = getattr(
+            params,
+            "single_block_reference_init",
             False,
         )
         config_params["optimizer_foreach"] = getattr(

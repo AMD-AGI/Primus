@@ -17,6 +17,11 @@ Composing the two -- passing ``deterministic=False`` through the FP8 kernel, whi
 its signature does accept -- is a reasonable follow-up, but it is a behaviour
 change worth landing on its own evidence.
 
+With ``primus_turbo.attention_backend: xattention`` this override steps aside:
+``fp8_attention`` then selects xAttention's fp8 kernels (``attention_xattention_patches``),
+and when that override cannot be installed the run keeps the original kernels rather
+than switching to this one.
+
 Like every before_train patch it runs before the transformer is built, so the
 override is in place for its first forward.
 """
@@ -28,9 +33,9 @@ options.declare("primus_turbo", "fp8_attention")
 
 
 def _enabled(ctx: PatchContext) -> bool:
-    from primus.backends.automodel.attention import fp8
+    from primus.backends.automodel.attention import fp8, xattention
 
-    return fp8.is_enabled()
+    return fp8.is_enabled() and not xattention.is_enabled()
 
 
 @register_patch(

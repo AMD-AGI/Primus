@@ -1,0 +1,72 @@
+work_group: ${PRIMUS_TEAM:local}
+user_name: ${PRIMUS_USER:local}
+exp_name: ${PRIMUS_EXP_NAME:mapanything-posttrain}
+workspace: ${PRIMUS_WORKSPACE:./output}
+tags: ["mapanything"]
+
+# MapAnything multi-view geometry post-training / fine-tuning on WAI datasets (e.g. BlendedMVS).
+# Set ROOT_DATA_DIR (e.g. /path/to/blendedmvs) and METADATA_DIR (WAI metadata directory),
+# or override data.train_datasets with a MapAnything dataset expression.
+
+platform:
+  config: platform_local.yaml
+
+modules:
+  post_trainer:
+    framework: vision
+    config: post_trainer.yaml
+    model: mapanything.yaml
+    overrides:
+      sink_level: null
+      file_sink_level: INFO
+      stderr_sink_level: INFO
+
+      training:
+        steps: ${MAX_STEPS:100}
+        gradient_accumulation_steps: 1
+        output_dir: ${OUTPUT_DIR:./output/mapanything}
+        run_name: mapanything-posttrain
+        logging_steps: 1
+        eval_steps: ${EVAL_STEPS:0}
+        eval_total_batches: 16
+        eval_at_start: true
+        eval_seed: 1234
+        save_steps: ${SAVE_STEPS:100}
+        save_total_limit: 2
+
+      data:
+        root_data_dir: ${ROOT_DATA_DIR:}
+        val_root_data_dir: ${VAL_ROOT_DATA_DIR:}
+        metadata_dir: ${METADATA_DIR:}
+        dataset_class: ${DATASET_CLASS:BlendedMVSWAI}
+        max_images_per_gpu: ${MAX_IMAGES_PER_GPU:48}
+        num_views: ${NUM_VIEWS:4}
+        variable_num_views: true
+        resolution: [518, 392]
+        data_norm_type: dinov2
+        aug_crop: 16
+        transform: colorjitter+grayscale+gaublur
+        covisibility_thres: 0.25
+        num_workers: 4
+
+      parallelism:
+        mode: ${PARALLELISM_MODE:ddp}
+
+      optimizer:
+        lr: 1.0e-4
+        weight_decay: 0.05
+        adam_beta1: 0.9
+        adam_beta2: 0.95
+        max_grad_norm: 1.0
+
+      lr_scheduler:
+        lr_scheduler_type: cosine
+        warmup_steps: ${WARMUP_STEPS:10}
+        eta_min_ratio: 0.01
+
+      runtime:
+        attention_backend: ${ATTENTION_BACKEND:aiter}
+        bf16: true
+        allow_tf32: true
+        gradient_checkpointing: ${GRADIENT_CHECKPOINTING:false}
+        seed: ${SEED:42}

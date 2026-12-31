@@ -10,7 +10,8 @@ Each case either rewrites the args with a rank-0 warning that names the old and 
 values (so an env-driven example yaml can change one knob alone), or raises. Rewritten:
 p2p CP, DeepEP at expert TP x EP == 1 or spanning nodes
 (without ``muse_spark_turbo_deepep_internode``), Turbo grouped GEMM with Megatron FSDP. Rejected: ``a2a+p2p`` CP and the fused Turbo router
-(``turbo_sync_free_moe_stage`` > 0 / ``moe_use_fused_router_with_aux_score``).
+(``turbo_sync_free_moe_stage`` > 0 / ``moe_use_fused_router_with_aux_score``), and
+``muse_spark_mega_moe`` with ``overlap_moe_expert_parallel_comm``.
 
 The DeepEP and Turbo grouped-GEMM checks read ``backend_args`` and
 ``module_config.params`` merged (``model_types.merged_args_of``: ``backend_args`` wins on a
@@ -20,6 +21,12 @@ in the merged view, so a fused-router key in either place stops the run. The
 CP check also reads the merged view; its ``cp_comm_type`` rewrite goes to every namespace
 that has the key (``MergedArgs`` writes), so ``backend_args`` and ``params`` agree.
 
+* a sliding window that covers every sequence (``window_size`` keys, incl. the query, at
+  least ``seq_length``, e.g. the released 2048 at seq 2048): ``window_size`` is set to None
+  with a warning. The window masks no key, so every layer computes the same causal attention,
+  and the sliding layers take the full layers' attention kernels: TE's windowed backward
+  (CK-tile ``FmhaBwdDQDKDVKernel`` with a generic mask) is about 35 times slower on MI355X
+  in rocm/primus:v26.11 than in v26.9 (+18 % step time on 16 nodes at seq 2048).
 * context parallel with sliding-window attention: TE's p2p CP has no SWA backend.
   Megatron's default (``['p2p']``, and ``p2p`` in Primus's language_model.yaml) is
   rewritten to ``all_gather`` with a warning, per entry of the list; ``a2a+p2p`` is
@@ -44,6 +51,10 @@ that has the key (``MergedArgs`` writes), so ``backend_args`` and ``params`` agr
   (``PrimusTopKRouter`` -> ``fused_group_topk_routing_with_aux_score``) takes no
   ``expert_bias``, so it drops Muse Spark's ``e_score_correction_bias`` from the expert
   selection and the routing differs from HF. Both settings are rejected.
+* ``muse_spark_mega_moe`` with ``overlap_moe_expert_parallel_comm``: the a2a overlap's schedule
+  plan runs the MoE layer stage by stage (route / dispatch / experts / combine callables), never
+  ``MoELayer.forward``, which is what the Mega MoE replaces: the run would silently use the
+  token dispatcher and grouped GEMM experts instead. Rejected.
 """
 
 import os
@@ -65,10 +76,12 @@ from primus.core.patches import PatchContext, register_patch
 from primus.core.utils.module_utils import warning_rank_0
 
 # the patch ids (registration, fail_fast label and log prefix)
+COVERING_WINDOW_PATCH = "megatron.args.muse_spark_covering_window"
 CP_COMM_PATCH = "megatron.args.muse_spark_cp_comm"
 DEEPEP_GROUP_SIZE_PATCH = "megatron.args.muse_spark_deepep_group_size"
 MFSDP_TURBO_GROUPED_GEMM_PATCH = "megatron.args.muse_spark_mfsdp_turbo_grouped_gemm"
 NO_FUSED_ROUTER_PATCH = "megatron.args.muse_spark_no_fused_router"
+MEGA_MOE_NO_A2A_OVERLAP_PATCH = "megatron.args.muse_spark_mega_moe_no_a2a_overlap"
 
 INTERNODE_ARG = "muse_spark_turbo_deepep_internode"  # config / args key (muse_spark_base.yaml: false)
 
@@ -217,6 +230,44 @@ def patch_muse_spark_mfsdp_turbo_grouped_gemm(ctx: PatchContext):
     )
 
 
+def window_covers_sequence(args) -> bool:
+    """Whether ``args.window_size`` is a sliding window that masks no key of a sequence of at
+    most ``args.seq_length`` tokens: a query sees ``window`` keys including itself
+    (:func:`muse_spark_flops_patches.sliding_window_keys`, either convention), and position
+    ``seq_length - 1`` has ``seq_length`` keys."""
+    from primus.backends.megatron.patches.muse_spark_flops_patches import (
+        sliding_window_keys,
+    )
+
+    keys = sliding_window_keys(args)
+    raw = getattr(args, "seq_length", None)
+    if keys is None or raw is None:
+        return False
+    return 0 < parse_int(raw, f"seq_length must be an integer, got {raw!r}") <= keys
+
+
+@register_patch(
+    COVERING_WINDOW_PATCH,
+    backend="megatron",
+    phase="build_args",
+    condition=is_muse_spark_model_type,
+    description="Muse Spark: no sliding window when it covers seq_length (the same attention, faster kernels)",
+    priority=40,  # before the CP check, which then sees no window
+)
+@fail_fast(COVERING_WINDOW_PATCH)
+def patch_muse_spark_covering_window(ctx: PatchContext):
+    args = merged_args_of(ctx)
+    if not window_covers_sequence(args):
+        return
+    old = args.window_size
+    args.window_size = None
+    warning_rank_0(
+        f"[Patch:{COVERING_WINDOW_PATCH}] window_size {old!r} -> None: the sliding window covers "
+        f"seq_length {args.seq_length}, so it masks no key; every layer runs causal attention (the same "
+        "attention, the full layers' kernels)"
+    )
+
+
 def resolve_cp_comm_type(comm):
     """The cp_comm_type to use with sliding-window attention under CP (> 1).
 
@@ -322,4 +373,31 @@ def patch_muse_spark_no_fused_router(ctx: PatchContext):
             "e_score_correction_bias from the expert selection, so the routing differs from HF. "
             "Use turbo_sync_free_moe_stage: 0 and moe_use_fused_router_with_aux_score: false "
             "(set moe_permute_fusion / use_turbo_deepep / use_turbo_grouped_gemm one by one instead)."
+        )
+
+
+def mega_moe_a2a_overlap_conflict(args) -> bool:
+    """``muse_spark_mega_moe`` and ``overlap_moe_expert_parallel_comm`` both on in ``args``."""
+    return config_flag(args, "muse_spark_mega_moe", False) and config_flag(
+        args, "overlap_moe_expert_parallel_comm", False
+    )
+
+
+@register_patch(
+    MEGA_MOE_NO_A2A_OVERLAP_PATCH,
+    backend="megatron",
+    phase="build_args",
+    condition=is_muse_spark_model_type,
+    description="Muse Spark: the a2a overlap bypasses the Mega MoE; reject muse_spark_mega_moe with it",
+)
+@fail_fast(MEGA_MOE_NO_A2A_OVERLAP_PATCH)
+def patch_muse_spark_mega_moe_no_a2a_overlap(ctx: PatchContext):
+    params = getattr(ctx.extra.get("module_config"), "params", None)
+    namespaces = (params, ctx.extra.get("backend_args"), merged_args_of(ctx))
+    if any(args is not None and mega_moe_a2a_overlap_conflict(args) for args in namespaces):
+        raise ValueError(
+            "Muse Spark: muse_spark_mega_moe does not run with overlap_moe_expert_parallel_comm: the a2a "
+            "overlap's schedule plan calls the MoE layer's route / dispatch / experts / combine stages, not "
+            "the MoELayer.forward that the Mega MoE replaces, so the token dispatcher and grouped GEMM "
+            "experts would run instead. Turn one of them off."
         )

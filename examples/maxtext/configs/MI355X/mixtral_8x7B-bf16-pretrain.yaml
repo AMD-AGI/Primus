@@ -26,6 +26,11 @@ modules:
 
       # data
       dataset_type: "synthetic"
+      # Benchmark unpacked rows (one sequence per row, full causal attention), comparable across GPUs,
+      # releases and other stacks. With packing: true the synthetic pipeline splits each row into
+      # 2..max_segments_per_seq random segments and attention runs per segment (THD): a lighter workload
+      # that depends on that arbitrary split. Real datasets keep packing: true (pre_trainer.yaml).
+      packing: false
       hf_access_token: ${HF_TOKEN:""}
 
       # checkpoint
@@ -52,3 +57,7 @@ modules:
       max_target_length: 4096
       per_device_batch_size: 11
       remat_policy: "minimal"
+      # The 32 decoder layers unrolled instead of scanned: about 9% faster on 8x MI355X (11,326 to 12,307
+      # tokens/s/device) and 8 GB less XLA peak memory, with the same initial weights and loss curve as the scanned
+      # model (Primus patch maxtext.decoder.scan_equivalent_init).
+      scan_layers: false

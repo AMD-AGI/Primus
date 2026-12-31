@@ -153,7 +153,9 @@ def patch_glm5_next_hf_load(ctx: PatchContext):
         if eval_in:
             import torch.distributed as dist
 
-            model = training_module.get_model(model_provider_func, model_type, wrap_with_ddp=False)
+            model = training_module.get_model(
+                model_provider_func=model_provider_func, model_type=model_type, wrap_with_ddp=False
+            )
             _load(model)
             _run_logprob_eval(model, eval_in, eval_out)
             log_rank_0(f"[GLM5-Next] logprob eval written to {eval_out}; exiting.")

@@ -1,0 +1,136 @@
+# AutoModel pre_trainer module config — FLUX.3 Image Klein text-to-image
+# pretrain on SYNTHETIC data (Primus backend: automodel).
+#
+# The diffusion recipe schema, wired for FLUX.3:
+#   - data.dataloader -> fixed synthetic latents and Qwen3-VL text features, no
+#     dataset or encoder weights needed.
+#   - flow_matching.adapter_type -> flux3, AutoModel's own FLUX.3 adapter.
+#
+# Text-to-image only. The loader emits no reference image, so the transformer's
+# reference-image stream gets no gradient; every rank skips it in every step,
+# which FSDP2 accepts. Do not mix in image-to-image batches within a run: ranks
+# that disagree on the mode would issue different collectives. DDP would need
+# find_unused_parameters, so there is no DDP preset.
+#
+# NOTE: do not declare a `model:` block here — it comes from the model preset.
+extends:
+  - ../module_base.yaml
+
+seed: 42
+
+wandb:
+  enable: false
+
+dist_env:
+  backend: nccl
+  timeout_minutes: 30
+
+step_scheduler:
+  global_batch_size: 32
+  local_batch_size: 4
+  ckpt_every_steps: 1000
+  num_epochs: 1000
+  log_remote_every_steps: 1
+  save_checkpoint_every_epoch: false
+
+data:
+  dataloader:
+    _target_: primus.backends.automodel.models.flux3.data.synthetic.SyntheticFlux3DataloaderConfig
+    # A fixed synthetic set, deterministic per index with distinct conditioning,
+    # so a loss that falls is evidence the model is learning these samples.
+    num_samples: 2048
+    in_channels: 128
+    # The res/16 token grid (the FLUX.3 latent is already patchified): 64 x 64 is
+    # 1024 px and 4096 image tokens. Override both for another resolution.
+    grid_h: 64
+    grid_w: 64
+    # A multiple of 80, the block the FLUX.3 text encoding pads every caption to.
+    text_seq_len: 160
+    text_dim: 20480
+    feature_scale: 0.1
+    latent_scale: 1.0
+    seed: 1234
+    # One text buffer for every sample: for throughput runs only, since it removes
+    # the overfit signal.
+    share_text_features: false
+    shuffle: true
+    # Keep the batch size constant so torch.compile sees one shape.
+    drop_last: true
+    num_workers: 2
+    pin_memory: true
+
+optimizer:
+  _target_: torch.optim.AdamW
+  lr: 1e-4
+  weight_decay: 0.01
+  betas: [0.9, 0.999]
+  # fused AdamW (mutually exclusive with foreach).
+  foreach: false
+  fused: true
+
+performance:
+  check_loss: false
+  grad_clip_foreach: true
+
+lr_scheduler:
+  lr_decay_style: cosine
+  lr_warmup_steps: 0
+  min_lr: 1e-6
+
+# The values of AutoModel's FLUX.3 finetune recipe, set explicitly. BFL has not
+# published its pretraining timestep distribution; 6.93 is the FLUX.3 modular
+# pipeline's scheduler shift.
+flow_matching:
+  adapter_type: flux3
+  timestep_sampling: uniform
+  logit_mean: 0.0
+  logit_std: 1.0
+  flow_shift: 6.93
+  mix_uniform_ratio: 0.0
+  # The adapter drops a caption by zeroing its features, while the FLUX.3 pipeline's
+  # unconditional branch encodes "". Leave it off until that difference is settled.
+  cfg_dropout_prob: 0.0
+  sigma_min: 0.0
+  sigma_max: 1.0
+  num_train_timesteps: 1000
+  i2v_prob: 0.0
+  use_loss_weighting: false
+  log_interval: 100
+  summary_log_interval: 10
+
+fsdp:
+  tp_size: 1
+  # FLUX.3 has no context-parallel plan, so cp_size must stay 1.
+  cp_size: 1
+  pp_size: 1
+  dp_replicate_size: 1
+  # dp_size intentionally unset: AutoModel derives it from the world size.
+  defer_fsdp_grad_sync: true
+  # ZeRO-2; `true` for ZeRO-3.
+  reshard_after_forward: false
+  # NOTE: inert while reshard_after_forward is false.
+  enable_fsdp2_prefetch: true
+  fsdp2_backward_prefetch_depth: 3
+  fsdp2_forward_prefetch_depth: 2
+  reduce_dtype: bfloat16
+  # AutoModel's per-layer compile covers single_transformer_blocks only; the
+  # per-mode blocks run eager. Setting this to true needs no other change; it is
+  # off only because checkpoint resume and export have been validated in eager
+  # mode only.
+  enable_compile: false
+  # Checkpoints all four block lists, whole blocks (the FLUX.3 sidecar), not just
+  # the single blocks' attention. It trades step time for memory: at the example's
+  # 1024 px and local batch 4 the model also fits on an MI355X with it off, which
+  # saves the recompute. Keep it on for larger batches or resolutions, or on GPUs
+  # with less memory.
+  activation_checkpointing: true
+
+checkpoint:
+  enabled: false
+  # Not optional even with `enabled: false`: the recipe's setup() calls
+  # os.makedirs() on this before it consults `enabled`, so "" aborts the run.
+  checkpoint_dir: /checkpoints/flux3_klein_base_synthetic
+  model_save_format: safetensors
+  save_consolidated: final
+  diffusers_compatible: true
+  restore_from: null

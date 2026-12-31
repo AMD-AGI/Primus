@@ -2,8 +2,13 @@
 
 # Extracted from third_party/Megatron-Bridge/pyproject.toml
 
-# Transformers (pinned version for compatibility)
-transformers==5.10.1
+# Overrides Bridge's own transformers<5.0.0. These are ranges, not exact pins, so pip
+# keeps the matched transformers / datasets / huggingface-hub / kernels set the image
+# ships (5.10.0 with hub 1.x, or 5.25.0 with hub 2.x). Swapping only some of them
+# breaks imports. Keep both on one resolve: transformers 5.25 needs hub>=2.4, and
+# datasets only allows hub 2.x from 5.1.0.
+transformers>=5.10.0,<=5.25.0
+datasets>=5.0.1,<5.3.0
 
 # Core dependencies from [project.dependencies]
 qwen-vl-utils

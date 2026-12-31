@@ -199,6 +199,15 @@ tuned on. Each row also records the kernel name, and this hipBLASLt (1.5.0) drop
 load when its index names another kernel, so a file from another build falls back to default
 selection rather than running the wrong kernel. Re-tune when `DOCKER_IMAGE` changes.
 
+The directory also has the file of hipBLASLt 702906f4c (ROCm 10.4.0a20261215),
+`hipblaslt_tuning/gpt_oss-gfx1250-hipblaslt_702906f4c-rocm_10.4.0a20261215.txt`: 26 rows, the
+shapes of the file above for which a kernel other than that build's own choice is at least 3%
+faster when the GEMM is benchmarked alone. On an image with that build Primus uses it in place of
+the script's default (`hipblaslt_tuning_match_build`,
+`docs/03-configuration-reference/megatron-parameters.md`), and the log line
+`[Patch:megatron.env.hipblaslt_tuning_match_build]` names it. 20B, one GPU, 4 layers, GBS 8,
+against hipBLASLt's own choice: 160,990 -> 166,920 tokens/s/GPU (+3.7%).
+
 **How the file was made.** Primus' three-stage flow (`examples/README.md`, "HipblasLT Auto Tuning"),
 on 2 GPUs, inside the container (the container launcher does not pass the tuning variables on).
 Stage 1 dumps the shapes; the layer count does not change them. EP2 at MBS 16 gives each expert the
@@ -262,7 +271,7 @@ python examples/megatron/guides/offline_tune/offline_tune_gemm.py \
 
 The image ships ROCm as TheRock Python wheels, without `/opt/rocm` and without `hipblaslt-bench`,
 which `offline_tune_gemm.py` runs as `/opt/rocm/bin/hipblaslt-bench`.
-`hipblaslt_tuning/hipblaslt_bench/CMakeLists.txt` builds only the bench, from the hipBLASLt sources
+`examples/megatron/guides/offline_tune/hipblaslt_bench/CMakeLists.txt` builds only the bench, from the hipBLASLt sources
 of the image's TheRock build and against the image's installed hipBLASLt, so the bench reports the
 solution indices that training uses. Inside the container, from the repository root (about
 1.5 minutes: 1 to fetch, the rest to build):
@@ -278,7 +287,7 @@ git init -q "$SRC"
 git -C "$SRC" sparse-checkout set projects/hipblaslt
 git -C "$SRC" fetch --depth 1 --filter=blob:none https://github.com/ROCm/rocm-libraries.git "$SHA"
 git -C "$SRC" checkout -q FETCH_HEAD
-cmake -G Ninja -S examples/megatron/models/gpt-oss/hipblaslt_tuning/hipblaslt_bench -B "$B" \
+cmake -G Ninja -S examples/megatron/guides/offline_tune/hipblaslt_bench -B "$B" \
   -DHIPBLASLT_SRC="$SRC/projects/hipblaslt" -DCMAKE_BUILD_TYPE=Release -DGPU_TARGETS=gfx1250 \
   -DCMAKE_PREFIX_PATH="$D;$D/lib/cmake" -DCMAKE_CXX_COMPILER="$D/lib/llvm/bin/amdclang++" \
   -DCMAKE_Fortran_COMPILER=gfortran -DCMAKE_SKIP_BUILD_RPATH=ON

@@ -128,6 +128,37 @@ def require_positive_int(value, error: str) -> int:
     return n
 
 
+# the MuseSparkTransformerConfig fields of the image / video / audio placeholder token ids
+# (HF image_token_id, video_token_id, audio_token_id), parsed by parse_token_id
+PLACEHOLDER_ID_FIELDS = (
+    "muse_spark_image_token_id",
+    "muse_spark_video_token_id",
+    "muse_spark_audio_token_id",
+)
+
+
+def parse_token_id(value, name: str) -> int:
+    """``value`` as a token id: an int >= 0 (what :func:`parse_int` accepts). A bool, a
+    fraction, a non-numeric string or a negative value raises ValueError naming ``name``."""
+    error = f"{name} must be a non-negative integer token id, got {value!r}"
+    n = parse_int(value, error)
+    if n < 0:
+        raise ValueError(error)
+    return n
+
+
+def check_placeholder_ids(ids: dict) -> dict:
+    """``{field: id}`` of the placeholder ids (``PLACEHOLDER_ID_FIELDS``), each parsed
+    (:func:`parse_token_id`) and all distinct: a new dict, or ValueError. The one rule of the
+    config's ``__post_init__`` and ``MuseSparkModel.add_vision_tower``."""
+    out = {name: parse_token_id(value, name) for name, value in ids.items()}
+    if len(set(out.values())) != len(out):
+        raise ValueError(
+            f"{', '.join(out)} must differ (the image, video and audio placeholder ids), got {tuple(out.values())}"
+        )
+    return out
+
+
 def parse_softcap(cap, tag: str = "Muse Spark:"):
     """``final_logit_softcapping``: None / 0 (no cap) or a finite number > 0, as a float.
 

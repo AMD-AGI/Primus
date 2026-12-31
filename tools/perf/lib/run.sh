@@ -218,6 +218,15 @@ extract_config_fields() {
                 GBS=$(( MBS * NNODES * ${GPUS_PER_NODE:-8} ))
             fi
             ;;
+        automodel)
+            # AutoModel's step scheduler: local_batch_size is per GPU, and
+            # global_batch_size the samples of one optimizer step (the local
+            # batch times the data-parallel ranks and the accumulation steps).
+            MBS=$(perf_config_value ".modules.$MODULE.overrides.step_scheduler.local_batch_size" "$config_file")
+            GBS=$(perf_config_value ".modules.$MODULE.overrides.step_scheduler.global_batch_size" "$config_file")
+            STEPS=$(perf_config_value ".modules.$MODULE.overrides.step_scheduler.max_steps" "$config_file")
+            SEQ_LEN="N/A"
+            ;;
         *)
             MBS=$(perf_config_value ".modules.$MODULE.overrides.micro_batch_size" "$config_file")
             GBS=$(perf_config_value ".modules.$MODULE.overrides.global_batch_size" "$config_file")
@@ -323,10 +332,11 @@ run_log_name() {
 # before the first step. The diffusion benchmark configs' training.steps is
 # part of the benchmark's definition (five warmup steps are left out of the
 # throughput), so is the recommendation (DLRMv4) config's num_train_batches
-# (its synthetic data is generated for that length), and diffusion_dlrm's
-# models keep the num_iterations of its diffusion_bench config. An MLPerf
-# benchmark trains to its quality target.
-PERF_TRAIN_STEPS_IGNORED="megatron_bridge diffusion recommendation diffusion_dlrm mlperf"
+# (its synthetic data is generated for that length), so is the automodel
+# configs' step_scheduler.max_steps (25 or 40 steps, the first ten of them
+# compile warmup that the throughput leaves out), and diffusion_dlrm's
+# models keep the num_iterations of its diffusion_bench config. An MLPerf benchmark trains to its quality target.
+PERF_TRAIN_STEPS_IGNORED="megatron_bridge diffusion recommendation automodel diffusion_dlrm mlperf"
 
 train_steps_ignored() {
     [[ " $PERF_TRAIN_STEPS_IGNORED " == *" $1 "* ]]

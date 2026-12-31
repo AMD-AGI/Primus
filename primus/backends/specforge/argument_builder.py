@@ -10,8 +10,7 @@ Translate Primus module params into a SpecForge command line.
 SpecForge is configured by its own Hydra-style YAML plus dotted ``key=value``
 overrides on the command line. Primus therefore does not rebuild SpecForge's
 config tree; it only points at a SpecForge config and forwards overrides.
-Offline capture wraps SpecForge's preparation script with a temporary plugin
-transport; SpecForge still owns preprocessing and the persisted feature schema.
+Primus launches local capture servers and passes their URLs to SpecForge; SpecForge still owns preprocessing and the persisted feature schema.
 
 Params consumed here:
 
@@ -51,6 +50,17 @@ CAPTURE_STORE_TRUE = frozenset(
         "sglang_enable_dp_lm_head",
         "sglang_disable_radix_cache",
     }
+)
+SGLANG_SWITCHES = sorted(key for key in CAPTURE_STORE_TRUE if key.startswith("sglang_"))
+SGLANG_OPTIONS = {
+    "sglang_ep_size",
+    "sglang_attention_backend",
+    "sglang_context_length",
+    "sglang_mem_fraction_static",
+}
+DRAFT_MIGRATION = (
+    "Replace strategy and draft_model_config with a canonical YAML preset, e.g. "
+    "draft: specforge/config/draft/presets/qwen3.5-4b-dflash.yaml"
 )
 CAPTURE_SKIP_KEYS = frozenset(
     {
@@ -267,6 +277,42 @@ def _is_true_flag(value: Any) -> bool:
     return str(value).strip().lower() in {"1", "true", "yes", "on"}
 
 
+def capture_workers(capture: Mapping[str, str], env: Mapping[str, str]) -> str:
+    """One native client per TP group. Custom scripts own their worker layout."""
+    raw = capture.get("nproc_per_node")
+    if raw in (None, "", "null"):
+        raw = env.get("NPROC_PER_NODE") or "1"
+    if capture.get("script"):
+        return raw
+    if {"strategy", "draft_model_config"}.intersection(capture):
+        raise ValueError(DRAFT_MIGRATION)
+    for key in capture:
+        if key.startswith("sglang_") and key not in SGLANG_OPTIONS and key not in SGLANG_SWITCHES:
+            raise ValueError(f"Unsupported SGLang capture option: {key}")
+    tp_raw = capture.get("tp_size")
+    if tp_raw in (None, "", "null"):
+        tp_raw = "1"
+    if raw in ("gpu", "auto") and tp_raw == "1":
+        return raw
+    try:
+        tp, count = int(tp_raw), int(raw)
+    except ValueError as exc:
+        raise ValueError(
+            f"[Primus:specforge] expected integer nproc_per_node={raw!r} and tp_size={tp_raw!r}; "
+            "gpu/auto require tp_size=1"
+        ) from exc
+    if tp < 1 or count < 1 or count % tp:
+        raise ValueError(
+            f"[Primus:specforge] positive tp_size={tp} must divide nproc_per_node={count} "
+            "(TP stays within a node)"
+        )
+    return str(count // tp)
+
+
+def has_config_layout(root: Path) -> bool:
+    return any((root / directory).is_dir() for directory in ("specforge/config/draft", "configs"))
+
+
 def build_capture_argv(
     params: Any,
     extra_args: Optional[list[str]] = None,
@@ -285,10 +331,10 @@ def build_capture_argv(
     """
 
     capture = flatten_overrides(getattr(params, "specforge_capture", None))
-    nproc = capture.get("nproc_per_node") or os.environ.get("NPROC_PER_NODE") or "1"
+    environ = os.environ if env is None else env
+    nproc = capture_workers(capture, environ)
     torchrun = capture.get("torchrun") or "torchrun"
     script = capture.get("script")
-    environ = os.environ if env is None else env
     nodes = int(nnodes) if nnodes is not None else 1
     rank = int(node_rank) if node_rank is not None else 0
     addr = master_addr or capture.get("master_addr")
@@ -363,7 +409,7 @@ def resolve_specforge_root(params: Any, env: Optional[Mapping[str, str]] = None)
     if not config_path.is_absolute():
         return None
     for parent in config_path.parents:
-        looks_like_checkout = (parent / "configs").is_dir() and (parent / "pyproject.toml").is_file()
+        looks_like_checkout = has_config_layout(parent) and (parent / "pyproject.toml").is_file()
         if parent.name == "SpecForge" or looks_like_checkout:
             return parent
     return None

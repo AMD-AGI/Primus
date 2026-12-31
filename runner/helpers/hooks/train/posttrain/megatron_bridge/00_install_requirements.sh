@@ -6,6 +6,11 @@
 ###############################################################################
 set -euo pipefail
 
+if [[ "${PRIMUS_SKIP_PIP:-0}" == "1" ]]; then
+  echo "[INFO] PRIMUS_SKIP_PIP=1: using image-installed Megatron-Bridge dependencies"
+  exit 0
+fi
+
 # Install Megatron-Bridge dependencies
 echo "[+] Installing Megatron-Bridge dependencies..."
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -23,17 +28,17 @@ pip install --cache-dir="${PIP_CACHE_DIR}" "onnx==1.20.0rc1"
 # The image stub satisfies `import modelopt` but has no modelopt.torch. Install
 # the real package over it. Training calls modelopt.torch.distill at startup.
 pip install --cache-dir="${PIP_CACHE_DIR}" -U nvidia-modelopt
-# 0.7.1 removed nvidia_resiliency_ext.inprocess, which Megatron-Bridge's training/pretrain.py
-# imports (CallWrapper): every Bridge run fails at import with it. 0.7.0 is the last with it.
-pip install --cache-dir="${PIP_CACHE_DIR}" "nvidia_resiliency_ext==0.7.0"
+pip install --cache-dir="${PIP_CACHE_DIR}" -U nvidia_resiliency_ext
 
-pip install --cache-dir="${PIP_CACHE_DIR}" -U "datasets>=2.14.0,<5.1.0"
+# No -U: keep the image's datasets, which matches its transformers and huggingface-hub.
+pip install --cache-dir="${PIP_CACHE_DIR}" "datasets>=2.14.0,<5.3.0"
 
 pip install --cache-dir="${PIP_CACHE_DIR}" -r "${SCRIPT_DIR}/requirements-megatron-bridge.txt"
 
 # mlperf-logging: use the Primus image / pip install -r requirements.txt (6.1.0-rc2); do not pip here.
 
-# datasets 5.x requires fsspec<=2026.4.0; megatron-bridge deps may upgrade it.
-pip install --cache-dir="${PIP_CACHE_DIR}" 'fsspec>=2023.1.0,<=2026.4.0'
+# datasets 5.0.1 requires fsspec<=2026.6.0; megatron-bridge deps may upgrade it. Do not cap
+# lower: 2026.6.0 fixes CVE-2026-104851 and the image's s3fs needs it.
+pip install --cache-dir="${PIP_CACHE_DIR}" 'fsspec>=2023.1.0,<=2026.6.0'
 
 echo "[OK] Megatron-Bridge dependencies installed"

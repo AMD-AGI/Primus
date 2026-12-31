@@ -217,6 +217,58 @@ def test_patched_mlp_runs_megatron_when_not_eligible(patched_mlp_forward, monkey
     assert not te_activation._primus_fused_clamped_geglu
 
 
+def test_fp8_keeps_megatron_unless_turbo_quantizes_mxfp8(monkeypatch):
+    import primus.backends.megatron.patches.fused_clamped_geglu_patches as patches
+
+    def eligible_with(**low_precision):
+        mlp = _mlp(64, 96, False)
+        for key, value in low_precision.items():
+            setattr(mlp.config, key, value)
+        return patches._mlp_eligible(mlp)
+
+    monkeypatch.setattr(patches, "_TURBO_MXFP8", False)
+    assert eligible_with()
+    assert not eligible_with(fp8="e4m3")
+    assert not eligible_with(fp4="e2m1")
+    # MXFP8 on Primus-Turbo's GEMMs: TransformerEngine's autocast is off, fc1's output is BF16
+    monkeypatch.setattr(patches, "_TURBO_MXFP8", True)
+    assert eligible_with(fp8="e4m3")
+    assert not eligible_with(fp8="e4m3", fp4="e2m1")
+
+
+@pytest.mark.parametrize("gfx1250", [True, False])
+def test_patch_takes_the_mxfp8_switch_from_the_args_each_time_it_is_applied(monkeypatch, gfx1250):
+    import primus.backends.megatron.patches.fused_clamped_geglu_patches as patches
+    import primus.core.utils.gpu_arch as gpu_arch
+    from primus.core.patches import PatchContext
+
+    def apply(**args):
+        params = SimpleNamespace(fused_clamped_geglu=True, **args)
+        ctx = PatchContext(
+            backend="megatron", phase="before_train", extra={"module_config": SimpleNamespace(params=params)}
+        )
+        patches.patch_fused_clamped_geglu(ctx)
+        return patches._TURBO_MXFP8
+
+    monkeypatch.setattr(gpu_arch, "is_gfx1250", lambda: gfx1250)
+    monkeypatch.setattr(patches, "_install", lambda: None)  # MLP.forward stays as it is
+    monkeypatch.setattr(patches, "_TURBO_MXFP8", not gfx1250)
+    mxfp8 = dict(
+        fp8="e4m3",
+        fp8_recipe="mxfp8",
+        enable_primus_turbo=True,
+        use_turbo_gemm=True,
+        use_turbo_grouped_gemm=False,
+    )
+    for other in (
+        {**mxfp8, "fp8_recipe": "blockwise"},
+        {**mxfp8, "use_turbo_gemm": False},  # MXFP8 that no Primus-Turbo GEMM quantizes
+        {},  # a BF16 run
+    ):
+        assert apply(**mxfp8) is gfx1250  # each of them follows an MXFP8 run in the same process
+        assert apply(**other) is False
+
+
 class _Fc1Float(torch.nn.Module):
     """An fc1 whose output dtype differs from its input's."""
 

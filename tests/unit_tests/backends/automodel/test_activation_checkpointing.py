@@ -165,6 +165,19 @@ class TestApply:
         )
         assert (mode, count) == (ac.MODE_FULL, 2)
 
+    def test_dotted_names_reach_nested_lists_and_missing_ones_are_skipped(self, parallelizer):
+        """FLUX.3 holds two of its lists in a container; a missing part anywhere is skipped."""
+        model = model_with(top=[1], modes=model_with(image=[2, 3]))
+        mode, count = ac.apply(
+            parallelizer,
+            model,
+            ("top", "modes.image", "modes.image_cond", "absent.image"),
+            "selective",
+            log_prefix="[t]",
+        )
+        assert (mode, count) == (ac.MODE_SELECTIVE, 3)
+        assert parallelizer.calls["selective"][0][0] == [1, 2, 3]
+
     def test_selective_without_a_save_set_adds_nothing(self, parallelizer):
         """The stub has no save set; neither would an AutoModel that renamed it."""
         assert ac.save_attention_under_selective_ac(parallelizer) == []
@@ -420,6 +433,30 @@ class TestUpstreamHelpers:
         )
 
         return isinstance(getattr(block, "_checkpoint_wrapped_module", None), CheckpointWrapper)
+
+    def test_lists_inside_a_module_dict_are_wrapped_in_place(self):
+        import torch.nn as nn
+        from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import (
+            CheckpointWrapper,
+        )
+
+        model = nn.Module()
+        model.modes = nn.ModuleDict(
+            {
+                "image": nn.ModuleList(nn.Linear(4, 4) for _ in range(2)),
+                "image_cond": nn.ModuleList(nn.Linear(4, 4) for _ in range(1)),
+            }
+        )
+        mode, count = ac.apply(
+            ac.upstream_helpers(),
+            model,
+            ("modes.image", "modes.image_cond"),
+            True,
+            log_prefix="[t]",
+        )
+        assert (mode, count) == (ac.MODE_FULL, 3)
+        blocks = [*model.modes["image"], *model.modes["image_cond"]]
+        assert all(isinstance(b, CheckpointWrapper) for b in blocks)
 
 
 _OP_CALLS = []

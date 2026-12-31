@@ -8,17 +8,23 @@ import pytest
 import torch
 
 from primus.backends.megatron.patches.te_patches.fused_adam_clip_patches import (
+    _DEFERRED_SCALE,
     _build_metadata,
     _chained_step_with_device_clip,
     _clip_coeff,
     _copy_model_grads_to_decoupled,
+    _defer_ddp_scale_gradients,
     _defer_expert_grad_scaling,
     _deferred_passthrough_reduce_max,
+    _forget_scale_on_optimizer_zero_grad,
     _get_decoupled_grads_for_grad_norm,
     _get_grad_norm_tensor,
     _grad_prescale,
+    _install_token_grad_scale,
     _load_extension,
     _prepare_bf16_writeback,
+    _settle_scale_before_prepare_grads,
+    _take_deferred_scale,
     _uses_static_bf16_unity_scale,
 )
 
@@ -160,13 +166,14 @@ def test_deferred_reduce_max_takes_megatron_019_group():
     assert _deferred_passthrough_reduce_max(None, group=None) is None
 
 
-def _chained_optimizer(skip_threshold=float("inf"), grouped=False):
+def _chained_optimizer(skip_threshold=float("inf"), grouped=False, store_param_remainders=False):
     class FakeAdam:
         pass
 
     class FakeChildOptimizer:
         def __init__(self):
             self.optimizer = FakeAdam()
+            self.optimizer.store_param_remainders = store_param_remainders
             self.config = type("Config", (), {"clip_grad": 1.0, "grad_norm_skip_threshold": skip_threshold})()
 
         def get_parameters(self):
@@ -211,6 +218,17 @@ def test_chained_step_rejects_separate_grad_norm_group(monkeypatch):
     optimizer, adam_type = _chained_optimizer(grouped=True)
 
     with pytest.raises(RuntimeError, match="separate grad-norm group"):
+        _chained_step_with_device_clip(optimizer, adam_type)
+
+
+def test_chained_step_rejects_param_remainders(monkeypatch):
+    monkeypatch.setattr(
+        "primus.backends.megatron.patches.te_patches.fused_adam_clip_patches._get_grad_norm_tensor",
+        lambda optimizer: torch.tensor([3.0]),
+    )
+    optimizer, adam_type = _chained_optimizer(store_param_remainders=True)
+
+    with pytest.raises(RuntimeError, match="PRIMUS_FUSED_ADAM_MCORE_MASTER=1"):
         _chained_step_with_device_clip(optimizer, adam_type)
 
 
@@ -467,6 +485,292 @@ def test_chained_step_forwards_deferred_scale_to_each_adam(monkeypatch):
     assert child.optimizer._primus_grad_prescale == 0.25
 
 
+@pytest.fixture
+def deferred_ddp():
+    """A model-chunk class whose ``scale_gradients`` is left to Adam (PRIMUS_FUSED_ADAM_TOKEN_GRAD_SCALE)."""
+
+    class FakeDDP:
+        def __init__(self):
+            self.scaled, self.zeroed = [], 0
+
+        def scale_gradients(self, scaling_factor):
+            self.scaled.append(float(scaling_factor))
+
+        def zero_grad_buffer(self):
+            self.zeroed += 1
+
+    _DEFERRED_SCALE.clear()
+    _defer_ddp_scale_gradients(FakeDDP)
+    yield FakeDDP
+    _DEFERRED_SCALE.clear()
+
+
+def _chunk_optimizer(*chunks):
+    child = type("FakeDistributedOptimizer", (), {"model_chunks": list(chunks)})()
+    return type("FakeChained", (), {"chained_optimizers": [child]})()
+
+
+def test_scale_gradients_is_left_to_adam(deferred_ddp):
+    ddp = deferred_ddp()
+
+    ddp.scale_gradients(torch.tensor(0.5))
+
+    assert ddp.scaled == []
+    assert _take_deferred_scale(_chunk_optimizer(ddp)) == 0.5
+    # taken once: the next step starts without a factor
+    assert not _DEFERRED_SCALE
+    assert _take_deferred_scale(_chunk_optimizer(ddp)) == 1.0
+    # two scalings of one step are one factor
+    ddp.scale_gradients(0.5)
+    ddp.scale_gradients(torch.tensor(0.25))
+    assert _take_deferred_scale(_chunk_optimizer(ddp)) == 0.125
+    assert ddp.scaled == []
+
+
+def test_zero_grad_buffer_forgets_the_deferred_scale(deferred_ddp):
+    ddp = deferred_ddp()
+    ddp.scale_gradients(0.5)
+
+    ddp.zero_grad_buffer()
+
+    assert ddp.zeroed == 1
+    assert _take_deferred_scale(_chunk_optimizer(ddp)) == 1.0
+    assert ddp.scaled == []
+
+
+def test_optimizer_zero_grad_forgets_the_deferred_scale(deferred_ddp):
+    """A pass that is repeated before the optimizer steps (the rerun state machine) owes its own
+    factor only, also when a later patch replaced ``zero_grad_buffer`` (FP8 delayed scaling's
+    streamed zeroing replaces it, and with it the forgetting there)."""
+
+    class FakeDistributedOptimizer:
+        def __init__(self, *chunks):
+            self.model_chunks, self.zeroed = list(chunks), []
+
+        def zero_grad(self, set_to_none=True):
+            self.zeroed.append(set_to_none)
+
+    _forget_scale_on_optimizer_zero_grad(FakeDistributedOptimizer)
+    deferred_ddp.zero_grad_buffer = lambda self: None  # replaced after the patch: it forgets nothing
+    ddp, other = deferred_ddp(), deferred_ddp()
+    optimizer = FakeDistributedOptimizer(ddp)
+    chained = type("FakeChained", (), {"chained_optimizers": [optimizer]})()
+    for _ in range(2):  # the pass and its rerun
+        ddp.zero_grad_buffer()
+        optimizer.zero_grad(set_to_none=False)
+        ddp.scale_gradients(0.5)
+    assert optimizer.zeroed == [False, False]
+    assert _take_deferred_scale(chained) == 0.5
+    # the chunks of another optimizer keep what they owe
+    other.scale_gradients(0.25)
+    ddp.scale_gradients(0.5)
+    optimizer.zero_grad()
+    assert [kept[0] for kept in _DEFERRED_SCALE.values()] == [0.25]
+    assert ddp.scaled == [] and other.scaled == []
+
+
+def test_an_optimizer_without_model_chunks_forgets_every_deferred_scale(deferred_ddp):
+    """Megatron's non-distributed optimizers do not list their model chunks: the pass one of them
+    starts is every chunk's."""
+
+    class FakeFP32Optimizer:
+        def zero_grad(self, set_to_none=True):
+            return "zeroed"
+
+    _forget_scale_on_optimizer_zero_grad(FakeFP32Optimizer)
+    deferred_ddp.zero_grad_buffer = lambda self: None  # replaced after the patch: it forgets nothing
+    a, b = deferred_ddp(), deferred_ddp()
+    optimizer = FakeFP32Optimizer()
+    for _ in range(2):  # the pass and its rerun
+        a.zero_grad_buffer()
+        b.zero_grad_buffer()
+        assert optimizer.zero_grad() == "zeroed"
+        a.scale_gradients(0.5)
+        b.scale_gradients(0.5)
+    assert sorted(kept[0] for kept in _DEFERRED_SCALE.values()) == [0.5, 0.5]
+    optimizer.zero_grad()
+    assert not _DEFERRED_SCALE
+    assert a.scaled == [] and b.scaled == []
+
+
+def test_every_optimizer_class_settles_and_forgets_the_deferred_scale():
+    """The wiring of PRIMUS_FUSED_ADAM_TOKEN_GRAD_SCALE: each optimizer class under Megatron's base
+    that zeroes or prepares gradients itself is patched (the distributed one, those that do not
+    list their model chunks, a subclass through the method it inherits); the base and the chained
+    optimizer, which asks its children, are left as they are."""
+
+    class FakeDDP:
+        def __init__(self):
+            self.scaled = []
+
+        def scale_gradients(self, scaling_factor):
+            self.scaled.append(float(scaling_factor))
+
+        def zero_grad_buffer(self):
+            pass
+
+    class Base:
+        def zero_grad(self, set_to_none=True):
+            raise NotImplementedError
+
+        def prepare_grads(self):
+            raise NotImplementedError
+
+    class Distributed(Base):
+        def __init__(self, *chunks):
+            self.model_chunks = list(chunks)
+
+        def zero_grad(self, set_to_none=True):
+            return "distributed"
+
+        def prepare_grads(self):
+            return False
+
+    class Plain(Base):
+        def zero_grad(self, set_to_none=True):
+            return "plain"
+
+        def prepare_grads(self):
+            return False
+
+    class Inheriting(Plain):
+        pass
+
+    class Chained(Base):
+        def zero_grad(self, set_to_none=True):
+            return "chained"
+
+        def prepare_grads(self):
+            return "chained"
+
+    untouched = {
+        (cls, name): vars(cls)[name] for cls in (Base, Chained) for name in ("zero_grad", "prepare_grads")
+    }
+    _DEFERRED_SCALE.clear()
+    try:
+        _install_token_grad_scale(FakeDDP, Base, Chained)
+        assert all(vars(cls)[name] is method for (cls, name), method in untouched.items())
+        assert "zero_grad" not in vars(Inheriting) and "prepare_grads" not in vars(Inheriting)
+        FakeDDP.zero_grad_buffer = lambda self: None  # a later patch replaces it: it forgets nothing
+        a, b = FakeDDP(), FakeDDP()
+        # scale_gradients is left to Adam
+        a.scale_gradients(0.5)
+        b.scale_gradients(0.25)
+        assert a.scaled == [] and len(_DEFERRED_SCALE) == 2
+        # the distributed optimizer's zero_grad forgets its chunks' factors only
+        assert Distributed(a).zero_grad() == "distributed"
+        assert [kept[0] for kept in _DEFERRED_SCALE.values()] == [0.25]
+        # one that does not list its chunks forgets all of them
+        a.scale_gradients(0.5)
+        assert Inheriting().zero_grad() == "plain"
+        assert not _DEFERRED_SCALE
+        # prepare_grads outside the chained step scales the buffers by what is owed
+        a.scale_gradients(0.5)
+        assert Distributed(a).prepare_grads() is False
+        assert a.scaled == [0.5] and not _DEFERRED_SCALE
+        b.scale_gradients(0.25)
+        assert Inheriting().prepare_grads() is False
+        assert b.scaled == [0.25] and not _DEFERRED_SCALE
+        # the chained optimizer leaves both to its children
+        a.scale_gradients(0.5)
+        assert Chained().zero_grad() == "chained" and Chained().prepare_grads() == "chained"
+        assert len(_DEFERRED_SCALE) == 1 and a.scaled == [0.5]
+    finally:
+        _DEFERRED_SCALE.clear()
+
+
+def test_a_collected_chunk_owes_nothing(deferred_ddp):
+    ddp = deferred_ddp()
+    ddp.scale_gradients(0.5)
+    del ddp
+
+    assert _take_deferred_scale(_chunk_optimizer()) == 1.0
+    assert not _DEFERRED_SCALE
+
+
+@pytest.mark.parametrize("case", ["no_chunks", "two_factors", "one_did_not_defer", "another_models_chunk"])
+def test_a_scale_adam_cannot_apply_is_settled_on_the_buffers(deferred_ddp, case):
+    a, b = deferred_ddp(), deferred_ddp()
+    a.scale_gradients(0.5)
+    if case == "no_chunks":
+        # an optimizer that does not know its model chunks (not Megatron's distributed optimizer)
+        optimizer = type("FakeChained", (), {"chained_optimizers": [type("FakeOptimizer", (), {})()]})()
+        want = ([0.5], [])
+    elif case == "two_factors":
+        b.scale_gradients(0.25)
+        optimizer, want = _chunk_optimizer(a, b), ([0.5], [0.25])
+    elif case == "one_did_not_defer":
+        optimizer, want = _chunk_optimizer(a, b), ([0.5], [])
+    else:
+        b.scale_gradients(0.5)
+        optimizer, want = _chunk_optimizer(a), ([0.5], [0.5])
+
+    assert _take_deferred_scale(optimizer) == 1.0
+
+    assert (a.scaled, b.scaled) == want
+    assert not _DEFERRED_SCALE
+
+
+def test_prepare_grads_outside_the_chained_step_scales_the_buffers(deferred_ddp):
+    class FakeOptimizer:
+        def prepare_grads(self):
+            return False
+
+    _settle_scale_before_prepare_grads(FakeOptimizer)
+    ddp = deferred_ddp()
+    ddp.scale_gradients(0.5)
+
+    assert FakeOptimizer().prepare_grads() is False
+
+    assert ddp.scaled == [0.5]
+    assert not _DEFERRED_SCALE
+    # nothing owed: the buffers are left alone
+    assert FakeOptimizer().prepare_grads() is False
+    assert ddp.scaled == [0.5]
+
+
+def test_chained_step_gives_the_deferred_scale_to_norm_and_adam(deferred_ddp, monkeypatch):
+    monkeypatch.setenv("PRIMUS_FUSED_ADAM_EXPERT_GRAD_SCALE", "1")
+    monkeypatch.setattr(
+        "primus.backends.megatron.patches.te_patches.fused_adam_clip_patches._get_grad_norm_tensor",
+        lambda optimizer: torch.tensor([8.0]),
+    )
+    optimizer, adam_type = _chained_optimizer()
+    child = optimizer.chained_optimizers[0]
+    expert = torch.nn.Parameter(torch.zeros(2))
+    expert._primus_deferred_grad_scale = 0.5
+    child.model_float16_groups = [[expert]]
+    child.model_fp32_groups = []
+    ddp = deferred_ddp()
+    child.model_chunks = [ddp]
+    ddp.scale_gradients(torch.tensor(0.25))
+
+    _chained_step_with_device_clip(optimizer, adam_type)
+
+    # the norm of the scaled gradients, and the expert factor times the token factor in the kernel
+    assert torch.equal(child.optimizer._primus_clip_norm, torch.tensor([2.0]))
+    assert child.optimizer._primus_grad_prescale == 0.125
+    assert ddp.scaled == []
+    assert not _DEFERRED_SCALE
+    # a step without a deferred factor is the step it was
+    _chained_step_with_device_clip(optimizer, adam_type)
+    assert torch.equal(child.optimizer._primus_clip_norm, torch.tensor([8.0]))
+    assert child.optimizer._primus_grad_prescale == 0.5
+
+
+def test_a_skipped_step_takes_the_deferred_scale_with_it(deferred_ddp, monkeypatch):
+    optimizer, adam_type = _chained_optimizer()
+    ddp = deferred_ddp()
+    optimizer.chained_optimizers[0].model_chunks = [ddp]
+    monkeypatch.setattr(type(optimizer), "prepare_grads", lambda self: True)  # an inf / nan gradient
+    ddp.scale_gradients(0.5)
+
+    assert _chained_step_with_device_clip(optimizer, adam_type) == (False, None, None)
+
+    assert ddp.scaled == []
+    assert not _DEFERRED_SCALE
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 def test_kernel_grad_prescale_matches_prescaled_grad():
     extension = _load_extension()
@@ -488,3 +792,84 @@ def test_kernel_grad_prescale_matches_prescaled_grad():
 
     for got, want in zip(step(grad, 0.25), step(grad * 0.25, 1.0)):
         torch.testing.assert_close(got, want, rtol=1e-6, atol=1e-7)
+
+
+_ADAM = dict(lr=3e-4, beta1=0.9, beta2=0.95, eps=1e-8, step=7, mode=1, bias_correction=1, weight_decay=0.1)
+
+
+def _four_list_state(sizes, seed):
+    """BF16 grads and moments with FP32 params (TE's four-list path) for tensors of ``sizes``."""
+    g = torch.Generator(device="cpu").manual_seed(seed)
+    lists = [[], [], [], []]
+    for n in sizes:
+        lists[0].append((1e-3 * torch.randn(n, generator=g)).to("cuda", torch.bfloat16))
+        lists[1].append((0.02 * torch.randn(n, generator=g)).cuda())
+        lists[2].append((1e-4 * torch.randn(n, generator=g)).to("cuda", torch.bfloat16))
+        lists[3].append((1e-8 * torch.rand(n, generator=g)).to("cuda", torch.bfloat16))
+    return lists
+
+
+def _te_step(lists):
+    # transformer_engine_torch is importable only once transformer_engine.pytorch has loaded it
+    pytest.importorskip("transformer_engine.pytorch")
+    import transformer_engine_torch as tex
+    from transformer_engine.pytorch.optimizers import multi_tensor_applier
+
+    noop = torch.zeros(1, dtype=torch.int, device="cuda")
+    a = _ADAM
+    multi_tensor_applier(
+        tex.multi_tensor_adam, noop, lists, a["lr"], a["beta1"], a["beta2"], a["eps"], a["step"], a["mode"],
+        a["bias_correction"], a["weight_decay"],
+    )  # fmt: skip
+
+
+def _fused_step(lists, grad_norm, max_norm=1.0, chunk_size=2048 * 32):
+    metadata = _build_metadata(chunk_size, lists)
+    a = _ADAM
+    _load_extension().fused_adam_clip(
+        *metadata[:5], chunk_size, a["lr"], a["beta1"], a["beta2"], a["eps"], a["step"], a["mode"],
+        a["bias_correction"], a["weight_decay"], *metadata[5:],
+        torch.tensor([grad_norm], dtype=torch.float32, device="cuda"), max_norm, 1.0,
+    )  # fmt: skip
+
+
+def _clone(lists):
+    return [[t.clone() for t in tensors] for tensors in lists]
+
+
+def _assert_same_bits(ref, got):
+    for name, r, g in zip(("grad", "param", "exp_avg", "exp_avg_sq"), ref, got):
+        for i, (a, b) in enumerate(zip(r, g)):
+            assert torch.equal(a.view(torch.int16), b.view(torch.int16)), f"{name}[{i}] differs"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_kernel_matches_te_without_clipping():
+    """A norm below max_norm: coefficient 1, so every output must equal TE's ``multi_tensor_adam`` bit for bit;
+    sizes cover the 8-wide vector path, its tail and a tensor over one chunk."""
+    ref = _four_list_state([8, 13, 4096 + 5, 2048 * 32 + 24], seed=0)
+    got = _clone(ref)
+    _te_step(ref)
+    _fused_step(got, grad_norm=0.5)
+    _assert_same_bits(ref, got)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_kernel_matches_te_on_misaligned_shards():
+    """Distributed-optimizer shards are views at any element offset of a flat buffer: views 1 and 3 elements in
+    (2 and 6 bytes past a 16-byte boundary for BF16, 4 and 12 for FP32) must still match TE's
+    ``multi_tensor_adam`` bit for bit."""
+    sizes = [4096 + 7, 2048 * 32 + 3]
+    full = _four_list_state([n + 3 for n in sizes], seed=2)
+    ref = _clone(full)
+    got = _clone(full)
+
+    def views(lists, offset):
+        return [[t[offset : offset + n] for t, n in zip(tensors, sizes)] for tensors in lists]
+
+    for offset in (1, 3):
+        ref_v, got_v = views(ref, offset), views(got, offset)
+        assert all(t.data_ptr() % 16 for tensors in got_v for t in tensors)
+        _te_step(ref_v)
+        _fused_step(got_v, grad_norm=0.5)
+    _assert_same_bits(ref, got)

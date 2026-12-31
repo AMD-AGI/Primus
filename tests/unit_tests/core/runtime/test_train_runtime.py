@@ -72,6 +72,25 @@ class TestPrimusRuntime(PrimusUT):
         self.assertEqual(module_cfg.params.nested.b, 20)
         self.assertEqual(module_cfg.params.new_key, 30)
 
+    def test_apply_config_env_includes_extended_presets(self):
+        # A config that extends a preset gets the preset's env: too; its own keys win.
+        import os
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "base.yaml").write_text(
+                'env:\n  PRIMUS_UT_BASE: "1"\n  PRIMUS_UT_BOTH: "base"\nmodules: {}\n'
+            )
+            Path(tmp, "exp.yaml").write_text(
+                'extends: base.yaml\nenv:\n  PRIMUS_UT_BOTH: "exp"\nmodules: {}\n'
+            )
+            runtime = PrimusRuntime(args=self._build_args())
+            runtime.ctx = SimpleNamespace(config_path=Path(tmp, "exp.yaml"))
+            with patch.dict(os.environ, {}, clear=False):
+                runtime._apply_config_env()
+                self.assertEqual(os.environ.get("PRIMUS_UT_BASE"), "1")
+                self.assertEqual(os.environ.get("PRIMUS_UT_BOTH"), "exp")
+
     def test_initialize_backend_wraps_adapter_errors(self):
         """BackendRegistry.get_adapter errors should be wrapped with context."""
         args = self._build_args()
