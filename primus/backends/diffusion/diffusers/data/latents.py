@@ -128,12 +128,21 @@ def collate_text(
     return out, out.ne(0).any(dim=-1)
 
 
+_VARLEN_NEEDS_ADAPTER = (
+    "primus_diffusion_varlen.enable needs the model's conditioning adapter (data adapter != none)"
+)
+
+
 def resolve_adapter(model: Any, mode: str, normalize_latents: bool = False):
     """The model's conditioning adapter for ``adapter: auto|model``, else ``None``.
 
     Only a missing ``conditioning_adapter`` (or the interface's ``NotImplementedError``) falls back to the raw batch;
     an error raised inside the factory propagates."""
+    from primus.backends.diffusion.diffusers.attention import varlen
+
     if mode == "none":
+        if varlen.enabled():  # the packing is attached by the adapter: refuse here, not at the first predict
+            raise ValueError(_VARLEN_NEEDS_ADAPTER)
         return None
     factory = getattr(model, "conditioning_adapter", None)
     kwargs = {}
@@ -151,15 +160,11 @@ def resolve_adapter(model: Any, mode: str, normalize_latents: bool = False):
             pass
     if adapter is None and mode == "model":
         raise ValueError("data adapter 'model' needs a model with conditioning_adapter()")
-    from primus.backends.diffusion.diffusers.attention import varlen
-
     if (
         varlen.enabled()
     ):  # packed variable-length batches: add the host-built text packing to the conditioning
         if adapter is None:
-            raise ValueError(
-                "primus_diffusion_varlen.enable needs the model's conditioning adapter (data adapter != none)"
-            )
+            raise ValueError(_VARLEN_NEEDS_ADAPTER)
         from primus.backends.diffusion.diffusers.data.packing import VarlenAdapter
 
         adapter = VarlenAdapter(adapter)
