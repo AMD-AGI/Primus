@@ -23,6 +23,7 @@ linears, the attention and the communication is **derived** from the run's optio
 
 from __future__ import annotations
 
+import logging
 from typing import Any, Dict, Mapping, Optional
 
 # mlperf_logging 6.1.0 ruleset (the enum of the three lowest_numerical_precision_* keys)
@@ -156,8 +157,16 @@ def import_mllog():
 
 
 def open_logger(output_file: str, mllog: Any = None, constants: Any = None) -> MLLog:
-    """Configure mllog to write ``output_file`` and return the wrapper (``default_stack_offset=2``: the library default is 1 and the wrapper adds one frame, so file / line name the callback line)."""
+    """Configure mllog to write ``output_file`` and return the wrapper (``default_stack_offset=2``: the library default is 1 and the wrapper adds one frame, so file / line name the callback line).
+
+    ``mllog.config(filename=...)`` adds a file handler to the shared logger on every call, so a second call in one
+    process (two runs, a test) would write every line twice, and to the first run's file too. The file handlers an
+    earlier call added are removed first; nothing else adds one to this logger."""
     if mllog is None:
         mllog, constants = import_mllog()
+    shared = getattr(mllog.get_mllogger(), "logger", None)
+    for handler in [h for h in getattr(shared, "handlers", ()) if isinstance(h, logging.FileHandler)]:
+        shared.removeHandler(handler)
+        handler.close()
     mllog.config(filename=output_file, default_stack_offset=2)
     return MLLog(mllog.get_mllogger(), constants)

@@ -703,8 +703,29 @@ def test_log_exists_append_lets_a_run_append_to_a_log_that_already_holds_one(tmp
     try:
         MLPerfCallback._open_logger(MlperfConfig.from_options(), types.SimpleNamespace(output_dir=None))
         assert (
-            len(mllog_logger.handlers) == len(before) + 1
+            len([h for h in mllog_logger.handlers if h not in before]) == 1
         )  # ... and where it is opened: mllog is configured
+    finally:
+        _drop_mllog_handlers(keep=before)
+
+
+def test_opening_the_logger_twice_in_one_process_writes_each_line_once(tmp_path):
+    """``mllog.config(filename=...)`` adds a file handler on every call: the second open in a process must not leave the
+    first one behind, or every line is written twice (and to the first run's file as well)."""
+    pytest.importorskip("mlperf_logging")
+    log, other = tmp_path / "mlperf.log", tmp_path / "other.log"
+    mllog_logger = _mllog_logger()
+    before = list(mllog_logger.handlers)
+    try:
+        ml.open_logger(str(log))
+        second = ml.open_logger(str(log))
+        second.event("cache_clear", True)
+        assert len(log.read_text().splitlines()) == 1
+        assert len([h for h in mllog_logger.handlers if h not in before]) == 1
+        ml.open_logger(str(other)).event(
+            "cache_clear", True
+        )  # another file: the first no longer receives events
+        assert len(log.read_text().splitlines()) == 1 and len(other.read_text().splitlines()) == 1
     finally:
         _drop_mllog_handlers(keep=before)
 
