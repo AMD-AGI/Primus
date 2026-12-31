@@ -56,9 +56,10 @@ def linears(model):
 
 
 def fp8_swap(model, declare_fp8=True):
-    """Swap the filtered linears with the fake backend; return ``(swapped names, report)``. Neither breadth model
-    declares ``fp8`` (no real-Turbo gradient check), so the instance declares it here to exercise the filter selection;
-    ``declare_fp8=False`` keeps the model's own capabilities (the swap is then refused)."""
+    """Swap the filtered linears with the fake backend; return ``(swapped names, report)``. By default the instance
+    declares ``fp8`` here, which Mochi-1 does not declare (its loss check failed), to exercise the filter selection;
+    ``declare_fp8=False`` keeps the model's own capabilities (FLUX.2 declares ``fp8``, Mochi-1 is then refused).
+    """
     import dataclasses
 
     from primus.backends.diffusion.diffusers import options

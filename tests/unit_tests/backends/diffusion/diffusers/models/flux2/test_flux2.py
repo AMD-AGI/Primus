@@ -74,27 +74,26 @@ def test_registered_and_capabilities():
     assert registry.get_by_name("flux2").primus_cls is PrimusFlux2Transformer
     assert registry.lookup(Flux2Transformer2DModel).name == "flux2"
     m = tiny()
-    assert PrimusFlux2Transformer.capabilities.cp and PrimusFlux2Transformer.capabilities.lora
-    registry.validate_requests(m, {"cp": 2, "lora": True})
-    for unsupported in ({"fp8": True}, {"mx": True}, {"tp": 2}, {"ep": 2}):
+    caps = PrimusFlux2Transformer.capabilities
+    assert caps.cp and caps.fp8 and caps.lora
+    registry.validate_requests(m, {"cp": 2, "fp8": True, "lora": True})
+    for unsupported in ({"mx": True}, {"tp": 2}, {"ep": 2}):
         with pytest.raises(registry.RegistryError):
             registry.validate_requests(m, unsupported)
-    caps = PrimusFlux2Transformer.capabilities
-    assert not (caps.fp8 or caps.mx or caps.tp or caps.ep or caps.pp or caps.varlen)
+    assert not (caps.mx or caps.tp or caps.ep or caps.pp or caps.varlen)
     assert not caps.reference_objective_profiles
 
 
-def test_fp8_is_withheld_and_a_request_names_the_capability():
-    """No gradient check against the real Primus-Turbo FP8 linear has run: ``fp8`` is not declared, so a ``linear: fp8``
-    or ``attention.backend: fp8`` request is refused at config validation with the capability named."""
+def test_fp8_is_declared_and_mx_is_not():
+    """``fp8`` (linear and attention backend) is declared; the fp8 swap runs on the model's own capabilities, and an
+    MX linear request still names the missing capability."""
+    registry.validate_requests(PrimusFlux2Transformer, {"fp8": True})
+    swapped, _ = bc.fp8_swap(tiny(), declare_fp8=False)  # no capability patched in: the declaration is enough
+    assert swapped
     with pytest.raises(
-        registry.RegistryError, match=r"does not declare support for: fp8 \(declares: cp, lora\)"
+        registry.RegistryError, match=r"does not declare support for: mx \(declares: cp, fp8, lora\)"
     ):
-        registry.validate_requests(PrimusFlux2Transformer, {"fp8": True})
-    with pytest.raises(
-        ValueError, match=r"needs capabilities\.fp8=True, which PrimusFlux2Transformer does not declare"
-    ):
-        bc.fp8_swap(tiny(), declare_fp8=False)  # the swap itself refuses too
+        registry.validate_requests(PrimusFlux2Transformer, {"mx": True})
 
 
 def test_wrap_units_cover_every_block():
@@ -407,7 +406,7 @@ def test_quant_filters_exclude_norm_and_modulation_names():
 def test_quant_filters_select_block_linears_only():
     m = tiny(DEV)
     expected = {n for n in bc.linears(m) if m.quant_filters().matches(n)}
-    swapped, report = bc.fp8_swap(m)
+    swapped, report = bc.fp8_swap(m, declare_fp8=False)
     assert swapped == expected and expected != set(bc.linears(m)) and report.total == len(expected)
     assert all(n.startswith(("transformer_blocks.", "single_transformer_blocks.")) for n in swapped)
     assert any(n.startswith("single_transformer_blocks.") for n in swapped)
