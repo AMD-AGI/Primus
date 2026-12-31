@@ -49,3 +49,34 @@ def test_mlperf_mode_refuses_each_switch_key(fresh_options, key):
     options.load({SECTION: {"linear": "mxfp6", key: value}})
     with pytest.raises(ValueError, match=f"{SECTION}.*{key}"):
         ml.check_understood(options.loaded_sections())
+
+
+def _reason(opts):
+    options.load({SECTION: dict(opts, fp8_format="hybrid")})
+    return dict(prec.Precision.from_options().inert_settings())["fp8_format"]
+
+
+def test_the_fp8_format_reason_names_the_switched_forward_as_e4m3_tensorwise(fresh_options):
+    """With the switch on and no other linear running fp8, ``fp8_format`` is still read by nothing, but the A6W4 linears do
+    run an FP8 forward after the switch: the reason says so, and does not call it hybrid (Turbo refuses a hybrid forward
+    with an MXFP4 backward, so the switched forward is always E4M3)."""
+    a6w4 = {"linear": "mxfp6", "mxfp6_fprop_weight": "mxfp4", "mxfp6_backward": "mxfp4"}
+    assert _reason(a6w4) == "no linear runs fp8 or mxfp8"  # no switch: no FP8 at all
+    switched = _reason(dict(a6w4, fprop_switch_step=7))
+    assert switched.startswith("no fp8 or mxfp8 linear; ")
+    assert "after fprop_switch_step is E4M3 tensorwise FP8" in switched and "hybrid" not in switched
+
+
+def test_the_fp8_format_reason_keeps_the_hybrid_wording_for_the_band_and_adds_the_switch(fresh_options):
+    reason = _reason(
+        {
+            "linear": "mxfp6",
+            "mxfp6_fprop_weight": "mxfp4",
+            "mxfp6_backward": "mxfp4",
+            "groups": {"attn": "mxfp4"},
+            "mxfp4_backward": "fp8",
+            "fprop_switch_step": 7,
+        }
+    )
+    assert "the FP8 of the fp8 backward is tensorwise hybrid, not this format; " in reason
+    assert reason.endswith("after fprop_switch_step is E4M3 tensorwise FP8, not this format")
