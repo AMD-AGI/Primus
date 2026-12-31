@@ -187,12 +187,39 @@ class MuseSparkSelfAttention(SelfAttention):
             key = apply_rotary_pos_emb(key, freqs, config=self.config, cp_group=cp)
         return query, key, value, gate.reshape(*gate.shape[:2], -1, hn)
 
+    def _proj_takes_mxfp8(self):
+        """Whether ``linear_proj`` takes its input as fused MXFP8 copies (gfx1250's MXFP8 GEMM, no offload), decided
+        once per training mode."""
+        if torch.compiler.is_compiling() or getattr(self, "offload_attn_proj", False):
+            return False
+        cached = self.__dict__.get("_proj_mxfp8")
+        if cached is None or cached[0] != self.training:
+            try:
+                from primus.backends.megatron.core.extensions.primus_turbo import (
+                    can_consume_fused_mxfp8_activation,
+                )
+            except ImportError:
+                ok = False
+            else:
+                ok = can_consume_fused_mxfp8_activation(self.linear_proj)
+            cached = self._proj_mxfp8 = (self.training, ok)
+        return cached[1]
+
     def _apply_output_gate(self, x, gate):
         # x: [sq, b, np * hn] (or [t, 1, np * hn] for thd); normalize each head.
         hn = self.hidden_size_per_attention_head
         if self.o_norm_compile and x.is_cuda:
             kernels = _o_norm_gate_kernels(x, gate, hn)
             if kernels is not None:
+                if self._proj_takes_mxfp8() and kernels.takes_o_norm_gate_mx(x, gate, hn):
+                    # linear_proj reads the MXFP8 copies the kernel writes instead of y (left unwritten)
+                    from primus.backends.megatron.core.extensions.primus_turbo import (
+                        attach_fused_mxfp8_activation,
+                    )
+
+                    y, copies = kernels.o_norm_gate_mx(x, gate, hn, self.o_norm_eps)
+                    attach_fused_mxfp8_activation(y, copies)
+                    return y
                 return kernels.o_norm_gate(x, gate, hn, self.o_norm_eps)
         if self.o_norm_compile and self.training and x.is_cuda:
             return compiled(o_norm_gate_math)(x, gate, hn, self.o_norm_eps)

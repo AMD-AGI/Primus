@@ -18,7 +18,8 @@ write of the output row):
 Both take the norm weight and form its centered gain in the kernel (bitwise ``centered_gain``: ``1 + w`` rounded in
 the weight's dtype), returning it for the backward: no separate add / cast launches per call.
 * :func:`o_norm_gate`: ``round(round(norm(x per head)) * sigmoid(gate))`` (``o_norm_gate_math``) with its backward,
-  as an autograd Function.
+  as an autograd Function; :func:`o_norm_gate_mx` writes its output's MXFP8 copies instead (Primus-Turbo's gfx1250
+  quantizer computes the same values, bit for bit), for an MXFP8 GEMM that reads them.
 
 The rows are walked by a persistent grid (a few programs per CU), each program loading its next row while it reduces
 the current one. Each row is reduced by one program in a fixed order: deterministic, and independent of the grid.
@@ -37,7 +38,15 @@ import torch
 import triton
 import triton.language as tl
 
-__all__ = ["takes", "takes_o_norm_gate", "centered_norm_fwd", "gated_residual_fwd", "o_norm_gate"]
+__all__ = [
+    "takes",
+    "takes_o_norm_gate",
+    "takes_o_norm_gate_mx",
+    "centered_norm_fwd",
+    "gated_residual_fwd",
+    "o_norm_gate",
+    "o_norm_gate_mx",
+]
 
 _MAX_WIDTH = 16384
 
@@ -284,31 +293,73 @@ def _gate_rows(gate, n_heads, head_dim):
     return g2, n_heads, n_heads, n_heads * head_dim, 0
 
 
+def _mx_quantizer():
+    """Primus-Turbo's gfx1250 MXFP8 quantizer module when it has the fused o_norm gate, else None."""
+    try:
+        from primus_turbo.flydsl.quantization.gfx1250 import mxfp8_quant_kernel
+    except ImportError:
+        return None
+    return mxfp8_quant_kernel if hasattr(mxfp8_quant_kernel, "o_norm_gate_quant_mxfp8") else None
+
+
+def _mx_gate(g2, gate_rows, tokens):
+    """The gate (``_gate_rows``) as Primus-Turbo's fused o_norm gate reads it, 64-element heads: (token rows, heads
+    per group, group stride); a token's heads one after another are one group."""
+    npg, s_grp = gate_rows[1], gate_rows[3]
+    if g2.dim() != 3:  # a contiguous copy
+        g2 = g2.view(tokens, -1)
+        return g2, g2.shape[1] // 64, g2.shape[1]
+    if s_grp == npg * 64:
+        return g2, g2.shape[1] * npg, g2.shape[1] * s_grp
+    return g2, npg, s_grp
+
+
+def takes_o_norm_gate_mx(x: torch.Tensor, gate: torch.Tensor, head_dim: int) -> bool:
+    """Whether :func:`o_norm_gate_mx` runs ``x`` / ``gate`` (which :func:`takes_o_norm_gate` takes): 64-element heads,
+    rows of a multiple of 128, an even number of heads per gate group, Primus-Turbo's fused o_norm gate present.
+    """
+    k = x.shape[-1]
+    if head_dim != 64 or k % 128 or _mx_quantizer() is None:
+        return False
+    n_heads = x.numel() // head_dim
+    g2, *gate_rows = _gate_rows(gate, n_heads, head_dim)
+    return _mx_gate(g2, gate_rows, x.numel() // k)[1] % 2 == 0
+
+
 class _ONormGate(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x, gate, head_dim, eps):
+    def forward(ctx, x, gate, head_dim, eps, mx=False):
         x2 = x.contiguous()
         n_heads = x2.numel() // head_dim
         hp = _heads_per_program(n_heads, head_dim)
         g2, *gate_rows = _gate_rows(gate, n_heads, head_dim)
         y = torch.empty_like(x2)
-        _o_norm_gate_fwd_kernel[(n_heads // hp,)](
-            x2,
-            g2,
-            y,
-            float(eps),
-            *gate_rows,
-            HD=head_dim,
-            HEADS=hp,
-            num_warps=8 if hp * head_dim >= 8192 else 4,
-        )
+        if mx:
+            k = x2.shape[-1]
+            q = _mx_quantizer()
+            g, npg, s_grp = _mx_gate(g2, gate_rows, x2.numel() // k)
+            copies = q.o_norm_gate_quant_mxfp8(
+                x2.view(-1, k), g, npg, s_grp, float(eps), layout=q.SHUF_ROW | q.SHUF_COL
+            )
+            ctx.mark_non_differentiable(*copies)
+        else:
+            _o_norm_gate_fwd_kernel[(n_heads // hp,)](
+                x2,
+                g2,
+                y,
+                float(eps),
+                *gate_rows,
+                HD=head_dim,
+                HEADS=hp,
+                num_warps=8 if hp * head_dim >= 8192 else 4,
+            )
         ctx.save_for_backward(x2, g2)
         ctx.head_dim, ctx.eps, ctx.hp = head_dim, eps, hp
         ctx.gate_shape, ctx.gate_rows = gate.shape, gate_rows
-        return y.view(x.shape)
+        return (y.view(x.shape), *copies) if mx else y.view(x.shape)
 
     @staticmethod
-    def backward(ctx, go):
+    def backward(ctx, go, *_):
         x2, g2 = ctx.saved_tensors
         hp = ctx.hp
         dx, dg = torch.empty_like(x2), torch.empty(ctx.gate_shape, dtype=g2.dtype, device=g2.device)
@@ -324,10 +375,19 @@ class _ONormGate(torch.autograd.Function):
             HEADS=hp,
             num_warps=8 if hp * ctx.head_dim >= 8192 else 4,
         )
-        return dx.view(go.shape), dg, None, None
+        return dx.view(go.shape), dg, None, None, None
 
 
 def o_norm_gate(x: torch.Tensor, gate: torch.Tensor, head_dim: int, eps: float) -> torch.Tensor:
     """``o_norm_gate_math(x, gate, head_dim, eps)`` with its backward (one Triton kernel each). The caller checks
     :func:`takes_o_norm_gate`."""
     return _ONormGate.apply(x, gate, head_dim, eps)
+
+
+def o_norm_gate_mx(x: torch.Tensor, gate: torch.Tensor, head_dim: int, eps: float):
+    """:func:`o_norm_gate` for an MXFP8 GEMM: ``(y, (q_row, s_row, q_col, s_col))``, the copies being
+    ``quant_mxfp8(y.view(-1, K), layout=SHUF_ROW | SHUF_COL)``'s, byte for byte and in its allocations, written by
+    Primus-Turbo's fused o_norm gate; ``y`` carries the autograd edge only (its bytes are not written), the backward
+    is :func:`o_norm_gate`'s. The caller checks :func:`takes_o_norm_gate` and :func:`takes_o_norm_gate_mx`."""
+    y, *copies = _ONormGate.apply(x, gate, head_dim, eps, True)
+    return y, tuple(copies)
