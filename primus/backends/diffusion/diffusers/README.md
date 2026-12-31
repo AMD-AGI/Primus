@@ -538,7 +538,8 @@ Each route has its own option list: `route: flux` refuses `sample`, `text_max_le
 `route: wan` refuses `t5_max_length`, `clip_max_length`, `text_encoder_2_path`, `tokenizer_2_path` and `size`, at setup,
 instead of ignoring them.
 The reader refuses a caption that is not a string (a `null` would be encoded as the prompt "None"), naming the line and file.
-Its resume fingerprint hashes the names and captions of every file it uses, so a resume on changed captions or other files is refused (a file
+Captions are matched to files by base name: two captions with the same base name are refused, and files and captions without a partner are
+not used and logged with both counts. Its resume fingerprint hashes the names and captions of every file it uses, so a resume on changed captions or other files is refused (a file
 replaced under the same name is not detected: the pixels are not hashed).
 
 ## Samplers, DPO and weight export

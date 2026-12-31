@@ -530,6 +530,48 @@ def test_the_media_reader_fingerprint_follows_every_name_and_caption(tmp_path, o
         other.load_state_dict(saved)
 
 
+def test_the_media_reader_logs_unmatched_files_and_captions_and_refuses_duplicate_base_names(tmp_path, log):
+    """Files without a caption and captions without a file were dropped without a word, and a second caption with the
+    same base name (``/other/c0.png``) silently replaced the first."""
+    import numpy as np
+    from PIL import Image
+
+    for i in range(5):
+        Image.fromarray(np.zeros((20, 30, 3), dtype=np.uint8)).save(tmp_path / f"c{i}.png")
+    entries = [{"file": f"/orig/c{i}.png", "caption": f"w{i}"} for i in range(4)]
+    entries += [{"file": "/orig/gone1.png", "caption": "w8"}, {"file": "/orig/gone2.png", "caption": "w9"}]
+    path = tmp_path / "caps.jsonl"
+    path.write_text("\n".join(json.dumps(e) for e in entries) + "\n")
+    reader = encoders.MediaReader(str(tmp_path), str(path), 1, 16, 16)
+    assert reader.names == ["c0.png", "c1.png", "c2.png", "c3.png"]
+    (line,) = [m for m in log if "online reader" in m]
+    assert "5 media files and 6 captions, 4 matched" in line
+    assert (
+        "1 files without a caption (c4.png)" in line
+        and "2 captions without a file (gone1.png, gone2.png)" in line
+    )
+    log.clear()
+    path.write_text("\n".join(json.dumps(e) for e in entries[:4]) + "\n")  # four captions, five files
+    encoders.MediaReader(str(tmp_path), str(path), 1, 16, 16)
+    assert "1 files without a caption (c4.png) and 0 captions without a file are not used" in log[0]
+    log.clear()
+    path.write_text(
+        "\n".join(json.dumps(e) for e in entries[:4])
+        + "\n"
+        + json.dumps({"file": "/orig/c4.png", "caption": "w4"})
+        + "\n"
+    )
+    encoders.MediaReader(str(tmp_path), str(path), 1, 16, 16)
+    assert log == []  # everything matched: nothing to say
+    # two captions with one base name
+    dup = [*entries[:3], {"file": "/other/c0.png", "caption": "another"}]
+    path.write_text("\n".join(json.dumps(e) for e in dup) + "\n")
+    with pytest.raises(
+        ValueError, match=r"line 4 \(/other/c0.png\) and line 1 have the same base name 'c0.png'"
+    ):
+        encoders.MediaReader(str(tmp_path), str(path), 1, 16, 16)
+
+
 def test_announce_falls_back_to_logging(monkeypatch, caplog):
     import primus.core.utils.module_utils as mu
 

@@ -74,7 +74,9 @@ Options: each route has its own list (``ROUTE_ONLY``); an option of the other ro
 misspelt name is refused as before.
 
 Reader: the captions file holds one ``{"file", "caption"}`` per line and the caption must be a string (a ``null`` would
-reach the text encoder as the prompt "None"); a line that is not is refused with its number and file. The reader's resume
+reach the text encoder as the prompt "None"); a line that is not is refused with its number and file. Captions are matched
+to files by base name, so two lines with the same base name are refused (the second would replace the first); files
+without a caption and captions without a file are not used, and the reader logs both counts. The reader's resume
 fingerprint hashes the name and the caption of every file used (not the pixels), so a state saved on other files or other
 captions is refused.
 
@@ -269,13 +271,18 @@ def prompt_clean(text: str) -> str:
 
 
 # ------------------------------------------------------------------------------------------------------ reader
+def _some(names: list) -> str:
+    """`` (a, b, c, ...)`` for the first few names of a non-empty list, else nothing."""
+    return f" ({', '.join(names[:3])}{', ...' if len(names) > 3 else ''})" if names else ""
+
+
 class MediaReader:
     """Raw samples from a directory of clips / images and a captions jsonl; ``read(i)`` -> ``{"pixels": [3, T, H, W] in
     [-1, 1], "prompt", "video_path"}``. Scale to cover and centre crop to ``(height, width)``; a clip shorter than
     ``frames`` repeats its last frame; ``frames: 1`` takes the first frame (the FLUX image)."""
 
     def __init__(self, directory: str, captions: str, frames: int, height: int, width: int, n_clips: int = 0):
-        caps = {}
+        caps, line_of = {}, {}
         with open(captions) as f:
             for number, line in enumerate(f, 1):
                 if line.strip():
@@ -288,9 +295,23 @@ class MediaReader:
                             f"{captions} line {number} ({file}): the caption must be a string, got "
                             f"{type(caption).__name__} ({caption!r})"
                         )
-                    caps[os.path.basename(file)] = caption
+                    base = os.path.basename(file)
+                    if base in caps:
+                        raise ValueError(
+                            f"{captions} line {number} ({file}) and line {line_of[base]} have the same base name "
+                            f"{base!r}: captions are matched to files by base name, so one would replace the other"
+                        )
+                    caps[base], line_of[base] = caption, number
         ext = VIDEO_EXT + IMAGE_EXT
-        names = sorted(n for n in os.listdir(directory) if n.lower().endswith(ext) and n in caps)
+        media = sorted(n for n in os.listdir(directory) if n.lower().endswith(ext))
+        names = [n for n in media if n in caps]
+        no_caption, no_file = [n for n in media if n not in caps], sorted(set(caps) - set(media))
+        if no_caption or no_file:
+            announce(
+                f"[Primus:Diffusion] online reader: {len(media)} media files and {len(caps)} captions, {len(names)} "
+                f"matched by base name; {len(no_caption)} files without a caption{_some(no_caption)} and "
+                f"{len(no_file)} captions without a file{_some(no_file)} are not used"
+            )
         if n_clips:
             names = names[:n_clips]
         if not names:
