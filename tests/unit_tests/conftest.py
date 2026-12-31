@@ -82,6 +82,15 @@ def pytest_configure(config):
     if str(torchtitan_path) not in sys.path:
         sys.path.insert(0, str(torchtitan_path))
 
+    # The images ship no AutoModel (a run's prepare hook installs it), so without this its contract tests skip.
+    # Only the checkout is added, not its dependencies: a test that needs a newer package than the image has still
+    # skips. Appended: the checkout has top-level `tests` and `tools` packages, which must not shadow this repo's.
+    automodel_path = os.environ.get("AUTOMODEL_PATH")
+    if automodel_path is None or not os.path.exists(automodel_path):
+        automodel_path = project_root / "third_party" / "Automodel"
+    if str(automodel_path) not in sys.path:
+        sys.path.append(str(automodel_path))
+
     # Register custom markers used by the primus test suite.
     config.addinivalue_line(
         "markers",

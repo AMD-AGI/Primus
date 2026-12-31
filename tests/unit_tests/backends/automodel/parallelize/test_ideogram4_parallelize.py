@@ -141,13 +141,14 @@ class TestUpstreamContract:
 
     @pytest.fixture(autouse=True)
     def isolated_registry(self, monkeypatch):
-        from diffusers.models.transformers.transformer_ideogram4 import (
-            Ideogram4Transformer2DModel,
-        )
+        # diffusers releases before Ideogram-4 have no such module
+        transformer_ideogram4 = pytest.importorskip("diffusers.models.transformers.transformer_ideogram4")
         from nemo_automodel._diffusers import parallelization
 
         monkeypatch.setattr(parallelization, "_PARALLELIZERS", dict(parallelization._PARALLELIZERS))
-        monkeypatch.setattr(Ideogram4Transformer2DModel, "parallelizer", None, raising=False)
+        monkeypatch.setattr(
+            transformer_ideogram4.Ideogram4Transformer2DModel, "parallelizer", None, raising=False
+        )
 
     def test_upstream_still_has_no_ideogram_sidecar(self):
         """If this fails, upstream now ships one and becomes the sidecar's base;

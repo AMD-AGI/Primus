@@ -158,6 +158,10 @@ def test_the_pinned_from_config_builds_from_a_config_only_folder(tmp_path, monke
     """What the repair relies on: AutoModel builds the random-init transformer from
     a folder holding only the repository's JSON files, and downloads nothing more."""
     import torch
+    import transformers.utils.hub
+
+    if not hasattr(transformers.utils.hub, "resolve_revision"):
+        pytest.skip("this transformers is older than the pinned AutoModel needs")
     from nemo_automodel._diffusers import _hf_cache
     from nemo_automodel._diffusers.auto_diffusion_pipeline import (
         NeMoAutoDiffusionPipeline,
