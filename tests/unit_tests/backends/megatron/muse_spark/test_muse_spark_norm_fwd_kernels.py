@@ -163,3 +163,75 @@ def test_takes(monkeypatch):
     assert not k.takes_o_norm_gate(x, g.float(), 64)
     monkeypatch.setattr(k, "_enabled", lambda: False)
     assert not k.takes(x) and not k.takes_o_norm_gate(x, g, 64)
+
+
+def _mx(k):
+    """Primus-Turbo's gfx1250 MXFP8 quantizer with the fused o_norm gate, or skip."""
+    from primus.core.utils.gpu_arch import is_gfx1250
+
+    q = k._mx_quantizer()
+    if q is None or not is_gfx1250():
+        pytest.skip("needs gfx1250 and a Primus-Turbo with the fused o_norm gate")
+    return q
+
+
+@needs_gpu
+@pytest.mark.parametrize(
+    "tokens, groups, per_group, packed", [(2048, 16, 8, True), (168, 4, 8, True), (256, 8, 4, False)]
+)
+def test_o_norm_gate_mx_writes_the_bytes_of_the_separate_quantization(tokens, groups, per_group, packed):
+    """``o_norm_gate_mx``'s copies are ``quant_mxfp8`` of ``o_norm_gate``'s output: the same bytes, shapes, strides
+    and allocations (the GEMM reads past an operand's end into its allocation), with the gate read from a packed QKV
+    or contiguous; its gradients are ``o_norm_gate``'s."""
+    k = _kernels()
+    q = _mx(k)
+    gen = torch.Generator(device="cuda").manual_seed(5)
+    w = per_group * 64
+    x = (torch.randn(tokens, 2, groups * w, device="cuda", generator=gen) * 2).bfloat16()
+    qkv = (torch.randn(tokens, 2, groups, 2 * w + 128, device="cuda", generator=gen) * 3).bfloat16()
+    qkv[..., w : w + 7] = -95.0
+    x[:3] = 0
+    go = torch.randn(tokens, 2, groups * w, device="cuda", generator=gen).bfloat16()
+
+    def gate_of(pp):
+        g = pp[..., w : 2 * w]
+        return g if packed else g.reshape(tokens, 2, -1, 64)
+
+    assert k.takes_o_norm_gate_mx(x, gate_of(qkv), 64)
+
+    def run(fn):
+        xx, pp = x.clone().requires_grad_(), qkv.clone().requires_grad_()
+        out = fn(xx, gate_of(pp), 64, 1e-5)
+        y = out[0] if isinstance(out, tuple) else out
+        y.backward(go)
+        return out, xx.grad, pp.grad
+
+    (y, copies), dx, dg = run(k.o_norm_gate_mx)
+    y_ref, dx_ref, dg_ref = run(k.o_norm_gate)
+    assert y.shape == y_ref.shape and y.dtype == y_ref.dtype
+    want = q.quant_mxfp8(y_ref.detach().view(-1, groups * w), layout=q.SHUF_ROW | q.SHUF_COL)
+    for name, a, b in zip(("q_row", "s_row", "q_col", "s_col"), copies, want):
+        assert (a.shape, a.stride(), a.dtype) == (b.shape, b.stride(), b.dtype), name
+        assert a.untyped_storage().nbytes() == b.untyped_storage().nbytes(), name
+        assert torch.equal(a.view(torch.uint8), b.view(torch.uint8)), name
+    assert torch.equal(dx, dx_ref) and torch.equal(dg, dg_ref)
+
+
+@needs_gpu
+def test_takes_o_norm_gate_mx(monkeypatch):
+    k = _kernels()
+    x = torch.empty(64, 2, 8192, device="cuda", dtype=torch.bfloat16)
+    qkv = torch.empty(64, 2, 16, 1152, device="cuda", dtype=torch.bfloat16)
+    gate = qkv[..., 512:1024]
+    if k._mx_quantizer() is None:
+        assert not k.takes_o_norm_gate_mx(x, gate, 64)
+        return
+    assert k.takes_o_norm_gate_mx(x, gate, 64)
+    assert not k.takes_o_norm_gate_mx(x, gate, 128)  # 64-element heads only
+    odd = torch.empty(64, 2, 3 * 64 * 16, device="cuda", dtype=torch.bfloat16)
+    odd_gate = torch.empty(64, 2, 16, 400, device="cuda", dtype=torch.bfloat16)[
+        ..., :192
+    ]  # 3 heads per group
+    assert not k.takes_o_norm_gate_mx(odd, odd_gate, 64)
+    monkeypatch.setattr(k, "_mx_quantizer", lambda: None)
+    assert not k.takes_o_norm_gate_mx(x, gate, 64)

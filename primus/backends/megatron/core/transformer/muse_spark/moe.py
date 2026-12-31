@@ -761,6 +761,18 @@ def _turbo_latent_linear_cls():
 _mega_dispatch_prologue = False
 
 
+@functools.lru_cache(maxsize=None)
+def _mega_fp8_stage1_takes_prologue() -> bool:
+    """Whether Primus-Turbo's MXFP8 Mega stage1 takes a dispatch prologue launched ahead."""
+    try:
+        from primus_turbo.pytorch.ops.moe.fused_mega_moe_fp8 import (
+            fused_mega_moe_fp8_stage1,
+        )
+    except ImportError:
+        return False
+    return "prologue" in inspect.signature(fused_mega_moe_fp8_stage1).parameters
+
+
 class MuseSparkMoELayer(MoELayer):
     """MoELayer with Muse Spark latent norms."""
 
@@ -915,7 +927,9 @@ class MuseSparkMoELayer(MoELayer):
         # The dispatch prologue needs the routing only: launched before the latent projection and norm, its host
         # step (the wait for the pool row count) leaves them queued on the GPU. Same outputs either way.
         prologue = None
-        if _mega_dispatch_prologue is not None and not self.mega_moe_fp8:
+        if _mega_dispatch_prologue is not None and (
+            not self.mega_moe_fp8 or _mega_fp8_stage1_takes_prologue()
+        ):
             prologue = _mega_dispatch_prologue(
                 topk_idx.shape[0], fc1.weights.shape[-1], topk_idx, topk_weights, fc1.weights, self.ep_group
             )
@@ -928,7 +942,7 @@ class MuseSparkMoELayer(MoELayer):
         # DDP's parameter all-gather (overlap_param_gather) waits in these modules' forward pre-hooks
         x = _run_forward_pre_hooks(fc1, x)
         if self.mega_moe_fp8:
-            return self._mega_moe_fp8(x, topk_idx, topk_weights, pattern, shape), None
+            return self._mega_moe_fp8(x, topk_idx, topk_weights, pattern, shape, prologue), None
         if prologue is not None:
             accum["prologue"] = prologue
         l1_out, dispatch_weights, handle = fused_mega_moe_stage1(
@@ -954,7 +968,7 @@ class MuseSparkMoELayer(MoELayer):
         output, _ = self.fc2_latent_proj(y.view(*shape[:-1], y.shape[-1]))
         return output, None
 
-    def _mega_moe_fp8(self, x, topk_idx, topk_weights, pattern, shape):
+    def _mega_moe_fp8(self, x, topk_idx, topk_weights, pattern, shape, prologue=None):
         """The Mega MoE's experts in MXFP8 (turbo_mega_moe_precision=mxfp8): Primus-Turbo's MXFP8 stages, with the
         post-norm stage2. The op keeps the experts' MXFP8 weights for a step (megatron.turbo.mega_moe_weight_generation
         advances it); the parameters stay bf16."""
@@ -967,8 +981,9 @@ class MuseSparkMoELayer(MoELayer):
         fc1, fc2, norm = self.experts.linear_fc1, self.experts.linear_fc2, self.post_expert_norm
         activation = GLUActivation.swiglu()
         accum = {"fuse_wgrad_accum_pattern": pattern} if pattern else {}
+        ahead = {"prologue": prologue} if prologue is not None else {}
         l1, dispatch_weights, handle, state = fused_mega_moe_fp8_stage1(
-            x, topk_idx, topk_weights, fc1.weights, self.ep_group, activation=activation, **accum
+            x, topk_idx, topk_weights, fc1.weights, self.ep_group, activation=activation, **accum, **ahead
         )
         _run_forward_pre_hooks(fc2, l1)
         _run_forward_pre_hooks(norm, l1)
