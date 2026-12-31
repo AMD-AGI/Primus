@@ -100,6 +100,35 @@ def test_tolerated_keys_are_not_an_error_and_every_other_key_still_is(tmp_path, 
         )
 
 
+def test_a_tolerated_missing_key_may_stay_on_the_meta_device(tmp_path):
+    """A key the caller restores after the load (``tolerate_missing``) can be left on the meta device by a load that
+    lacks it: the meta-device check does not count it. Without the excuse the load is refused."""
+    ckpt.save_stock(WanTransformer3DModel(**CFG), tmp_path, "single")
+    tolerated = ckpt.drop_key(tmp_path)
+    with pytest.raises(ValueError, match=f"the model has and the checkpoint lacks: '{tolerated}'"):
+        load_pretrained_strict(WanTransformer3DModel, str(tmp_path))
+    model = load_pretrained_strict(
+        WanTransformer3DModel, str(tmp_path), tolerate_missing=lambda key: key == tolerated
+    )
+    assert model.state_dict()[tolerated].is_meta
+
+
+def test_a_tolerated_key_does_not_excuse_another_tensor_left_on_the_meta_device(tmp_path):
+    ckpt.save_stock(WanTransformer3DModel(**CFG), tmp_path, "sharded")
+    tolerated = ckpt.drop_key(tmp_path)  # out of its shard and the index: reported as missing
+    last = os.path.join(tmp_path, sorted(f for f in os.listdir(tmp_path) if f.endswith(".safetensors"))[-1])
+    tensors = load_file(last)
+    # taken out of its shard only: the index still lists it, so no key list shows it
+    stranded = sorted(tensors)[0]
+    del tensors[stranded]
+    save_file(tensors, last, metadata={"format": "pt"})
+    with pytest.raises(ValueError, match=r"1 tensor\(s\) left on the meta device") as e:
+        load_pretrained_strict(
+            WanTransformer3DModel, str(tmp_path), tolerate_missing=lambda key: key == tolerated
+        )
+    assert f"'{stranded}'" in str(e.value) and tolerated not in str(e.value)
+
+
 def test_long_key_lists_are_cut_with_a_count():
     assert _loading._names(["b", "a"]) == "'a', 'b'"
     names = _loading._names([f"k{i:02d}" for i in range(_loading._SHOWN + 3)])

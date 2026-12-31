@@ -72,7 +72,11 @@ def load_pretrained_strict(
             "(load_from_pretrained_path; model_path for the generate CLI) and subfolder (a transformer "
             "checkpoint of this model, saved by diffusers or by Primus)."
         )
-    on_meta = [name for name, tensor in model.state_dict().items() if tensor.is_meta]
+    on_meta = [
+        name
+        for name, tensor in model.state_dict().items()
+        if tensor.is_meta and name not in tolerated_missing
+    ]
     if on_meta:
         raise ValueError(
             f"the checkpoint at {where} does not match {model_cls.__name__}: {len(on_meta)} tensor(s) left on the "
