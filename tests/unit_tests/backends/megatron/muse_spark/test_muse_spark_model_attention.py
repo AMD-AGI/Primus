@@ -195,9 +195,16 @@ def test_model_without_embedding_norm_ignores_dropout(monkeypatch):
     assert type(m.embedding) is LanguageModelEmbedding
 
 
-def test_model_does_not_override_postprocess():
-    # no fused-CE refusal: the chunked linear+CE calls _scale_logits itself
-    assert "_postprocess" not in vars(msm.MuseSparkModel)
+def test_model_postprocess_only_delegates(monkeypatch):
+    # no fused-CE refusal: _postprocess only decides the soft-cap deferral and runs GPTModel's (with the chunked
+    # linear+CE hook, which calls _scale_logits itself), with the arguments it was given
+    calls = []
+    monkeypatch.setattr(GPTModel, "_postprocess", lambda self, *a, **kw: calls.append((a, kw)) or "out")
+    monkeypatch.setattr(msm.MuseSparkModel, "_softcap_into_loss", lambda self: False)
+    m = object.__new__(msm.MuseSparkModel)
+    torch.nn.Module.__init__(m)
+    assert m._postprocess(hidden_states=1, labels=2) == "out"
+    assert calls == [((), {"hidden_states": 1, "labels": 2})] and not m._muse_defer_softcap
 
 
 def test_chunked_linear_ce_applies_the_soft_cap():

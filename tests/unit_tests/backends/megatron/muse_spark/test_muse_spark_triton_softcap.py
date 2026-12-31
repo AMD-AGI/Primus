@@ -76,6 +76,18 @@ def test_fused_softcap_is_bitwise_the_eager_ops(vocab):
         assert torch.equal(a.grad, b.grad)
 
 
+def test_tz_table_holds_the_kernels_t3_and_z():
+    v = torch.arange(65536, dtype=torch.int32, device=DEV).to(torch.int16).view(torch.bfloat16)
+    tz = sk.softcap_tz_table(MULT, CAP, DEV)
+    assert tz.dtype == torch.int32 and tz.shape == (65536,) and sk.softcap_tz_table(MULT, CAP, DEV) is tz
+    t3 = (tz >> 16).to(torch.int16).view(torch.bfloat16)
+    z = (tz & 0xFFFF).to(torch.int16).view(torch.bfloat16)
+    ok = ~v.isnan()
+    # every pattern: z is the forward kernel's, and z = round(t3 * cap)
+    assert torch.equal(z[ok].view(torch.int16), sk.fused_softcap(v, MULT, CAP)[ok].view(torch.int16))
+    assert torch.equal(z[ok].view(torch.int16), (t3[ok].float() * CAP).bfloat16().view(torch.int16))
+
+
 @pytest.mark.parametrize("round_once", [False, True])
 @pytest.mark.parametrize("vocab", [5000, 50257])
 def test_softcap_cross_entropy_is_bitwise_softcap_then_deferred_ce(vocab, round_once):
@@ -93,6 +105,54 @@ def test_softcap_cross_entropy_is_bitwise_softcap_then_deferred_ce(vocab, round_
     (la * upstream).sum().backward()
     (lb * upstream).sum().backward()
     assert torch.equal(a.grad, b.grad)
+
+
+def _te_ce():
+    """Megatron's te_parallel_cross_entropy as the patches leave it where the installed TE builds the gradient in
+    backward: TE (with overwrite_input where it has it), tagged by the deferred cross-entropy patch."""
+    te_ce = pytest.importorskip("transformer_engine.pytorch.cross_entropy")
+    if not dce.te_defers_gradient():
+        pytest.skip("the installed TE does not build the cross-entropy gradient in backward")
+    from primus.backends.megatron.patches.te_patches.cross_entropy_overwrite_patches import (
+        make_overwrite_input_cross_entropy,
+        supports_overwrite_input,
+    )
+
+    def te(logits, labels, tp_group, is_cg_capturable=False):
+        return te_ce.parallel_cross_entropy(logits, labels, 0.0, False, tp_group, -100, is_cg_capturable)
+
+    if supports_overwrite_input(te_ce.parallel_cross_entropy):
+        te = make_overwrite_input_cross_entropy(te, te_ce.parallel_cross_entropy)
+    return dce.tag_te_deferred(te)
+
+
+def _bits(t):
+    return t.view({2: torch.int16, 4: torch.int32}[t.element_size()])
+
+
+@pytest.mark.parametrize("vocab", [5000, 202048])
+def test_softcap_cross_entropy_is_bitwise_softcap_then_te(vocab, require_bitwise):
+    ce = _te_ce()
+    S, B = 24, 2
+    x = _logits(S * B, vocab).view(S, B, vocab)
+    target = torch.randint(0, vocab, (S, B), device=DEV)
+    target[::7] = -100
+    # negative ones too: TE's gradient of an ignored row is +0 whatever the upstream
+    upstream = torch.randn(S, B, device=DEV)
+    a, b = x.clone().requires_grad_(), x.clone().requires_grad_()
+    la = sk.softcap_cross_entropy(a * 1, target, MULT, CAP, True, zero_ignored=True)
+    lb = ce(sk.fused_softcap(b, MULT, CAP), target, None)
+    (la * upstream).sum().backward()
+    (lb * upstream).sum().backward()
+    assert not _bits(a.grad[::7]).any(), "ignored rows: +0"
+    require_bitwise(
+        torch.equal(_bits(la), _bits(lb)) and torch.equal(_bits(a.grad), _bits(b.grad)),
+        "soft-cap + TE cross entropy",
+    )
+    require_bitwise(
+        sk.softcap_cross_entropy_matches(x, target, MULT, CAP, True, ce, None, zero_ignored=True),
+        "muse_spark_softcap_cross_entropy",
+    )
 
 
 def test_checks_accept_the_kernels_and_reject_a_mismatch():
@@ -134,6 +194,36 @@ def test_model_defers_the_softcap_into_the_cross_entropy_once(monkeypatch, round
     assert "_muse_pending_softcap" not in tagged.__dict__
     want = sk.softcap_cross_entropy(x.clone(), labels.t().contiguous(), MULT, CAP, round_once)
     assert loss.shape == (2, 32) and torch.equal(loss, want.t().contiguous())
+
+
+def test_model_folds_the_softcap_into_te_that_builds_the_gradient_itself(monkeypatch, require_bitwise):
+    monkeypatch.setattr(language_module, "te_parallel_cross_entropy", _te_ce())
+    seen = _record_parent_loss(monkeypatch)
+    m = _model()
+    x = _logits(32 * 2, 3000).view(32, 2, 3000)
+    labels = torch.randint(0, 3000, (2, 32), device=DEV)
+    labels[0, 5] = -100
+    tagged = x.clone()
+    tagged.__dict__["_muse_pending_softcap"] = (MULT, CAP)
+    loss = m.compute_language_model_loss(labels, tagged)
+    # the fused soft-cap + cross entropy, not the soft-cap then TE
+    require_bitwise(not seen, "muse_spark_softcap_cross_entropy")
+    want = sk.softcap_cross_entropy(x.clone(), labels.t().contiguous(), MULT, CAP, True, zero_ignored=True)
+    assert torch.equal(loss, want.t().contiguous())
+
+
+def test_postprocess_decides_the_deferral_without_forward(monkeypatch):
+    """The combined 1F1B schedule (expert-parallel all-to-all overlap) calls _postprocess, not forward."""
+    seen = []
+    monkeypatch.setattr(GPTModel, "_postprocess", lambda self, **kw: seen.append(self._muse_defer_softcap))
+    monkeypatch.setattr(msm.MuseSparkModel, "_softcap_into_loss", lambda self: True)
+    m = _model()
+    m._postprocess(hidden_states=None, labels=torch.zeros(2, 4, device=DEV))
+    m._postprocess(hidden_states=None, labels=None)
+    assert seen == [True, False] and not m._muse_defer_softcap
+    monkeypatch.setattr(msm.MuseSparkModel, "_softcap_into_loss", lambda self: False)
+    m._postprocess(hidden_states=None, labels=torch.zeros(2, 4, device=DEV))
+    assert seen[-1] is False
 
 
 def _record_parent_loss(monkeypatch):

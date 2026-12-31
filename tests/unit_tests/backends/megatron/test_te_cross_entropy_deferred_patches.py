@@ -55,12 +55,12 @@ def test_skips_when_te_kernel_cannot_be_inspected(monkeypatch):
         mod.make_deferred_cross_entropy(original)
 
 
-def test_skips_when_te_already_defers_the_gradient(monkeypatch):
+def test_keeps_and_tags_te_when_it_already_defers_the_gradient(monkeypatch):
     te_ext = pytest.importorskip("megatron.core.extensions.transformer_engine")
     from megatron.core.models.common.language_module import language_module
 
     def original(*a):
-        return "original"
+        return ("original",) + a
 
     monkeypatch.setattr(mod, "get_args", lambda ctx: ctx.extra["args"])
     monkeypatch.setattr(mod, "te_defers_gradient", lambda: True)
@@ -68,8 +68,18 @@ def test_skips_when_te_already_defers_the_gradient(monkeypatch):
     monkeypatch.setattr(te_ext, "te_parallel_cross_entropy", original)
     monkeypatch.setattr(language_module, "te_parallel_cross_entropy", original)
     mod.patch_te_cross_entropy_deferred(_ctx())
-    assert te_ext.te_parallel_cross_entropy is original
-    assert language_module.te_parallel_cross_entropy is original
+    tagged = te_ext.te_parallel_cross_entropy
+    assert language_module.te_parallel_cross_entropy is tagged and tagged is not original
+    # TE itself runs, with the arguments it was given
+    assert tagged(1, 2, 3) == ("original", 1, 2, 3, False)
+    assert tagged(1, 2, 3, True) == ("original", 1, 2, 3, True)
+    # TE's backward kernel rounds once and stores +0 for an ignored row
+    assert tagged._primus_deferred_ce
+    assert tagged._primus_deferred_round_once is True
+    assert tagged._primus_deferred_zero_ignored is True
+    # a second application keeps it
+    mod.patch_te_cross_entropy_deferred(_ctx())
+    assert te_ext.te_parallel_cross_entropy is tagged
 
 
 def _eligible_inputs():
@@ -96,6 +106,8 @@ def test_falls_back_to_original(monkeypatch, change):
     monkeypatch.setattr(mod, "_matches_original", lambda *a: True)
     wrapped = mod.make_deferred_cross_entropy(lambda *a: "original", round_once=False)
     assert wrapped._primus_deferred_ce
+    assert wrapped._primus_deferred_round_once is False
+    assert wrapped._primus_deferred_zero_ignored is False
     assert wrapped(*_eligible_inputs()[:2], None, False) == "deferred"
     logits, labels, cg = change(*_eligible_inputs())
     assert wrapped(logits, labels, None, cg) == "original"
@@ -107,7 +119,7 @@ def test_falls_back_to_original(monkeypatch, change):
 def test_bitwise_with_the_te_path_it_replaces(monkeypatch, vocab, round_once, require_bitwise):
     te_ce = pytest.importorskip("transformer_engine.pytorch.cross_entropy")
     if round_once is None and mod.te_defers_gradient():
-        pytest.skip("the installed TE builds the gradient in backward itself; the patch stays off")
+        pytest.skip("the installed TE builds the gradient in backward itself; TE kept, tagged only")
     from primus.backends.megatron.core.fusions import bitwise_check
     from primus.backends.megatron.patches.te_patches.cross_entropy_overwrite_patches import (
         make_overwrite_input_cross_entropy,
