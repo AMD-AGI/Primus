@@ -49,24 +49,8 @@ from primus.backends.megatron.core.transformer.v4_attention_kernels import (  # 
 _BASE_SHAPES = [
     ("v4_flash_small", 1, 8, 64, 64, 32),
     ("v4_pro_small", 1, 4, 64, 64, 32),
-    pytest.param(
-        "v4_flash_release",
-        1,
-        64,
-        1024,
-        512,
-        128,
-        marks=pytest.mark.slow,
-    ),
-    pytest.param(
-        "v4_pro_release",
-        1,
-        128,
-        512,
-        512,
-        128,
-        marks=pytest.mark.slow,
-    ),
+    ("v4_flash_release", 1, 64, 1024, 512, 128),
+    ("v4_pro_release", 1, 128, 512, 512, 128),
 ]
 _DTYPES = [torch.float32, torch.bfloat16]
 _SINK_MODES = [True, False]

@@ -203,7 +203,6 @@ class TestG43BackwardParity:
 class TestG43ReleaseTier:
     """V4-Flash production: ``B=1, S=4096, P=1024, H=8``, bf16."""
 
-    @pytest.mark.slow
     def test_v4_flash_fwd_parity(self):
         B, S, P, H = 1, 4096, 1024, 8
         dtype = torch.bfloat16

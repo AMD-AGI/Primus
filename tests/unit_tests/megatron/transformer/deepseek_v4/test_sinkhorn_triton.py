@@ -17,8 +17,7 @@ two tiers:
   kernel (priming col-step + 19 row/col pairs + cached state buffer
   round-trip) in milliseconds; parametrised over ``bf16`` (the
   production compute dtype) and ``n_iters ∈ {5, 20}``;
-* release tier — `B=1, S=4096, K=4` bf16 (V4-Flash production shape),
-  behind ``pytest.mark.slow``.
+* release tier — `B=1, S=4096, K=4` bf16 (V4-Flash production shape).
 
 The **doubly-stochastic property check** is a model-quality contract
 independent of the eager path (row / col sums of the FWD output equal
@@ -235,11 +234,10 @@ class TestG39DoublyStochastic:
 class TestG39ReleaseTier:
     """V4-Flash production shape: `B=1, S=4096, K=4`, bf16, n_iters=20.
 
-    Marked ``slow``; pins both FWD and BWD against eager AND compiled
+    Pins both FWD and BWD against eager AND compiled
     paths to make sure the in-production widths match.
     """
 
-    @pytest.mark.slow
     def test_v4_flash_fwd_bwd_parity(self):
         dtype = torch.bfloat16
         x_base = _build_logits(B=1, S=4096, K=4, dtype=dtype, seed=200)

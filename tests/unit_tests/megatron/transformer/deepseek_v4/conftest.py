@@ -6,7 +6,7 @@
 
 """Per-test cleanup hooks for plan-4 V4 attention tests.
 
-The plan-4 release-tier shape gates (``pytest.mark.slow``, see G28 in
+The plan-4 release-tier shape gates (see G28 in
 ``deepseek-v4/develop/plan-4/02-phase-details.md``) allocate large
 eager-reference tensors at production V4 dimensions
 (``head_dim=512``, MQA / MHA, ``K_topk`` up to 1024). Specifically the

@@ -18,7 +18,6 @@ import weakref
 import pytest
 import torch
 import torch.distributed as dist
-import torch.multiprocessing as mp
 
 from primus.backends.megatron.core.transformer.moe.replica import scheduler as sch
 
@@ -59,102 +58,98 @@ def _exchange(t: torch.Tensor, send_counts: torch.Tensor, recv_counts: torch.Ten
 def _worker(rank: int, init_file: str, fused: bool, async_comm: bool):
     from primus_turbo.pytorch.ops import grouped_gemm
 
-    torch.cuda.set_device(rank)
-    dist.init_process_group("nccl", init_method=f"file://{init_file}", rank=rank, world_size=WORLD)
-    try:
-        dev = torch.device("cuda", rank)
-        L = E // WORLD
-        gen = torch.Generator().manual_seed(0)
-        w_all = (torch.randn(E, N, H, generator=gen) * 0.05).to(dev, torch.bfloat16)
-        own = torch.nn.Parameter(w_all[rank * L : (rank + 1) * L].clone())
-        own.main_grad = torch.zeros(own.shape, device=dev, dtype=torch.float32)
-        own.grad_added_to_main_grad = False
-        if not fused:
-            # what Megatron's DDP does with a weight gradient the GEMM returns
-            def add_to_main_grad(p):
-                p.main_grad += p.grad.float()
-                p.grad = None
+    if not dist.is_initialized():  # the first test on these processes
+        torch.cuda.set_device(rank)
+        dist.init_process_group("nccl", init_method=f"file://{init_file}", rank=rank, world_size=WORLD)
+    dev = torch.device("cuda", rank)
+    L = E // WORLD
+    gen = torch.Generator().manual_seed(0)
+    w_all = (torch.randn(E, N, H, generator=gen) * 0.05).to(dev, torch.bfloat16)
+    own = torch.nn.Parameter(w_all[rank * L : (rank + 1) * L].clone())
+    own.main_grad = torch.zeros(own.shape, device=dev, dtype=torch.float32)
+    own.grad_added_to_main_grad = False
+    if not fused:
+        # what Megatron's DDP does with a weight gradient the GEMM returns
+        def add_to_main_grad(p):
+            p.main_grad += p.grad.float()
+            p.grad = None
 
-            own.register_post_accumulate_grad_hook(add_to_main_grad)
+        own.register_post_accumulate_grad_hook(add_to_main_grad)
 
-        gen = torch.Generator().manual_seed(1 + rank)
-        x = torch.randn(S, H, generator=gen).to(dev, torch.bfloat16)
-        # experts 0 and 1 (both on rank 0) are hot
-        logits = torch.randn(S, E, generator=gen) + torch.tensor([3.0, 2.0] + [0.0] * (E - 2))
-        topk = torch.topk(logits, K, dim=-1).indices.to(dev)
-        dy = torch.randn(S * K, N, generator=gen).to(dev, torch.bfloat16)
+    gen = torch.Generator().manual_seed(1 + rank)
+    x = torch.randn(S, H, generator=gen).to(dev, torch.bfloat16)
+    # experts 0 and 1 (both on rank 0) are hot
+    logits = torch.randn(S, E, generator=gen) + torch.tensor([3.0, 2.0] + [0.0] * (E - 2))
+    topk = torch.topk(logits, K, dim=-1).indices.to(dev)
+    dy = torch.randn(S * K, N, generator=gen).to(dev, torch.bfloat16)
 
-        cfg = sch.ReplicaConfig(
-            sch.PlanPolicy("ultraep"), num_slots=B, min_rows=1, min_gain=0.0, async_comm=async_comm
-        )
-        sched = sch.ReplicaScheduler(cfg, dist.group.WORLD, E)
-        experts = torch.nn.Module()  # stands in for the MoE layer's experts (their training flag)
-        sched.experts = weakref.ref(experts)
-        sch._num_microbatches = lambda: 1  # one micro-batch per step: its backward is the step's last
-        phys = sched.remap(topk).reshape(-1)
-        assert sched.has_replicas and sched.plan.num_replicas() > 0, "the skewed routing must build replicas"
-        slots = sch.ReplicaSlots(sched, own, dev)
-        slots.sync()
-        # held the way PrimusTurboGroupedLinear holds them: nothing new in a checkpoint
-        holder = torch.nn.Module()
-        holder.weights = own
-        holder._replica_slots = slots
-        assert list(holder.state_dict()) == ["weights"]
+    cfg = sch.ReplicaConfig(
+        sch.PlanPolicy("ultraep"), num_slots=B, min_rows=1, min_gain=0.0, async_comm=async_comm
+    )
+    sched = sch.ReplicaScheduler(cfg, dist.group.WORLD, E)
+    experts = torch.nn.Module()  # stands in for the MoE layer's experts (their training flag)
+    sched.experts = weakref.ref(experts)
+    sch._num_microbatches = lambda: 1  # one micro-batch per step: its backward is the step's last
+    phys = sched.remap(topk).reshape(-1)
+    assert sched.has_replicas and sched.plan.num_replicas() > 0, "the skewed routing must build replicas"
+    slots = sch.ReplicaSlots(sched, own, dev)
+    slots.sync()
+    # held the way PrimusTurboGroupedLinear holds them: nothing new in a checkpoint
+    holder = torch.nn.Module()
+    holder.weights = own
+    holder._replica_slots = slots
+    assert list(holder.state_dict()) == ["weights"]
 
-        # dispatch: every route to the rank and physical expert that computes it
-        dest, local = phys // (L + B), phys % (L + B)
-        order = torch.argsort(dest * (L + B) + local, stable=True)
-        send_counts = torch.bincount(dest, minlength=WORLD)
-        recv_counts = torch.empty_like(send_counts)
-        dist.all_to_all_single(recv_counts, send_counts)
-        send_counts, recv_counts = send_counts.cpu(), recv_counts.cpu()
-        logical = topk.reshape(-1)
-        rx = _exchange(x.repeat_interleave(K, dim=0)[order], send_counts, recv_counts)
-        rdy = _exchange(dy[order], send_counts, recv_counts)
-        rlocal = _exchange(local[order], send_counts, recv_counts)
-        rlogical = _exchange(logical[order], send_counts, recv_counts)
-        by_expert = torch.argsort(rlocal, stable=True)
-        rx, rdy, rlocal, rlogical = rx[by_expert], rdy[by_expert], rlocal[by_expert], rlogical[by_expert]
-        m_splits = torch.bincount(rlocal, minlength=L + B)
+    # dispatch: every route to the rank and physical expert that computes it
+    dest, local = phys // (L + B), phys % (L + B)
+    order = torch.argsort(dest * (L + B) + local, stable=True)
+    send_counts = torch.bincount(dest, minlength=WORLD)
+    recv_counts = torch.empty_like(send_counts)
+    dist.all_to_all_single(recv_counts, send_counts)
+    send_counts, recv_counts = send_counts.cpu(), recv_counts.cpu()
+    logical = topk.reshape(-1)
+    rx = _exchange(x.repeat_interleave(K, dim=0)[order], send_counts, recv_counts)
+    rdy = _exchange(dy[order], send_counts, recv_counts)
+    rlocal = _exchange(local[order], send_counts, recv_counts)
+    rlogical = _exchange(logical[order], send_counts, recv_counts)
+    by_expert = torch.argsort(rlocal, stable=True)
+    rx, rdy, rlocal, rlogical = rx[by_expert], rdy[by_expert], rlocal[by_expert], rlogical[by_expert]
+    m_splits = torch.bincount(rlocal, minlength=L + B)
 
-        rx = rx.detach().requires_grad_()
-        out = grouped_gemm(
-            rx,
-            [own, slots.leaf(fused=fused)],
-            m_splits,
-            trans_b=True,
-            fuse_bgrad_accum_pattern="megatron" if fused else None,
-        )
-        out.backward(rdy)
-        sched.end_step()
+    rx = rx.detach().requires_grad_()
+    out = grouped_gemm(
+        rx,
+        [own, slots.leaf(fused=fused)],
+        m_splits,
+        trans_b=True,
+        fuse_bgrad_accum_pattern="megatron" if fused else None,
+    )
+    out.backward(rdy)
+    sched.end_step()
 
-        xs, gs = rx.detach().float(), rdy.float()
-        y_ref = torch.empty(xs.shape[0], N, device=dev)
-        dx_ref = torch.empty_like(xs)
-        # every rank's contribution to every expert's weight gradient, summed over the ranks
-        dw_ref = torch.zeros(E, N, H, device=dev)
-        for e in range(E):
-            m = rlogical == e
-            w = w_all[e].float()
-            y_ref[m] = xs[m] @ w.t()
-            dx_ref[m] = gs[m] @ w
-            dw_ref[e] = gs[m].t() @ xs[m]
-        dist.all_reduce(dw_ref)
-        dw = own.main_grad
+    xs, gs = rx.detach().float(), rdy.float()
+    y_ref = torch.empty(xs.shape[0], N, device=dev)
+    dx_ref = torch.empty_like(xs)
+    # every rank's contribution to every expert's weight gradient, summed over the ranks
+    dw_ref = torch.zeros(E, N, H, device=dev)
+    for e in range(E):
+        m = rlogical == e
+        w = w_all[e].float()
+        y_ref[m] = xs[m] @ w.t()
+        dx_ref[m] = gs[m] @ w
+        dw_ref[e] = gs[m].t() @ xs[m]
+    dist.all_reduce(dw_ref)
+    dw = own.main_grad
 
-        assert _rel(out, y_ref) <= TOL_OUT, _rel(out, y_ref)
-        assert _rel(rx.grad, dx_ref) <= TOL_DGRAD, _rel(rx.grad, dx_ref)
-        assert _rel(dw, dw_ref[rank * L : (rank + 1) * L]) <= TOL_WGRAD, _rel(
-            dw, dw_ref[rank * L : (rank + 1) * L]
-        )
-        assert slots.returning is None and not bool(
-            slots.main_grad.any()
-        ), "slot gradients left after end_step"
-    finally:
-        dist.destroy_process_group()
+    assert _rel(out, y_ref) <= TOL_OUT, _rel(out, y_ref)
+    assert _rel(rx.grad, dx_ref) <= TOL_DGRAD, _rel(rx.grad, dx_ref)
+    assert _rel(dw, dw_ref[rank * L : (rank + 1) * L]) <= TOL_WGRAD, _rel(
+        dw, dw_ref[rank * L : (rank + 1) * L]
+    )
+    assert slots.returning is None and not bool(slots.main_grad.any()), "slot gradients left after end_step"
 
 
 @pytest.mark.parametrize("fused", [False, True])
 @pytest.mark.parametrize("async_comm", [False, True])
-def test_replicas_match_reference(tmp_path, fused, async_comm):
-    mp.spawn(_worker, args=(str(tmp_path / "pg_init"), fused, async_comm), nprocs=WORLD, join=True)
+def test_replicas_match_reference(run_ranks, fused, async_comm):
+    run_ranks(_worker, fused, async_comm, nprocs=WORLD)

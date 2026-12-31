@@ -33,7 +33,7 @@ from primus.backends.megatron.core.transformer.v4_attention_kernels import (  # 
 
 _SHAPES = [
     ("fast", 1, 4, 32, 64, 32, 16, 16),
-    pytest.param("release_head_dim", 1, 16, 128, 512, 128, 64, 64, marks=pytest.mark.slow),
+    ("release_head_dim", 1, 16, 128, 512, 128, 64, 64),
 ]
 _DTYPES = [torch.float32, torch.bfloat16]
 _SINK_MODES = [True, False]

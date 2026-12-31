@@ -61,13 +61,14 @@ or deferred to the weekend:
   the weekend scheduled build (Saturday 18:00 UTC), which you can also trigger by
   hand via the `Primus-CI-TAS` workflow with `full_tests=true`. Promote a case to
   the per-PR tier by deleting the marker once a weekend run has shown it green.
-- **Per-PR.** Everything else.
+- **Per-PR.** Everything else. A PR runs the suites its changes can reach
+  (`tools/ci/select_tests.py`).
 
 ```bash
 # What PR CI runs
 pytest tests/trainer/test_megatron_trainer.py -m "not weekly" -s
 
-# The weekend tier: full matrix, plus the slow unit-test shape gates
+# The weekend tier: full matrix, plus the unit tests marked slow
 pytest tests/trainer/test_megatron_trainer.py -s
 pytest tests/unit_tests/ --run-slow -s
 ```
