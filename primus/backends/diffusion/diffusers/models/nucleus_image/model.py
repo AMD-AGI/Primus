@@ -477,8 +477,9 @@ class PrimusNucleusMoEImageTransformer(PrimusDiffusionModel, NucleusMoEImageTran
         """Build the model from ``model.config``.
 
         * ``load_from_pretrained_path`` set: ``from_pretrained`` on a diffusers-format directory or hub id, refusing a
-          checkpoint whose keys differ from the model's, except a token-choice export (``arch`` and ``seed`` are
-          rejected: the weights come from the checkpoint).
+          checkpoint whose keys differ from the model's, except the router-bias keys (and, without a shared expert, the
+          shared-expert keys) of a token-choice export (``arch`` and ``seed`` are rejected: the weights come from the
+          checkpoint).
         * otherwise a random-init model: ``arch`` (diffusers constructor overrides; the stock defaults are the 24-layer,
           128-expert model) and ``seed`` (required: every rank must draw the same weights, the experts included).
         """
@@ -512,10 +513,19 @@ class PrimusNucleusMoEImageTransformer(PrimusDiffusionModel, NucleusMoEImageTran
             # or the model does not have is refused, as the expert-slice path above does
             if marker is None:
                 return load_pretrained_strict(cls, path, subfolder=subfolder, **kwargs)
-            # a token-choice export is not strict on purpose: its router bias keys (and, without a shared expert, the
-            # shared-expert keys) are not in the expert-choice module tree that from_pretrained builds; the swap below
-            # makes the tree match and _load_bias reads the bias from the files
-            model = cls.from_pretrained(path, subfolder=subfolder, **kwargs)
+            # a token-choice export differs from the expert-choice module tree that from_pretrained builds in exactly two
+            # kinds of key: its router bias (unexpected) and, without a shared expert, the shared-expert keys (missing).
+            # The swap below makes the tree match and _load_bias reads the bias from the files; every other key is strict
+            model = load_pretrained_strict(
+                cls,
+                path,
+                subfolder=subfolder,
+                tolerate_unexpected=lambda key: key.endswith("e_score_correction_bias"),
+                tolerate_missing=(
+                    None if marker["shared_expert"] else lambda key: ".img_mlp.shared_expert." in key
+                ),
+                **kwargs,
+            )
             model.to_token_choice(top_k=marker["top_k"], shared_expert=marker["shared_expert"])
             _check_marker_settings(model, marker, directory)
             _load_bias(model, directory, files)

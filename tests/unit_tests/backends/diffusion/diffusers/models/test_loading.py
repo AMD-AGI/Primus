@@ -72,6 +72,34 @@ def test_a_clean_sharded_checkpoint_has_nothing_on_the_meta_device(tmp_path):
     assert not any(t.is_meta for t in loaded.state_dict().values())
 
 
+def test_tolerated_keys_are_not_an_error_and_every_other_key_still_is(tmp_path, monkeypatch):
+    """``tolerate_missing`` / ``tolerate_unexpected`` excuse only the keys their predicate accepts: the caller restores
+    those another way. The log says how many were left to the caller."""
+    lines = []
+    monkeypatch.setattr(_loading, "log_rank_0", lines.append)
+    ckpt.save_stock(WanTransformer3DModel(**CFG), tmp_path, "single")
+    path = os.path.join(tmp_path, "diffusion_pytorch_model.safetensors")
+    tensors = load_file(path)
+    tensors["extra.bias"] = torch.zeros(2)
+    save_file(tensors, path, metadata={"format": "pt"})
+    with pytest.raises(ValueError, match=r"the checkpoint has and the model lacks: 'extra\.bias'"):
+        load_pretrained_strict(WanTransformer3DModel, str(tmp_path))
+    load_pretrained_strict(
+        WanTransformer3DModel, str(tmp_path), tolerate_unexpected=lambda key: key.endswith(".bias")
+    )
+    assert "0 missing, 0 unexpected (0 missing and 1 unexpected key(s) the caller restores)" in lines[-1]
+    with pytest.raises(
+        ValueError, match="'extra.bias'"
+    ):  # a predicate for the other kind excuses nothing here
+        load_pretrained_strict(WanTransformer3DModel, str(tmp_path), tolerate_missing=lambda key: True)
+    del tensors["extra.bias"], tensors["proj_out.weight"]
+    save_file(tensors, path, metadata={"format": "pt"})
+    with pytest.raises(ValueError, match="'proj_out.weight'"):  # a tolerated name does not excuse another key
+        load_pretrained_strict(
+            WanTransformer3DModel, str(tmp_path), tolerate_missing=lambda key: key == "proj_out.bias"
+        )
+
+
 def test_long_key_lists_are_cut_with_a_count():
     assert _loading._names(["b", "a"]) == "'a', 'b'"
     names = _loading._names([f"k{i:02d}" for i in range(_loading._SHOWN + 3)])
