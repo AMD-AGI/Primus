@@ -42,7 +42,8 @@ no module-level variant: a module-level linear would have to hand back the convo
 
 Refused at setup (the rows of ``trainer.wan_key_refusals()``): context parallelism (the CP hooks sit on the patch
 embedding input and ``proj_out``), tensor or pipeline parallelism and LoRA (``primus_diffusion_lora.rank > 0``);
-``compile_head_tail`` under ``sharding: ddp | zero1`` on several ranks (compile is not validated with DDP). Refused when
+``compile_head_tail`` under ``sharding: ddp | zero1`` on several ranks (compile is not validated with DDP) and either key
+under ``sharding: zero1_flat`` on several ranks (``check_sharding``). Refused when
 the build hook runs: a diffusers whose ``WanTransformer3DModel.forward`` is not the code copied here (compared by a digest
 of its syntax tree, ``FORWARD_DIGEST``) or that another patch has wrapped, and a patch embedding or ``proj_out`` that is
 not the plain module (quantized, LoRA-wrapped, DTensor). No kernels live here: ``F.linear`` and ``torch.compile`` only.
@@ -117,10 +118,32 @@ def log(message: str) -> None:
         _LOG.debug("rank-0 log line not written", exc_info=True)
 
 
+#: The ``sharding`` value whose all-gather wait is a forward-pre-hook on the module that owns the weight
+#: (``distributed/flat_buckets.py``); named here because this module does not import that one.
+_FLAT_SHARDINGS = ("zero1_flat",)
+
+
 def check_sharding(sharding: str, world_size: int) -> None:
-    """``compile_head_tail`` is refused under ``sharding: ddp | zero1`` on several ranks (as ``compile.enable`` is: the
-    perf policy pins compile off there)."""
-    if not compile_option() or world_size <= 1:
+    """Refused on several ranks: ``compile_head_tail`` under ``sharding: ddp | zero1`` (as ``compile.enable`` is: the
+    perf policy pins compile off there), and either key under ``sharding: zero1_flat``. There the weights of a bucket are
+    all-gathered after each optimizer step and waited in a forward-pre-hook of the module that owns the weight. The
+    linear form reads the patch embedding's weight without calling that module, so it can read the weight of the
+    previous step; the compiled head calls ``proj_out`` inside the traced region, and Dynamo cannot trace the wait
+    (``Work.wait``) when ``proj_out`` alone owns a bucket. A single process has neither the DDP wrapper nor the buckets.
+    """
+    if world_size <= 1:
+        return
+    if sharding in _FLAT_SHARDINGS and enabled():
+        keys = ", ".join(
+            k for k, on in ((LINEAR_KEY, linear_option()), (COMPILE_KEY, compile_option())) if on
+        )
+        raise ValueError(
+            f"{keys}: not supported with sharding {sharding}: the weight all-gather is waited in a forward-pre-hook of "
+            f"the module that owns the weight; {LINEAR_KEY} reads the patch embedding's weight without calling that "
+            f"module (it can read the previous step's weight) and {COMPILE_KEY} makes Dynamo trace the hook "
+            "(Work.wait cannot be traced); use sharding: zero3 or zero2, or leave the key off"
+        )
+    if not compile_option():
         return
     from primus.backends.diffusion.diffusers.distributed import ddp
 

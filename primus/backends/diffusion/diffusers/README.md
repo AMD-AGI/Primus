@@ -338,7 +338,10 @@ digest of its source (`head_tail.FORWARD_DIGEST`, `models/pinned_source.py`; ide
 changed or already-wrapped forward fails with the key named, so a diffusers bump cannot silently run a stale copy. A per-token
 timestep (`[B, S]`, TI2V) runs the stock forward, logged once. Neither key: the stock forward, untouched. Refused at setup
 (the Wan rows of `trainer.wan_key_refusals()`, before any model is built): context, tensor and pipeline parallelism, and
-LoRA. Refused at build: a patch embedding or `proj_out` that is not the plain module (quantized, LoRA-wrapped, DTensor).
+LoRA; also `compile_head_tail` with `sharding: ddp | zero1` and either key with `sharding: zero1_flat` on several ranks
+(`head_tail.check_sharding`: under `zero1_flat` a weight is waited in a forward-pre-hook of the module that owns it, and the
+linear form reads the patch embedding's weight without calling that module while the compiled head puts the hook inside the
+traced region; use `zero3` or `zero2`). Refused at build: a patch embedding or `proj_out` that is not the plain module (quantized, LoRA-wrapped, DTensor).
 The first forward logs which path ran. No kernels, no environment variables.
 
 ## Wan 2.2 A14B (two timestep experts)
