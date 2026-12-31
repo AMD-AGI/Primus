@@ -155,6 +155,54 @@ def test_softcap_cross_entropy_is_bitwise_softcap_then_te(vocab, require_bitwise
     )
 
 
+def _gluon():
+    try:
+        from primus.backends.megatron.core.models.muse_spark import softcap_gluon
+    except ImportError:
+        pytest.skip("the installed Triton has no Gluon")
+    if not softcap_gluon.is_gfx1250():
+        pytest.skip("the Gluon soft-cap kernels serve gfx1250")
+    return softcap_gluon
+
+
+def test_gluon_tables_hold_for_the_muse_spark_cap():
+    sg = _gluon()
+    tz = sk.softcap_tz_table(MULT, CAP, DEV)
+    half = sg._t3_half(tz)
+    assert half is not None and half.shape == (32768,)
+    assert torch.equal(half.view(torch.int16), ((tz[:32768] >> 16).to(torch.int16)))
+    assert sg._rcap_ok(CAP, DEV)
+    assert sg.usable(torch.empty(1, 202048, dtype=torch.bfloat16, device=DEV), CAP, tz)
+    assert not sg.usable(torch.empty(1, 5000, dtype=torch.bfloat16, device=DEV), CAP, tz)
+    assert not sg.usable(torch.empty(1, 50257, dtype=torch.bfloat16, device=DEV), CAP, tz)
+    assert not sg.usable(torch.empty(1, 202048, dtype=torch.bfloat16, device=DEV), 2 * sg.MAX_CAP, tz)
+
+
+@pytest.mark.parametrize("scale", [2.0, 300.0])
+@pytest.mark.parametrize("round_once, zero_ignored", [(False, False), (True, False), (True, True)])
+@pytest.mark.parametrize("vocab", [65536, 202112])
+def test_gluon_kernels_are_bitwise_the_triton_kernels(monkeypatch, vocab, round_once, zero_ignored, scale):
+    _gluon()
+    rows = 300
+    torch.manual_seed(1)
+    x = (torch.randn(rows, vocab, device=DEV) * scale).bfloat16()
+    target = torch.randint(0, vocab, (rows,), device=DEV)
+    target[::7] = -100
+    upstream = torch.randn(rows, device=DEV)
+
+    def run():
+        a = x.clone().requires_grad_()
+        loss = sk.softcap_cross_entropy(a * 1, target, MULT, CAP, round_once, zero_ignored)
+        (loss * upstream).sum().backward()
+        return loss, a.grad
+
+    assert sk._gluon_kernels(x, CAP, sk.softcap_tz_table(MULT, CAP, DEV)) is not None
+    loss, grad = run()
+    monkeypatch.setattr(sk, "_gluon_kernels", lambda *a: None)
+    loss0, grad0 = run()
+    assert torch.equal(_bits(loss), _bits(loss0)) and torch.equal(_bits(grad), _bits(grad0))
+
+
 def test_checks_accept_the_kernels_and_reject_a_mismatch():
     x = _logits(32 * 2, 3000).view(32, 2, 3000)
     target = torch.randint(0, 3000, (32, 2), device=DEV)

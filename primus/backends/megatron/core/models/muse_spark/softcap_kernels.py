@@ -27,7 +27,8 @@ probes the installed torch once per device and the kernels follow it).
   soft-cap followed by the deferred cross entropy: the reductions keep TE's geometry, and the forward reads z
   from a 65536-entry table built once per ``(m, cap)`` with the eager ops (indexed by the logit's bit pattern).
   The backward reads t3 and z by the same index from a table of the kernels' own formulas (``softcap_tz_table``),
-  each row's columns split over several programs.
+  each row's columns split over several programs. On gfx1250 both passes run as persistent Gluon kernels that
+  hold their table in LDS (``softcap_gluon``), with the same bits.
 """
 
 import torch
@@ -271,6 +272,23 @@ def _softcap_ce_grad_kernel(
         tl.store(XI + offsets, _softcap_dx(g, t3, m, cap, ROUND_DT).to(tl.int16, bitcast=True), mask)
 
 
+_GLUON = []
+
+
+def _gluon_kernels(x, cap, tz):
+    """``softcap_gluon`` where its kernels take ``x`` (gfx1250, a Triton with Gluon, eager), else None."""
+    if torch.compiler.is_compiling():
+        return None
+    if not _GLUON:
+        try:
+            from primus.backends.megatron.core.models.muse_spark import softcap_gluon
+        except ImportError:
+            softcap_gluon = None
+        _GLUON.append(softcap_gluon)
+    mod = _GLUON[0]
+    return mod if mod is not None and mod.usable(x, cap, tz) else None
+
+
 class _SoftcapCrossEntropy(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, target, m, cap, round_once, zero_ignored):
@@ -280,18 +298,22 @@ class _SoftcapCrossEntropy(torch.autograd.Function):
         table = softcap_table(m, cap, x.device)
         stats = torch.empty((rows, 2), dtype=torch.float32, device=x.device)
         loss = torch.empty(target.shape, dtype=torch.float32, device=x.device)
+        lds = _gluon_kernels(x, cap, softcap_tz_table(m, cap, x.device))
         with torch.cuda.device(x.device):
-            _softcap_ce_stats_kernel[(rows,)](
-                x.view(torch.int16),
-                table,
-                target,
-                stats,
-                loss,
-                vocab,
-                IGNORE_INDEX,
-                block,
-                num_warps=NUM_WARPS,
-            )
+            if lds is not None:
+                lds.stats(x, table, target, stats, loss, IGNORE_INDEX, block, NUM_WARPS)
+            else:
+                _softcap_ce_stats_kernel[(rows,)](
+                    x.view(torch.int16),
+                    table,
+                    target,
+                    stats,
+                    loss,
+                    vocab,
+                    IGNORE_INDEX,
+                    block,
+                    num_warps=NUM_WARPS,
+                )
         ctx.save_for_backward(x.detach(), target, stats)
         ctx.block, ctx.m, ctx.cap, ctx.round_once = block, m, cap, bool(round_once)
         ctx.zero_ignored = bool(zero_ignored)
@@ -310,12 +332,19 @@ class _SoftcapCrossEntropy(torch.autograd.Function):
         block = min(CE_GRAD_BLOCK, ctx.block)
         cols = triton.cdiv(triton.cdiv(vocab, CE_GRAD_SPLITS), block) * block
         tz = softcap_tz_table(ctx.m, ctx.cap, x.device)
+        lds = _gluon_kernels(x, ctx.cap, tz)
         with torch.cuda.device(x.device):
-            _softcap_ce_grad_kernel[(target.numel(), triton.cdiv(vocab, cols))](
-                x.view(torch.int16), tz, target, stats, grad_output, vocab, cols, ctx.m, ctx.cap, IGNORE_INDEX,
-                ctx.round_once, ctx.zero_ignored, tanh_backward_rounds(x.device), block,
-                num_warps=CE_GRAD_NUM_WARPS,
-            )  # fmt: skip
+            if lds is not None:
+                lds.grad(
+                    x, tz, target, stats, grad_output, ctx.m, ctx.cap, IGNORE_INDEX, ctx.round_once,
+                    ctx.zero_ignored, tanh_backward_rounds(x.device),
+                )  # fmt: skip
+            else:
+                _softcap_ce_grad_kernel[(target.numel(), triton.cdiv(vocab, cols))](
+                    x.view(torch.int16), tz, target, stats, grad_output, vocab, cols, ctx.m, ctx.cap,
+                    IGNORE_INDEX, ctx.round_once, ctx.zero_ignored, tanh_backward_rounds(x.device), block,
+                    num_warps=CE_GRAD_NUM_WARPS,
+                )  # fmt: skip
         torch.autograd.graph.increment_version(x)
         return x, None, None, None, None, None
 
