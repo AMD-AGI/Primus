@@ -472,6 +472,36 @@ def test_a_run_killed_while_writing_final_is_not_finished_and_a_relaunch_finishe
     assert restart.run_finished(str(out), 3)
 
 
+def test_a_summary_left_by_an_earlier_process_does_not_finish_a_killed_relaunch(tmp_path):
+    """Run 1 finishes: its summary says so. Run 2 in the same directory is killed while writing ``final/``: the chain
+    must not take the summary of run 1 for its own, so the summary goes at the start of run 2 (global rank 0).
+    """
+    from primus.backends.diffusion.diffusers.metrics.register import MetricsCallback
+    from primus.backends.diffusion.diffusers.protocols import ExtensionPoints
+    from tests.unit_tests.backends.diffusion.diffusers.resilience.helpers import (
+        build_loop,
+    )
+
+    out = tmp_path / "run"
+    ext = ExtensionPoints()
+    ext.add_step_callback(MetricsCallback())
+    build_loop(3, out=out, save_steps=3, ext=ext).run(resume=False)
+    assert restart.run_finished(str(out), 3)  # run 1 finished and wrote its summary
+
+    ext2 = ExtensionPoints()
+    ext2.add_step_callback(MetricsCallback())
+    second = build_loop(3, out=out, save_steps=3, ext=ext2)
+
+    def killed(path, dtype=None):
+        raise KeyboardInterrupt("killed while writing final/")
+
+    second.engine.save_pretrained = killed
+    with pytest.raises(KeyboardInterrupt):
+        second.run(resume=True)
+    assert restart.latest_valid_checkpoint(str(out))[0] == 3
+    assert not restart.run_finished(str(out), 3)  # run 1's summary is gone, run 2 wrote none
+
+
 def test_cli_relaunches_a_command_with_placeholders(tmp_path):
     marker = tmp_path / "count"
     script = (
