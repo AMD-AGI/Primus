@@ -49,7 +49,10 @@ config decides. Preset: `primus/configs/models/diffusion/flux2_klein_diffusers.y
   and the transformer takes no text mask. The adapter passes every text row, so a batch whose text mask has padding (a data
   source that zero-padded short prompts to a common length) is refused: the prompt would train on another conditioning than
   inference uses, and a sample's prediction would depend on the other prompts of its batch. A cache must hold the full 512
-  encoder rows of every prompt, padding rows included. The `synthetic_latents` source (all-true mask) is not affected.
+  encoder rows of every prompt, padding rows included. The `synthetic_latents` source (all-true mask) is not affected, and
+  neither is an `online` encoder that pads with non-zero rows and returns its tokenizer mask (only masked-out rows that are
+  all zero count as padding). The refusal only sees padding inside a batch: a batch of one, or prompts of equal length, never
+  show it, so a text length other than 512 is also warned about once per run (outside `synthetic_latents`).
 * FLUX.2 dev training has no in-tree `guidance` source (no data source provides `batch["guidance"]`; Flux-1 dev has the
   same gap), and the dev shape is about 32B parameters (inferred from the diffusers defaults), which does not fit a
   1-GPU AdamW run. Use the Klein shape for single-GPU runs.

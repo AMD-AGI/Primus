@@ -206,6 +206,63 @@ def test_conditioning_adapter_refuses_a_text_mask_with_padding():
     assert finish_batch({**raw, "text_mask": full}, resolve_adapter(m, "auto"))["conditioning"]
 
 
+def test_conditioning_adapter_accepts_masked_out_rows_that_are_not_zero():
+    """The ``online`` source passes the encoder's embeddings with the tokenizer attention mask, and an encoder may pad
+    with non-zero rows: the stock pipeline passes those 512 rows too, so masked-out rows that are not zero are not
+    padding. Only masked-out rows that are all zero (a data source's zero padding) are refused, and they are counted.
+    """
+    from primus.backends.diffusion.diffusers.data.latents import (
+        finish_batch,
+        resolve_adapter,
+    )
+
+    m = tiny()
+    g = torch.Generator().manual_seed(5)
+    dim = DEV["joint_attention_dim"]
+    text = torch.randn(2, 5, dim, generator=g)  # every row non-zero, as an encoder that pads with real values
+    mask = torch.ones(2, 5, dtype=torch.bool)
+    mask[0, 3:] = False  # the tokenizer mask: the first prompt has 3 tokens
+    raw = {"latents": torch.randn(2, 16, 4, 6, generator=g), "text_embeds": text, "text_mask": mask}
+    out = finish_batch(dict(raw), resolve_adapter(m, "auto"))  # the online source's path
+    assert out["conditioning"]["encoder_hidden_states"].shape == (2, 5, dim)
+    m.conditioning_adapter().adapt({**raw, "prompt_embeds": text, "prompt_embeds_mask": mask.long()})
+    zeroed = text.clone()
+    zeroed[0, 4] = 0  # one masked-out row that is real zero padding
+    with pytest.raises(ValueError, match=r"text mask has padding \(1 of 10 rows"):
+        finish_batch({**raw, "text_embeds": zeroed}, resolve_adapter(m, "auto"))
+
+
+def test_conditioning_adapter_warns_once_about_a_text_length_other_than_512(caplog):
+    """A batch of one, or prompts of equal length, give an all-true mask: the padding refusal sees nothing, so a trimmed
+    cache would train on another conditioning than inference uses. The adapter warns once about the length instead.
+    """
+    import logging
+
+    dim = DEV["joint_attention_dim"]
+    latents = torch.randn(1, 16, 4, 6)
+    name = "primus.backends.diffusion.diffusers.models.flux2.conditioning"
+    for mask_kind in ("none", "all_true"):  # a batch of one: nothing to refuse
+        ad = tiny().conditioning_adapter()
+        raw = {"latents": latents, "prompt_embeds": torch.randn(1, 100, dim)}
+        if mask_kind == "all_true":
+            raw["prompt_embeds_mask"] = torch.ones(1, 100, dtype=torch.bool)
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger=name):
+            ad.adapt(raw)
+            ad.adapt(raw)  # once per adapter
+        warned = [r for r in caplog.records if r.name == name and "max_sequence_length 512" in r.getMessage()]
+        assert len(warned) == 1 and "100 rows" in warned[0].getMessage()
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger=name):
+        tiny().conditioning_adapter().adapt(
+            {"latents": latents, "prompt_embeds": torch.randn(1, 512, dim)}
+        )  # the pipeline's length
+        tiny().conditioning_adapter(vae_layout=True).adapt(
+            {"latents": torch.randn(1, 4, 4, 6), "prompt_embeds": torch.randn(1, 100, dim)}
+        )  # synthetic_latents: random text of a configured length
+    assert not [r for r in caplog.records if r.name == name]
+
+
 def test_vae_layout_latents_are_refused_for_datasets_and_kept_for_synthetic_latents():
     """A VAE-layout tensor (``in_channels // 4`` channels) has not been batch-norm normalized: a dataset that holds it
     is refused instead of trained on silently. The ``synthetic_latents`` source (random values) builds the adapter
