@@ -49,15 +49,16 @@ def load_pretrained_strict(model_cls, path, *, subfolder=None, **kwargs):
             )
         raise ValueError(
             f"the checkpoint at {where} does not match {model_cls.__name__}: " + "; ".join(parts) + ". "
-            "Training would start from uninitialised or dropped weights. Check load_from_pretrained_path and "
-            "subfolder (a transformer checkpoint of this model, saved by diffusers or by Primus)."
+            "The model would run with uninitialised or dropped weights. Check the checkpoint path "
+            "(load_from_pretrained_path; model_path for the generate CLI) and subfolder (a transformer "
+            "checkpoint of this model, saved by diffusers or by Primus)."
         )
     on_meta = [name for name, tensor in model.state_dict().items() if tensor.is_meta]
     if on_meta:
         raise ValueError(
             f"the checkpoint at {where} does not match {model_cls.__name__}: {len(on_meta)} tensor(s) left on the "
             "meta device after loading, which no checkpoint file supplied (a sharded checkpoint whose index lists "
-            f"a tensor that its shard lacks): {_names(on_meta)}. Training would start from uninitialised weights. "
+            f"a tensor that its shard lacks): {_names(on_meta)}. The model would run with uninitialised weights. "
             "Check that every shard file named in the index is complete."
         )
     log_rank_0(

@@ -47,8 +47,12 @@ def test_a_clean_checkpoint_loads_and_the_counts_are_logged(tmp_path, monkeypatc
 def test_a_refusal_names_the_checkpoint_and_the_subfolder(tmp_path):
     ckpt.save_stock(WanTransformer3DModel(**CFG), tmp_path / "transformer", "single")
     ckpt.drop_key(tmp_path / "transformer")
-    with pytest.raises(ValueError, match=r"checkpoint at .* \(subfolder 'transformer'\) does not match Wan"):
+    with pytest.raises(
+        ValueError, match=r"checkpoint at .* \(subfolder 'transformer'\) does not match Wan"
+    ) as e:
         load_pretrained_strict(WanTransformer3DModel, str(tmp_path), subfolder="transformer")
+    # the generate CLI reaches the same loader through its own key; the message must not speak of training only
+    assert "model_path" in str(e.value) and "Training would start" not in str(e.value)
 
 
 def test_a_shard_that_lacks_a_tensor_its_index_lists_is_refused(tmp_path):
