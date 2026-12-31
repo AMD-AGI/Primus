@@ -1,0 +1,86 @@
+###############################################################################
+# Copyright (c) 2026, Advanced Micro Devices, Inc.
+#
+# See LICENSE for license information.
+###############################################################################
+
+"""``load_pretrained_strict``: stock ``from_pretrained`` plus a refusal of any key mismatch (CPU, tiny Wan)."""
+
+import os
+
+import pytest
+
+torch = pytest.importorskip("torch")
+# requires-diffusers: collected only when diffusers imports (see conftest.py)
+
+from diffusers import WanTransformer3DModel  # noqa: E402
+from safetensors.torch import load_file, save_file  # noqa: E402
+
+from primus.backends.diffusion.diffusers.interface import (  # noqa: E402
+    PrimusDiffusionModel,
+)
+from primus.backends.diffusion.diffusers.models import _loading  # noqa: E402
+from primus.backends.diffusion.diffusers.models._loading import (  # noqa: E402
+    load_pretrained_strict,
+)
+from tests.unit_tests.backends.diffusion.diffusers.models import (  # noqa: E402
+    checkpoint_edit as ckpt,
+)
+
+CFG = dict(
+    patch_size=(1, 2, 2), num_attention_heads=2, attention_head_dim=16, in_channels=4, out_channels=4, text_dim=16,
+    freq_dim=16, ffn_dim=32, num_layers=2,
+)  # fmt: skip
+
+
+def test_a_clean_checkpoint_loads_and_the_counts_are_logged(tmp_path, monkeypatch):
+    lines = []
+    monkeypatch.setattr(_loading, "log_rank_0", lines.append)
+    model = WanTransformer3DModel(**CFG)
+    ckpt.save_stock(model, tmp_path, "single")
+    loaded = load_pretrained_strict(WanTransformer3DModel, str(tmp_path), torch_dtype=torch.bfloat16)
+    assert isinstance(loaded, WanTransformer3DModel) and loaded.dtype == torch.bfloat16
+    assert len(lines) == 1
+    assert f"loaded {len(model.state_dict())} tensors" in lines[0] and "0 missing, 0 unexpected" in lines[0]
+
+
+def test_a_refusal_names_the_checkpoint_and_the_subfolder(tmp_path):
+    ckpt.save_stock(WanTransformer3DModel(**CFG), tmp_path / "transformer", "single")
+    ckpt.drop_key(tmp_path / "transformer")
+    with pytest.raises(ValueError, match=r"checkpoint at .* \(subfolder 'transformer'\) does not match Wan"):
+        load_pretrained_strict(WanTransformer3DModel, str(tmp_path), subfolder="transformer")
+
+
+def test_long_key_lists_are_cut_with_a_count():
+    assert _loading._names(["b", "a"]) == "'a', 'b'"
+    names = _loading._names([f"k{i:02d}" for i in range(_loading._SHOWN + 3)])
+    assert names.endswith("'k07', and 3 more") and names.count("'") == 2 * _loading._SHOWN
+
+
+def test_a_shape_mismatch_is_still_refused(tmp_path):
+    ckpt.save_stock(WanTransformer3DModel(**CFG), tmp_path, "single")
+    path = os.path.join(tmp_path, "diffusion_pytorch_model.safetensors")
+    tensors = load_file(path)
+    tensors["proj_out.weight"] = torch.zeros(3, 3)
+    save_file(tensors, path, metadata={"format": "pt"})
+    with pytest.raises((RuntimeError, ValueError), match="size mismatch|expected shape"):
+        load_pretrained_strict(WanTransformer3DModel, str(tmp_path))
+
+
+@pytest.mark.parametrize("sub", ["", "transformer"])
+@pytest.mark.parametrize("layout", ["single", "sharded"])
+def test_the_default_load_of_a_registered_model_refuses_bad_keys(isolated_registry, tmp_path, layout, sub):
+    """A model registered with ``register_model`` and no ``load`` of its own gets ``PrimusDiffusionModel.load``: it
+    refuses a checkpoint with a missing or an extra key, naming it, and loads a clean one."""
+
+    class ToyWan(PrimusDiffusionModel, WanTransformer3DModel):
+        pass
+
+    isolated_registry.register_model(WanTransformer3DModel, name="toy-default-load")(ToyWan)
+    cls = isolated_registry.get_by_name("toy-default-load").primus_cls
+    assert "load" not in vars(cls)  # the inherited default, not an override
+
+    def load(path):
+        return cls.load({"load_from_pretrained_path": path, "subfolder": sub or None})
+
+    ckpt.check_strict_load(load, WanTransformer3DModel(**CFG), tmp_path, layout, sub=sub)

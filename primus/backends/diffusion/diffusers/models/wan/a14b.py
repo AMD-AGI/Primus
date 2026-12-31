@@ -53,6 +53,7 @@ from typing import Mapping, Optional, Tuple
 from diffusers import WanTransformer3DModel
 
 from primus.backends.diffusion.diffusers.interface import Capabilities
+from primus.backends.diffusion.diffusers.models._loading import load_pretrained_strict
 from primus.backends.diffusion.diffusers.models._subfolder import resolve_subfolder
 from primus.backends.diffusion.diffusers.models.wan.model import (
     NUM_TRAIN_TIMESTEPS,
@@ -202,15 +203,19 @@ class PrimusWan22A14BTransformer(PrimusWanTransformer):
     # ---- loading -------------------------------------------------------------------------------------
     @classmethod
     def load(cls, config, torch_dtype=None) -> "PrimusWan22A14BTransformer":
-        """``from_pretrained`` of the chosen expert.
+        """``from_pretrained`` of the chosen expert. A checkpoint whose keys differ from the model's (missing or
+        unexpected) is refused, see :func:`load_pretrained_strict`.
 
         ``config``: ``load_from_pretrained_path`` (a Wan 2.2 A14B diffusers pipeline directory or hub id, or a bare
         expert directory such as a previous run's ``final/``), ``stage`` (required), ``boundary_ratio`` (explicit,
         else the sidecar of a bare expert directory, else the pipeline's ``model_index.json``), ``subfolder``
         (explicit wins; by default ``transformer`` for ``high_noise`` and ``transformer_2`` for ``low_noise``; the
-        stock name of the other expert is refused), ``sigma_window_mode``. Any other key is refused. A bare stock
-        expert folder (``.../transformer`` or ``.../transformer_2`` under a ``model_index.json``, without a
-        ``primus_wan.json``) is the expert its name says; a ``stage`` of the other expert is refused.
+        stock name of the other expert is refused when ``<path>/model_index.json`` lists a ``transformer_2`` or
+        cannot be read, as for a hub id, and used as given when that index is readable and lists none, as in a Wan 2.1
+        pipeline), ``sigma_window_mode``. Any other key is refused. A bare stock
+        expert folder (``.../transformer`` or ``.../transformer_2`` under a ``model_index.json`` that lists
+        ``transformer_2``, without a ``primus_wan.json``) is the expert its name says; a ``stage`` of the other expert
+        is refused.
         """
         unknown = sorted(set(config) - set(CONFIG_KEYS))
         if unknown:
@@ -232,12 +237,14 @@ class PrimusWan22A14BTransformer(PrimusWanTransformer):
                 f"model.config.stage is required for wan2_2_a14b and must be one of {list(STAGES)}, got {stage!r}"
             )
         explicit = config.get("subfolder")
+        index = os.path.join(str(path), "model_index.json")
         for other, name in SUBFOLDER.items():
-            if explicit == name and other != stage:
+            # a pipeline whose index is readable and lists no second expert has no other expert: explicit wins
+            if explicit == name and other != stage and _reads_two_experts(index) is not False:
                 raise ValueError(
-                    f"model.config.subfolder {explicit!r} is the {other} expert of a Wan 2.2 A14B pipeline, but "
-                    f"model.config.stage is {stage}: it would train the {other} weights as the {stage} expert. "
-                    f"Remove subfolder (the stage picks {SUBFOLDER[stage]!r}) or set stage: {other}"
+                    f"model.config.subfolder {explicit!r} is the folder of the {other} expert in a Wan 2.2 A14B "
+                    f"pipeline, but model.config.stage is {stage}: it would train the {other} weights as the "
+                    f"{stage} expert. Remove subfolder (the stage picks {SUBFOLDER[stage]!r}) or set stage: {other}"
                 )
         subfolder = resolve_subfolder(path, config.get("subfolder"))
         named = None if subfolder else _stock_expert_stage(str(path))
@@ -255,7 +262,7 @@ class PrimusWan22A14BTransformer(PrimusWanTransformer):
             ):
                 raise ValueError(f"{path} has no {subfolder}/config.json (the {stage} expert)")
         kwargs = {"torch_dtype": torch_dtype} if torch_dtype is not None else {}
-        model = cls.from_pretrained(path, subfolder=subfolder, **kwargs)
+        model = load_pretrained_strict(cls, path, subfolder=subfolder, **kwargs)
         directory = os.path.join(str(path), subfolder or "")
         sidecar = os.path.join(directory, SIDECAR)
         if os.path.isfile(sidecar):  # a checkpoint saved by this path
@@ -290,13 +297,33 @@ class PrimusWan22A14BTransformer(PrimusWanTransformer):
 
 def _stock_expert_stage(path: str) -> Optional[str]:
     """The expert a bare expert directory holds by its name: ``transformer`` is ``high_noise`` and ``transformer_2``
-    ``low_noise`` when the directory sits under a pipeline's ``model_index.json`` and has no ``primus_wan.json``
-    (a stock folder: nothing but its name says which expert it is). ``None`` for any other directory."""
+    ``low_noise`` when the directory sits under a Wan 2.2 A14B pipeline's ``model_index.json`` (one that lists
+    ``transformer_2``) and has no ``primus_wan.json`` (a stock folder: nothing but its name says which expert it is).
+    ``None`` for any other directory, a single-expert pipeline's ``transformer`` included."""
     folder = os.path.abspath(path)
     stage = {name: stage for stage, name in SUBFOLDER.items()}.get(os.path.basename(folder))
     if stage is None or os.path.isfile(os.path.join(folder, SIDECAR)):
         return None
-    return stage if os.path.isfile(os.path.join(os.path.dirname(folder), "model_index.json")) else None
+    return stage if _lists_two_experts(os.path.join(os.path.dirname(folder), "model_index.json")) else None
+
+
+def _reads_two_experts(index: str) -> Optional[bool]:
+    """What a pipeline's ``model_index.json`` says about a second expert: ``True`` when it lists ``transformer_2``
+    with a class (a Wan 2.2 A14B pipeline), ``False`` when it is readable and lists none (a Wan 2.1 pipeline has no
+    such entry, a single-expert Wan 2.2 one lists it as ``[null, null]``), ``None`` when it cannot be read (no
+    file, as for a hub id, or not a JSON object)."""
+    try:
+        with open(index) as f:
+            entry = json.load(f).get("transformer_2")
+    except (OSError, ValueError, AttributeError):
+        return None
+    return isinstance(entry, (list, tuple)) and bool(entry) and entry[0] is not None
+
+
+def _lists_two_experts(index: str) -> bool:
+    """Whether a pipeline's ``model_index.json`` names a second expert (:func:`_reads_two_experts` is ``True``).
+    ``False`` for a missing or unreadable file."""
+    return _reads_two_experts(index) is True
 
 
 def _pipeline_boundary_ratio(path: str) -> Optional[float]:

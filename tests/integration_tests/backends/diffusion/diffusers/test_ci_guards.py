@@ -259,3 +259,29 @@ def test_collection_finish_stops_the_session_only_under_require_gpu(tmp_path, mo
         and "test_x.py" in info.value.msg
         and "collected no tests" in info.value.msg
     )
+    assert _names_the_isolated_install(info.value.msg)
+
+
+def _names_the_isolated_install(text):
+    """The install a message names leaves the image's torch and torchao alone: constraints, no dependencies, no -r."""
+    return (
+        "pip install --no-deps -c primus/backends/diffusion/diffusers/requirements.txt" in text
+        and "diffusers transformers peft" in text
+        and " -r " not in text
+    )
+
+
+def test_a_missing_diffusers_skips_every_test_with_a_reason_that_names_the_isolated_install(monkeypatch):
+    monkeypatch.setattr(guards, "_HAVE_DIFFUSERS", False)
+    monkeypatch.setattr(guards, "gpu_count", lambda: 0)
+    markers = []
+    item = SimpleNamespace(
+        fspath=_HERE / "test_x.py",
+        stash={},
+        add_marker=markers.append,
+        get_closest_marker=lambda name: None,
+    )
+    guards.pytest_collection_modifyitems(SimpleNamespace(), [item])
+    assert "diffusers is not installed" in item.stash[guards._HW_SKIP]
+    assert _names_the_isolated_install(item.stash[guards._HW_SKIP])
+    assert markers[0].kwargs["reason"] == item.stash[guards._HW_SKIP]

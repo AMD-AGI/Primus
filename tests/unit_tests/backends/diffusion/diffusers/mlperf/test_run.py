@@ -750,7 +750,7 @@ def test_on_setup_validates_early(train_ds, val_ds, fresh_options):
     options.load({SECTION: MLPERF, "primus_diffusion_objective": {"shift": 3.0}})
     with pytest.raises(ValueError, match="primus_diffusion_objective.shift"):
         cb.on_setup(ok)
-    # a bf16 reduce is disclosed under FSDP2 but the replicated shardings have no reduce-scatter: refused before the model is built
+    # a bf16 reduce is disclosed under FSDP2 but the disclosure says fp32 for the replicated shardings: refused before the model is built
     options.load(
         {SECTION: MLPERF, "primus_diffusion_parallel": {"sharding": "zero1", "reduce_dtype": "bfloat16"}}
     )
@@ -905,23 +905,25 @@ def test_log_exists_append_lets_a_run_append_to_a_log_that_already_holds_one(tmp
         _drop_mllog_handlers(keep=before)
 
 
-def test_only_global_rank_zero_looks_at_the_log(tmp_path, fresh_options, monkeypatch):
-    """Rank 0 is the only writer. Another rank that looked would refuse the header rank 0 writes meanwhile."""
+def test_every_rank_refuses_a_log_that_already_holds_a_run_at_setup(tmp_path, fresh_options, monkeypatch):
+    """Setup runs before the process group exists: a refusal on rank 0 alone would stop only the ranks on its node, and
+    the other nodes would fail at their first collective with an error that names no cause."""
     pytest.importorskip("mlperf_logging")
     log = tmp_path / "mlperf.log"
     log.write_text(':::MLLOG {"key": "run_start"}\n')
     options.load({SECTION: {**MLPERF, "output_file": str(log)}})
-    # setup runs before the process group exists: the rank the launcher gave the trainer says which rank this is
-    MLPerfCallback().on_setup(_setup_trainer(module_rank=3))
-    with pytest.raises(ValueError, match=r"already holds a log"):
-        MLPerfCallback().on_setup(_setup_trainer(module_rank=0))
-    # with a process group, its rank decides
+    for rank in (0, 1, 3):
+        with pytest.raises(ValueError, match=r"already holds a log"):
+            MLPerfCallback().on_setup(_setup_trainer(module_rank=rank))
+    # with a process group the rank does not matter either
     monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
-    monkeypatch.setattr(torch.distributed, "get_rank", lambda *a, **k: 3)
-    MLPerfCallback().on_setup(_setup_trainer(module_rank=0))
-    monkeypatch.setattr(torch.distributed, "get_rank", lambda *a, **k: 0)
-    with pytest.raises(ValueError, match=r"already holds a log"):
-        MLPerfCallback().on_setup(_setup_trainer(module_rank=3))
+    for rank in (0, 3):
+        monkeypatch.setattr(torch.distributed, "get_rank", lambda *a, _r=rank, **k: _r)
+        with pytest.raises(ValueError, match=r"already holds a log"):
+            MLPerfCallback().on_setup(_setup_trainer(module_rank=rank))
+    # log_exists: append skips the check on every rank
+    options.load({SECTION: {**MLPERF, "output_file": str(log), "log_exists": "append"}})
+    MLPerfCallback().on_setup(_setup_trainer(module_rank=3))
 
 
 def _mllog_logger():
@@ -989,6 +991,76 @@ def test_with_the_default_the_second_trial_on_one_log_file_is_refused(
     with pytest.raises(ValueError, match=r"already holds a log"):
         _launcher_trial(train_ds, val_ds, path, "refuse")
     assert _log_keys(path.read_bytes()).count("run_start") == 1  # the refused trial wrote nothing
+
+
+def _watch_barriers(monkeypatch, order, late_rank_check=None):
+    """Record the barriers of ``on_train_begin``. At the first one run ``late_rank_check``, the setup check of a rank
+    that is slower than rank 0: it has not reached the barrier yet, so it runs before what follows the barrier.
+    """
+    from primus.backends.diffusion.diffusers.mlperf import callback as callback_module
+
+    def barrier():
+        order.append("barrier")
+        if late_rank_check is not None and order.count("barrier") == 1:
+            late_rank_check()
+            order.append("late rank passed")
+
+    monkeypatch.setattr(callback_module, "_barrier", barrier)
+
+
+def test_a_slow_rank_checks_the_log_before_rank_0_opens_it(
+    train_ds, val_ds, tmp_path, fresh_options, monkeypatch
+):
+    """Rank 0 opens the log only after a barrier that every rank reaches after its setup check, so a rank that is slower
+    than rank 0 cannot refuse the header rank 0 has just written."""
+    pytest.importorskip("mlperf_logging")
+    path = tmp_path / "mlperf.log"
+    order = []
+    _watch_barriers(monkeypatch, order, lambda: MLPerfCallback().on_setup(_setup_trainer(module_rank=1)))
+
+    def factory(cfg, trainer):
+        order.append("open")
+        return ml.open_logger(cfg.output_file)
+
+    loop, cb, *_ = build(
+        train_ds, val_ds, mlperf={"target_eval_loss": 1e9, "output_file": str(path)}, factory=factory
+    )
+    try:
+        cb.on_setup(_setup_trainer())
+        loop.run(resume=False)
+    finally:
+        _drop_mllog_handlers()
+    # the second barrier ends the warm-up
+    assert order == ["barrier", "late rank passed", "open", "barrier"], order
+    # a check after rank 0's header would refuse
+    with pytest.raises(ValueError, match=r"already holds a log"):
+        MLPerfCallback().on_setup(_setup_trainer(module_rank=1))
+
+
+def test_log_exists_append_opens_the_log_without_the_barrier_before_it(
+    train_ds, val_ds, tmp_path, fresh_options, monkeypatch
+):
+    pytest.importorskip("mlperf_logging")
+    path = tmp_path / "mlperf.log"
+    path.write_text(':::MLLOG {"key": "run_start"}\n')
+    order = []
+    _watch_barriers(monkeypatch, order)
+
+    def factory(cfg, trainer):
+        order.append("open")
+        return ml.open_logger(cfg.output_file)
+
+    loop, cb, *_ = build(
+        train_ds,
+        val_ds,
+        mlperf={"target_eval_loss": 1e9, "output_file": str(path), "log_exists": "append"},
+        factory=factory,
+    )
+    try:
+        loop.run(resume=False)
+    finally:
+        _drop_mllog_handlers()
+    assert order == ["open", "barrier"], order  # only the barrier that ends the warm-up
 
 
 @pytest.mark.parametrize(

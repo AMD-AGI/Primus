@@ -71,8 +71,12 @@ def test_unmet_pins_are_a_collection_error_with_the_option(pins, tmp_path):
 
 def test_missing_diffusers_is_a_collection_error_with_the_option(pins, tmp_path):
     pins(have_diffusers=False)
-    with pytest.raises(pytest.Collector.CollectError, match="diffusers is not installed"):
+    with pytest.raises(pytest.Collector.CollectError, match="diffusers is not installed") as info:
         backend_conftest.pytest_ignore_collect(_module(tmp_path, "test_marked.py", True), _Config(True))
+    # The install it names leaves the image's torch and torchao alone: constraints, no dependencies, no -r.
+    message = str(info.value)
+    assert "pip install --no-deps -c primus/backends/diffusion/diffusers/requirements.txt" in message
+    assert message.endswith("diffusers transformers peft)") and " -r " not in message
 
 
 def test_modules_without_the_marker_are_never_an_error(pins, tmp_path):

@@ -10,11 +10,13 @@ Prompt -> image / video from a Primus export (or ``final/``) directory, optional
 YAML holds the ``primus_diffusion_generate`` section (and optionally ``primus_diffusion_sampler``); ``--set`` overrides
 a key of the generate section (the value is read as YAML: ``--set seed=3 --set prompt="a red fox"``). No environment
 variables are read. Step checkpoints (DCP) are not read: use the diffusers-format ``final/`` directory or the export.
+Standard output holds the saved paths, one per line; log lines go to standard error.
 """
 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import sys
 from typing import List, Optional
 
@@ -56,8 +58,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
 
     cfg = build_config(parse_args(argv))
-    model, pipe = load_model(cfg), load_pipeline(cfg)
-    paths = write_outputs(generate(model, pipe, cfg), cfg)
+    # The Primus logger is not set up here and then writes to standard output, where the paths go.
+    with contextlib.redirect_stdout(sys.stderr):
+        model, pipe = load_model(cfg), load_pipeline(cfg)
+        paths = write_outputs(generate(model, pipe, cfg), cfg)
     print("\n".join(paths))
     return 0
 

@@ -425,12 +425,13 @@ class Precision:
             if not self.band:
                 inert += [(key, "mxfp4_sensitive_layers is off") for key in _BAND_KEYS]
         if not {"fp8", "mxfp8"} & set(modes):
-            # the FP8 of an MXFP4 recipe (the sensitive band, the fp8 backward) is tensorwise hybrid, whatever fp8_format says
+            # the FP8 of an MXFP4 recipe (the sensitive band, the fp8 backward) is tensorwise hybrid, whatever fp8_format says;
+            # without an MXFP4 linear neither runs, so there is no FP8 to name
             fixed = [
                 name
                 for name, on in (
-                    ("the sensitive band", self.band and self.band_precision == "tw_fp8"),
-                    ("the fp8 backward", self.mxfp4_backward == "fp8"),
+                    ("the sensitive band", mx4 and self.band and self.band_precision == "tw_fp8"),
+                    ("the fp8 backward", mx4 and self.mxfp4_backward == "fp8"),
                 )
                 if on
             ]

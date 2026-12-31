@@ -126,17 +126,18 @@ def test_the_base_load_accepts_ep_slice():
 
     assert "ep_slice" in inspect.signature(PrimusDiffusionModel.load).parameters
 
+    seen, built = {}, torch.nn.Linear(1, 1)
+
     class M(PrimusDiffusionModel):
         @classmethod
         def from_pretrained(cls, path, subfolder=None, **kw):
-            return ("built", path, kw)
+            seen.update(path=path, kw=kw)
+            # the default load asks for the loading info and refuses a checkpoint whose keys differ
+            return built, {"missing_keys": [], "unexpected_keys": []}
 
     out = M.load({"load_from_pretrained_path": "p"}, torch_dtype=torch.float32, ep_slice=(1, 2))
-    assert out == (
-        "built",
-        "p",
-        {"torch_dtype": torch.float32},
-    )  # ignored: the full model, apply_ep slices it
+    assert out is built  # ignored: the full model, apply_ep slices it
+    assert seen == {"path": "p", "kw": {"torch_dtype": torch.float32, "output_loading_info": True}}
 
 
 # ---------------------------------------------------------------- refusals and pins at ep_size 1

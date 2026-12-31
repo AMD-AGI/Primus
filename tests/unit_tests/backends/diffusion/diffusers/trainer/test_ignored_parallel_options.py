@@ -18,7 +18,12 @@ torch = pytest.importorskip("torch")
 
 from primus.backends.diffusion.diffusers import components  # noqa: E402
 from primus.backends.diffusion.diffusers.args import DiffusersArgBuilder  # noqa: E402
-from primus.backends.diffusion.diffusers.distributed import ddp, fsdp  # noqa: E402
+from primus.backends.diffusion.diffusers.distributed import (  # noqa: E402
+    ddp,
+    flat_buckets,
+    fsdp,
+    state,
+)
 from primus.backends.diffusion.diffusers.trainer import DiffusersTrainer  # noqa: E402
 
 TRAINER_LOGGER = "primus.backends.diffusion.diffusers.trainer.trainer"
@@ -148,6 +153,85 @@ def test_zero1_flat_reads_reduce_dtype_so_it_is_not_called_ignored(fresh_options
     messages = _warned(caplog, "ignored")
     assert len(messages) == 1 and "no_reshard_units ignored" in messages[0]
     assert "reduce_dtype" not in messages[0] and "sharding: zero1_flat" in messages[0]
+
+
+def _flat_hooks(fresh_options, caplog, parallel, mesh):
+    """What the FSDP hook and the flat hook answer, and say, for ``parallel`` with or without a device mesh."""
+    import types
+
+    components.load_all()
+    fresh_options.load({"primus_diffusion_parallel": parallel})
+    fresh_options.validate()
+    state.set_parallel_mesh(
+        types.SimpleNamespace(mesh=object(), dims=types.SimpleNamespace(dp_replicate=1, cp=1))
+        if mesh
+        else None
+    )
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="primus.backends.diffusion.diffusers.distributed"):
+        answers = (fsdp.FsdpBuildHook().applies(None, None), flat_buckets.FlatBuildHook().applies(None, None))
+    return answers, _warned(caplog, "ignored")
+
+
+def test_zero1_flat_in_one_process_says_that_reduce_dtype_is_ignored(fresh_options, caplog):
+    """The flat buckets are built only with a device mesh. The FSDP hook leaves ``reduce_dtype`` out of its warning because
+    the layout reads it, so in one process (no mesh) the flat hook says that nothing does, as the FSDP hook does for the
+    keys it does not read.
+    """
+    parallel = {"sharding": "zero1_flat", "reduce_dtype": "bfloat16", "no_reshard_units": [0]}
+    answers, messages = _flat_hooks(fresh_options, caplog, parallel, mesh=False)
+    assert answers == (False, False)
+    assert sorted(messages) == [
+        "primus_diffusion_parallel.no_reshard_units ignored: sharding: zero1_flat does not use FSDP",
+        "primus_diffusion_parallel.reduce_dtype ignored: zero1_flat is not applied (no device mesh, single process)",
+    ]
+    # an unset key is not named
+    answers, messages = _flat_hooks(fresh_options, caplog, {"sharding": "zero1_flat"}, mesh=False)
+    assert answers == (False, False) and messages == []
+
+
+def test_zero1_flat_in_one_process_says_that_the_copy_engine_keys_are_ignored(fresh_options, caplog):
+    """The copy-engine all-gather is attached to the flat buckets, which are built only with a device mesh: in one process
+    ``all_gather_backend`` and ``sdma_modules`` are ignored like ``reduce_dtype``, and one line names the three.
+    """
+    parallel = {
+        "sharding": "zero1_flat",
+        "reduce_dtype": "bfloat16",
+        "all_gather_backend": "rccl_sdma",
+        "sdma_modules": ["flat"],
+        "bf16_all_gather": "blocks",
+    }
+    answers, messages = _flat_hooks(fresh_options, caplog, parallel, mesh=False)
+    assert answers == (False, False)
+    assert sorted(messages) == [
+        "primus_diffusion_parallel.bf16_all_gather ignored: sharding: zero1_flat does not use FSDP",
+        "primus_diffusion_parallel.reduce_dtype, all_gather_backend, sdma_modules ignored: "
+        "zero1_flat is not applied (no device mesh, single process)",
+    ]
+    # with a device mesh the keys are read: only the FSDP-only key is named
+    answers, messages = _flat_hooks(fresh_options, caplog, parallel, mesh=True)
+    assert answers == (False, True)
+    assert messages == [
+        "primus_diffusion_parallel.bf16_all_gather ignored: sharding: zero1_flat does not use FSDP"
+    ]
+
+
+def test_zero1_flat_with_a_device_mesh_reads_reduce_dtype_and_says_nothing_of_it(fresh_options, caplog):
+    parallel = {"sharding": "zero1_flat", "reduce_dtype": "bfloat16", "no_reshard_units": [0]}
+    answers, messages = _flat_hooks(fresh_options, caplog, parallel, mesh=True)
+    assert answers == (False, True)  # the flat hook builds the buckets, which read the key
+    assert messages == [
+        "primus_diffusion_parallel.no_reshard_units ignored: sharding: zero1_flat does not use FSDP"
+    ]
+
+
+@pytest.mark.parametrize("sharding", ["zero3", "ddp", "zero1"])
+def test_the_flat_hook_says_nothing_under_another_sharding(fresh_options, caplog, sharding):
+    answers, messages = _flat_hooks(
+        fresh_options, caplog, {"sharding": sharding, "reduce_dtype": "bfloat16"}, mesh=False
+    )
+    assert answers[1] is False
+    assert not [m for m in messages if "zero1_flat" in m]
 
 
 def test_zero1_flat_reads_the_copy_engine_keys_so_they_are_not_called_ignored(fresh_options, caplog):

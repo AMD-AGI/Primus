@@ -451,15 +451,16 @@ def test_meta_strict_refuses_a_checkpoint_that_is_not_a_local_safetensors_direct
 
 
 def test_meta_auto_falls_back_to_the_full_build_for_a_non_safetensors_checkpoint(tmp_path, monkeypatch):
-    seen = {}
+    seen, full = {}, torch.nn.Linear(1, 1)
 
     def fake_from_pretrained(cls, path, **kwargs):
         seen["path"] = path
-        return "the full model"
+        # the strict loader asks for the loading info and refuses a checkpoint whose keys differ
+        return full, {"missing_keys": [], "unexpected_keys": []}
 
     monkeypatch.setattr(PrimusWanTransformer, "from_pretrained", classmethod(fake_from_pretrained))
     config = {"load_from_pretrained_path": str(tmp_path / "hub_like"), "subfolder": ""}
-    assert PrimusWanTransformer.load(dict(config), torch.float32, meta=True) == "the full model"
+    assert PrimusWanTransformer.load(dict(config), torch.float32, meta=True) is full
     assert seen["path"] == str(tmp_path / "hub_like")
 
 
@@ -476,7 +477,7 @@ def test_the_nucleus_default_load_is_the_legacy_global_rng_build():
         assert _same(a, b), k
 
 
-def test_the_wan_pretrained_default_load_is_the_stock_from_pretrained(tmp_path):
+def test_the_wan_pretrained_default_load_reproduces_the_saved_weights(tmp_path):
     ref, config = _saved("wan", tmp_path)
     model = PrimusWanTransformer.load(dict(config), torch.float32)
     assert not hasattr(model, mb.META_ATTR)

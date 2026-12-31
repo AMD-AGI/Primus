@@ -517,6 +517,19 @@ def test_a_key_that_no_linear_reads_warns_once(caplog, monkeypatch):
             },
             "the FP8 of the sensitive band and the fp8 backward is tensorwise hybrid",
         ),
+        (  # no MXFP4 linear: the fp8 backward does not run, so the reason does not name it
+            {"linear": "mxfp6", "fp8_format": "hybrid", "mxfp4_backward": "fp8"},
+            "no linear runs fp8 or mxfp8",
+        ),
+        (  # an MXFP4 group next to the MXFP6 linears: the fp8 backward runs
+            {
+                "linear": "mxfp6",
+                "groups": {"attn": "mxfp4"},
+                "fp8_format": "hybrid",
+                "mxfp4_backward": "fp8",
+            },
+            "the FP8 of the fp8 backward is tensorwise hybrid",
+        ),
         (  # a bf16 band runs no FP8
             {
                 "linear": "mxfp4",

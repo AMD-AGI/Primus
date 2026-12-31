@@ -51,6 +51,7 @@ from primus.backends.diffusion.diffusers.interface import (
     TpSequencePlan,
 )
 from primus.backends.diffusion.diffusers.metrics import flops as flops_lib
+from primus.backends.diffusion.diffusers.models._loading import load_pretrained_strict
 from primus.backends.diffusion.diffusers.models._subfolder import resolve_subfolder
 from primus.backends.diffusion.diffusers.models.wan import fused_qkv
 from primus.backends.diffusion.diffusers.models.wan.conditioning import (
@@ -531,7 +532,8 @@ class PrimusWanTransformer(PrimusDiffusionModel, WanTransformer3DModel):
     @classmethod
     def load(cls, config, torch_dtype=None, meta=False) -> "PrimusWanTransformer":
         """``from_pretrained`` on a diffusers-format directory or hub id. ``subfolder``: see
-        :func:`resolve_subfolder` (an explicit value, ``''`` for none, wins).
+        :func:`resolve_subfolder` (an explicit value, ``''`` for none, wins). A checkpoint whose keys differ from
+        the model's (missing or unexpected) is refused, see :func:`load_pretrained_strict`.
 
         Without ``load_from_pretrained_path``: a random-init model from ``arch`` (``WanTransformer3DModel`` constructor
         overrides) and ``seed`` (both required). Every module draws from a generator seeded by ``(seed, module name)``
@@ -570,7 +572,7 @@ class PrimusWanTransformer(PrimusDiffusionModel, WanTransformer3DModel):
                         model._apply_sidecar(json.load(f))
                 return model
         kwargs = {"torch_dtype": torch_dtype} if torch_dtype is not None else {}
-        model = cls.from_pretrained(path, subfolder=subfolder, **kwargs)
+        model = load_pretrained_strict(cls, path, subfolder=subfolder, **kwargs)
         sidecar = os.path.join(str(path), subfolder or "", SIDECAR)
         if os.path.isfile(sidecar):  # a checkpoint saved by this path: restore the runtime settings
             with open(sidecar) as f:

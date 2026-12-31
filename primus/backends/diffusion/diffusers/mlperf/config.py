@@ -15,9 +15,10 @@
 ``train_samples``      1099776: asserted against the training set
 ``warmup_train_steps`` / ``warmup_val_steps``  steps run before RUN_START and then undone (no optimizer update)
 ``output_file``        the mllog file (default ``<training.output_dir>/mlperf_compliance.log``)
-``log_exists``         ``refuse`` (default): a log file that is not empty is refused, on global rank 0, at setup and where
-                       rank 0 opens it. ``append``: the run appends to it; only for a launcher that records the file
-                       size before each trial and cuts the trial's part out afterwards (``run_with_docker_slurm.sh``)
+``log_exists``         ``refuse`` (default): a log file that is not empty is refused, by every rank at setup and by
+                       rank 0 where it opens the file (after a barrier). ``append``: the run appends to it; only for a
+                       launcher that records the file size before each trial and cuts the trial's part out afterwards
+                       (``run_with_docker_slurm.sh``)
 ``clear_caches``       the cache_clear value the log states; set it to what the launcher really did (required)
 ``eval_batch_size``    micro-batch of the validation pass (default: ``primus_diffusion_data.batch_size``)
 ``warmup_text_len`` / ``warmup_latent_size``  256 / 32: shapes of the synthetic warm-up batches (no dataset is read)

@@ -44,14 +44,6 @@ def _rank() -> int:
     )
 
 
-def _global_rank(trainer: Any = None) -> int:
-    """The global rank: the process group's once there is one. Setup runs before the group exists, when ``_rank``
-    would answer 0 on every rank; then it is the rank the launcher gave the trainer (``module_rank``)."""
-    if torch.distributed.is_available() and torch.distributed.is_initialized():
-        return torch.distributed.get_rank()
-    return int(getattr(trainer, "module_rank", 0) or 0)
-
-
 def _barrier() -> None:
     if torch.distributed.is_available() and torch.distributed.is_initialized():
         torch.distributed.barrier()
@@ -120,30 +112,26 @@ class MLPerfCallback(BaseStepCallback):
         mllog, constants = mllog_utils.import_mllog()  # on every rank: a missing package fails everywhere
         if _rank() != 0:
             return mllog_utils.MLLog(_NullLogger(), constants)
-        return mllog_utils.open_logger(
-            MLPerfCallback._log_path(cfg, trainer.output_dir, trainer), mllog, constants
-        )
+        return mllog_utils.open_logger(MLPerfCallback._log_path(cfg, trainer.output_dir), mllog, constants)
 
     @staticmethod
-    def _log_path(cfg: MlperfConfig, output_dir: Optional[str], trainer: Any = None) -> str:
+    def _log_path(cfg: MlperfConfig, output_dir: Optional[str]) -> str:
         """The mllog file, from ``output_file`` or the default under ``training.output_dir``. It must be named. With
         ``log_exists: refuse`` (the default) it must also not hold a log already: mllog appends, so a relaunch that
         starts at step 0 would add a second header and ``RUN_START`` to the first run's log, and the checker rejects a
-        log with two. Global rank 0 is the only writer, so only it checks: at setup, and again where it opens the file
-        (the other ranks never open it). ``log_exists: append`` skips the check, for a launcher that records the file's
-        size before each trial and cuts the trial's part out afterwards."""
+        log with two. Every rank checks at setup, so that in a run of several nodes every rank refuses with this
+        message (setup runs before the process group exists; a refusal on rank 0 alone would stop only the ranks on
+        its node and leave the others to fail at their first collective, naming no cause). ``on_train_begin`` waits at
+        a barrier before rank 0 opens the file, so no rank can look at it after rank 0 has written the header.
+        ``log_exists: append`` skips the check and the barrier, for a launcher that records the file's size before
+        each trial and cuts the trial's part out afterwards."""
         path = cfg.output_file or (f"{output_dir}/mlperf_compliance.log" if output_dir else None)
         if not path:
             raise ValueError(
                 "MLPerf mode needs primus_diffusion_mlperf.output_file (or training.output_dir for the default "
                 "<output_dir>/mlperf_compliance.log)"
             )
-        if (
-            cfg.log_exists == "refuse"
-            and _global_rank(trainer) == 0
-            and os.path.exists(path)
-            and os.path.getsize(path) > 0
-        ):
+        if cfg.log_exists == "refuse" and os.path.exists(path) and os.path.getsize(path) > 0:
             raise ValueError(
                 f"the MLPerf log {path} already holds a log: a second run would append its header and RUN_START to "
                 "it, and the checker rejects a log with two. Remove the file, or set "
@@ -209,7 +197,7 @@ class MLPerfCallback(BaseStepCallback):
         output_dir = (sections.get("training") or {}).get("output_dir")
         if self._logger_factory is MLPerfCallback._open_logger:  # the default logger needs the package
             mllog_utils.import_mllog()  # on every rank: a missing package fails everywhere
-        self._log_path(cfg, output_dir, trainer)
+        self._log_path(cfg, output_dir)
         if bool((sections.get("checkpoint") or {}).get("resume", True)) and output_dir:
             from primus.backends.diffusion.diffusers.trainer.loop import (
                 latest_checkpoint,
@@ -264,11 +252,11 @@ class MLPerfCallback(BaseStepCallback):
 
     @staticmethod
     def _check_reduce_dtype() -> None:
-        """Refuse a gradient ``reduce_dtype`` other than float32 together with ``sharding: ddp`` / ``zero1``. ``reduce_dtype``
-        is FSDP2's reduce-scatter dtype: with a replicated sharding the option does nothing here, so the disclosure would
-        say fp32 for whatever dtype the gradients are actually reduced in (a gradient-compression hook on the DDP
-        all-reduce would reduce in bfloat16 and still be disclosed as fp32). Use ``zero2`` / ``zero3`` for a bf16 reduce, or leave
-        the key unset."""
+        """Refuse a gradient ``reduce_dtype`` other than float32 together with ``sharding: ddp`` / ``zero1``. The disclosure
+        takes the gradient reduce dtype from ``reduce_dtype`` only where FSDP2 reduces (``_precisions``) and says fp32 for the
+        replicated shardings, whatever the key is. Whether the key does anything there depends on the DDP hook: a
+        gradient-compression hook on the DDP all-reduce would reduce in bfloat16 and still be disclosed as fp32. The refusal
+        holds either way. Use ``zero2`` / ``zero3`` for a bf16 reduce, or leave the key unset."""
         from primus.backends.diffusion.diffusers.distributed import ddp as ddp_options
         from primus.backends.diffusion.diffusers.distributed import fsdp as fsdp_options
 
@@ -277,9 +265,9 @@ class MLPerfCallback(BaseStepCallback):
         if sharding in ddp_options.REPLICATED and reduce_dtype != "float32":
             raise ValueError(
                 f"MLPerf mode: primus_diffusion_parallel.reduce_dtype={reduce_dtype} with sharding: {sharding}. "
-                "reduce_dtype is the dtype of FSDP2's gradient reduce-scatter and the replicated shardings have none, so the "
-                "precision disclosure (fp32 for the reduce) would not describe the run. Leave reduce_dtype unset, or use "
-                "sharding: zero2 / zero3"
+                "The precision disclosure takes the gradient reduce dtype from reduce_dtype only where FSDP2 reduces and says "
+                "fp32 for the replicated shardings, so it would not describe a bfloat16 reduce. Leave reduce_dtype unset, or "
+                "use sharding: zero2 / zero3"
             )
 
     def _precisions(self, trainer: Any) -> dict:
@@ -477,6 +465,8 @@ class MLPerfCallback(BaseStepCallback):
             micro_batch_size=self.mbs,
             config_filename=cfg.config_filename,
         )
+        if cfg.log_exists == "refuse":
+            _barrier()  # every rank has passed its setup check before rank 0 opens the log and writes the header
         self.log = self._logger_factory(cfg, trainer)
         if _rank() == 0:
             self._header(trainer)

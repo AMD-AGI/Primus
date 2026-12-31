@@ -279,17 +279,24 @@ class PrimusDiffusionModel:
     ) -> "PrimusDiffusionModel":
         """Build the model from ``model.config``. Default: ``from_pretrained`` on
         ``load_from_pretrained_path`` (a diffusers-format directory or hub id), so a checkpoint saved
-        by this path loads in stock diffusers and back. Override for random init or weight conversion.
+        by this path loads in stock diffusers and back. A checkpoint whose keys differ from the model's (a key the
+        model has and the checkpoint lacks, or the reverse) is refused with the key names, see
+        :func:`~primus.backends.diffusion.diffusers.models._loading.load_pretrained_strict`; a model that has to load
+        such a checkpoint overrides ``load``. Override for random init or weight conversion.
 
         ``ep_slice=(ep_rank, ep_size)`` is passed by the trainer under ``parallelism.ep_size > 1`` for a model that declares
         ``Capabilities.ep``: a model that can build only its slice of the experts (see the Nucleus-Image ``load``) may use it. The default
         ``load`` ignores it and returns the full model; ``apply_ep`` / ``apply_token_choice_ep`` then slice the full experts.
         """
+        from primus.backends.diffusion.diffusers.models._loading import (
+            load_pretrained_strict,
+        )
+
         path = config.get("load_from_pretrained_path")
         if not path:
             raise ValueError("model.config.load_from_pretrained_path is required by the default load()")
         kwargs = {"torch_dtype": torch_dtype} if torch_dtype is not None else {}
-        return cls.from_pretrained(path, subfolder=config.get("subfolder"), **kwargs)  # type: ignore[attr-defined]
+        return load_pretrained_strict(cls, path, subfolder=config.get("subfolder"), **kwargs)
 
     # ---- parallelism / quantization hooks -------------------------------------------------------
     def fsdp_wrap_units(self) -> Sequence["nn.Module"]:

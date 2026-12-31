@@ -39,6 +39,9 @@ except ImportError:  # collected as a top-level conftest (the subprocess tests c
 
 _HERE = Path(__file__).resolve().parent
 _HAVE_DIFFUSERS = importlib.util.find_spec("diffusers") is not None
+# The install the messages name: the three pinned packages as constraints and without their dependencies, so torch and
+# torchao stay as the image has them (``-r requirements.txt`` would replace torchao).
+_INSTALL = "pip install --no-deps -c primus/backends/diffusion/diffusers/requirements.txt diffusers transformers peft"
 _REQUIRES_DIFFUSERS = re.compile(r"^# requires-diffusers", re.MULTILINE)
 
 
@@ -124,7 +127,7 @@ def pytest_collection_finish(session):
     if missing:
         pytest.exit(
             f"--require-gpu: {', '.join(missing)} collected no tests (a module-level skip or a missing "
-            "dependency; pip install -r diffusers/requirements.txt), so nothing in it can pass or fail",
+            f"dependency; {_INSTALL}), so nothing in it can pass or fail",
             returncode=int(pytest.ExitCode.TESTS_FAILED),
         )
 
@@ -158,7 +161,7 @@ def pytest_collection_modifyitems(config, items):
     if not _HAVE_DIFFUSERS:
         # Skip per test instead of importorskip at module level, which would abort or
         # silently drop the whole directory when collected from a parent.
-        reason = "diffusers is not installed (pip install -r diffusers/requirements.txt)"
+        reason = f"diffusers is not installed ({_INSTALL})"
         for item in items:
             if str(item.fspath).startswith(str(_HERE)):
                 item.add_marker(pytest.mark.skip(reason=reason))

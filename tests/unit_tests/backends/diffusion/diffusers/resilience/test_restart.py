@@ -370,13 +370,16 @@ def test_a_wrapper_started_with_the_hangup_ignored_keeps_ignoring_it(tmp_path):
 
 def test_a_signal_between_two_launches_ends_the_chain(tmp_path):
     calls = []
-    answers = iter([None, None, 15])  # none before the first launch, none after it; SIGTERM before the second
+    # none before the first launch, none after it; then SIGTERM, which stays pending, so that a second launch fails
+    # the assertion below instead of running out of answers
+    answers = iter([None, None])
 
     def launch(path, step):
         calls.append(step)
         return 1
 
-    rc = restart.run_with_restarts(launch, str(tmp_path), max_restarts=5, interrupted=lambda: next(answers))
+    pending = lambda: next(answers, 15)  # noqa: E731
+    rc = restart.run_with_restarts(launch, str(tmp_path), max_restarts=5, interrupted=pending)
     assert rc == 128 + 15 and calls == [0]  # no relaunch
 
 
