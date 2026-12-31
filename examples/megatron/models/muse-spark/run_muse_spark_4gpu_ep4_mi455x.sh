@@ -9,8 +9,8 @@
 # muse_spark_816B_A42B-<DTYPE>-pretrain-4gpu-ep4-proxy.yaml). Notes are in README.md.
 #
 #   From the host (starts DOCKER_IMAGE and re-runs this script inside it):
-#     MOE=deepep  MBS=1 bash examples/megatron/models/muse-spark/run_muse_spark_4gpu_ep4_mi455x.sh
-#     MOE=megamoe MBS=2 bash examples/megatron/models/muse-spark/run_muse_spark_4gpu_ep4_mi455x.sh
+#     MOE=deepep  bash examples/megatron/models/muse-spark/run_muse_spark_4gpu_ep4_mi455x.sh
+#     MOE=megamoe MBS=1 bash examples/megatron/models/muse-spark/run_muse_spark_4gpu_ep4_mi455x.sh
 #     DTYPE=MXFP8 MOE=megamoe bash examples/megatron/models/muse-spark/run_muse_spark_4gpu_ep4_mi455x.sh
 #   Already inside the container:
 #     PRIMUS_LAUNCHER=direct MOE=alltoall bash examples/megatron/models/muse-spark/run_muse_spark_4gpu_ep4_mi455x.sh
@@ -24,7 +24,7 @@
 # Primus-Turbo: megamoe's merged expert wgrads need AMD-AGI/Primus-Turbo#895; the FlyDSL norm / SwiGLU backward
 # kernels come with AMD-AGI/Primus-Turbo#896 (without them the compiled backward runs); deepep's faster notify and
 # sync-free permute come with AMD-AGI/Primus-Turbo#897 / #898. See README.md.
-# GBS defaults to 48 at any MBS, the MAIDAS projection's Config 1 (12 micro-batches per GPU at MBS 1, 6 at MBS 2).
+# MBS defaults to 2 and GBS to 48, the MAIDAS projection's Config 1 (6 micro-batches per GPU at MBS 2, 12 at MBS 1).
 # Extra Megatron overrides go in EXTRA_ARGS.
 set -euo pipefail
 
@@ -34,7 +34,7 @@ cd "${REPO}"
 
 export MOE=${MOE:-deepep}
 export DTYPE=${DTYPE:-BF16}
-export MBS=${MBS:-1}
+export MBS=${MBS:-2}
 export GBS=${GBS:-48}
 export TRAIN_ITERS=${TRAIN_ITERS:-40}
 export DOCKER_IMAGE=${DOCKER_IMAGE:-amdprimus/amdprimus:tas-20261109-triton-83c9228329}
