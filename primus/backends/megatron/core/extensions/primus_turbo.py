@@ -3137,7 +3137,17 @@ class PrimusTurboDeepEPTokenDispatcher(MoETokenDispatcher):
         # the replica slots (ReplicaSlots.weight_segments)
         self.router = ReplicaRouter.from_args(args, config.num_moe_experts, self.ep_group, self.tp_size)
         self.replica = self.router.scheduler if self.router is not None else None
-        self.deepep_dispatcher = primus_turbo_torch.modules.DeepEPTokenDispatcher(
+        dispatcher_cls = primus_turbo_torch.modules.DeepEPTokenDispatcher
+        extra_kwargs = {}
+        # the host moves the rows with copy-engine copies: worth it where they overlap the other micro-batch's
+        # work (the a2a overlap schedule) and the dispatch does not wait for its counts (worst-case receive)
+        if (
+            num_worst_tokens > 0
+            and getattr(args, "overlap_moe_expert_parallel_comm", False)
+            and "deepep_v2_host_copy" in inspect.signature(dispatcher_cls).parameters
+        ):
+            extra_kwargs["deepep_v2_host_copy"] = True
+        self.deepep_dispatcher = dispatcher_cls(
             num_experts=self.router.num_physical if self.router is not None else config.num_moe_experts,
             router_topk=config.moe_router_topk,
             ep_group=self.ep_group,
@@ -3153,6 +3163,7 @@ class PrimusTurboDeepEPTokenDispatcher(MoETokenDispatcher):
             deepep_use_cuda_num_tokens_per_expert=use_turbo_grouped_gemm,
             deepep_async_finish=True,
             deepep_allocate_on_comm_stream=True,
+            **extra_kwargs,
         )
         # This is just a place holder.
         # The communication manager class is not used in Primus Turbo's DeepEP dispatcher.

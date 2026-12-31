@@ -27,3 +27,8 @@ modules:
       moe_permute_quant_fusion: false
       moe_backward_permute_quant_fusion: false
       turbo_gemm_wgrad_accum_fusion: true
+      # the BF16 proxy's a2a overlap with the DeepEP v2 host copy (-1.8% here) needs every rank on its own physical
+      # cores (primus-cli direct --numa, as run_muse_spark_4gpu_ep4_mi455x.sh launches): MXFP8 runs host-bound, and a
+      # rank the scheduler crowded otherwise ran its Python ~10% slower, which made the overlap slower than without.
+      # With the kernels' DeepEP copies instead of the host copy the overlap hangs in the combine.
+      overlap_moe_expert_parallel_comm: true

@@ -525,11 +525,14 @@ def _check_unfused_router_passes(params):
         (dict(overlap_moe_expert_parallel_comm=True, muse_spark_mega_moe=True), {}),
     ],
 )
-def test_mega_moe_with_a2a_overlap_is_rejected(params, backend):
+def test_mega_moe_turns_the_a2a_overlap_off(params, backend):
     ctx = _ctx(**backend)
     ctx.extra["module_config"] = SimpleNamespace(params=SimpleNamespace(**params))
-    with pytest.raises(ValueError, match="overlap_moe_expert_parallel_comm"):
-        rc.patch_muse_spark_mega_moe_no_a2a_overlap.__wrapped__(ctx)
+    rc.patch_muse_spark_mega_moe_no_a2a_overlap.__wrapped__(ctx)
+    namespaces = (ctx.extra["module_config"].params, ctx.extra.get("backend_args"), rc.merged_args_of(ctx))
+    for args in namespaces:
+        if args is not None:
+            assert not rc.config_flag(args, "overlap_moe_expert_parallel_comm", False)
 
 
 @pytest.mark.parametrize(
