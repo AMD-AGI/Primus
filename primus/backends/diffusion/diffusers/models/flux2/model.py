@@ -51,10 +51,11 @@ from primus.backends.diffusion.diffusers.registry import register_model
 class PrimusFlux2Transformer(PrimusDiffusionModel, Flux2Transformer2DModel):
     INTERFACE_VERSION = 1
     # Declare only what is tested. ``cp``: the stock ``_cp_plan``; gloo CPU Ulysses 2 / 4 equivalence against one
-    # process (output and parameter gradients, ``test_cp_flux2.py``); the fp32-blocks + native sdpa combination is
-    # refused (``check_context_parallel``); ring and GPU runs are not validated. ``lora``: PEFT on the diffusers
-    # linears (CPU-tested). ``fp8``: the block-linear swap (``quant_filters``) is CPU-tested with a fake backend, and
-    # the gradient and loss check against the real Primus-Turbo FP8 linear passed on a tiny Klein-config model on GPUs.
+    # process (output and parameter gradients, ``test_cp_flux2.py``); Ulysses 2 on two GPUs matched one GPU on a tiny
+    # model; the trainer's backward runs inside autocast, so fp32 blocks with native sdpa train under bf16 autocast;
+    # ring, Ulysses 4 on GPUs and full-size runs are not validated. ``lora``: PEFT on the diffusers linears
+    # (CPU-tested). ``fp8``: the block-linear swap (``quant_filters``) is CPU-tested with a fake backend, and the
+    # gradient and loss check against the real Primus-Turbo FP8 linear passed on a tiny Klein-config model on GPUs.
     # ``mx``, ``tp``, ``pp``, ``varlen``: not declared.
     capabilities = Capabilities(
         cp=True,
@@ -64,37 +65,6 @@ class PrimusFlux2Transformer(PrimusDiffusionModel, Flux2Transformer2DModel):
     # No ``primus_diffusion_validation.decode`` family: ``flux`` is the FLUX.1 pipeline's decode (a 16-channel VAE on
     # unpacked latents), while FLUX.2's latents are patchified 4x wider with the batch-norm statistics kept in the VAE.
     validation_decode_families = ()
-
-    def check_context_parallel(self, ulysses_degree, ring_degree=1, autocast_dtype=None):
-        """Refuse context parallelism with fp32 block parameters, bf16 autocast and the native sdpa backend, which
-        fails in diffusers' native attention backward (mixed float and bfloat16 q, k, v). The blocks run in fp32 unless
-        the wrap units are gathered in bf16 under FSDP2 (``primus_diffusion_parallel.bf16_all_gather``: ``blocks`` or
-        true) or the model was loaded in bf16."""
-        from primus.backends.diffusion.diffusers.attention import (
-            turbo as attention_turbo,
-        )
-
-        if autocast_dtype != torch.bfloat16 or attention_turbo.installed_backend(self) != "sdpa":
-            return
-        if not self._blocks_run_in_fp32():
-            return
-        raise ValueError(
-            "FLUX.2 with context parallelism (sp_size > 1), fp32 block parameters under bf16 autocast and "
-            "primus_diffusion_attention.backend: sdpa fails in the first backward (diffusers' native attention "
-            "backward rejects mixed float and bfloat16 q, k, v). Use primus_diffusion_attention.backend: flash, "
-            "gather the blocks in bf16 (primus_diffusion_parallel.bf16_all_gather: blocks) or load the model in bf16"
-        )
-
-    def _blocks_run_in_fp32(self) -> bool:
-        from primus.backends.diffusion.diffusers.distributed import ddp, fsdp
-
-        if (
-            ddp.sharding_from_options() in ddp.FSDP_SHARDINGS
-            and fsdp.bf16_gather_mode_from_options() != "off"
-        ):
-            return False  # FSDP2 gathers the wrap units (the blocks) in bf16
-        blocks = (*self.transformer_blocks, *self.single_transformer_blocks)
-        return any(p.dtype == torch.float32 for block in blocks for p in block.parameters())
 
     # ---- forward ---------------------------------------------------------------------------------
     def predict(self, latents, timestep, conditioning, guidance=None):

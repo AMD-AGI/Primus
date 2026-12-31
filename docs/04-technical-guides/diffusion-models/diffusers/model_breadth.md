@@ -64,14 +64,14 @@ config decides. Preset: `primus/configs/models/diffusion/flux2_klein_diffusers.y
 * `primus_diffusion_validation.decode` has no family for FLUX.2: `flux` is the FLUX.1 pipeline's decode, and FLUX.2's
   latents are patchified 4x wider with the batch-norm statistics in the VAE. Any `decode` value is refused at the start of
   the run (`validation_decode_families = ()` on the model), not at the first sample. Mochi-1 is the same.
-* Context parallelism with fp32 block parameters under bf16 autocast needs `primus_diffusion_attention.backend: flash`.
-  With the native `sdpa` backend, diffusers' `_native_attention_backward_op` (0.43.0) re-runs
-  `scaled_dot_product_attention` on the saved q, k, v in the backward pass, outside the forward's autocast, and the fp32
-  QK-norm weights leave those tensors a mix of float and bfloat16, which SDPA rejects. The model refuses the combination
-  when the context-parallel plan is built (`check_context_parallel`), so the run stops at setup instead of at the first
-  backward. The ways out are `backend: flash`, gathering the blocks in bf16 under FSDP2
-  (`primus_diffusion_parallel.bf16_all_gather: blocks`) or loading the model in bf16. The failure is read from the
-  diffusers source; this combination has not been run on a GPU against 0.43.0.
+* Context parallelism with fp32 block parameters under bf16 autocast and the native `sdpa` backend trains: tiny FLUX.2 on
+  2 GPUs with Ulysses 2, one engine step, gave the loss and the parameter gradients of one GPU within bf16 tolerance.
+  diffusers' `_native_attention_backward_op` (0.43.0) re-runs `scaled_dot_product_attention` on the saved q, k, v in the
+  backward pass, and the fp32 QK-norm weights leave those tensors a mix of float and bfloat16, which SDPA accepts only
+  under autocast. The engine (and so the trainer) calls `backward` inside its autocast context, so the combination is
+  not refused. A caller with its own loop that runs the backward outside autocast fails there on the mixed dtypes (the
+  same check ran on the GPU); it should use `backend: flash`, gather the blocks in bf16 under FSDP2
+  (`primus_diffusion_parallel.bf16_all_gather: blocks`) or load the model in bf16.
 * Random init (smokes): omit `load_from_pretrained_path` and give `model.config.arch` (diffusers constructor arguments,
   `{}` = stock dev shape) and optionally `seed`.
 * Fine-tune example: `black-forest-labs/FLUX.2-klein-base-4B`, the undistilled Klein and the preset default.

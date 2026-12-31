@@ -408,52 +408,55 @@ def _cp_options(opts, backend="sdpa", **parallel):
     opts.load({"primus_diffusion_attention": {"backend": backend}, "primus_diffusion_parallel": parallel})
 
 
-def test_context_parallel_refuses_fp32_blocks_under_bf16_autocast_with_the_sdpa_backend(fresh_options):
-    """diffusers' native attention backward re-runs SDPA outside autocast and rejects the mixed float and bfloat16 q, k,
-    v that fp32 QK-norm weights produce: refused at build time, with the way out in the message."""
-    m = tiny()  # fp32 block parameters
-    _cp_options(fresh_options, "sdpa")
-    with pytest.raises(ValueError, match=r"backend: flash.*bf16_all_gather: blocks.*bf16"):
-        m.check_context_parallel(2, 1, torch.bfloat16)
-    m.check_context_parallel(2, 1, None)  # no autocast: nothing mixes
-    m.check_context_parallel(2, 1, torch.float32)
-    _cp_options(fresh_options, "flash")  # the Primus-Turbo flash backend does not take the native backward
-    m.check_context_parallel(2, 1, torch.bfloat16)
-    _cp_options(fresh_options, "sdpa")
-    tiny().to(torch.bfloat16).check_context_parallel(2, 1, torch.bfloat16)  # blocks loaded in bf16
-
-
-def test_context_parallel_bf16_gather_lifts_the_refusal_only_under_fsdp(fresh_options):
-    m = tiny()
-    for gather in ("blocks", True):
-        _cp_options(fresh_options, "sdpa", bf16_all_gather=gather, sharding="zero3")
-        m.check_context_parallel(2, 1, torch.bfloat16)  # FSDP2 gathers the blocks in bf16
-    _cp_options(fresh_options, "sdpa", bf16_all_gather=False, sharding="zero3")
-    with pytest.raises(ValueError, match="fp32 block parameters"):
-        m.check_context_parallel(2, 1, torch.bfloat16)
-    # ddp has no gather: the blocks stay fp32
-    _cp_options(fresh_options, "sdpa", bf16_all_gather="blocks", sharding="ddp")
-    with pytest.raises(ValueError, match="fp32 block parameters"):
-        m.check_context_parallel(2, 1, torch.bfloat16)
-
-
-def test_the_context_parallel_build_hook_refuses_before_the_plan_is_installed(fresh_options, monkeypatch):
+@pytest.mark.parametrize("backend", ["sdpa", "flash"])
+def test_context_parallel_is_not_refused_for_fp32_blocks_under_bf16_autocast(
+    fresh_options, monkeypatch, backend
+):
+    """fp32 block parameters under bf16 autocast with the native sdpa backend: diffusers' native attention backward re-runs
+    SDPA on the saved q, k, v, which fails on their mixed float and bfloat16 dtypes outside autocast. The trainer's
+    backward runs inside autocast (``test_the_engine_runs_the_backward_inside_autocast``), so the build hook installs the
+    plan for it; the combination trains on 2 GPUs with Ulysses 2."""
     from types import SimpleNamespace
 
-    _cp_options(fresh_options, "sdpa")
+    _cp_options(fresh_options, backend)
     monkeypatch.setattr(cp_lib, "cp_degrees", lambda: (2, 1))
     enabled = []
     monkeypatch.setattr(
         cp_lib, "enable_context_parallel", lambda model, u, r: enabled.append((u, r)) or model
     )
-    hook, m = cp_lib.ContextParallelBuildHook(), tiny()
-    with pytest.raises(ValueError, match="fp32 block parameters"):  # the engine's autocast dtype is bf16
-        hook.apply(m, SimpleNamespace(autocast_dtype=torch.bfloat16))
-    assert enabled == []
-    assert hook.apply(m, SimpleNamespace(autocast_dtype=None)) is m and enabled == [(2, 1)]
-    _cp_options(fresh_options, "flash")
-    hook.apply(m, SimpleNamespace(autocast_dtype=torch.bfloat16))
-    assert enabled == [(2, 1), (2, 1)]
+    m = tiny()  # fp32 block parameters
+    assert any(p.dtype == torch.float32 for p in m.transformer_blocks.parameters())
+    assert cp_lib.ContextParallelBuildHook().apply(m, SimpleNamespace(autocast_dtype=torch.bfloat16)) is m
+    assert enabled == [(2, 1)]
+
+
+def test_the_engine_runs_the_backward_inside_autocast():
+    """The reason the sdpa combination above is not refused: ``forward_backward_batch`` calls ``backward`` inside its
+    autocast context, so a custom autograd function that re-runs an op in its backward (diffusers' native attention) sees
+    autocast on."""
+    m = tiny()
+    eng = DiffusersEngine(m, EngineConfig(lr=1e-3, autocast_dtype=torch.bfloat16))
+    eng.initialize()
+    x, t, cond = batch(m)
+    seen = []
+
+    def loss_fn(outputs, b):
+        loss = outputs.prediction.float().square().mean()
+        loss.register_hook(
+            lambda grad: seen.append(torch.is_autocast_enabled("cpu"))
+        )  # runs at the start of backward
+        return loss, {}
+
+    eng.optimizer_zero_grad()
+    eng.forward_backward_batch({"noisy_latents": x, "timesteps": t, "conditioning": cond}, loss_fn)
+    assert seen == [True]
+    eng.optimizer_zero_grad()
+    with torch.autocast(
+        "cpu", dtype=torch.bfloat16
+    ):  # the control: a caller's own loop, backward outside autocast
+        loss = loss_fn(eng._forward({"noisy_latents": x, "timesteps": t, "conditioning": cond}), {})[0]
+    loss.backward()
+    assert seen == [True, False]
 
 
 def test_quant_filters_exclude_norm_and_modulation_names():
