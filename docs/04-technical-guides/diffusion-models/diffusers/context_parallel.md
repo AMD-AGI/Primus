@@ -26,7 +26,8 @@ parallelism:
 
 The launched world size must be divisible by `sp_size`; the remaining factor is the data-parallel size. Ranks of one CP
 group read the same samples, and different data-parallel ranks read different ones. Attention must run on a CP-capable kernel:
-`primus_diffusion_attention.backend: flash` (Primus-Turbo) or `sdpa`, which support Ulysses and ring.
+`primus_diffusion_attention.backend: flash` (Primus-Turbo), which supports Ulysses and ring, or `sdpa`, which supports Ulysses
+only: diffusers' native SDPA backend cannot run a ring attention call, so `ring_degree > 1` with `sdpa` is refused at setup.
 
 The parallel layout is one device mesh `(dp_replicate, dp_shard, ring, ulysses)`. `ulysses` is the innermost axis (consecutive
 ranks, so the all-to-all stays inside a node first) and `ring` sits outside it. `cp` (ring x ulysses) and `dp_shard_cp`
@@ -42,6 +43,7 @@ sums over the sequence shards; they are summed over the CP ranks and averaged ov
 |---|---|
 | `ring_degree` below 1, or not a divisor of `sp_size` | `ValueError` at setup |
 | `ring_degree > 1` with `primus_diffusion_attention.backend: fp8` | `ValueError` at setup (no FP8 ring kernel); use Ulysses only or `backend: flash` |
+| `ring_degree > 1` with `primus_diffusion_attention.backend: sdpa`, or with the key unset on a machine where Primus-Turbo cannot be used (the default then falls back to `sdpa`) | `ValueError` at setup (diffusers' native SDPA backend has no `return_lse`, which every ring step needs); use Ulysses only, or install Primus-Turbo and set `backend: flash` |
 | `primus_diffusion_compile.enable` with `sp_size > 1` | `ValueError` at setup (`torch.compile` with CP is not supported) |
 | Ulysses degree does not divide the number of attention heads | `ContextParallelUnsupported` when CP is enabled |
 | Flux and Qwen-Image: an image or text sequence length that does not divide by `sp_size` | `ContextParallelUnsupported` naming the axis, before the forward. Image tokens are never padded; choose a resolution whose token count divides. (Qwen-Image text is padded under Ulysses, see below.) |

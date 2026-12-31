@@ -665,6 +665,35 @@ def test_ring_degree_checks_and_rejected_path_without_pairs(tmp_path, fresh_opti
         _trainer(_args(tmp_path, data={"source": "tiny", "rejected_path": "/x"})).setup()
 
 
+def test_ring_degree_needs_flash_attention_not_sdpa(tmp_path, fresh_options, tiny_source, monkeypatch):
+    """diffusers' native SDPA backend raises on the ``return_lse`` call every ring step makes, so ``ring_degree > 1``
+    with ``sdpa`` is refused at setup, before the weights load, whether the key says ``sdpa`` or the default fell back
+    to it because Primus-Turbo cannot be used. Ulysses only (``ring_degree: 1``) and an explicit ``flash`` pass.
+    """
+    from primus.backends.diffusion.diffusers.attention import diffusers_backend as db
+    from primus.backends.diffusion.diffusers.attention import turbo
+
+    ring = {"sp_size": 2, "ring_degree": 2}
+    with pytest.raises(ValueError, match="ring_degree > 1 needs .*backend: flash.*is sdpa.*return_lse"):
+        _trainer(_args(tmp_path, parallelism=ring, primus_diffusion_attention={"backend": "sdpa"})).setup()
+    # the key unset on a machine where Primus-Turbo cannot be used: the default falls back to sdpa
+    turbo.reset_installed()
+
+    def refuse(fp8=False):
+        raise ImportError("no Primus-Turbo")
+
+    monkeypatch.setattr(db, "check_turbo_attention", refuse)
+    with pytest.raises(
+        ValueError, match="ring_degree > 1 needs .*backend: flash.*Primus-Turbo cannot be used"
+    ):
+        DiffusersTrainer._validate_run_options(_args(tmp_path, parallelism=ring))
+    # Ulysses only: sdpa is fine, and an explicit flash is not refused by this check
+    DiffusersTrainer._validate_run_options(_args(tmp_path, parallelism={"sp_size": 2, "ring_degree": 1}))
+    DiffusersTrainer._validate_run_options(
+        _args(tmp_path, parallelism=ring, primus_diffusion_attention={"backend": "flash"})
+    )
+
+
 def test_sampler_warning_only_on_rank_zero(tmp_path, fresh_options, tiny_source, caplog, monkeypatch):
     import logging
 
@@ -995,7 +1024,8 @@ def test_the_fp8_readers_follow_the_installed_backend_with_the_key_unset(
     assert facts[-1].quantized is True
     ring = _args(tmp_path, parallelism={"sp_size": 2, "ring_degree": 2})
     monkeypatch.setattr(db, "check_turbo_attention", refuse)
-    DiffusersTrainer._validate_run_options(ring)  # SDPA runs: ring attention is fine
+    with pytest.raises(ValueError, match="ring_degree > 1 needs .*backend: flash"):  # the run would use SDPA
+        DiffusersTrainer._validate_run_options(ring)
     monkeypatch.setattr(db, "check_turbo_attention", lambda fp8=False: None)
     with pytest.raises(ValueError, match="ring_degree > 1 is not supported with .*fp8"):
         DiffusersTrainer._validate_run_options(ring)

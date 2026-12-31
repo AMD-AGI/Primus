@@ -24,7 +24,7 @@ same container finds them there.
 
 Every key of a YAML is either read by something, rejected with an error, or (once on rank 0, for the sampler section) warned
 about. Option combinations that would drop a setting are errors too (`weighting` with `dpo`, `rejected_path` without a pair
-source, `ring_degree > 1` with FP8 attention). There are no environment variables.
+source, `ring_degree > 1` with FP8 or torch SDPA attention). There are no environment variables.
 
 **Public sections** (`args.py`, `PUBLIC_KEYS`). `finalize()` checks the structure (mappings, removed sections, TP/PP/EP keys);
 `DiffusersTrainer.setup()` checks the keys after `components.load_all()`, so a component's own keys are known (an unknown key

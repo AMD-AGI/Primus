@@ -413,10 +413,19 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
             turbo as attention_turbo,
         )
 
-        if int(ring) > 1 and attention_turbo.installed_backend() == "fp8":
+        attention_backend = attention_turbo.installed_backend() if int(ring) > 1 else None
+        if attention_backend == "fp8":
             raise ValueError(
                 "parallelism.ring_degree > 1 is not supported with primus_diffusion_attention.backend: fp8 "
                 "(ring attention has no FP8 kernel); use Ulysses only (ring_degree: 1) or backend flash"
+            )
+        if attention_backend == "sdpa":
+            raise ValueError(
+                "parallelism.ring_degree > 1 needs primus_diffusion_attention.backend: flash, but the attention "
+                "backend is sdpa (set explicitly, or chosen because Primus-Turbo cannot be used here); "
+                "diffusers' native SDPA backend cannot run a ring attention call (no return_lse), so the first "
+                "forward would fail. Use Ulysses only (ring_degree: 1), or install Primus-Turbo and set "
+                "backend: flash"
             )
         from primus.backends.diffusion.diffusers.compile.config import (
             CompileConfig,
