@@ -70,7 +70,10 @@ def compile_units(model: Any) -> List[Any]:
 
 
 def apply_compile(model: Any, cfg: CompileConfig) -> Any:
-    kwargs = cfg.compile_kwargs()
+    from primus.backends.diffusion.diffusers.distributed import selective_ac
+
+    # a keep key with LoRA needs Inductor options that keep a kept output intact (the logged kwargs show them)
+    kwargs = selective_ac.kept_output_compile_kwargs(cfg.compile_kwargs())
     _warn_recompile_budget_once()
     if not hasattr(model, "fsdp_wrap_units"):
         raise ValueError("primus_diffusion_compile.enable is set but the model has no fsdp_wrap_units()")

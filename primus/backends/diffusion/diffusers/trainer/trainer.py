@@ -422,11 +422,13 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
             CompileConfig,
             check_context_parallel,
         )
-
-        if CompileConfig.from_options().enable:
-            check_context_parallel(int(parallelism.get("sp_size", 1) or 1))
         from primus.backends.diffusion.diffusers.distributed import selective_ac
 
+        compile_config = CompileConfig.from_options()
+        if compile_config.enable:
+            check_context_parallel(int(parallelism.get("sp_size", 1) or 1))
+            # refuses a compile mode with a keep key and LoRA (the hook needs Inductor options, which a mode excludes)
+            selective_ac.kept_output_compile_kwargs(compile_config.compile_kwargs())
         selective_ac.keep_options()  # keep_* without activation_checkpointing (ignored by the hook) fails here
         if selective_ac.ffn_down_fused_option() and int(parallelism.get("sp_size", 1) or 1) > 1:
             # without AC or without the Turbo op the call above fails; context parallelism is refused here
