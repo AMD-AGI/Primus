@@ -94,9 +94,11 @@ LORA_RANK_KEY = "primus_diffusion_lora.rank"
 KEPT_OUTPUT_INDUCTOR_OPTIONS = {"inplace_buffers": False, "allow_buffer_reuse": False}
 
 
-def kept_output_compile_kwargs(kwargs: Mapping[str, Any]) -> dict:
+def kept_output_compile_kwargs(kwargs: Mapping[str, Any], lora: bool = False) -> dict:
     """The ``torch.compile`` keyword arguments of a block (``CompileConfig.compile_kwargs()``), with the Inductor options that
-    keep a kept output intact when a keep key and LoRA are both on; otherwise the arguments unchanged.
+    keep a kept output intact when a keep key and LoRA are both on; otherwise the arguments unchanged. LoRA is on when
+    ``primus_diffusion_lora.rank`` is positive, or when the caller says so with ``lora`` (an engine built directly with
+    ``EngineConfig(lora=...)`` has LoRA and no option).
 
     The checkpoint policy holds a kept output by reference, outside the compiled block. Where the backward does not need an
     output for itself, Inductor sees the buffer as free after its last use inside the block and writes over it (buffer reuse,
@@ -107,7 +109,8 @@ def kept_output_compile_kwargs(kwargs: Mapping[str, Any]) -> dict:
     both go to ``torch.compile``, so a ``mode`` is refused with the combination; another backend reuses no Inductor buffers.
     """
     kept = any(options.flag(key, False) for key in KEPT_OUTPUT_KEYS)
-    if not (kept and (options.integer(LORA_RANK_KEY, 0) or 0) > 0) or kwargs.get("backend") != "inductor":
+    has_lora = lora or (options.integer(LORA_RANK_KEY, 0) or 0) > 0
+    if not (kept and has_lora) or kwargs.get("backend") != "inductor":
         return dict(kwargs)
     if kwargs.get("mode"):
         raise ValueError(

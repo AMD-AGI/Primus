@@ -69,11 +69,12 @@ def compile_units(model: Any) -> List[Any]:
     return [getattr(u, "_checkpoint_wrapped_module", u) for u in model.fsdp_wrap_units()]
 
 
-def apply_compile(model: Any, cfg: CompileConfig) -> Any:
+def apply_compile(model: Any, cfg: CompileConfig, lora: bool = False) -> Any:
+    """``lora``: the model has LoRA that the options do not say (an engine built directly with ``EngineConfig(lora=...)``)."""
     from primus.backends.diffusion.diffusers.distributed import selective_ac
 
     # a keep key with LoRA needs Inductor options that keep a kept output intact (the logged kwargs show them)
-    kwargs = selective_ac.kept_output_compile_kwargs(cfg.compile_kwargs())
+    kwargs = selective_ac.kept_output_compile_kwargs(cfg.compile_kwargs(), lora=lora)
     _warn_recompile_budget_once()
     if not hasattr(model, "fsdp_wrap_units"):
         raise ValueError("primus_diffusion_compile.enable is set but the model has no fsdp_wrap_units()")
@@ -110,7 +111,8 @@ class CompileBuildHook:
             # enabled by the perf policy, not by the user: a model without wrap units runs eagerly (logged)
             _LOG.warning("perf policy: compile left off: the model has no fsdp_wrap_units()")
             return model
-        return apply_compile(model, CompileConfig.from_options())
+        lora = (getattr(getattr(config, "lora", None), "rank", 0) or 0) > 0  # the engine's own LoRA setting
+        return apply_compile(model, CompileConfig.from_options(), lora=lora)
 
 
 class CompilePrepareBuildHook:

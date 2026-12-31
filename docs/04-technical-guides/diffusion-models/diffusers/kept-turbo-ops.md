@@ -25,7 +25,8 @@ fallback: it raises when the op is missing.
 
 ## Compile with LoRA
 
-A keep key (`keep_self_attention_outputs`, `keep_ffn_up_outputs`) with LoRA (`primus_diffusion_lora.rank > 0`) and
+A keep key (`keep_self_attention_outputs`, `keep_ffn_up_outputs`) with LoRA (`primus_diffusion_lora.rank > 0`, or
+`EngineConfig(lora=...)` on an engine built directly: the compile hook reads both) and
 `primus_diffusion_compile` needs two Inductor options. The checkpoint policy holds a kept output by reference, outside the
 compiled block. Block 0's input needs no gradient, so where LoRA leaves the first layers of the block without an adapter the
 backward saves no output of those layers for itself; Inductor then sees their buffers as free after the last use inside the

@@ -132,6 +132,34 @@ def test_the_compile_hook_passes_the_options_to_every_block(fresh_options):
     assert all("options" not in call for call in compiled_with(Toy()))
 
 
+def test_an_engine_config_lora_counts_as_lora_without_the_option(fresh_options):
+    """An engine built directly with ``EngineConfig(lora=LoraConfig(rank=...))`` has LoRA but no
+    ``primus_diffusion_lora.rank`` option: the compile hook reads the engine's config as well."""
+    from primus.backends.diffusion.diffusers.engine import EngineConfig, LoraConfig
+
+    load(KEEP_KEYS[0], lora=0)  # a keep key and compile, no LoRA option
+    assert "options" not in selective_ac.kept_output_compile_kwargs(kwargs())
+    hook = chook.CompileBuildHook()
+    for config, expected in (
+        (EngineConfig(lora=LoraConfig(rank=4)), FIXED),
+        (EngineConfig(lora=LoraConfig(rank=0)), None),
+        (EngineConfig(), None),
+        (types.SimpleNamespace(autocast_dtype=None), None),  # a config without a lora field
+    ):
+        model = Toy()
+        calls = []
+        for block in model.blocks:
+            block.compile = lambda **kw: calls.append(kw)
+        hook.apply(model, config)
+        assert len(calls) == 2 and all(call.get("options") == expected for call in calls), config
+    assert selective_ac.kept_output_compile_kwargs(kwargs(), lora=True)["options"] == FIXED
+    load(
+        KEEP_KEYS[0], lora=0, compile_cfg={"mode": "max-autotune"}
+    )  # a mode is refused for the engine's LoRA too
+    with pytest.raises(ValueError, match="mode: max-autotune is not supported"):
+        hook.apply(Toy(), EngineConfig(lora=LoraConfig(rank=4)))
+
+
 def test_trainer_setup_refuses_a_compile_mode_with_a_keep_key_and_lora(fresh_options):
     from primus.backends.diffusion.diffusers.trainer.trainer import DiffusersTrainer
 
