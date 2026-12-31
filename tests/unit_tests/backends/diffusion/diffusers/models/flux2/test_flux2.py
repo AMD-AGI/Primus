@@ -170,6 +170,39 @@ def test_conditioning_adapter_refusals():
         ad.adapt({**raw_batch(), "prompt_embeds": torch.zeros(5, 24)})
 
 
+def test_conditioning_adapter_refuses_a_text_mask_with_padding():
+    """The transformer takes no text mask and the stock pipeline always passes the encoder's own 512 rows, so rows that a
+    data source zero-padded would be attended to: such a batch is refused and the message asks for the full rows.
+    """
+    from primus.backends.diffusion.diffusers.data.latents import (
+        collate_text,
+        finish_batch,
+        resolve_adapter,
+    )
+
+    m = tiny()
+    g = torch.Generator().manual_seed(3)
+    dim = DEV["joint_attention_dim"]
+    text, mask = collate_text([torch.randn(3, dim, generator=g), torch.randn(5, dim, generator=g)])
+    assert not bool(mask.all())  # the short prompt is zero-padded to 5 rows
+    padded = {"latents": torch.randn(2, 16, 4, 6, generator=g), "prompt_embeds": text}
+    match = r"text mask has padding \(2 of 10 rows.*full 512 rows"
+    with pytest.raises(ValueError, match=match):
+        m.conditioning_adapter().adapt({**padded, "prompt_embeds_mask": mask})
+    with pytest.raises(ValueError, match=match):  # the flat raw dict's own key
+        m.conditioning_adapter().adapt({**padded, "text_mask": mask})
+    # a mask that is all true (full-length prompts, the synthetic source) or no mask at all is fine
+    full = torch.ones(2, 5, dtype=torch.bool)
+    lat, cond = m.conditioning_adapter().adapt({**padded, "prompt_embeds_mask": full})
+    assert cond["encoder_hidden_states"].shape == (2, 5, dim) and "encoder_hidden_states_mask" not in cond
+    m.conditioning_adapter().adapt(padded)
+    # through the data sources' path: the flat raw dict finish_batch hands to the model's adapter
+    raw = {"latents": padded["latents"], "text_embeds": text, "text_mask": mask}
+    with pytest.raises(ValueError, match=match):
+        finish_batch(dict(raw), resolve_adapter(m, "auto"))
+    assert finish_batch({**raw, "text_mask": full}, resolve_adapter(m, "auto"))["conditioning"]
+
+
 def test_vae_layout_latents_are_refused_for_datasets_and_kept_for_synthetic_latents():
     """A VAE-layout tensor (``in_channels // 4`` channels) has not been batch-norm normalized: a dataset that holds it
     is refused instead of trained on silently. The ``synthetic_latents`` source (random values) builds the adapter

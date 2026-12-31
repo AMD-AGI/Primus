@@ -15,6 +15,10 @@ The VAE layout (``in_channels // 4`` channels, ``H`` and ``W`` even, patchified 
 because a VAE-layout tensor has not been batch-norm normalized; only the ``synthetic_latents`` source (random values,
 no statistics to apply) builds the adapter with ``vae_layout=True``.
 
+The text is passed whole: ``Flux2Transformer2DModel.forward`` has no text mask, and the stock pipeline always passes the
+encoder's own 512 rows (``max_sequence_length``), whose padding rows are not zero. A batch whose text mask has padding
+(a data source that zero-padded short prompts) is refused; a cache must hold the full 512 encoder rows of every prompt.
+
 ``conditioning`` carries what ``Flux2Transformer2DModel.forward`` reads: ``encoder_hidden_states``, ``img_ids``
 ``[B, N, 4]`` (t, h, w, l = 0, row, col, 0) and ``txt_ids`` ``[B, L, 4]`` (0, 0, 0, token), both 3-D as the pipeline
 builds them (the diffusers context-parallel plan splits them along dim 1).
@@ -82,6 +86,15 @@ class Flux2ConditioningAdapter(ConditioningAdapter):
         text = batch["prompt_embeds"]
         if text.ndim != 3 or text.shape[-1] != self.text_dim:
             raise ValueError(f"prompt_embeds must be [B, L, {self.text_dim}], got {tuple(text.shape)}")
+        mask = batch.get("prompt_embeds_mask", batch.get("text_mask"))
+        if mask is not None and not bool(mask.all()):
+            raise ValueError(
+                f"the text mask has padding ({int((~mask).sum())} of {mask.numel()} rows are zero padding of short "
+                "prompts), but FLUX.2 attends to every text row and takes no mask: the stock pipeline always passes the "
+                "encoder's own 512 rows, whose padding rows are not zero, so a trimmed prompt would train on another "
+                "conditioning than inference uses and a sample's prediction would depend on the other prompts of its "
+                "batch; cache every prompt with the encoder's full 512 rows"
+            )
         packed = self.pack_fn(latents)
         height, width = latents.shape[-2:]
         if channels != self.in_channels:  # patchified: the token grid is half the VAE grid

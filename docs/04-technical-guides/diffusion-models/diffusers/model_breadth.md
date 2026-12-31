@@ -38,6 +38,11 @@ config decides. Preset: `primus/configs/models/diffusion/flux2_klein_diffusers.y
   `preference_pairs`); only `synthetic_latents`, whose values are random, accepts it and patchifies it. Latents are
   `[B, C, H, W]`, or `[B, C, 1, H, W]` as the in-tree data sources emit them (the adapter squeezes `T == 1` and refuses
   `T > 1`). `conditioning` carries `encoder_hidden_states`, 3-D `img_ids` `[B, N, 4]` and `txt_ids` `[B, L, 4]`.
+* Text: the stock pipeline always passes the encoder's own 512 rows (`max_sequence_length`), whose padding rows are not zero,
+  and the transformer takes no text mask. The adapter passes every text row, so a batch whose text mask has padding (a data
+  source that zero-padded short prompts to a common length) is refused: the prompt would train on another conditioning than
+  inference uses, and a sample's prediction would depend on the other prompts of its batch. A cache must hold the full 512
+  encoder rows of every prompt, padding rows included. The `synthetic_latents` source (all-true mask) is not affected.
 * FLUX.2 dev training has no in-tree `guidance` source (no data source provides `batch["guidance"]`; Flux-1 dev has the
   same gap), and the dev shape is about 32B parameters (inferred from the diffusers defaults), which does not fit a
   1-GPU AdamW run. Use the Klein shape for single-GPU runs.
