@@ -58,6 +58,32 @@ LORA_ORDER = LORA_SLOT
 
 _LOG = logging.getLogger(__name__)
 
+
+def _fsync_file(path: str) -> None:
+    """Flush a file that ``torch.save`` or ``json.dump`` wrote to disk. DCP syncs the shard files it writes; the small
+    files next to them (``trainer_state.pt``, ``providers_dp*.pt``, ``COMPLETE``) were not, so after a node crash a
+    ``COMPLETE`` directory could hold a truncated one."""
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _fsync_dir(path: str) -> None:
+    """Flush a directory's entries (the files created or renamed in it). Best effort: a few filesystems refuse it."""
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        _LOG.debug("fsync of the directory %s is not supported here", path)
+    finally:
+        os.close(fd)
+
+
 options.declare("primus_diffusion_lora", "rank", "alpha", "dropout", "target_modules")
 
 
@@ -987,10 +1013,13 @@ class DiffusersEngine:
         if torch.distributed.is_initialized():
             torch.distributed.barrier(group=group)
         if not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0:
+            _fsync_dir(path)  # the files every rank wrote are listed in the directory before the marker is
             tmp = os.path.join(path, "COMPLETE.tmp")
             with open(tmp, "w") as f:
                 json.dump({"global_step": step}, f)
+            _fsync_file(tmp)
             os.replace(tmp, os.path.join(path, "COMPLETE"))  # last: marks the checkpoint finished
+            _fsync_dir(path)
         if torch.distributed.is_initialized():
             torch.distributed.barrier(group=group)
 
@@ -1063,7 +1092,9 @@ class DiffusersEngine:
         if pm is not None and pm.rank % pm.dims.cp == 0:
             # provider state (noise generator, data position) differs per data-parallel rank; the ranks of a CP
             # group share it, so one of them writes it
-            torch.save(extra, os.path.join(local_path, f"providers_dp{pm.dp_rank}.pt"))
+            providers = os.path.join(local_path, f"providers_dp{pm.dp_rank}.pt")
+            torch.save(extra, providers)
+            _fsync_file(providers)
         if not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0:
             torch.save(
                 {
@@ -1081,6 +1112,7 @@ class DiffusersEngine:
                 },
                 os.path.join(local_path, "trainer_state.pt"),
             )
+            _fsync_file(os.path.join(local_path, "trainer_state.pt"))
         self.checkpoint_stats = {
             "path": local_path,
             "step": step,
