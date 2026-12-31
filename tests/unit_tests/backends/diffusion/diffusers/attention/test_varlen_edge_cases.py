@@ -167,6 +167,34 @@ def test_ac_with_two_microbatches_of_different_lengths_matches_no_ac(kind, fresh
         torch.testing.assert_close(grads[name], g, rtol=1e-5, atol=1e-7, msg=lambda m: f"{name}: {m}")
 
 
+def test_a_frozen_role_copied_from_a_varlen_model_runs_its_own_weights():
+    """``engine.add_frozen_role(name)`` deep-copies the model. The varlen ``predict`` wrapper must follow the copy: a
+    wrapper closed over the original model would make the frozen role answer with the live policy's weights, so a
+    reference or KL term would be zero. Same check as ``test_frozen_reference_role`` in the engine tests, with varlen on.
+    """
+    from primus.backends.diffusion.diffusers.engine import DiffusersEngine, EngineConfig
+
+    eng = DiffusersEngine(hooked("wan"), EngineConfig(lr=1e-3))
+    eng.initialize()
+    latents, t, cond, mask = batch_for("wan")
+    cond = packed_cond(cond, mask, "wan")
+    with torch.no_grad():
+        before = eng.module.predict(latents, t, cond).clone()
+    ref = eng.add_frozen_role("ref")
+    assert all(not p.requires_grad for p in ref.parameters())
+    with torch.no_grad():
+        for p in eng.module.parameters():  # the policy moves on; the frozen role must not
+            p.add_(0.05)
+        live = eng.module.predict(latents, t, cond)
+        frozen = ref.predict(latents, t, cond)
+    assert not torch.allclose(live, before)
+    torch.testing.assert_close(frozen, before)
+    assert not torch.allclose(frozen, live)
+    # the copy publishes its packing state on its own holder, not on the policy's
+    assert ref._primus_varlen_holder is not eng.module._primus_varlen_holder
+    assert ref._primus_varlen_holder.state is not None
+
+
 def test_a_direct_forward_after_predict_is_a_passthrough_without_ac():
     """Without AC nothing is recomputed in backward, so a direct model call (no predict) after a predict records no
     state of its own and its backward never reads the holder's stale state. (With AC this is refused: see below.)

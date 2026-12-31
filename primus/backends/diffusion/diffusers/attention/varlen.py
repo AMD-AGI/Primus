@@ -45,6 +45,7 @@ import contextvars
 import functools
 import logging
 import re
+import types
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
@@ -548,13 +549,23 @@ def _device_tensor(packing: Mapping[str, Any], key: str, shape: Tuple[int, ...],
 
 
 def wrap_predict(model, holder: Optional[StateHolder] = None) -> None:
-    """Open a :class:`VarlenState` around every ``predict`` of ``model`` (idempotent) and publish it on ``holder``."""
+    """Open a :class:`VarlenState` around every ``predict`` of ``model`` (idempotent) and publish it on ``holder``.
+
+    The wrapper is a method bound to the model, and it calls the model's own ``predict`` function on ``self``: a copy of
+    the model (``copy.deepcopy``, as ``engine.add_frozen_role`` makes) is re-bound to the copy by ``deepcopy``, so it runs
+    its own weights and publishes on its own holder. A ``predict`` that is not a bound method of ``model`` is called as it
+    is, so a copy of such a model still reaches the original."""
     inner = model.predict
     if getattr(inner, "_primus_varlen", False):
         return
-    holder = holder if holder is not None else _holder_of(model)
+    if holder is not None:
+        model._primus_varlen_holder = holder
+    holder = _holder_of(model)
+    func = getattr(inner, "__func__", None)
+    own = func is not None and getattr(inner, "__self__", None) is model
+    unbound, as_given = (func, None) if own else (None, inner)  # the closure must not hold the model itself
 
-    def predict(latents, timestep, conditioning, guidance=None):
+    def predict(self, latents, timestep, conditioning, guidance=None):
         packing = conditioning.get(CONDITIONING_KEY)
         if packing is None:
             raise ValueError(
@@ -587,12 +598,16 @@ def wrap_predict(model, holder: Optional[StateHolder] = None) -> None:
                 _warn_once_host_build()
             mask = cu = None
         state = VarlenState(tp, text_len=text.shape[1], device=dev, text_mask=mask, cu_text=cu)
-        holder.state = state  # stays until the next predict: the checkpoint recompute in backward() reads it
+        _holder_of(self).state = (
+            state  # stays until the next predict: the checkpoint recompute in backward() reads it
+        )
         with use_state(state):
-            return inner(latents, timestep, conditioning, guidance)
+            if unbound is not None:
+                return unbound(self, latents, timestep, conditioning, guidance)
+            return as_given(latents, timestep, conditioning, guidance)
 
     predict._primus_varlen = True
-    model.predict = predict
+    model.predict = types.MethodType(predict, model)
     if not getattr(model, "_primus_varlen_guard", None):
         model._primus_varlen_guard = model.register_forward_pre_hook(_direct_call_guard(model, holder))
 
