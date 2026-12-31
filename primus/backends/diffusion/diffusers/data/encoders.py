@@ -172,11 +172,6 @@ class OnlineEncoderConfig:
         out = {k: v for k, v in raw.items() if v is not None}
         if "sample" in out and not isinstance(out["sample"], bool):
             raise ValueError(f"{KEY}.sample must be true or false, got {out['sample']!r}")
-        if out.get("sample") and raw["route"] != "wan":
-            raise ValueError(
-                f"{KEY}.sample: true is for route: wan; the {raw['route']} route returns the posterior mean and "
-                "log-variance and its objective samples them each step"
-            )
         for k in (
             "text_max_length",
             "t5_max_length",
