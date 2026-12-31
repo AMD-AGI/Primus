@@ -253,6 +253,10 @@ files under `models/<name>/`, a preset, an example config and tests.
 Known stock-diffusers behaviour to account for in equivalence tests: Qwen-Image's last block computes
 a text stream whose output is dropped, so those parameters get no gradient (`PrimusQwenImageTransformer.grad_free_prefixes()`). Their AdamW state is created at
 checkpoint time (`DiffusersEngine._init_unstepped_optimizer_state`), or a checkpoint would not load into a fresh engine.
+Its text query (`attn.add_q_proj`, `attn.norm_added_q`) is in the graph and gets a gradient of exactly zero, not `None`;
+`grad_zero_prefixes()` declares it separately, because those modules still run their backward (the FLOPs count and the
+DDP unused-parameter flag read only `grad_free_prefixes()`). A check that wants a non-zero gradient on every parameter
+should skip both declared sets.
 
 ### Rules for a model that runs sharded (FSDP2, HSDP, context parallelism)
 
