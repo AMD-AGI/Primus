@@ -426,7 +426,9 @@ class Precision:
                 inert += [(key, "mxfp4_sensitive_layers is off") for key in _BAND_KEYS]
         if not {"fp8", "mxfp8"} & set(modes):
             # the FP8 of an MXFP4 recipe (the sensitive band, the fp8 backward) is tensorwise hybrid, whatever fp8_format says;
-            # without an MXFP4 linear neither runs, so there is no FP8 to name
+            # without an MXFP4 linear neither runs, so there is no FP8 to name. The forward of the A6W4 linears after the
+            # switch is another FP8 that fp8_format does not reach: E4M3 tensorwise (Turbo refuses a hybrid forward with an
+            # MXFP4 backward)
             fixed = [
                 name
                 for name, on in (
@@ -435,11 +437,14 @@ class Precision:
                 )
                 if on
             ]
-            why = (
-                f"no fp8 or mxfp8 linear; the FP8 of {' and '.join(fixed)} is tensorwise hybrid, not this format"
-                if fixed
-                else "no linear runs fp8 or mxfp8"
-            )
+            runs = []
+            if fixed:
+                runs.append(f"the FP8 of {' and '.join(fixed)} is tensorwise hybrid, not this format")
+            if self.a6w4_fp8_switch:
+                runs.append(
+                    "the forward of the A6W4 linears after fprop_switch_step is E4M3 tensorwise FP8, not this format"
+                )
+            why = "no fp8 or mxfp8 linear; " + "; ".join(runs) if runs else "no linear runs fp8 or mxfp8"
             inert.append(("fp8_format", why))
         defaults = type(self).__dataclass_fields__
         return tuple(

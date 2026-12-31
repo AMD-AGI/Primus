@@ -93,3 +93,26 @@ def test_a_cpu_target_is_the_plain_blocking_path(monkeypatch):
     monkeypatch.setattr(torch.Tensor, "record_stream", lambda self, s: seen.append(1), raising=False)
     got = eng._to_device(batch(), "cpu", torch.bfloat16)
     assert seen == [] and got["latents"].dtype == torch.bfloat16
+
+
+def test_timesteps_guidance_and_sigmas_keep_their_precision_under_a_bf16_engine():
+    """bf16 rounds 0.123456 to 0.12353515625: a continuous position is not cast with the activations. Latents and the
+    other floating tensors still follow the model dtype; the keys also protect a tensor inside a nested mapping.
+    """
+    t = torch.tensor([0.123456, 0.7654321])
+    b = {
+        "latents": torch.randn(2, 4, 3, 3),
+        "timesteps": t.clone(),
+        "guidance": torch.tensor([3.5, 4.123456]),
+        "sigmas": [torch.tensor([0.123456]), torch.tensor([0.5])],
+        "conditioning": {"guidance": torch.tensor([0.123456]), "encoder_hidden_states": torch.randn(2, 5, 8)},
+    }
+    got = eng._to_device(b, "cpu", torch.bfloat16)
+    assert got["latents"].dtype == torch.bfloat16
+    assert got["timesteps"].dtype == torch.float32 and torch.equal(got["timesteps"], t)
+    assert got["guidance"].dtype == torch.float32 and torch.equal(got["guidance"], b["guidance"])
+    assert all(x.dtype == torch.float32 for x in got["sigmas"]) and torch.equal(
+        got["sigmas"][0], b["sigmas"][0]
+    )
+    assert got["conditioning"]["guidance"].dtype == torch.float32
+    assert got["conditioning"]["encoder_hidden_states"].dtype == torch.bfloat16

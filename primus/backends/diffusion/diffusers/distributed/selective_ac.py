@@ -38,7 +38,7 @@ from __future__ import annotations
 import logging
 import os
 import types
-from typing import Any, Optional, Sequence
+from typing import Any, Mapping, Optional, Sequence
 
 from primus.backends.diffusion.diffusers import options
 
@@ -54,9 +54,11 @@ WAN_SECTION = "primus_diffusion_wan"
 FFN_DOWN_FUSED_KEY = f"{WAN_SECTION}.ffn_down_fused"
 
 #: attention forwards whose outputs are kept, as ``torch.ops`` paths: Primus-Turbo's aiter flash attention (a custom op
-#: inside its autograd function) and PyTorch's fused SDPA forwards. Ops missing from the running build are skipped.
+#: inside its autograd function; ``attention.backend: flash``), its Triton attention forward (the op the FP8 attention
+#: runs, ``attention.backend: fp8``) and PyTorch's fused SDPA forwards. Ops missing from the running build are skipped.
 ATTENTION_FORWARD_OPS = (
     "primus_turbo.attention_aiter_forward_impl",
+    "primus_turbo.attention_triton_forward_impl",
     "aten._scaled_dot_product_flash_attention",
     "aten._scaled_dot_product_flash_attention_for_cpu",
     "aten._scaled_dot_product_efficient_attention",
@@ -90,6 +92,44 @@ def _warn(message: str) -> None:
         log_rank_0(f"[Primus:Diffusion] WARNING {message}")
     except Exception:  # noqa: BLE001
         pass
+
+
+#: The keys that keep an output the block computes in the middle of its compiled graph. ``ffn_down_fused`` is not one of
+#: them: the output it keeps is the block's own output, which the compiled graph returns and never reuses.
+KEPT_OUTPUT_KEYS = (KEEP_ATTENTION_KEY, KEEP_FFN_UP_KEY, KEEP_QKV_KEY)
+LORA_RANK_KEY = "primus_diffusion_lora.rank"
+#: Inductor settings that stop it from writing over a kept output, see :func:`kept_output_compile_kwargs`
+KEPT_OUTPUT_INDUCTOR_OPTIONS = {"inplace_buffers": False, "allow_buffer_reuse": False}
+
+
+def kept_output_compile_kwargs(kwargs: Mapping[str, Any], lora: bool = False) -> dict:
+    """The ``torch.compile`` keyword arguments of a block (``CompileConfig.compile_kwargs()``), with the Inductor options that
+    keep a kept output intact when a keep key and LoRA are both on; otherwise the arguments unchanged. LoRA is on when
+    ``primus_diffusion_lora.rank`` is positive, or when the caller says so with ``lora`` (an engine built directly with
+    ``EngineConfig(lora=...)`` has LoRA and no option).
+
+    The checkpoint policy holds a kept output by reference, outside the compiled block. Where the backward does not need an
+    output for itself, Inductor sees the buffer as free after its last use inside the block and writes over it (buffer reuse,
+    in-place kernels); the recompute then runs on the overwritten tensor, with no error (PyTorch's version check does not see
+    the write). That happens where the block's input needs no gradient (block 0) and the first layers have no trainable weight,
+    which LoRA leaves them without. ``inplace_buffers: false`` and ``allow_buffer_reuse: false`` stop it, at the cost of a
+    block's graph that reuses less memory. An option the caller already set is kept. Inductor options and a ``mode`` cannot
+    both go to ``torch.compile``, so a ``mode`` is refused with the combination; another backend reuses no Inductor buffers.
+    """
+    kept = any(options.flag(key, False) for key in KEPT_OUTPUT_KEYS)
+    has_lora = lora or (options.integer(LORA_RANK_KEY, 0) or 0) > 0
+    if not (kept and has_lora) or kwargs.get("backend") != "inductor":
+        return dict(kwargs)
+    if kwargs.get("mode"):
+        raise ValueError(
+            f"primus_diffusion_compile.mode: {kwargs['mode']} is not supported with {' / '.join(KEPT_OUTPUT_KEYS)} and "
+            f"LoRA ({LORA_RANK_KEY} > 0): the compiled block needs the Inductor options {sorted(KEPT_OUTPUT_INDUCTOR_OPTIONS)} "
+            "to keep a kept output intact, and torch.compile takes a mode or options, not both. Leave the mode unset"
+        )
+    merged = dict(kwargs.get("options") or {})
+    for key, value in KEPT_OUTPUT_INDUCTOR_OPTIONS.items():
+        merged.setdefault(key, value)
+    return {**kwargs, "options": merged}
 
 
 def keep_options() -> "tuple[bool, bool]":

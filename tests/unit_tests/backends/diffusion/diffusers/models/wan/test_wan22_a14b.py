@@ -306,7 +306,7 @@ ONE_EXPERT_INDEXES = [
 def test_a_subfolder_that_is_the_other_experts_is_refused(tmp_path, stage, sub, index):
     """An explicit ``subfolder`` skipped the stage-to-folder mapping: ``stage: low_noise`` with ``subfolder:
     transformer`` loaded the high-noise weights and trained them as the low-noise expert, with nothing to say so.
-    It is refused when the pipeline's ``model_index.json`` lists a ``transformer_2`` and when nothing readable says
+    It is refused when the pipeline's ``model_index.json`` lists a ``transformer_2`` with a class and when nothing readable says
     that the pipeline has one expert (a hub id has no local index to read); the message does not say what the path
     is."""
     _stock_pipeline(tmp_path)
@@ -329,6 +329,40 @@ def test_a_subfolder_that_is_the_other_experts_is_refused(tmp_path, stage, sub, 
             }
         )
     assert str(tmp_path) not in str(err.value)
+
+
+def test_the_refusal_for_a_path_that_is_not_a_local_directory_says_a_local_copy_loads_as_given():
+    """A hub id has no index to read here, so the other expert's folder is refused on trust. Both remedies of the
+    message fail for a hub id of a single-expert pipeline (it has no ``transformer_2``, and the other stage trains the
+    other noise window), so the message says what does work: a local copy loads the subfolder as given, which the
+    test above shows for a readable index that lists one expert. A local directory gets no such sentence."""
+    with pytest.raises(
+        ValueError, match=r"is the folder of the high_noise expert.*local copy of a pipeline"
+    ) as err:
+        PrimusWan22A14BTransformer.load(
+            {
+                "load_from_pretrained_path": "some-org/some-single-expert-pipeline",
+                "stage": LOW_NOISE,
+                "subfolder": "transformer",
+                "boundary_ratio": B,
+            }
+        )
+    assert "not a local directory" in str(err.value) and "loads this subfolder as given" in str(err.value)
+
+
+def test_the_refusal_for_a_local_directory_has_no_local_copy_sentence(tmp_path):
+    _stock_pipeline(tmp_path)
+    (tmp_path / "model_index.json").unlink()
+    with pytest.raises(ValueError, match="is the folder of the high_noise expert") as err:
+        PrimusWan22A14BTransformer.load(
+            {
+                "load_from_pretrained_path": str(tmp_path),
+                "stage": LOW_NOISE,
+                "subfolder": "transformer",
+                "boundary_ratio": B,
+            }
+        )
+    assert "local copy" not in str(err.value)
 
 
 @pytest.mark.parametrize("index", ONE_EXPERT_INDEXES)

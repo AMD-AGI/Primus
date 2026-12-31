@@ -52,7 +52,10 @@ def _stop_active() -> None:
 
 atexit.register(_stop_active)  # registered once, not per run
 
-#: Exit status of a process aborted by the watchdog (a restart wrapper can tell it from a crash).
+#: Exit status of the rank process that the watchdog aborts. A launcher that passes on its child's status (a plain
+#: ``python`` launch, a script that ``exec``s it) hands it to a restart wrapper. ``torchrun`` does not: it lists the
+#: worker's exit code (86) in its error table and exits with 1, so under ``torchrun`` the wrapper sees a hang as it
+#: sees any other crash.
 HANG_EXIT_CODE = 86
 
 

@@ -18,7 +18,17 @@
 #     primus_wan.ac_keep_*; the recipe does not enable them), this preset runs with activation checkpointing on;
 #   - patch_embed_linear and compile_head_tail have no counterpart in the AutoModel backend or in the pinned AutoModel;
 #   - that recipe fuses qkv and compacts the cross-attention kv projection (fuse_qkv_projections, compact_cross_kv); here
-#     fused_qkv does both on the diffusers model; the env block is copied from it exactly.
+#     fused_qkv does both on the diffusers model; the env block is copied from it exactly;
+#   - the sigma draw: both draw u uniformly and apply flow shift 3.0, but AutoModel clamps a draw that falls outside the
+#     expert's window onto the window's boundary, and this preset truncates (it draws conditioned on the window; the
+#     README section "Wan 2.2 A14B" says that model.config.sigma_window_mode: clamp gives the AutoModel draw, and that the
+#     loss curves match AutoModel's only with it);
+#   - the starting weights: that recipe's `mode: pretrain` builds the expert with random weights, this preset loads the
+#     released expert (model.config.load_from_pretrained_path of wan2.2_t2v_a14b_diffusers.yaml);
+#   - the data: that recipe reads 208 shuffled random samples with one shared random text tensor of small scale; this
+#     preset's synthetic source repeats one random batch per rank at every step (per_step false) with unit-scale text.
+# Same as that recipe: one expert is trained per run, the high-noise one (stage: high_noise, the `transformer` folder);
+# the low-noise expert is not trained here (model.config.stage: low_noise would train it, on its own sigma window).
 #
 # Status: unit tests check that the keys are declared and the option set and env block are as listed here. The preset has
 # run on MI355X GPUs as a short smoke run: every step finished with a finite loss and gradient norm. No peak memory, step

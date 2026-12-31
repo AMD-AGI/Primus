@@ -204,7 +204,7 @@ def validate_tp(
 
     if options.flag(KEEP_FFN_UP_KEY, False):
         raise ValueError(
-            f"{where} is refused with {KEEP_FFN_UP_KEY}: the selective-AC rule counts GEMMs by call depth and "
+            f"{where} is refused with {KEEP_FFN_UP_KEY}: the selective-AC rule routes the kept GEMMs through kept_linear and "
             "has not been validated under DTensor dispatch (keep_self_attention_outputs is allowed)"
         )
 

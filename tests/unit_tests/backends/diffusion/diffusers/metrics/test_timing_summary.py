@@ -246,6 +246,23 @@ def _drive_summary(tmp_path, rank=0, mem=None, output_dir="set", objective=None)
     return cb
 
 
+def test_a_summary_of_an_earlier_process_is_removed_at_train_begin_on_rank_0_only(tmp_path, fresh_options):
+    """The restart wrapper reads ``run_summary.json`` as "this run finished": a file left by an earlier process of the
+    directory must not outlive the start of the next one. Rank 0 removes it; another rank leaves it alone."""
+    stale = tmp_path / FILE_NAME
+    for rank, kept in ((1, True), (0, False)):
+        stale.write_text('{"steps_completed": 3}')
+        _, cb = _summary_cb(rank)
+        tr = _trainer()
+        tr.output_dir = str(tmp_path)
+        cb.on_train_begin(tr)
+        assert stale.exists() is kept, rank
+    _, cb = _summary_cb(0)
+    cb.on_train_begin(tr)  # nothing to remove: no error
+    tr.output_dir = None
+    cb.on_train_begin(tr)  # no output directory: no error
+
+
 def test_run_summary_schema(tmp_path, fresh_options):
     mem = {"mem_peak_allocated_final_gb": 3.0, "mem_peak_reserved_final_gb": 4.0}
     cb = _drive_summary(tmp_path, mem=mem)

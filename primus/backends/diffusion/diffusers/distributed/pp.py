@@ -334,8 +334,8 @@ def _refuse_unsupported_runs(
     keep_attention, keep_ffn_up = selective_ac.keep_options()
     if keep_attention or keep_ffn_up:
         raise ValueError(
-            f"{where} is refused with keep_self_attention_outputs / keep_ffn_up_outputs: the selective-AC rule counts "
-            "GEMMs by block depth and is not validated under a stage forward (plain AC and "
+            f"{where} is refused with keep_self_attention_outputs / keep_ffn_up_outputs: the selective-AC rule routes "
+            "the kept GEMMs through kept_linear and is not validated under a stage forward (plain AC and "
             "activation_checkpointing_skip_last_blocks, counted over all blocks, are allowed)"
         )
     if data_source == "online":

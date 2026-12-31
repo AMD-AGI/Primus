@@ -11,6 +11,7 @@ from __future__ import annotations
 import inspect
 import logging
 import os
+import sys
 from typing import Any, Callable, NamedTuple
 
 from primus.backends.diffusion.diffusers import options, registry
@@ -202,8 +203,14 @@ def wan_key_refusals() -> "tuple[KeyRefusal, ...]":
     )
 
 
-def refuse_keys(rows: "tuple[KeyRefusal, ...]", parallelism: Any, lora_on: bool) -> None:
-    """Raise ``ValueError`` for the first key in ``rows`` that is on with LoRA or with a refused parallelism axis."""
+def refuse_keys(
+    rows: "tuple[KeyRefusal, ...]", parallelism: Any, lora_on: bool, pp_degree: "int | None" = None
+) -> None:
+    """Raise ``ValueError`` for the first key in ``rows`` that is on with LoRA or with a refused parallelism axis.
+
+    ``pp_degree`` is the pipeline degree of the run when it is not ``parallelism.pp_size`` (``DiffusersTrainer._pipeline_degree``:
+    a slice run has ``pp_size: 1`` and plays one rank of an emulated pipeline, which refuses what a real pipeline refuses).
+    """
     for row in rows:
         if not row.on():
             continue
@@ -213,11 +220,17 @@ def refuse_keys(rows: "tuple[KeyRefusal, ...]", parallelism: Any, lora_on: bool)
                 + (f": {row.lora_why}" if row.lora_why else "")
             )
         for axis in row.axes:
-            if int(parallelism.get(axis, 1) or 1) > 1:
+            degree, where = int(parallelism.get(axis, 1) or 1), f"parallelism.{axis} > 1"
+            if axis == "pp_size" and pp_degree is not None and pp_degree > degree:
+                degree, where = (
+                    pp_degree,
+                    f"a slice run of a pipeline of {pp_degree}: primus_diffusion_pp.virtual",
+                )
+            if degree > 1:
                 name, reasons = _REFUSED_AXES[axis]
                 why = reasons.get(row.family)
                 raise ValueError(
-                    f"{row.key} is not supported with {name} parallelism (parallelism.{axis} > 1) yet"
+                    f"{row.key} is not supported with {name} parallelism ({where}) yet"
                     + (f": {why}" if why else "")
                 )
 
@@ -570,8 +583,9 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
                 "gradient before one backward do not work through the DDP wrapper or the flat buckets); use "
                 "sharding: zero2 or zero3"
             )
-        if options.flag(
-            "primus_diffusion_wan.compile_head_tail", False
+        if any(
+            options.flag(f"primus_diffusion_wan.{name}", False)
+            for name in ("patch_embed_linear", "compile_head_tail")
         ):  # read by name: no Wan import otherwise
             from primus.backends.diffusion.diffusers.models.wan import head_tail
 
@@ -749,22 +763,36 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
             turbo as attention_turbo,
         )
 
-        if int(ring) > 1 and attention_turbo.installed_backend() == "fp8":
+        attention_backend = attention_turbo.installed_backend() if int(ring) > 1 else None
+        if attention_backend == "fp8":
             raise ValueError(
                 "parallelism.ring_degree > 1 is not supported with primus_diffusion_attention.backend: fp8 "
                 "(ring attention has no FP8 kernel); use Ulysses only (ring_degree: 1) or backend flash"
+            )
+        if attention_backend == "sdpa":
+            raise ValueError(
+                "parallelism.ring_degree > 1 needs primus_diffusion_attention.backend: flash, but the attention "
+                "backend is sdpa (set explicitly, or chosen because Primus-Turbo cannot be used here); "
+                "diffusers' native SDPA backend cannot run a ring attention call (no return_lse), so the first "
+                "forward would fail. Use Ulysses only (ring_degree: 1), or install Primus-Turbo and set "
+                "backend: flash"
             )
         from primus.backends.diffusion.diffusers.compile.config import (
             CompileConfig,
             check_context_parallel,
         )
-
-        if CompileConfig.from_options().enable:
-            check_context_parallel(int(parallelism.get("sp_size", 1) or 1))
         from primus.backends.diffusion.diffusers.distributed import selective_ac
 
+        compile_config = CompileConfig.from_options()
+        if compile_config.enable:
+            check_context_parallel(int(parallelism.get("sp_size", 1) or 1))
+            # refuses a compile mode with a keep key and LoRA (the hook needs Inductor options, which a mode excludes)
+            selective_ac.kept_output_compile_kwargs(compile_config.compile_kwargs())
         selective_ac.keep_options()  # keep_* without activation_checkpointing (ignored by the hook) fails here
-        refuse_keys(wan_key_refusals(), parallelism, lora_on)
+        pipeline = DiffusersTrainer._pipeline_degree(
+            args
+        )  # a slice run has pp_size 1 and the emulated degree here
+        refuse_keys(wan_key_refusals(), parallelism, lora_on, pipeline)
         if options.string("primus_diffusion_flux.fused_qk_norm_rope_tables", "") and not options.flag(
             "primus_diffusion_flux.fused_qk_norm_rope", False
         ):  # read by name, like the keys below; only the main key reads the table dtype, so it would be ignored
@@ -794,10 +822,15 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
 
             fused_linear1.check_options()  # the keys it needs, the recipe it is wired for
         # packed variable-length batches: the v1 refusals (CP, PP/EP, compile, fp8, sources without a text mask)
-        varlen.validate_options(args.sections)
+        varlen.validate_options(args.sections, pipeline)
         from primus.backends.diffusion.diffusers.data.synthetic import validate_for_run
 
         validate_for_run(args.sections["data"])  # the synthetic_latents shape, or a stray synthetic mapping
+        from primus.backends.diffusion.diffusers.data.encoders import (
+            validate_for_run as validate_online,
+        )
+
+        validate_online(args.sections["data"])  # the online section, before the model is built
         # device_lookahead together with prefetch_to_device or a device-resident source
         lookahead.validate_options(args.sections["data"])
         lookahead.warn_prefetch_only()  # prefetch_to_device behind the copy-engine gathers, the key off
@@ -1016,6 +1049,7 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
         else:
             self.engine = DiffusersEngine(model, cfg)
         self.engine.initialize()
+        self._seed_forward_randomness(int(training.get("seed", 0)))
         self._decide_sync_free()
         self._record_engine_decisions()
         assert_sharded(self.engine, self.pmesh)
@@ -1090,6 +1124,17 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
         self.loop.run_config = {"model": dict(args.model or {}), "stage": args.stage, **sections}
         self._resume = bool(ckpt.get("resume", True))
 
+    def _seed_forward_randomness(self, seed: int) -> None:
+        """Seed the process-wide generators for the steps. The init above used the same seed on every rank, so the
+        weights and the LoRA adapters agree across replicas. What the forward pass draws from them during training
+        (LoRA dropout, any module with dropout) must not: with one seed every data-parallel rank would draw the same
+        masks. Each data-parallel rank gets its own stream; the ranks of a context-parallel group share ``dp_rank``,
+        so they share it, as they share the noise. The loop checkpoints this stream with the noise generator.
+        """
+        import torch
+
+        torch.manual_seed(int(seed) + 1_000_003 + self.pmesh.dp_rank)
+
     def _decide_sync_free(self) -> None:
         """``primus_diffusion_perf.sync_free`` against what the built engine can do (the resolved ``optimizer.impl`` may
         be ``torch`` after ``auto``). An explicit ``true`` that the engine cannot honour fails here; a policy default is
@@ -1158,6 +1203,26 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
         return export
 
     def train(self):
+        """Run the loop. An exception that carries an integer ``exit_status`` (the persisting loss spike, whose
+        status tells the restart wrapper that a relaunch cannot help) ends the process with that status instead of
+        the interpreter's 1. The runtime lets a ``SystemExit`` pass without its error cleanup, so this method runs
+        ``cleanup(on_error=True)`` itself first (the parallel mesh and the process group it created); a cleanup
+        that fails is logged and does not change the status. Every other exception is raised as it was, and the
+        runtime cleans up after it."""
+        try:
+            self._train()
+        except Exception as exc:
+            status = getattr(exc, "exit_status", None)
+            if isinstance(status, int) and not isinstance(status, bool):
+                _LOG.error("%s: ending the process with exit status %d", exc, status)
+                try:
+                    self.cleanup(on_error=True)
+                except Exception as cleanup_exc:  # noqa: BLE001 - the exit status is what the wrapper reads
+                    _LOG.warning("cleanup before exit status %d failed: %r", status, cleanup_exc)
+                raise SystemExit(status) from exc
+            raise
+
+    def _train(self):
         mode = perf_policy.census_mode()
         if mode == "off":
             self.loop.run(resume=self._resume)
@@ -1203,13 +1268,20 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
 
     def cleanup(self, on_error: bool = False):
         """End and abort path (called by the runtime in both cases): the process-wide parallel mesh set by
-        ``setup`` must not leak into the next trainer or test of this process. The process group is destroyed only
-        when ``_build_parallel_mesh`` created it (a group the launcher or a test made stays), best effort."""
+        ``setup`` and the attention backend its build hook recorded must not leak into the next trainer or test of
+        this process (the diffusers registry keeps the entries the hook rebound; the next build records and restores
+        them). The process group is destroyed only when ``_build_parallel_mesh`` created it (a group the launcher or
+        a test made stays), best effort."""
         from primus.backends.diffusion.diffusers.distributed.state import (
             set_parallel_mesh,
         )
 
         set_parallel_mesh(None)
+        # a later trainer asks ``installed_backend()`` at setup, before its own build hook has run, and must get what its
+        # options select, not this run's answer; nothing to forget when no build hook module was ever imported
+        attention_turbo = sys.modules.get("primus.backends.diffusion.diffusers.attention.turbo")
+        if attention_turbo is not None:
+            attention_turbo.reset_installed()
         if self._owns_process_group:
             self._owns_process_group = False
             try:

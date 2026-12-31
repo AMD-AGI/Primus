@@ -37,6 +37,7 @@ period (sums to wall time; the host work between steps is inside it). A non-fini
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import logging
@@ -134,6 +135,12 @@ class RunSummaryCallback(BaseStepCallback):
 
     def on_train_begin(self, trainer: Any) -> None:
         self._rows, self._start_step, self.path = {}, int(getattr(trainer, "step", 0)), None
+        out = getattr(trainer, "output_dir", None)
+        if out and self._rank() == 0:
+            # a summary left by an earlier process of this directory would tell the restart wrapper that this run has
+            # finished (``--target-step``) if it is killed after its last checkpoint and before it writes its own
+            with contextlib.suppress(FileNotFoundError):
+                os.remove(os.path.join(out, FILE_NAME))
 
     def on_step_end(self, trainer: Any, step: int, metrics) -> None:
         if getattr(trainer, "lagged", None) is None:

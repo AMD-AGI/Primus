@@ -10,6 +10,7 @@ pipeline layout (subfolders ``vae``, ``text_encoder``, ``tokenizer``, ...): conf
 outputs, the load / first-call log lines, the ``online`` source end to end (CPU, no download)."""
 
 import json
+import shutil
 
 import pytest
 
@@ -132,7 +133,6 @@ def test_online_config_validation():
     assert (c.route, c.text_max_length, c.t5_max_length) == ("wan", 100, None)
     assert c.sample is False  # the default is the posterior mean, as AutoModel
     assert OnlineEncoderConfig.from_mapping({"route": "wan", "sample": True}).sample is True
-    assert OnlineEncoderConfig.from_mapping({"route": "flux", "sample": False}).sample is False
     for bad, msg in (
         ({"model": "m"}, "route"),
         ({"route": "hunyuan"}, "route"),
@@ -142,6 +142,7 @@ def test_online_config_validation():
         ({"route": "flux", "size": True}, ">= 1"),
         ({"route": "wan", "sample": "yes"}, "true or false"),
         ({"route": "flux", "sample": True}, "route: wan"),
+        ({"route": "flux", "sample": False}, "sample are for route: wan"),
     ):
         with pytest.raises(ValueError, match=msg):
             OnlineEncoderConfig.from_mapping(bad)
@@ -430,6 +431,148 @@ def test_media_reader_scales_crops_and_fingerprints(clips):
         encoders.MediaReader(clips + "/none", clips + "/captions.jsonl", 1, 8, 8)
 
 
+def test_media_reader_refuses_a_caption_that_is_not_a_string(tmp_path, clips):
+    """A ``null`` caption used to reach the text encoder as the prompt "None"."""
+    lines = (tmp_path / "captions.jsonl").read_text().splitlines()
+    for bad, shown in ((None, "NoneType"), (5, "int"), (["w1"], "list")):
+        rec = {"file": "/orig/c2.png", "caption": bad}
+        (tmp_path / "bad.jsonl").write_text("\n".join([*lines[:2], json.dumps(rec), lines[3]]) + "\n")
+        with pytest.raises(
+            ValueError, match=rf"bad.jsonl line 3 \(/orig/c2.png\): the caption must be a string.*{shown}"
+        ):
+            encoders.MediaReader(clips, str(tmp_path / "bad.jsonl"), 1, 16, 16)
+    (tmp_path / "bad.jsonl").write_text(json.dumps({"file": "/orig/c0.png"}) + "\n")  # no caption key at all
+    with pytest.raises(ValueError, match=r"line 1 \(/orig/c0.png\): the caption must be a string"):
+        encoders.MediaReader(clips, str(tmp_path / "bad.jsonl"), 1, 16, 16)
+    (tmp_path / "bad.jsonl").write_text(json.dumps({"caption": "w1"}) + "\n")
+    with pytest.raises(ValueError, match=r"line 1: file must be a string"):
+        encoders.MediaReader(clips, str(tmp_path / "bad.jsonl"), 1, 16, 16)
+    empty = {"file": "/orig/c0.png", "caption": ""}  # an empty caption is a caption
+    (tmp_path / "ok.jsonl").write_text(json.dumps(empty) + "\n")
+    assert encoders.MediaReader(clips, str(tmp_path / "ok.jsonl"), 1, 16, 16).read(0)["prompt"] == ""
+
+
+def test_the_online_source_refuses_a_prompt_that_is_not_a_string(opts):
+    from primus.backends.diffusion.diffusers.data.online import OnlineEncodingSource
+
+    class Reader:
+        shapes = [(16, 16, 1)] * 2
+
+        def read(self, i):
+            return {"pixels": torch.zeros(3, 1, 16, 16), "prompt": [None, "w1"][i], "video_path": f"v{i}.png"}
+
+    class Vae:
+        def encode(self, pixels):
+            return torch.zeros(pixels.shape[0], 4, 1, 2, 2)
+
+    class Text:
+        def encode(self, prompts):
+            raise AssertionError("the prompts must be refused before they are encoded")
+
+    opts(batch_size=2, prefetch=0, shuffle=False, bucketing="none", sync_shapes=False)
+    src = OnlineEncodingSource(Reader(), Vae(), Text(), DataConfig.from_options(), device="cpu")
+    with pytest.raises(ValueError, match=r"sample 0 \(v0.png\) has a prompt that is not a string: NoneType"):
+        next(iter(src))
+
+
+def _media(root, names, captions):
+    """A directory of one tiny PNG per name and its captions file; returns the reader."""
+    import numpy as np
+    from PIL import Image
+
+    root.mkdir(parents=True, exist_ok=True)
+    with open(root / "captions.jsonl", "w") as f:
+        for n, c in zip(names, captions):
+            Image.fromarray(np.full((20, 30, 3), 9, dtype=np.uint8)).save(root / n)
+            f.write(json.dumps({"file": f"/orig/{n}", "caption": c}) + "\n")
+    return encoders.MediaReader(str(root), str(root / "captions.jsonl"), 1, 16, 16)
+
+
+def test_the_media_reader_fingerprint_follows_every_name_and_caption(tmp_path, opts):
+    """The fingerprint held the file count, the first and last names and the size, so a resume was accepted after every
+    caption changed or after a file in the middle was renamed or replaced."""
+    from primus.backends.diffusion.diffusers.data.online import OnlineEncodingSource
+
+    names = [f"c{i}.png" for i in range(5)]
+    caps = [f"w{i}" for i in range(5)]
+    base = _media(tmp_path / "a", names, caps)
+    assert _media(tmp_path / "same", names, caps).fingerprint == base.fingerprint  # deterministic
+    changed = {
+        "every caption changed": _media(tmp_path / "b", names, [f"w{i + 7}" for i in range(5)]),
+        "one middle caption changed": _media(
+            tmp_path / "c", names, [caps[0], caps[1], "w9", caps[3], caps[4]]
+        ),
+        "a middle file renamed": _media(tmp_path / "d", [*names[:2], "c2x.png", *names[3:]], caps),
+        "one renamed and another replaced": _media(
+            tmp_path / "e", [names[0], "n1.png", names[2], "n3.png", names[4]], caps
+        ),
+        "the last file renamed": _media(tmp_path / "f", [*names[:4], "c9.png"], caps),
+    }
+    for what, reader in changed.items():
+        assert reader.fingerprint != base.fingerprint, what
+    assert base.fingerprint.startswith("media:5:c0.png:c4.png:") and base.fingerprint.endswith(":16x16x1")
+
+    # a saved data state is refused by a source over other captions
+    class Vae:
+        def encode(self, pixels):
+            return pixels
+
+    class Text:
+        def encode(self, prompts):
+            raise AssertionError("not used")
+
+    opts(batch_size=1, prefetch=0, shuffle=False, bucketing="none", sync_shapes=False)
+    cfg = DataConfig.from_options()
+    saved = OnlineEncodingSource(base, Vae(), Text(), cfg, device="cpu").state_dict()
+    same = OnlineEncodingSource(_media(tmp_path / "same", names, caps), Vae(), Text(), cfg, device="cpu")
+    same.load_state_dict(saved)
+    other = OnlineEncodingSource(changed["every caption changed"], Vae(), Text(), cfg, device="cpu")
+    with pytest.raises(ValueError, match="fingerprint"):
+        other.load_state_dict(saved)
+
+
+def test_the_media_reader_logs_unmatched_files_and_captions_and_refuses_duplicate_base_names(tmp_path, log):
+    """Files without a caption and captions without a file were dropped without a word, and a second caption with the
+    same base name (``/other/c0.png``) silently replaced the first."""
+    import numpy as np
+    from PIL import Image
+
+    for i in range(5):
+        Image.fromarray(np.zeros((20, 30, 3), dtype=np.uint8)).save(tmp_path / f"c{i}.png")
+    entries = [{"file": f"/orig/c{i}.png", "caption": f"w{i}"} for i in range(4)]
+    entries += [{"file": "/orig/gone1.png", "caption": "w8"}, {"file": "/orig/gone2.png", "caption": "w9"}]
+    path = tmp_path / "caps.jsonl"
+    path.write_text("\n".join(json.dumps(e) for e in entries) + "\n")
+    reader = encoders.MediaReader(str(tmp_path), str(path), 1, 16, 16)
+    assert reader.names == ["c0.png", "c1.png", "c2.png", "c3.png"]
+    (line,) = [m for m in log if "online reader" in m]
+    assert "5 media files and 6 captions, 4 matched" in line
+    assert (
+        "1 files without a caption (c4.png)" in line
+        and "2 captions without a file (gone1.png, gone2.png)" in line
+    )
+    log.clear()
+    path.write_text("\n".join(json.dumps(e) for e in entries[:4]) + "\n")  # four captions, five files
+    encoders.MediaReader(str(tmp_path), str(path), 1, 16, 16)
+    assert "1 files without a caption (c4.png) and 0 captions without a file are not used" in log[0]
+    log.clear()
+    path.write_text(
+        "\n".join(json.dumps(e) for e in entries[:4])
+        + "\n"
+        + json.dumps({"file": "/orig/c4.png", "caption": "w4"})
+        + "\n"
+    )
+    encoders.MediaReader(str(tmp_path), str(path), 1, 16, 16)
+    assert log == []  # everything matched: nothing to say
+    # two captions with one base name
+    dup = [*entries[:3], {"file": "/other/c0.png", "caption": "another"}]
+    path.write_text("\n".join(json.dumps(e) for e in dup) + "\n")
+    with pytest.raises(
+        ValueError, match=r"line 4 \(/other/c0.png\) and line 1 have the same base name 'c0.png'"
+    ):
+        encoders.MediaReader(str(tmp_path), str(path), 1, 16, 16)
+
+
 def test_announce_falls_back_to_logging(monkeypatch, caplog):
     import primus.core.utils.module_utils as mu
 
@@ -541,14 +684,47 @@ def test_wan_route_refuses_unnormalized_latents(pipelines, clips, opts):
     build_parts(DataConfig(normalize_latents=True), {}, "cpu", route="wan")
 
 
+def test_each_route_refuses_the_options_of_the_other_route():
+    """``route: flux`` used to accept (and ignore) the Wan reader and text keys, ``route: wan`` the FLUX ones."""
+    flux_ok = {
+        "t5_max_length": 256,
+        "clip_max_length": 77,
+        "size": 16,
+        "text_encoder_2_path": "/t5",
+        "tokenizer_2_path": "/t5",
+    }
+    wan_ok = {"text_max_length": 100, "frames": 5, "height": 16, "width": 32, "sample": True}
+    shared = {"model": "m", "vae_path": "/v", "text_encoder_path": "/t", "tokenizer_path": "/k", "vae_dtype": "fp32",
+              "text_dtype": "bf16", "clips_dir": "/c", "captions": "/c.jsonl", "n_clips": 2}  # fmt: skip
+    for kind, own, other in (("wan", wan_ok, flux_ok), ("flux", flux_ok, wan_ok)):
+        cfg = OnlineEncoderConfig.from_mapping(
+            {"route": kind, **shared, **{k: v for k, v in own.items() if k != "sample" or kind == "wan"}}
+        )
+        assert cfg.route == kind and cfg.n_clips == 2
+        for key, value in other.items():
+            with pytest.raises(
+                ValueError, match=rf"option\(s\) {key} are for route: {'flux' if kind == 'wan' else 'wan'};"
+            ):
+                OnlineEncoderConfig.from_mapping({"route": kind, key: value})
+    with pytest.raises(
+        ValueError, match=r"option\(s\) frames, height are for route: wan; route: flux does not read them"
+    ):
+        OnlineEncoderConfig.from_mapping({"route": "flux", "height": 480, "frames": 81})
+    with pytest.raises(ValueError, match="unknown"):  # a misspelt name is still reported as unknown
+        OnlineEncoderConfig.from_mapping({"route": "flux", "hight": 480})
+
+
 def test_sizes_must_be_positive_and_wan_frames_4k_plus_1():
-    for k in ("text_max_length", "t5_max_length", "clip_max_length", "frames", "height", "width", "size"):
-        with pytest.raises(ValueError, match=k):
-            OnlineEncoderConfig.from_mapping({"route": "flux", k: 0})
+    for kind, keys in (
+        ("wan", ("text_max_length", "frames", "height", "width")),
+        ("flux", ("t5_max_length", "clip_max_length", "size")),
+    ):
+        for k in keys:
+            with pytest.raises(ValueError, match=rf"{k} must be an integer >= 1"):
+                OnlineEncoderConfig.from_mapping({"route": kind, k: 0})
     assert OnlineEncoderConfig.from_mapping({"route": "flux", "n_clips": 0}).n_clips == 0
     with pytest.raises(ValueError, match="4k"):
         OnlineEncoderConfig.from_mapping({"route": "wan", "frames": 80})
-    assert OnlineEncoderConfig.from_mapping({"route": "flux", "frames": 4}).frames == 4  # only Wan is 4k + 1
 
 
 def test_reader_sizes_must_be_multiples_of_16():
@@ -574,6 +750,50 @@ def test_flux_online_refuses_prompt_dropout(pipelines, clips, opts):
         build_flux_online(config={})
 
 
+def test_the_online_section_is_checked_at_setup(opts):
+    """``validate_for_run`` (the trainer calls it at setup) runs the checks of ``build_parts`` that need no model: a bad
+    section, a route the source cannot use and a Wan route without normalization fail there, not after the model loads.
+    """
+    from primus.backends.diffusion.diffusers.data.encoders import validate_for_run
+
+    opts(online={"route": "flux", "sample": True})
+    with pytest.raises(ValueError, match="sample are for route: wan"):
+        validate_for_run({"source": "flux_online"})
+    opts(online={"route": "flux"})
+    with pytest.raises(ValueError, match="route is 'flux' but this data source needs 'wan'"):
+        validate_for_run({"source": "online"})
+    opts(online={"route": "wan"})
+    with pytest.raises(ValueError, match="normalize_latents: true"):
+        validate_for_run({"source": "online"})
+    opts(online={"route": "wan"}, normalize_latents=True)
+    validate_for_run({"source": "online"})
+    opts(online={"route": "flux"})
+    validate_for_run({"source": "flux_online"})
+    opts(
+        online={"route": "flux", "sample": True}
+    )  # a source that does not read the section does not check it
+    validate_for_run({"source": "latents"})
+
+
+def test_the_trainer_checks_the_online_section_before_the_model_is_built(fresh_options):
+    from primus.backends.diffusion.diffusers import components
+    from primus.backends.diffusion.diffusers.args import DiffusersArgBuilder
+    from primus.backends.diffusion.diffusers.trainer import DiffusersTrainer
+
+    components.load_all()
+    builder = DiffusersArgBuilder()
+    builder.update(
+        {
+            "model": {"name": "wan", "impl": "diffusers", "config": {}},
+            "training": {"steps": 1, "output_dir": "unused"},
+            "data": {"source": "online"},
+            "primus_diffusion_data": {"online": {"route": "flux", "sample": True}},
+        }
+    )
+    with pytest.raises(ValueError, match="sample are for route: wan"):
+        DiffusersTrainer._validate_run_options(builder.finalize())
+
+
 def test_vae_first_call_lines(pipelines, log):
     FluxVae(OnlineEncoderConfig(route="flux", model=pipelines["flux"]), "cpu").posterior(
         torch.zeros(1, 3, 16, 16)
@@ -582,3 +802,54 @@ def test_vae_first_call_lines(pipelines, log):
         torch.zeros(1, 3, 5, 16, 16)
     )
     assert any("first call: FluxVae" in m for m in log) and any("first call: WanVae" in m for m in log)
+
+
+# ------------------------------------------------------------------------------------ strict loading
+_COMPONENTS = [
+    ("wan", "vae", WanVae, "AutoencoderKLWan"),
+    ("wan", "text_encoder", WanText, "UMT5EncoderModel"),
+    ("flux", "vae", FluxVae, "AutoencoderKL"),
+    ("flux", "text_encoder", FluxText, "CLIPTextModel"),
+    ("flux", "text_encoder_2", FluxText, "T5EncoderModel"),
+]
+
+
+def _damaged_pipeline(pipelines, tmp_path, kind, role, how):
+    """A copy of the tiny pipeline whose ``role`` weights lack one tensor (``how="missing"``) or carry one the model has
+    no parameter for (``"extra"``); returns ``(pipeline dir, the key)``."""
+    from safetensors.torch import load_file, save_file
+
+    dst = tmp_path / kind
+    shutil.copytree(pipelines[kind], dst)
+    (weights,) = (dst / role).glob("*.safetensors")
+    tensors = load_file(str(weights))
+    if how == "missing":
+        key = sorted(k for k in tensors if "embed_tokens" not in k and k != "shared.weight")[-1]
+        del tensors[key]
+    else:
+        key = "not_a_weight.bias"
+        tensors[key] = torch.zeros(2)
+    save_file(tensors, str(weights), metadata={"format": "pt"})
+    return str(dst), key
+
+
+@pytest.mark.parametrize("how", ["missing", "extra"])
+@pytest.mark.parametrize("kind,role,builder,cls_name", _COMPONENTS)
+def test_a_component_checkpoint_with_other_keys_than_the_model_is_refused(
+    pipelines, tmp_path, kind, role, builder, cls_name, how
+):
+    pipe, key = _damaged_pipeline(pipelines, tmp_path, kind, role, how)
+    with pytest.raises(ValueError, match="does not match") as err:
+        builder(OnlineEncoderConfig(route=kind, model=pipe), "cpu")
+    msg = str(err.value)
+    assert key in msg and cls_name in msg and f"/{role}" in msg  # the key, the model class and the subfolder
+    assert f"online.{role}_path" in msg
+    assert ("the checkpoint lacks" if how == "missing" else "the model lacks") in msg
+
+
+def test_the_component_path_is_named_in_the_refusal_when_it_is_given_explicitly(pipelines, tmp_path):
+    pipe, key = _damaged_pipeline(pipelines, tmp_path, "wan", "vae", "missing")
+    cfg = OnlineEncoderConfig(route="wan", vae_path=pipe + "/vae")
+    with pytest.raises(ValueError, match="does not match") as err:
+        WanVae(cfg, "cpu")
+    assert key in str(err.value) and pipe + "/vae" in str(err.value)

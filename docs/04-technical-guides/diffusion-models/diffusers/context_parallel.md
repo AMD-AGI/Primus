@@ -26,7 +26,8 @@ parallelism:
 
 The launched world size must be divisible by `sp_size`; the remaining factor is the data-parallel size. Ranks of one CP
 group read the same samples, and different data-parallel ranks read different ones. Attention must run on a CP-capable kernel:
-`primus_diffusion_attention.backend: flash` (Primus-Turbo) or `sdpa`, which support Ulysses and ring.
+`primus_diffusion_attention.backend: flash` (Primus-Turbo), which supports Ulysses and ring, or `sdpa`, which supports Ulysses
+only: diffusers' native SDPA backend cannot run a ring attention call, so `ring_degree > 1` with `sdpa` is refused at setup.
 
 The parallel layout is one device mesh `(dp_replicate, dp_shard, ring, ulysses, tp)`. `tp` (tensor parallelism, size 1 by
 default) is the innermost axis, so with TP the CP ranks of a group are strided by `tp`. Within the CP axes `ulysses` is the inner
@@ -43,6 +44,7 @@ sums over the sequence shards; they are summed over the CP ranks and averaged ov
 |---|---|
 | `ring_degree` below 1, or not a divisor of `sp_size` | `ValueError` at setup |
 | `ring_degree > 1` with `primus_diffusion_attention.backend: fp8` | `ValueError` at setup (no FP8 ring kernel); use Ulysses only or `backend: flash` |
+| `ring_degree > 1` with `primus_diffusion_attention.backend: sdpa`, or with the key unset on a machine where Primus-Turbo cannot be used (the default then falls back to `sdpa`) | `ValueError` at setup (diffusers' native SDPA backend has no `return_lse`, which every ring step needs); use Ulysses only, or install Primus-Turbo and set `backend: flash` |
 | `primus_diffusion_compile.enable` with `sp_size > 1` | `ValueError` at setup (`torch.compile` with CP is not supported) |
 | Ulysses degree does not divide the number of attention heads | `ContextParallelUnsupported` when CP is enabled |
 | Flux and Qwen-Image: an image or text sequence length that does not divide by `sp_size` | `ContextParallelUnsupported` naming the axis, before the forward. Image tokens are never padded; choose a resolution whose token count divides. (Qwen-Image text is padded under Ulysses, see below.) |
@@ -98,7 +100,7 @@ available in the sync-free loop; a compiled call is not counted (compile is refu
 | Wan | video tokens (the text context is not split: every rank attends to the full text) | gathered before the loss |
 | Qwen-Image | image and text tokens, their rope tables, the prompt mask (Ulysses only) | `proj_out` gathered |
 | Flux | image and text tokens, `img_ids`, `txt_ids` | `proj_out` gathered |
-| FLUX.2 / Klein (Ulysses 2 and 4 tested on CPU; no ring, no GPU run) | image and text tokens, `img_ids`, `txt_ids` (the stock diffusers `_cp_plan`; lengths must divide by the CP degree) | `proj_out` gathered |
+| FLUX.2 / Klein (Ulysses 2 and 4 tested on CPU; Ulysses 2 on two GPUs matched one GPU on a tiny model; no ring) | image and text tokens, `img_ids`, `txt_ids` (the stock diffusers `_cp_plan`; lengths must divide by the CP degree) | `proj_out` gathered |
 | Nucleus-Image MoE (Ulysses only, token-choice with EP) | image tokens at the first block, text tokens at every block (a block returns only the image stream), the rope tables from `pos_embed`; `temb` is not split | `proj_out` gathered |
 
 The `cp` column of [the support matrix](support_matrix.md) lists which models declare CP.

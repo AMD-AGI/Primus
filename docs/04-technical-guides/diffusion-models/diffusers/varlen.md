@@ -30,6 +30,9 @@ primus_diffusion_attention:
   "each sample run alone through the stock pipeline".
 * Speed only on `backend: flash`. With `backend: sdpa` the boolean mask moves SDPA off its flash kernel: expect
   varlen on sdpa to be slower than padded sdpa. The build logs one rank-0 line stating which case applies.
+* **A speed run on `synthetic_latents` shows no packing**: its text mask is all ones (every sample has the full text
+  width), so every key row is real and varlen does the padded path's work plus the gather. Measure the gain on a real
+  dataset, or on cached text whose lengths vary.
 * Expected gain (INFERRED, not measured): small on Wan (cross-attention keys are at most 512 against tens of thousands
   of query tokens), possibly negative on Flux (joint attention gathers all image keys and values per layer to drop at
   most `512 - len` text keys), Qwen "flash instead of masked SDPA". A `seqused_k`-style Turbo API would remove the
@@ -88,8 +91,11 @@ The check compares the right pairs:
 
 * **Numerics**: varlen-flash vs varlen-masked-SDPA (same semantics), forward **and** backward: dq, dk, dv through the
   gather (lengths including 1 and the full width, key extra 0 and 64), then a multi-layer tiny Wan and Qwen-Image
-  fwd+bwd with activation checkpointing on, `deterministic` on and off. The Turbo varlen backend that serves the call
-  is logged (the local Turbo snapshot defaults to FlyDSL; the image's Turbo build was not checked).
+  fwd+bwd with activation checkpointing on, `deterministic` on and off. Every test counts the calls of the Turbo varlen
+  kernel and fails when there is none, so a dispatch that does not recognise the call (and falls back to masked SDPA, the
+  reference of the test) cannot pass. The Turbo varlen backend that serves these calls is logged: the dispatcher is
+  asked with the arguments of a non-causal call. Turbo's default backend, FlyDSL, serves causal calls only, so these calls
+  run on the aiter backend, which the log line shows on a GPU.
 * **Throughput** (the only padded-vs-varlen comparison): varlen-flash vs padded-flash on Wan 1.3B and Qwen-Image with a
   real prompt-length distribution. A run, not a test; no config exists yet.
 
@@ -111,4 +117,5 @@ to the checkpoint itself instead of to the model:
   a 1F1B-like interleave on CPU, and the GPU AC run. `fsdp.py` is outside this change.
 
 Until then `validate_options` refuses `pp_size`/`pipeline*`/`ep*` > 1 with varlen
-(`test_the_pp_refusal_stays_until_the_state_is_bound_per_forward`).
+(`test_the_pp_refusal_stays_until_the_state_is_bound_per_forward`), and a slice run of an emulated pipeline
+(`primus_diffusion_pp.virtual`, `pp_size: 1`) alike: the trainer hands it the emulated degree.

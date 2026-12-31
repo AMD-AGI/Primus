@@ -28,7 +28,18 @@ from collections import deque
 from statistics import median
 from typing import Any, Deque, Dict, Mapping, Optional, Tuple
 
+from primus.backends.diffusion.diffusers.resilience.restart import NO_RETRY_EXIT_CODE
+
 _LOG = logging.getLogger(__name__)
+
+
+class PersistingLossSpike(RuntimeError):
+    """The spike is still there after the rollbacks or skips the guard is allowed: the same checkpoint, data and
+    settings give it again, so a relaunch cannot help. ``exit_status`` is the status the process should end with
+    (``DiffusersTrainer.train`` turns an exception that carries one into ``SystemExit``), which the restart wrapper
+    reads as final."""
+
+    exit_status = NO_RETRY_EXIT_CODE
 
 
 class LossSpikeGuard:
@@ -82,14 +93,14 @@ class LossSpikeGuard:
             self.consecutive_rollbacks += 1
             self._rolled_back_from = max(self._rolled_back_from, step)
             if self.consecutive_rollbacks > self.max_rollbacks:
-                raise RuntimeError(
+                raise PersistingLossSpike(
                     f"loss spike at step {step} persists after {self.max_rollbacks} rollbacks "
                     f"(loss={loss:g}, running median={med:g}); stopping"
                 )
         else:
             self.consecutive_skips += 1
             if self.max_consecutive_skips and self.consecutive_skips > self.max_consecutive_skips:
-                raise RuntimeError(
+                raise PersistingLossSpike(
                     f"loss spike at step {step} persists after {self.max_consecutive_skips} consecutive "
                     f"skipped steps (loss={loss:g}, running median={med:g}); stopping"
                 )

@@ -53,6 +53,7 @@ from primus.backends.diffusion.diffusers.interface import (
     PpPlan,
     PrimusDiffusionModel,
 )
+from primus.backends.diffusion.diffusers.models._loading import load_pretrained_strict
 from primus.backends.diffusion.diffusers.models._subfolder import resolve_subfolder
 from primus.backends.diffusion.diffusers.models.qwen_image.conditioning import (
     QwenImageConditioningAdapter,
@@ -825,8 +826,10 @@ class PrimusNucleusMoEImageTransformer(PrimusDiffusionModel, NucleusMoEImageTran
     def _load(cls, config, torch_dtype=None, ep_slice=None, meta=False) -> "PrimusNucleusMoEImageTransformer":
         """Build the model from ``model.config``.
 
-        * ``load_from_pretrained_path`` set: ``from_pretrained`` on a diffusers-format directory or hub id (``arch`` and
-          ``seed`` are rejected: the weights come from the checkpoint).
+        * ``load_from_pretrained_path`` set: ``from_pretrained`` on a diffusers-format directory or hub id, refusing a
+          checkpoint whose keys differ from the model's, except the router-bias keys (and, without a shared expert, the
+          shared-expert keys) of a token-choice export (``arch`` and ``seed`` are rejected: the weights come from the
+          checkpoint).
         * otherwise a random-init model: ``arch`` (diffusers constructor overrides; the stock defaults are the 24-layer,
           128-expert model) and ``seed`` (required: every rank must draw the same weights, the experts included).
 
@@ -879,12 +882,26 @@ class PrimusNucleusMoEImageTransformer(PrimusDiffusionModel, NucleusMoEImageTran
                     _check_marker_settings(model, marker, directory)
                 load_local_checkpoint(model, directory, ep_slice, files)
                 return model.to(torch_dtype) if torch_dtype is not None else model
-            # a hub id or a .bin checkpoint (or no EP slice): the full build; apply_ep slices it
-            model = cls.from_pretrained(path, subfolder=subfolder, **kwargs)
-            if marker is not None:
-                model.to_token_choice(top_k=marker["top_k"], shared_expert=marker["shared_expert"])
-                _check_marker_settings(model, marker, directory)
-                _load_bias(model, directory, files)
+            # a hub id or a .bin checkpoint (or no EP slice): the full build; apply_ep slices it. A key the checkpoint lacks
+            # or the model does not have is refused, as the expert-slice path above does
+            if marker is None:
+                return load_pretrained_strict(cls, path, subfolder=subfolder, **kwargs)
+            # a token-choice export differs from the expert-choice module tree that from_pretrained builds in exactly two
+            # kinds of key: its router bias (unexpected) and, without a shared expert, the shared-expert keys (missing).
+            # The swap below makes the tree match and _load_bias reads the bias from the files; every other key is strict
+            model = load_pretrained_strict(
+                cls,
+                path,
+                subfolder=subfolder,
+                tolerate_unexpected=lambda key: key.endswith("e_score_correction_bias"),
+                tolerate_missing=(
+                    None if marker["shared_expert"] else lambda key: ".img_mlp.shared_expert." in key
+                ),
+                **kwargs,
+            )
+            model.to_token_choice(top_k=marker["top_k"], shared_expert=marker["shared_expert"])
+            _check_marker_settings(model, marker, directory)
+            _load_bias(model, directory, files)
             return model
         seed = config.get("seed")
         if seed is None:

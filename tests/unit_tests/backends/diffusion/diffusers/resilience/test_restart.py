@@ -472,6 +472,36 @@ def test_a_run_killed_while_writing_final_is_not_finished_and_a_relaunch_finishe
     assert restart.run_finished(str(out), 3)
 
 
+def test_a_summary_left_by_an_earlier_process_does_not_finish_a_killed_relaunch(tmp_path):
+    """Run 1 finishes: its summary says so. Run 2 in the same directory is killed while writing ``final/``: the chain
+    must not take the summary of run 1 for its own, so the summary goes at the start of run 2 (global rank 0).
+    """
+    from primus.backends.diffusion.diffusers.metrics.register import MetricsCallback
+    from primus.backends.diffusion.diffusers.protocols import ExtensionPoints
+    from tests.unit_tests.backends.diffusion.diffusers.resilience.helpers import (
+        build_loop,
+    )
+
+    out = tmp_path / "run"
+    ext = ExtensionPoints()
+    ext.add_step_callback(MetricsCallback())
+    build_loop(3, out=out, save_steps=3, ext=ext).run(resume=False)
+    assert restart.run_finished(str(out), 3)  # run 1 finished and wrote its summary
+
+    ext2 = ExtensionPoints()
+    ext2.add_step_callback(MetricsCallback())
+    second = build_loop(3, out=out, save_steps=3, ext=ext2)
+
+    def killed(path, dtype=None):
+        raise KeyboardInterrupt("killed while writing final/")
+
+    second.engine.save_pretrained = killed
+    with pytest.raises(KeyboardInterrupt):
+        second.run(resume=True)
+    assert restart.latest_valid_checkpoint(str(out))[0] == 3
+    assert not restart.run_finished(str(out), 3)  # run 1's summary is gone, run 2 wrote none
+
+
 def test_cli_relaunches_a_command_with_placeholders(tmp_path):
     marker = tmp_path / "count"
     script = (
@@ -494,3 +524,110 @@ def test_cli_relaunches_a_command_with_placeholders(tmp_path):
     assert rc == 0
     assert (out / "step_3" / "COMPLETE").exists()
     assert (out / "step_1.partial").is_dir() and (out / "step_2.partial").is_dir()
+
+
+def test_backoff_waits_between_relaunches_without_progress_and_doubles(tmp_path):
+    sleeps, launches = [], []
+
+    def launch(path, step):
+        launches.append(step)
+        return 3
+
+    rc = restart.run_with_restarts(launch, str(tmp_path), max_restarts=3, backoff_s=2.0, sleep=sleeps.append)
+    assert rc == 3 and len(launches) == 4
+    assert all(piece <= 1.0 for piece in sleeps)  # waited in slices a signal can cut short
+    assert sum(sleeps) == 2 + 4 + 8  # before the 2nd, 3rd and 4th launch: S, 2S, 4S
+
+
+def test_backoff_is_capped(tmp_path):
+    sleeps = []
+    restart.run_with_restarts(
+        lambda path, step: 3, str(tmp_path), max_restarts=1, backoff_s=1e6, sleep=sleeps.append
+    )
+    assert sum(sleeps) == restart.BACKOFF_MAX_S
+
+
+def test_a_relaunch_after_progress_does_not_wait(tmp_path):
+    sleeps, n = [], []
+
+    def launch(path, step):
+        n.append(step)
+        _make(tmp_path, 10 * len(n))  # every launch reaches a newer checkpoint
+        return 0 if len(n) == 4 else 3
+
+    assert (
+        restart.run_with_restarts(launch, str(tmp_path), max_restarts=1, backoff_s=5.0, sleep=sleeps.append)
+        == 0
+    )
+    assert len(n) == 4 and sleeps == []
+
+
+def test_without_a_backoff_nothing_waits(tmp_path):
+    sleeps = []
+    restart.run_with_restarts(lambda path, step: 3, str(tmp_path), max_restarts=2, sleep=sleeps.append)
+    assert sleeps == []
+
+
+def test_a_signal_during_the_backoff_ends_the_chain_without_a_relaunch(tmp_path):
+    launches, asked = [], []
+
+    def launch(path, step):
+        launches.append(step)
+        return 3
+
+    def sleep(piece):
+        asked.append(piece)
+
+    # the wrapper is asked to stop after its first wait slice
+    rc = restart.run_with_restarts(
+        launch,
+        str(tmp_path),
+        max_restarts=3,
+        backoff_s=30.0,
+        sleep=sleep,
+        interrupted=lambda: 15 if asked else None,
+    )
+    assert rc == 128 + 15 and len(launches) == 1 and len(asked) == 1
+
+
+def test_a_command_that_stopped_for_a_reason_a_relaunch_cannot_change_is_not_relaunched(tmp_path):
+    launches = []
+
+    def launch(path, step):
+        launches.append(step)
+        return restart.NO_RETRY_EXIT_CODE
+
+    assert restart.run_with_restarts(launch, str(tmp_path), max_restarts=5) == 87
+    assert len(launches) == 1 and restart.NO_RETRY_EXIT_CODE == 87
+
+
+def test_cli_exits_with_the_no_retry_status_after_one_launch(tmp_path):
+    marker = tmp_path / "count"
+    script = (
+        "import os,sys;m=sys.argv[1]\n"
+        "n=int(open(m).read()) if os.path.exists(m) else 0\n"
+        "open(m,'w').write(str(n+1))\n"
+        "sys.exit(87)\n"
+    )
+    f = tmp_path / "job.py"
+    f.write_text(script)
+    out = tmp_path / "ckpt"
+    out.mkdir()
+    rc = restart.main(
+        ["--output-dir", str(out), "--max-restarts", "5", "--backoff-s", "30", "--", sys.executable, str(f), str(marker)]
+    )  # fmt: skip
+    assert rc == 87 and marker.read_text() == "1"
+
+
+def test_cli_backoff_option_is_parsed_and_passed_on(tmp_path, monkeypatch):
+    seen = {}
+
+    def fake(launch, output_dir, max_restarts, target_step, interrupted, backoff_s):
+        seen["backoff_s"] = backoff_s
+        return 0
+
+    monkeypatch.setattr(restart, "run_with_restarts", fake)
+    assert restart.main(["--output-dir", str(tmp_path), "--backoff-s", "2.5", "--", "true"]) == 0
+    assert seen["backoff_s"] == 2.5
+    assert restart.main(["--output-dir", str(tmp_path), "--", "true"]) == 0
+    assert seen["backoff_s"] == 0.0

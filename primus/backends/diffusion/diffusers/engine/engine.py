@@ -58,6 +58,32 @@ LORA_ORDER = LORA_SLOT
 
 _LOG = logging.getLogger(__name__)
 
+
+def _fsync_file(path: str) -> None:
+    """Flush a file that ``torch.save`` or ``json.dump`` wrote to disk. DCP syncs the shard files it writes; the small
+    files next to them (``trainer_state.pt``, ``providers_dp*.pt``, ``COMPLETE``) were not, so after a node crash a
+    ``COMPLETE`` directory could hold a truncated one."""
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _fsync_dir(path: str) -> None:
+    """Flush a directory's entries (the files created or renamed in it). Best effort: a few filesystems refuse it."""
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        _LOG.debug("fsync of the directory %s is not supported here", path)
+    finally:
+        os.close(fd)
+
+
 options.declare("primus_diffusion_lora", "rank", "alpha", "dropout", "target_modules")
 
 
@@ -912,11 +938,33 @@ class DiffusersEngine:
         """Per-step log-probabilities ``[B, steps]`` of a recorded SDE trajectory under the current policy.
 
         ``kwargs`` (``negative_conditioning``, ``guidance_scale``) go to the sampler. Gradients flow when the caller
-        has them enabled (a training step); wrap in ``torch.no_grad()`` for the old-policy values."""
+        has them enabled (a training step); wrap in ``torch.no_grad()`` for the old-policy values.
+
+        The forward runs under the engine's autocast, the backward runs wherever the caller calls it. Inside
+        ``train_batch`` (the loss function calls this) that is the engine's own backward, inside autocast. Called
+        directly with gradients and autocast off, a model whose attention backward cannot run outside autocast refuses
+        (``check_backward_outside_autocast``: FLUX.2 with context parallelism, fp32 blocks and the native sdpa
+        backend); run the backward under ``torch.autocast`` or use ``backend: flash`` there."""
         if self.sampler is None:
             raise NotImplementedError("compute_log_probs needs a Sampler; pass sampler= to the engine")
+        self._check_backward_outside_autocast()
         with self._autocast():
             return self.sampler.replay_log_probs(self.module.predict, trajectory, conditioning, **kwargs)
+
+    def _check_backward_outside_autocast(self) -> None:
+        """Ask the model whether it can take a backward outside autocast, for a graph built with gradients and
+        autocast off at the call (inside ``forward_backward_batch`` autocast is on: the engine's own backward).
+        """
+        if self.config.autocast_dtype is None or not torch.is_grad_enabled():
+            return
+        if torch.is_autocast_enabled(torch.device(self.config.device).type):
+            return
+        from primus.backends.diffusion.diffusers.attention import cp
+
+        ulysses, ring = cp.cp_degrees()
+        check = getattr(self._base_model(), "check_backward_outside_autocast", None)
+        if ulysses * ring > 1 and check is not None:
+            check(ulysses, ring, self.config.autocast_dtype)
 
     # ------------------------------------------------------------------ weights
     def get_per_tensor_param(
@@ -1242,10 +1290,13 @@ class DiffusersEngine:
         if torch.distributed.is_initialized():
             torch.distributed.barrier(group=group)
         if not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0:
+            _fsync_dir(path)  # the files every rank wrote are listed in the directory before the marker is
             tmp = os.path.join(path, "COMPLETE.tmp")
             with open(tmp, "w") as f:
                 json.dump({"global_step": step}, f)
+            _fsync_file(tmp)
             os.replace(tmp, os.path.join(path, "COMPLETE"))  # last: marks the checkpoint finished
+            _fsync_dir(path)
         if torch.distributed.is_initialized():
             torch.distributed.barrier(group=group)
 
@@ -1329,7 +1380,9 @@ class DiffusersEngine:
         if pm is not None and pm.dims.is_mp_src(pm.rank):
             # provider state (noise generator, data position) differs per data-parallel rank; the ranks of a CP
             # group share it, so one of them writes it
-            torch.save(extra, os.path.join(local_path, f"providers_dp{pm.dp_rank}.pt"))
+            providers = os.path.join(local_path, f"providers_dp{pm.dp_rank}.pt")
+            torch.save(extra, providers)
+            _fsync_file(providers)
         if not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0:
             torch.save(
                 {
@@ -1359,6 +1412,7 @@ class DiffusersEngine:
                 },
                 os.path.join(local_path, "trainer_state.pt"),
             )
+            _fsync_file(os.path.join(local_path, "trainer_state.pt"))
         self.checkpoint_stats = {
             "path": local_path,
             "step": step,
@@ -1629,24 +1683,33 @@ def _mixed_mesh_clip(groups, max_norm: float) -> torch.Tensor:
     return total
 
 
+#: Batch keys whose floating tensors are never cast to the model dtype: a timestep, a guidance value and a sigma
+#: are positions on a continuous scale, and bf16 rounds them (0.123456 becomes 0.12353515625) before the model, the
+#: noise schedule or the loss weights read them.
+KEEP_PRECISION_KEYS = ("timesteps", "guidance", "sigmas")
+
+
 def _to_device(batch: Batch, device: str, dtype: Optional[torch.dtype] = None) -> Batch:
     """Move a batch to the device. A CPU tensor bound for a CUDA device goes through pinned memory with
     ``non_blocking=True`` and ``record_stream`` (a pageable copy synchronizes the compute
     stream at every micro-batch when ``prefetch_to_device`` is off). The values are bitwise the blocking copy's.
+    Floating tensors follow ``dtype`` (bf16 training) except under :data:`KEEP_PRECISION_KEYS`, which keep their own
+    dtype, like the integer tensors and masks.
     """
 
-    def move(v):
+    def move(v, keep=False):
         if torch.is_tensor(v):
-            # floating inputs follow the model dtype (bf16 training); integer tensors and masks are kept
-            cast = dtype if (dtype is not None and v.is_floating_point()) else None
+            # floating inputs follow the model dtype (bf16 training); integer tensors, masks and the keys that
+            # keep their precision are not cast
+            cast = dtype if (dtype is not None and not keep and v.is_floating_point()) else None
             return to_device_async(v, torch.device(device), cast, record_stream=True)
         if isinstance(v, Mapping):
-            return {k: move(x) for k, x in v.items()}
+            return {k: move(x, keep or k in KEEP_PRECISION_KEYS) for k, x in v.items()}
         if isinstance(v, (list, tuple)) and v and torch.is_tensor(v[0]):
-            return type(v)(move(x) for x in v)
+            return type(v)(move(x, keep) for x in v)
         return v
 
-    return {k: move(v) for k, v in batch.items()}
+    return {k: move(v, k in KEEP_PRECISION_KEYS) for k, v in batch.items()}
 
 
 def grad_norm_sq_by_mesh(params) -> torch.Tensor:

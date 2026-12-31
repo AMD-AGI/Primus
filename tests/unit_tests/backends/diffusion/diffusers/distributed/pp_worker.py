@@ -1090,15 +1090,19 @@ def _trainer_case(rank, world, result_dir, multi_shape=False):
                 assert "exactly one latent shape" in str(exc), exc
             return
         t.init()
-        if rank == 0:
-            from primus.backends.diffusion.diffusers.attention import (
-                turbo as attention_turbo,
-            )
+        from primus.backends.diffusion.diffusers.attention import (
+            turbo as attention_turbo,
+        )
 
-            print(
-                f"[pp_worker] attention backend installed on {_DEVICE}: {attention_turbo.installed_backend()}",
-                flush=True,
-            )
+        installed = attention_turbo.installed_backend()
+        if rank == 0:
+            print(f"[pp_worker] attention backend installed on {_DEVICE}: {installed}", flush=True)
+        if (
+            _DEVICE == "cuda"
+        ):  # the key is unset: the default must put the Primus-Turbo flash kernel in, not torch SDPA
+            assert (
+                installed == "flash"
+            ), f"rank {rank}: the attention hook installed {installed!r}, not 'flash'"
         from primus.backends.diffusion.diffusers.distributed.pp import PipelineEngine
 
         assert isinstance(t.engine, PipelineEngine) and t.engine._microbatches == 2

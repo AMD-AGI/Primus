@@ -132,10 +132,15 @@ def warn_unexpected_graph_breaks() -> List[str]:
     return reasons
 
 
-def apply_compile(model: Any, cfg: CompileConfig) -> Any:
+def apply_compile(model: Any, cfg: CompileConfig, lora: bool = False) -> Any:
+    """``lora``: the model has LoRA that the options do not say (an engine built directly with ``EngineConfig(lora=...)``)."""
     import torch
 
-    kwargs = cfg.compile_kwargs()
+    from primus.backends.diffusion.diffusers.distributed import selective_ac
+
+    # a keep key with LoRA needs Inductor options that keep a kept output intact (the logged kwargs show them); the user's
+    # ``options`` (``cfg.compile_kwargs()``) are the caller's: the helper only fills in what the caller left unset
+    kwargs = selective_ac.kept_output_compile_kwargs(cfg.compile_kwargs(), lora=lora)
     layers = moe_layers(model)
     if layers:
         # a MoE block has one deliberate graph break, at its MoE layer: the block compiles with ``fullgraph=False``
@@ -193,7 +198,8 @@ class CompileBuildHook:
             # enabled by the perf policy, not by the user: a model without wrap units runs eagerly (logged)
             _LOG.warning("perf policy: compile left off: the model has no fsdp_wrap_units()")
             return model
-        return apply_compile(model, CompileConfig.from_options())
+        lora = (getattr(getattr(config, "lora", None), "rank", 0) or 0) > 0  # the engine's own LoRA setting
+        return apply_compile(model, CompileConfig.from_options(), lora=lora)
 
 
 class CompilePrepareBuildHook:

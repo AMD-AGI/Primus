@@ -92,6 +92,35 @@ def test_every_key_is_declared_and_the_policy_resolves(fresh_options):
     assert res.value(pp.K_COMPILE) is True and res.value(pp.K_SYNC) is False
 
 
+def _header():
+    lines = []
+    for line in PRESET.read_text().splitlines():
+        if not line.startswith("#"):
+            break
+        lines.append(line)
+    return "\n".join(lines)
+
+
+def test_the_header_lists_the_differences_it_claims_and_the_config_has_them():
+    """The header names the sigma draw, the starting weights, the data and the trained expert; each statement is the
+    config's: no ``sigma_window_mode`` (the default truncates, AutoModel clamps), the released weights are loaded
+    (AutoModel's ``mode: pretrain`` starts random), one batch is repeated, the high-noise expert is the one trained.
+    """
+    header = _header()
+    for phrase in ("the sigma draw", "the starting weights", "the data:", "high-noise"):
+        assert phrase in header, phrase
+    modules = yaml.safe_load(PRESET.read_text())["modules"]["pre_trainer"]
+    assert "model" not in modules["overrides"]  # no sigma_window_mode, stage or path override
+    preset = ROOT / "primus/configs/models/diffusion" / modules["model"]
+    config = yaml.safe_load(preset.read_text())["model"]["config"]
+    assert config["stage"] == "high_noise" and config["load_from_pretrained_path"]
+    assert "sigma_window_mode" not in config
+    from primus.backends.diffusion.diffusers.models.wan import a14b
+
+    assert a14b.PrimusWan22A14BTransformer.window_mode == "truncate"
+    assert sections()["primus_diffusion_data"]["synthetic"]["per_step"] is False
+
+
 def test_the_preset_does_not_change_the_other_presets():
     other = sections()
     plain = PRESET.with_name("wan2.2_t2v_a14b_diffusers-synthetic-480p29f-pretrain.yaml")

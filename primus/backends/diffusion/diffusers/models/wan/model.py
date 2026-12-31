@@ -477,7 +477,9 @@ class PrimusWanTransformer(PrimusDiffusionModel, WanTransformer3DModel):
         * Attention matmuls (QK^T and PV, ``4*q*kv*heads*head_dim`` per call): self-attention over the image
           tokens and cross-attention from image to context tokens, in every block, 3x for training. Full attention
           is counted (no causal halving) and the context at its padded length (``text_len`` 512 from the adapter),
-          since that is what runs. Softmax, norms, RoPE and other elementwise work are ignored.
+          since that is what runs. With packed text (``primus_diffusion_varlen``) the cross-attention reads only each
+          sample's real text keys, so its matmuls are then counted at more rows than run; the projections still run on
+          every padded row. Softmax, norms, RoPE and other elementwise work are ignored.
         * I2V checkpoints add image-context tokens (``encoder_hidden_states_image``): their embedder, the blocks'
           ``add_k_proj/add_v_proj`` and the extra attention are counted. (Stock diffusers splits the concatenated
           context at ``shape[1] - 512``, so the text context must be 512 tokens for this to describe the forward.)

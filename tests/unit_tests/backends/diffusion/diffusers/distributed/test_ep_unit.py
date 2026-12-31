@@ -655,6 +655,25 @@ def test_load_needs_a_seed_and_rejects_arch_with_a_checkpoint():
         M.load({"load_from_pretrained_path": "/nonexistent", "arch": {}})
 
 
+@pytest.mark.parametrize("sub", ["", "transformer"])
+@pytest.mark.parametrize("layout", ["single", "sharded"])
+def test_the_full_load_refuses_a_checkpoint_with_a_missing_or_an_extra_key(tmp_path, layout, sub):
+    """No expert slice: the full ``from_pretrained`` build. A missing key left its parameter on the meta device and an
+    extra key was dropped, both silently; now both are refused naming the key, and a clean checkpoint loads.
+    """
+    from primus.backends.diffusion.diffusers.models.nucleus_image.model import (
+        PrimusNucleusMoEImageTransformer as M,
+    )
+    from tests.unit_tests.backends.diffusion.diffusers.models import (
+        checkpoint_edit as ckpt,
+    )
+
+    def load(path):
+        return M.load({"load_from_pretrained_path": path, "subfolder": sub or None})
+
+    ckpt.check_strict_load(load, _model(), tmp_path, layout, sub=sub)
+
+
 def test_load_is_deterministic_and_the_experts_are_initialised():
     a, b, c = _model(0), _model(0), _model(1)
     for (n, p), (_, q) in zip(a.named_parameters(), b.named_parameters()):

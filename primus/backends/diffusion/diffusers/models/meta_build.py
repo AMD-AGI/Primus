@@ -43,6 +43,7 @@ import inspect
 import json
 import logging
 import os
+import re
 from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -209,9 +210,13 @@ def resolve_checkpoint(path: Any, subfolder: Optional[str]) -> Optional[Tuple[st
 
 
 def check_checkpoint_keys(model: nn.Module, files: Dict[str, str], directory: str) -> None:
-    """Strict on keys, from the full meta model's names (before any trim): nothing is read."""
+    """Strict on keys, from the full meta model's names (before any trim): nothing is read. A key the model class
+    lists in ``_keys_to_ignore_on_load_unexpected`` is not unexpected, as in diffusers' own ``from_pretrained`` (the
+    strict loader of the full build): it is never read, since the model has no tensor of that name."""
     persistent = set(model.state_dict().keys())
-    missing, unexpected = sorted(persistent - set(files)), sorted(set(files) - persistent)
+    ignored = getattr(type(model), "_keys_to_ignore_on_load_unexpected", None) or ()
+    missing = sorted(persistent - set(files))
+    unexpected = sorted(k for k in set(files) - persistent if not any(re.search(p, k) for p in ignored))
     if missing or unexpected:
         raise ValueError(
             f"checkpoint {directory!r} does not match the model: missing {missing[:4]}, unexpected {unexpected[:4]}"

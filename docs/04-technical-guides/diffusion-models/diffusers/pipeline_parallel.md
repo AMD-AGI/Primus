@@ -314,6 +314,9 @@ Supported: `V: 1`, `schedule: 1f1b`, `neighbours: replay`, or `synthetic` or `tr
 parallelism, no hybrid sharding (`dp_replicas` emulates it), activation checkpointing off or full (`activation_checkpointing_skip_last_blocks` is refused), expert parallelism off or token-choice, and no checkpoint or
 export (`training.save_steps` unset, no `training.output_dir` with `checkpoint.final_save`). `microbatches` must equal
 `training.gradient_accumulation_steps`. Everything else is refused at setup with a message that names the key and says "not supported yet".
+A slice run is refused what a real pipeline is refused by the key table (`keep_qkv_outputs`, the Wan projection, fused-op and head/tail keys, the
+Flux fused-op keys) and by packed variable-length batches (`primus_diffusion_varlen.enable`): those checks read the emulated degree (`pp` of
+`primus_diffusion_pp.virtual`), because `parallelism.pp_size` is 1 in a slice run.
 
 A trainer-runnable slice of pipeline rank 1 of a 2-stage `1f1b` pipeline, replaying a recording of the real run:
 

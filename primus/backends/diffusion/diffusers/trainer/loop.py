@@ -13,6 +13,7 @@ checkpoints (data position, RNG, anything a PR registers), model-build hooks ran
 from __future__ import annotations
 
 import contextlib
+import copy
 import logging
 import os
 import re
@@ -27,16 +28,28 @@ from primus.backends.diffusion.diffusers.protocols import ExtensionPoints
 
 
 class _RngState:
+    """The loop's noise generator and the process-wide generators. The latter feed what the forward pass draws (LoRA
+    dropout, any module with dropout), so a resume continues that stream instead of starting it over. A checkpoint
+    from before the global state was saved has only ``generator``; loading it leaves the global state as it is.
+    """
+
     name = "rng"
 
     def __init__(self, generator: torch.Generator):
         self.generator = generator
 
     def state_dict(self) -> Dict[str, Any]:
-        return {"generator": self.generator.get_state()}
+        state = {"generator": self.generator.get_state(), "torch_cpu": torch.get_rng_state()}
+        if torch.cuda.is_available() and torch.cuda.is_initialized():
+            state["torch_cuda"] = torch.cuda.get_rng_state()
+        return state
 
     def load_state_dict(self, state: Mapping[str, Any]) -> None:
         self.generator.set_state(state["generator"])
+        if "torch_cpu" in state:
+            torch.set_rng_state(state["torch_cpu"])
+        if "torch_cuda" in state and torch.cuda.is_available():
+            torch.cuda.set_rng_state(state["torch_cuda"])
 
 
 class _DataState:
@@ -148,6 +161,11 @@ class TrainerLoop:
         )
         self.lagged: Optional[Any] = None  #: the ``LaggedMetrics`` of a sync-free run (None: the sync loop)
         self._late_stop: Optional[int] = None  #: step whose lagged loss made a guard answer "stop"
+        #: the noise generator's and the data source's state at the start of the step in progress; taken at every step
+        #: while any step guard is installed (one may answer "stop"), so a stop can hand the step's batches and noise
+        #: back. Components install their guards when their module is imported (the loss-spike and the MLPerf stop
+        #: guards do), so a run that loads them takes it at every step; it is small (generator states, a position)
+        self._step_begin_state: Optional[Dict[str, Any]] = None
         self._late_rollback: Optional[int] = None  #: step whose lagged loss made a guard answer "rollback"
         self._late_skip_warned = False
         if self.sync_free:
@@ -166,6 +184,30 @@ class TrainerLoop:
         self._register("rng", _RngState(self.generator))
         if hasattr(data, "state_dict") and hasattr(data, "load_state_dict"):
             self._register("data", _DataState(data))
+
+    #: the providers a step consumes: the noise (and forward-time randomness) it draws and the batches it reads
+    _STEP_PROVIDERS = ("rng", "data")
+
+    def _snapshot_step_begin(self) -> None:
+        """Remember what a step is about to consume, while any step guard is installed (one of them could stop it).
+        A stop drops the step's gradients and ends the run before the update, so the final checkpoint must not count
+        the batches and noise the dropped step drew: a resume from it would skip them instead of redoing the step.
+        The copy is made at every step of such a run, not only of a run that is expected to stop: a guard does not
+        say whether it will, and the copy is small (the generators' states and the data source's position)."""
+        if not self.ext.step_guards:
+            self._step_begin_state = None
+            return
+        self._step_begin_state = {
+            name: copy.deepcopy(self.ext.state_providers[name].state_dict())
+            for name in self._STEP_PROVIDERS
+            if name in self.ext.state_providers
+        }
+
+    def _hand_back_stopped_step(self) -> None:
+        """After a guard stopped the step: put the providers back to where the step began (see above)."""
+        snapshot, self._step_begin_state = self._step_begin_state, None
+        for name, state in (snapshot or {}).items():
+            self.ext.state_providers[name].load_state_dict(state)
 
     def _register(self, name: str, provider: Any) -> None:
         """Register a loop-owned provider. A previous loop's provider is replaced; a provider registered
@@ -368,6 +410,9 @@ class TrainerLoop:
                 self.history.pop()
             self.rollbacks += 1
             self.generator.manual_seed(self._seed + 1_000_003 * self.rollbacks)
+            # the restored checkpoint also restored the process-wide generators: a replay would draw the dropout masks
+            # of the window it replaces, so they get a new stream per rollback as well
+            torch.manual_seed(self._seed + 1_000_003 * (self.rollbacks + 1))
             window = (bad_step - ckpt_step) * self.grad_accum
             n_skip = window + (self._dropped_batches - self._dropped_at_checkpoint)
             self._dropped_batches += window
@@ -636,6 +681,7 @@ class TrainerLoop:
                 self.step_batches = []
                 exhausted = False
                 self.last_data_wait_s = 0.0
+                self._snapshot_step_begin()
                 for micro in range(self.grad_accum):
                     t_wait = time.perf_counter()
                     try:
@@ -687,6 +733,7 @@ class TrainerLoop:
                 if action == "stop":
                     # e.g. a target was reached: this step's gradients are dropped, no update
                     self.engine.optimizer_zero_grad()
+                    self._hand_back_stopped_step()  # the final save then holds the state a resume redoes the step from
                     self.stopped = True
                     _LOG.info("a step guard asked to stop after step %d: ending the run", self.step)
                     break

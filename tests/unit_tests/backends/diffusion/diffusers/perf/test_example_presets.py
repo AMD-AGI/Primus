@@ -136,7 +136,8 @@ def test_the_user_presets_pin_sync_free_off_and_resolve_it_so(fresh_options, nam
     ],
 )
 def test_the_wan_14b_presets_resolve_with_activation_checkpointing_on(fresh_options, name):
-    # the 14B presets keep AC on (expected to be needed on one 288 GB GPU; no run with AC off has been made)
+    # the 14B presets keep AC on: the Wan 2.1 14B pretrain preset ran out of memory in the first forward with it off; for
+    # the other presets the need is the per-block activation estimate (no run with AC off has been made)
     models.load_all()
     components.load_all()
     sections = {k: v for k, v in overrides(EXAMPLES / name).items() if k.startswith("primus_diffusion_")}

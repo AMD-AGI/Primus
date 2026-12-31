@@ -369,6 +369,67 @@ def test_loading_a_token_choice_export_is_refused_without_the_router_option_and_
         model.to_token_choice(shared_expert=False)
 
 
+@pytest.mark.parametrize("shared", [True, False])
+def test_the_full_load_is_strict_except_for_a_token_choice_export(fresh_options, tmp_path, shared):
+    """The same directory: with its marker file the router bias keys (and, without a shared expert, the shared-expert keys)
+    are dropped or missing on purpose and ``load`` swaps and reads them back; without the marker it is a stock
+    checkpoint that does not match the model, and the full build refuses it, naming the keys."""
+    import os
+
+    from primus.backends.diffusion.diffusers.models.nucleus_image.model import TC_MARKER
+
+    _load(primus_diffusion_moe=TC)
+    model = _model()
+    model.to_token_choice(top_k=2, shared_expert=shared)
+    model.save_pretrained(tmp_path)
+    got = _loaded(tmp_path)  # the marker is there: loads
+    assert set(got.state_dict()) == set(model.state_dict())
+    os.remove(tmp_path / TC_MARKER)
+    _load()
+    with pytest.raises(ValueError, match=r"does not match .*(e_score_correction_bias|shared_expert)"):
+        _loaded(tmp_path)
+
+
+def _edit_export(directory, drop=None, add=None):
+    """Rewrite the single safetensors file of an export without the keys ``drop`` selects and with the tensors ``add``."""
+    from safetensors.torch import load_file, save_file
+
+    (path,) = list(directory.glob("*.safetensors"))
+    tensors = {k: v for k, v in load_file(path).items() if drop is None or not drop(k)}
+    tensors.update(add or {})
+    save_file(tensors, path, metadata={"format": "pt"})
+
+
+@pytest.mark.parametrize("shared", [True, False])
+def test_a_token_choice_export_is_strict_for_every_key_the_marker_does_not_cover(
+    fresh_options, tmp_path, shared
+):
+    """The marker excuses the router bias keys and, without a shared expert, the shared-expert keys. A stray key, a missing
+    weight, or (with a shared expert) a missing shared-expert weight is still refused, naming the key."""
+    _load(primus_diffusion_moe=TC)
+    model = _model()
+    model.to_token_choice(top_k=2, shared_expert=shared)
+    model.save_pretrained(tmp_path)
+    _edit_export(tmp_path, add={"transformer_blocks.0.stray.weight": torch.zeros(2)})
+    with pytest.raises(
+        ValueError, match=r"does not match .*the checkpoint has and the model lacks.*stray\.weight"
+    ):
+        _loaded(tmp_path)
+    model.save_pretrained(tmp_path)
+    to_q = next(k for k in model.state_dict() if k.endswith("attn.to_q.weight"))
+    _edit_export(tmp_path, drop=lambda k: k == to_q)
+    with pytest.raises(ValueError, match=rf"does not match .*the model has and the checkpoint lacks.*{to_q}"):
+        _loaded(tmp_path)
+    model.save_pretrained(tmp_path)
+    shared_key = next((k for k in model.state_dict() if "img_mlp.shared_expert." in k), None)
+    if shared:
+        _edit_export(tmp_path, drop=lambda k: k == shared_key)
+        with pytest.raises(ValueError, match=rf"the model has and the checkpoint lacks.*{shared_key}"):
+            _loaded(tmp_path)
+    else:
+        assert shared_key is None  # the export has no shared expert: the model has none to lack
+
+
 def test_write_export_writes_the_marker_next_to_the_single_file_export(fresh_options, tmp_path):
     from primus.backends.diffusion.diffusers.export import writer
     from primus.backends.diffusion.diffusers.models.nucleus_image.model import TC_MARKER

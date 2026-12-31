@@ -70,6 +70,16 @@ AutoModel; the MLPerf Flux data (``flux_precomputed``) use 256, so set ``t5_max_
 Multi-rank runs. Every rank loads its own copy of the components. Give ``model`` as a local directory: with a Hub id all
 ranks call ``from_pretrained`` at the same time and race on the Hub cache (download once, or point at the snapshot).
 
+Options: each route has its own list (``ROUTE_ONLY``); an option of the other route is refused, not ignored, and a
+misspelt name is refused as before.
+
+Reader: the captions file holds one ``{"file", "caption"}`` per line and the caption must be a string (a ``null`` would
+reach the text encoder as the prompt "None"); a line that is not is refused with its number and file. Captions are matched
+to files by base name, so two lines with the same base name are refused (the second would replace the first); files
+without a caption and captions without a file are not used, and the reader logs both counts. The reader's resume
+fingerprint hashes the name and the caption of every file used (not the pixels), so a state saved on other files or other
+captions is refused.
+
 Each route logs one INFO line when its encoders are loaded and :class:`~.online.OnlineEncodingSource` one on the first
 encode call. The in-tree Wan route does not change the options of the generic source: ``reader`` / ``vae`` /
 ``text_encoder`` callables, when given, still replace the role.
@@ -77,6 +87,7 @@ encode call. The in-tree Wan route does not change the options of the generic so
 
 from __future__ import annotations
 
+import hashlib
 import html
 import json
 import os
@@ -95,6 +106,12 @@ KEY = SECTION + ".online"
 ROUTES = ("wan", "flux")
 VIDEO_EXT = (".mp4", ".mov", ".avi", ".mkv", ".webm")
 IMAGE_EXT = (".png", ".jpg", ".jpeg", ".webp")
+#: The options only one route reads; every other option is shared. The reader and the text and VAE classes of the other
+#: route never look at them, so an option listed here for the other route is refused instead of ignored.
+ROUTE_ONLY = {
+    "wan": ("sample", "text_max_length", "frames", "height", "width"),
+    "flux": ("t5_max_length", "clip_max_length", "text_encoder_2_path", "tokenizer_2_path", "size"),
+}
 _DTYPES = {
     "bfloat16": torch.bfloat16, "bf16": torch.bfloat16, "float16": torch.float16, "fp16": torch.float16,
     "float32": torch.float32, "fp32": torch.float32,
@@ -142,17 +159,19 @@ class OnlineEncoderConfig:
             raise ValueError(f"unknown {KEY} option(s): {', '.join(unknown)}; known: {sorted(known)}")
         if raw.get("route") not in ROUTES:
             raise ValueError(f"{KEY}.route must be one of {ROUTES}, got {raw.get('route')!r}")
+        other_route = "flux" if raw["route"] == "wan" else "wan"
+        wrong = sorted(set(raw) & set(ROUTE_ONLY[other_route]))
+        if wrong:
+            raise ValueError(
+                f"{KEY} option(s) {', '.join(wrong)} are for route: {other_route}; route: {raw['route']} does not read "
+                f"them (it reads: {', '.join(sorted(known - set(ROUTE_ONLY[other_route])))})"
+            )
         for k in ("vae_dtype", "text_dtype"):
             if raw.get(k) is not None and raw[k] not in _DTYPES:
                 raise ValueError(f"{KEY}.{k} must be one of {sorted(_DTYPES)}, got {raw[k]!r}")
         out = {k: v for k, v in raw.items() if v is not None}
         if "sample" in out and not isinstance(out["sample"], bool):
             raise ValueError(f"{KEY}.sample must be true or false, got {out['sample']!r}")
-        if out.get("sample") and raw["route"] != "wan":
-            raise ValueError(
-                f"{KEY}.sample: true is for route: wan; the {raw['route']} route returns the posterior mean and "
-                "log-variance and its objective samples them each step"
-            )
         for k in (
             "text_max_length",
             "t5_max_length",
@@ -197,6 +216,10 @@ class OnlineEncoderConfig:
 
 
 # ------------------------------------------------------------------------------------------------------ helpers
+#: how many key names the refusal of a mismatched checkpoint lists per kind
+_SHOWN_KEYS = 8
+
+
 def _on_cuda(device: Optional[str]) -> bool:
     return device is not None and torch.device(device).type == "cuda"
 
@@ -205,6 +228,34 @@ def _dtype(name: Optional[str], default: torch.dtype, device: Optional[str]) -> 
     if not _on_cuda(device):
         return torch.float32  # as the AutoModel processors: half precision only on the GPU
     return _DTYPES[name] if name else default
+
+
+def _load_strict(model_cls: Any, cfg: "OnlineEncoderConfig", role: str, subfolder: str, **kwargs: Any) -> Any:
+    """``model_cls.from_pretrained`` on one component of the pipeline, refused when the checkpoint and the model do not
+    have the same keys. Stock ``from_pretrained`` only warns: a key the checkpoint lacks leaves that weight at its
+    random initialisation, and a key the model lacks is dropped, so every sample would be encoded by weights other than
+    the ones that were asked for. The stock Wan 2.2 and FLUX.1 VAEs and text encoders load with neither."""
+    name, kw = cfg.component(role, subfolder)
+    model, info = model_cls.from_pretrained(name, output_loading_info=True, **kw, **kwargs)
+    missing = sorted(info.get("missing_keys") or ())
+    unexpected = sorted(info.get("unexpected_keys") or ())
+    if missing or unexpected:
+        parts = []
+        for keys, what in (
+            (missing, "the model has and the checkpoint lacks"),
+            (unexpected, "the checkpoint has and the model lacks"),
+        ):
+            if keys:
+                more = f", and {len(keys) - _SHOWN_KEYS} more" if len(keys) > _SHOWN_KEYS else ""
+                parts.append(
+                    f"{len(keys)} key(s) {what}: " + ", ".join(repr(k) for k in keys[:_SHOWN_KEYS]) + more
+                )
+        raise ValueError(
+            f"{KEY}: the {role} checkpoint at {cfg.where(role, subfolder)} does not match {model_cls.__name__}: "
+            + "; ".join(parts)
+            + f". The encoder would run with uninitialised or dropped weights. Check {KEY}.model or {KEY}.{role}_path."
+        )  # fmt: skip
+    return model
 
 
 def _frozen(module: torch.nn.Module, device: Optional[str]) -> torch.nn.Module:
@@ -247,20 +298,47 @@ def prompt_clean(text: str) -> str:
 
 
 # ------------------------------------------------------------------------------------------------------ reader
+def _some(names: list) -> str:
+    """`` (a, b, c, ...)`` for the first few names of a non-empty list, else nothing."""
+    return f" ({', '.join(names[:3])}{', ...' if len(names) > 3 else ''})" if names else ""
+
+
 class MediaReader:
     """Raw samples from a directory of clips / images and a captions jsonl; ``read(i)`` -> ``{"pixels": [3, T, H, W] in
     [-1, 1], "prompt", "video_path"}``. Scale to cover and centre crop to ``(height, width)``; a clip shorter than
     ``frames`` repeats its last frame; ``frames: 1`` takes the first frame (the FLUX image)."""
 
     def __init__(self, directory: str, captions: str, frames: int, height: int, width: int, n_clips: int = 0):
-        caps = {}
+        caps, line_of = {}, {}
         with open(captions) as f:
-            for line in f:
+            for number, line in enumerate(f, 1):
                 if line.strip():
                     r = json.loads(line)
-                    caps[os.path.basename(r["file"])] = r["caption"]
+                    file, caption = r.get("file"), r.get("caption")
+                    if not isinstance(file, str):
+                        raise ValueError(f"{captions} line {number}: file must be a string, got {file!r}")
+                    if not isinstance(caption, str):
+                        raise ValueError(
+                            f"{captions} line {number} ({file}): the caption must be a string, got "
+                            f"{type(caption).__name__} ({caption!r})"
+                        )
+                    base = os.path.basename(file)
+                    if base in caps:
+                        raise ValueError(
+                            f"{captions} line {number} ({file}) and line {line_of[base]} have the same base name "
+                            f"{base!r}: captions are matched to files by base name, so one would replace the other"
+                        )
+                    caps[base], line_of[base] = caption, number
         ext = VIDEO_EXT + IMAGE_EXT
-        names = sorted(n for n in os.listdir(directory) if n.lower().endswith(ext) and n in caps)
+        media = sorted(n for n in os.listdir(directory) if n.lower().endswith(ext))
+        names = [n for n in media if n in caps]
+        no_caption, no_file = [n for n in media if n not in caps], sorted(set(caps) - set(media))
+        if no_caption or no_file:
+            announce(
+                f"[Primus:Diffusion] online reader: {len(media)} media files and {len(caps)} captions, {len(names)} "
+                f"matched by base name; {len(no_caption)} files without a caption{_some(no_caption)} and "
+                f"{len(no_file)} captions without a file{_some(no_file)} are not used"
+            )
         if n_clips:
             names = names[:n_clips]
         if not names:
@@ -268,7 +346,10 @@ class MediaReader:
         self.dir, self.names, self.caps = directory, names, caps
         self.frames, self.h, self.w = int(frames), int(height), int(width)
         self.shapes = [(self.h, self.w, self.frames)] * len(names)
-        self.fingerprint = f"media:{len(names)}:{names[0]}:{names[-1]}:{self.h}x{self.w}x{self.frames}"
+        digest = hashlib.sha256()
+        for name in names:  # every name and caption of the used files: a resume must see the same data
+            digest.update(f"{name}\0{caps[name]}\0".encode())
+        self.fingerprint = f"media:{len(names)}:{names[0]}:{names[-1]}:{digest.hexdigest()[:32]}:{self.h}x{self.w}x{self.frames}"
 
     def _load(self, i: int) -> torch.Tensor:
         """[T, H, W, 3] uint8."""
@@ -342,8 +423,7 @@ class WanVae:
 
         self.sample = cfg.sample
         self.dtype = _dtype(cfg.vae_dtype, torch.float16, device)
-        name, kw = cfg.component("vae", "vae")
-        self.vae = _frozen(AutoencoderKLWan.from_pretrained(name, torch_dtype=self.dtype, **kw), device)
+        self.vae = _frozen(_load_strict(AutoencoderKLWan, cfg, "vae", "vae", torch_dtype=self.dtype), device)
         _loaded("vae", self.vae, cfg.where("vae", "vae"), self.dtype, device)
 
     def describe(self) -> str:
@@ -377,9 +457,8 @@ class WanText:
         # a fast tokenizer raises "Already borrowed" when two threads use it at once
         self._lock = threading.Lock()
         tname, tkw = cfg.component("tokenizer", "tokenizer")
-        ename, ekw = cfg.component("text_encoder", "text_encoder")
         self.tok = AutoTokenizer.from_pretrained(tname, **tkw)
-        enc = UMT5EncoderModel.from_pretrained(ename, torch_dtype=self.dtype, **ekw)
+        enc = _load_strict(UMT5EncoderModel, cfg, "text_encoder", "text_encoder", torch_dtype=self.dtype)
         shared = getattr(enc, "shared", None)
         embed = getattr(getattr(enc, "encoder", None), "embed_tokens", None)
         if shared is not None and embed is not None and embed.weight.data_ptr() != shared.weight.data_ptr():
@@ -418,8 +497,7 @@ class FluxVae:
         from diffusers import AutoencoderKL
 
         self.dtype = _dtype(cfg.vae_dtype, torch.bfloat16, device)
-        name, kw = cfg.component("vae", "vae")
-        self.vae = _frozen(AutoencoderKL.from_pretrained(name, torch_dtype=self.dtype, **kw), device)
+        self.vae = _frozen(_load_strict(AutoencoderKL, cfg, "vae", "vae", torch_dtype=self.dtype), device)
         _loaded("vae", self.vae, cfg.where("vae", "vae"), self.dtype, device)
 
     def describe(self) -> str:
@@ -454,10 +532,13 @@ class FluxText:
         )
         self.clip_len = cfg.clip_max_length or self.clip_tok.model_max_length
         self.t5_len = cfg.t5_max_length or self.t5_tok.model_max_length
-        cn, cnkw = cfg.component("text_encoder", "text_encoder")
-        tn, tnkw = cfg.component("text_encoder_2", "text_encoder_2")
-        self.clip = _frozen(CLIPTextModel.from_pretrained(cn, torch_dtype=self.dtype, **cnkw), device)
-        self.t5 = _frozen(T5EncoderModel.from_pretrained(tn, torch_dtype=self.dtype, **tnkw), device)
+        self.clip = _frozen(
+            _load_strict(CLIPTextModel, cfg, "text_encoder", "text_encoder", torch_dtype=self.dtype), device
+        )
+        self.t5 = _frozen(
+            _load_strict(T5EncoderModel, cfg, "text_encoder_2", "text_encoder_2", torch_dtype=self.dtype),
+            device,
+        )
         _loaded(
             "text_encoder (CLIP-L)", self.clip, cfg.where("text_encoder", "text_encoder"), self.dtype, device
         )
@@ -500,12 +581,13 @@ _ROLES = {
 }
 
 
-def build_parts(
-    cfg: DataConfig, config: Mapping[str, Any], device: Optional[str], route: Optional[str] = None
-) -> Tuple[Any, Any, Any]:
-    """``(reader, vae, text_encoder)``: a ``primus_diffusion_data.reader|vae|text_encoder`` callable per role when given
-    (``'pkg.module:callable'``, called ``callable(config=<data section>, device=<str>)``), else the in-tree route of
-    ``primus_diffusion_data.online``. ``route`` (the source's own) must match the configured one."""
+#: the in-tree route each online data source reads
+SOURCE_ROUTES = {"online": "wan", "flux_online": "flux"}
+
+
+def _check_options(cfg: DataConfig, route: Optional[str]) -> Tuple[Optional[OnlineEncoderConfig], bool]:
+    """``(the parsed online section or None, whether an in-tree route serves some role)``; the checks that need no model
+    and no file: a bad section, a route the source cannot use, a Wan route without latent normalization."""
     enc = OnlineEncoderConfig.from_options()
     in_tree = enc is not None and not all(getattr(cfg, r) for r in ("reader", "vae", "text_encoder"))
     if in_tree and route is not None and enc.route != route:  # a route no role uses is not checked
@@ -516,6 +598,25 @@ def build_parts(
             f"{SECTION}.normalize_latents: true "
             "(the model's Wan 2.1 channel mean / std), else the model trains on unnormalized latents"
         )
+    return enc, in_tree
+
+
+def validate_for_run(data_section: Mapping[str, Any]) -> None:
+    """Setup-time check (called by the trainer) for an online data source: the checks of :func:`build_parts` that need
+    no model and no file, so a bad ``primus_diffusion_data.online`` section fails before the model is loaded, not when
+    the source is built after it."""
+    route = SOURCE_ROUTES.get(data_section.get("source"))
+    if route is not None:
+        _check_options(DataConfig.from_options(), route)
+
+
+def build_parts(
+    cfg: DataConfig, config: Mapping[str, Any], device: Optional[str], route: Optional[str] = None
+) -> Tuple[Any, Any, Any]:
+    """``(reader, vae, text_encoder)``: a ``primus_diffusion_data.reader|vae|text_encoder`` callable per role when given
+    (``'pkg.module:callable'``, called ``callable(config=<data section>, device=<str>)``), else the in-tree route of
+    ``primus_diffusion_data.online``. ``route`` (the source's own) must match the configured one."""
+    enc, _ = _check_options(cfg, route)
     out = []
     for role in ("reader", "vae", "text_encoder"):
         spec = getattr(cfg, role)

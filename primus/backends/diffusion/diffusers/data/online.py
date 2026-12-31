@@ -180,7 +180,13 @@ class OnlineEncodingSource(BatchSource):
             pixels = torch.stack([s["pixels"] for s in samples])
         except RuntimeError as exc:
             raise ValueError("the samples of a batch differ in shape: use bucketing 'shape'") from exc
-        prompts = [str(s.get("prompt", "")) for s in samples]
+        prompts = [s.get("prompt", "") for s in samples]
+        for i, prompt in enumerate(prompts):
+            if not isinstance(prompt, str):  # str() would turn None into the prompt "None"
+                raise ValueError(
+                    f"the reader's sample {indices[i]} ({samples[i].get('video_path', '')}) has a prompt that is not a "
+                    f"string: {type(prompt).__name__} ({prompt!r})"
+                )
         stream = (
             torch.cuda.stream(self._cuda_stream)
             if self._cuda_stream is not None

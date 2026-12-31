@@ -28,6 +28,10 @@ left out of ``capabilities`` until a gradient check against the real Primus-Turb
 diffusers' ``set_attention_backend`` would silently change nothing. ``set_attention_backend`` therefore raises for every
 backend but ``native`` (a Turbo attention request then fails at setup).
 
+**Zero gradients.** The last block drops its text output (``context_pre_only``), so the text query of its attention
+(``attn1.add_q_proj``, ``attn1.norm_added_q``) gets a gradient of exactly zero. :meth:`grad_zero_prefixes` declares
+those two parameters; there is nothing to declare as gradient-free.
+
 **Attention backend default.** The class sets ``attention_dispatch = False``, so with ``primus_diffusion_attention.backend``
 unset the run records ``sdpa`` for Mochi (``attention.turbo.configured_backend(model)``), whatever the default backend of
 the other models is. An explicit ``backend: flash`` or ``fp8`` is not silenced: it fails at setup in
@@ -96,6 +100,9 @@ class PrimusMochiTransformer(PrimusDiffusionModel, MochiTransformer3DModel):
     capabilities = Capabilities(
         lora=True,
     )
+    # No ``primus_diffusion_validation.decode`` family: ``wan`` loads ``WanPipeline`` and its 16-channel VAE, Mochi-1's
+    # latents have 12 channels and its own VAE.
+    validation_decode_families = ()
     # The attention processor calls torch SDPA directly: with the backend key unset the run uses sdpa.
     attention_dispatch = False
     # ``scaling_factor`` of the VAE config; set by ``load`` from a pipeline directory.
@@ -143,6 +150,16 @@ class PrimusMochiTransformer(PrimusDiffusionModel, MochiTransformer3DModel):
     # ---- hooks -----------------------------------------------------------------------------------
     def fsdp_wrap_units(self):
         return list(self.transformer_blocks)
+
+    def grad_zero_prefixes(self):
+        """Modules of the last block that are in the graph but get a gradient of exactly zero by construction (a
+        zero tensor, not ``None``). The last block is built with ``context_pre_only=True``: its text output is dropped,
+        so the joint attention gives the text query a zero gradient, which flows back through ``add_q_proj`` and
+        ``norm_added_q``. Declared like ``PrimusQwenImageTransformer.grad_zero_prefixes``; unlike it, Mochi-1 has no
+        parameter without a gradient (the pre-only block has no ``to_add_out`` or ``ff_context``), so there is no
+        ``grad_free_prefixes``. These modules still run their backward, so the FLOPs count keeps them."""
+        last = f"transformer_blocks.{self.config.num_layers - 1}.attn1"
+        return (f"{last}.add_q_proj", f"{last}.norm_added_q")
 
     def quant_filters(self) -> QuantFilters:
         # block linears only; the modulation linears (``norm1.linear``, ``norm1_context.linear``) and norms stay high precision

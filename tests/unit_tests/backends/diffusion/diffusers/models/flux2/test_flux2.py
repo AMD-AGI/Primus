@@ -74,27 +74,26 @@ def test_registered_and_capabilities():
     assert registry.get_by_name("flux2").primus_cls is PrimusFlux2Transformer
     assert registry.lookup(Flux2Transformer2DModel).name == "flux2"
     m = tiny()
-    assert PrimusFlux2Transformer.capabilities.cp and PrimusFlux2Transformer.capabilities.lora
-    registry.validate_requests(m, {"cp": 2, "lora": True})
-    for unsupported in ({"fp8": True}, {"mx": True}, {"tp": 2}, {"ep": 2}):
+    caps = PrimusFlux2Transformer.capabilities
+    assert caps.cp and caps.fp8 and caps.lora
+    registry.validate_requests(m, {"cp": 2, "fp8": True, "lora": True})
+    for unsupported in ({"mx": True}, {"tp": 2}, {"ep": 2}):
         with pytest.raises(registry.RegistryError):
             registry.validate_requests(m, unsupported)
-    caps = PrimusFlux2Transformer.capabilities
-    assert not (caps.fp8 or caps.mx or caps.tp or caps.ep or caps.pp or caps.varlen)
+    assert not (caps.mx or caps.tp or caps.ep or caps.pp or caps.varlen)
     assert not caps.reference_objective_profiles
 
 
-def test_fp8_is_withheld_and_a_request_names_the_capability():
-    """No gradient check against the real Primus-Turbo FP8 linear has run: ``fp8`` is not declared, so a ``linear: fp8``
-    or ``attention.backend: fp8`` request is refused at config validation with the capability named."""
+def test_fp8_is_declared_and_mx_is_not():
+    """``fp8`` (linear and attention backend) is declared; the fp8 swap runs on the model's own capabilities, and an
+    MX linear request still names the missing capability."""
+    registry.validate_requests(PrimusFlux2Transformer, {"fp8": True})
+    swapped, _ = bc.fp8_swap(tiny(), declare_fp8=False)  # no capability patched in: the declaration is enough
+    assert swapped
     with pytest.raises(
-        registry.RegistryError, match=r"does not declare support for: fp8 \(declares: cp, lora\)"
+        registry.RegistryError, match=r"does not declare support for: mx \(declares: cp, fp8, lora\)"
     ):
-        registry.validate_requests(PrimusFlux2Transformer, {"fp8": True})
-    with pytest.raises(
-        ValueError, match=r"needs capabilities\.fp8=True, which PrimusFlux2Transformer does not declare"
-    ):
-        bc.fp8_swap(tiny(), declare_fp8=False)  # the swap itself refuses too
+        registry.validate_requests(PrimusFlux2Transformer, {"mx": True})
 
 
 def test_wrap_units_cover_every_block():
@@ -168,6 +167,100 @@ def test_conditioning_adapter_refusals():
         ad.adapt({**raw_batch(), "prompt_embeds": torch.zeros(2, 5, 3)})
     with pytest.raises(ValueError, match="prompt_embeds"):
         ad.adapt({**raw_batch(), "prompt_embeds": torch.zeros(5, 24)})
+
+
+def test_conditioning_adapter_refuses_a_text_mask_with_padding():
+    """The transformer takes no text mask and the stock pipeline always passes the encoder's own 512 rows, so rows that a
+    data source zero-padded would be attended to: such a batch is refused and the message asks for the full rows.
+    """
+    from primus.backends.diffusion.diffusers.data.latents import (
+        collate_text,
+        finish_batch,
+        resolve_adapter,
+    )
+
+    m = tiny()
+    g = torch.Generator().manual_seed(3)
+    dim = DEV["joint_attention_dim"]
+    text, mask = collate_text([torch.randn(3, dim, generator=g), torch.randn(5, dim, generator=g)])
+    assert not bool(mask.all())  # the short prompt is zero-padded to 5 rows
+    padded = {"latents": torch.randn(2, 16, 4, 6, generator=g), "prompt_embeds": text}
+    match = r"text mask has padding \(2 of 10 rows.*full 512 rows"
+    with pytest.raises(ValueError, match=match):
+        m.conditioning_adapter().adapt({**padded, "prompt_embeds_mask": mask})
+    with pytest.raises(ValueError, match=match):  # the flat raw dict's own key
+        m.conditioning_adapter().adapt({**padded, "text_mask": mask})
+    with pytest.raises(
+        ValueError, match=match
+    ):  # an integer mask (a custom encoder's attention mask) counts the same
+        m.conditioning_adapter().adapt({**padded, "prompt_embeds_mask": mask.long()})
+    # a mask that is all true (full-length prompts, the synthetic source) or no mask at all is fine
+    full = torch.ones(2, 5, dtype=torch.bool)
+    lat, cond = m.conditioning_adapter().adapt({**padded, "prompt_embeds_mask": full})
+    assert cond["encoder_hidden_states"].shape == (2, 5, dim) and "encoder_hidden_states_mask" not in cond
+    m.conditioning_adapter().adapt(padded)
+    # through the data sources' path: the flat raw dict finish_batch hands to the model's adapter
+    raw = {"latents": padded["latents"], "text_embeds": text, "text_mask": mask}
+    with pytest.raises(ValueError, match=match):
+        finish_batch(dict(raw), resolve_adapter(m, "auto"))
+    assert finish_batch({**raw, "text_mask": full}, resolve_adapter(m, "auto"))["conditioning"]
+
+
+def test_conditioning_adapter_accepts_masked_out_rows_that_are_not_zero():
+    """The ``online`` source passes the encoder's embeddings with the tokenizer attention mask, and an encoder may pad
+    with non-zero rows: the stock pipeline passes those 512 rows too, so masked-out rows that are not zero are not
+    padding. Only masked-out rows that are all zero (a data source's zero padding) are refused, and they are counted.
+    """
+    from primus.backends.diffusion.diffusers.data.latents import (
+        finish_batch,
+        resolve_adapter,
+    )
+
+    m = tiny()
+    g = torch.Generator().manual_seed(5)
+    dim = DEV["joint_attention_dim"]
+    text = torch.randn(2, 5, dim, generator=g)  # every row non-zero, as an encoder that pads with real values
+    mask = torch.ones(2, 5, dtype=torch.bool)
+    mask[0, 3:] = False  # the tokenizer mask: the first prompt has 3 tokens
+    raw = {"latents": torch.randn(2, 16, 4, 6, generator=g), "text_embeds": text, "text_mask": mask}
+    out = finish_batch(dict(raw), resolve_adapter(m, "auto"))  # the online source's path
+    assert out["conditioning"]["encoder_hidden_states"].shape == (2, 5, dim)
+    m.conditioning_adapter().adapt({**raw, "prompt_embeds": text, "prompt_embeds_mask": mask.long()})
+    zeroed = text.clone()
+    zeroed[0, 4] = 0  # one masked-out row that is real zero padding
+    with pytest.raises(ValueError, match=r"text mask has padding \(1 of 10 rows"):
+        finish_batch({**raw, "text_embeds": zeroed}, resolve_adapter(m, "auto"))
+
+
+def test_conditioning_adapter_warns_once_about_a_text_length_other_than_512(caplog):
+    """A batch of one, or prompts of equal length, give an all-true mask: the padding refusal sees nothing, so a trimmed
+    cache would train on another conditioning than inference uses. The adapter warns once about the length instead.
+    """
+    import logging
+
+    dim = DEV["joint_attention_dim"]
+    latents = torch.randn(1, 16, 4, 6)
+    name = "primus.backends.diffusion.diffusers.models.flux2.conditioning"
+    for mask_kind in ("none", "all_true"):  # a batch of one: nothing to refuse
+        ad = tiny().conditioning_adapter()
+        raw = {"latents": latents, "prompt_embeds": torch.randn(1, 100, dim)}
+        if mask_kind == "all_true":
+            raw["prompt_embeds_mask"] = torch.ones(1, 100, dtype=torch.bool)
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger=name):
+            ad.adapt(raw)
+            ad.adapt(raw)  # once per adapter
+        warned = [r for r in caplog.records if r.name == name and "max_sequence_length 512" in r.getMessage()]
+        assert len(warned) == 1 and "100 rows" in warned[0].getMessage()
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger=name):
+        tiny().conditioning_adapter().adapt(
+            {"latents": latents, "prompt_embeds": torch.randn(1, 512, dim)}
+        )  # the pipeline's length
+        tiny().conditioning_adapter(vae_layout=True).adapt(
+            {"latents": torch.randn(1, 4, 4, 6), "prompt_embeds": torch.randn(1, 100, dim)}
+        )  # synthetic_latents: random text of a configured length
+    assert not [r for r in caplog.records if r.name == name]
 
 
 def test_vae_layout_latents_are_refused_for_datasets_and_kept_for_synthetic_latents():
@@ -315,52 +408,140 @@ def _cp_options(opts, backend="sdpa", **parallel):
     opts.load({"primus_diffusion_attention": {"backend": backend}, "primus_diffusion_parallel": parallel})
 
 
-def test_context_parallel_refuses_fp32_blocks_under_bf16_autocast_with_the_sdpa_backend(fresh_options):
-    """diffusers' native attention backward re-runs SDPA outside autocast and rejects the mixed float and bfloat16 q, k,
-    v that fp32 QK-norm weights produce: refused at build time, with the way out in the message."""
-    m = tiny()  # fp32 block parameters
-    _cp_options(fresh_options, "sdpa")
-    with pytest.raises(ValueError, match=r"backend: flash.*bf16_all_gather: blocks.*bf16"):
-        m.check_context_parallel(2, 1, torch.bfloat16)
-    m.check_context_parallel(2, 1, None)  # no autocast: nothing mixes
-    m.check_context_parallel(2, 1, torch.float32)
-    _cp_options(fresh_options, "flash")  # the Primus-Turbo flash backend does not take the native backward
-    m.check_context_parallel(2, 1, torch.bfloat16)
-    _cp_options(fresh_options, "sdpa")
-    tiny().to(torch.bfloat16).check_context_parallel(2, 1, torch.bfloat16)  # blocks loaded in bf16
-
-
-def test_context_parallel_bf16_gather_lifts_the_refusal_only_under_fsdp(fresh_options):
-    m = tiny()
-    for gather in ("blocks", True):
-        _cp_options(fresh_options, "sdpa", bf16_all_gather=gather, sharding="zero3")
-        m.check_context_parallel(2, 1, torch.bfloat16)  # FSDP2 gathers the blocks in bf16
-    _cp_options(fresh_options, "sdpa", bf16_all_gather=False, sharding="zero3")
-    with pytest.raises(ValueError, match="fp32 block parameters"):
-        m.check_context_parallel(2, 1, torch.bfloat16)
-    # ddp has no gather: the blocks stay fp32
-    _cp_options(fresh_options, "sdpa", bf16_all_gather="blocks", sharding="ddp")
-    with pytest.raises(ValueError, match="fp32 block parameters"):
-        m.check_context_parallel(2, 1, torch.bfloat16)
-
-
-def test_the_context_parallel_build_hook_refuses_before_the_plan_is_installed(fresh_options, monkeypatch):
+@pytest.mark.parametrize("backend", ["sdpa", "flash"])
+def test_context_parallel_is_not_refused_for_fp32_blocks_under_bf16_autocast(
+    fresh_options, monkeypatch, backend
+):
+    """fp32 block parameters under bf16 autocast with the native sdpa backend: diffusers' native attention backward re-runs
+    SDPA on the saved q, k, v, which fails on their mixed float and bfloat16 dtypes outside autocast. The trainer's
+    backward runs inside autocast (``test_the_engine_runs_the_backward_inside_autocast``), so the build hook installs the
+    plan for it; the combination trains on 2 GPUs with Ulysses 2."""
     from types import SimpleNamespace
 
-    _cp_options(fresh_options, "sdpa")
+    _cp_options(fresh_options, backend)
     monkeypatch.setattr(cp_lib, "cp_degrees", lambda: (2, 1))
     enabled = []
     monkeypatch.setattr(
         cp_lib, "enable_context_parallel", lambda model, u, r: enabled.append((u, r)) or model
     )
-    hook, m = cp_lib.ContextParallelBuildHook(), tiny()
-    with pytest.raises(ValueError, match="fp32 block parameters"):  # the engine's autocast dtype is bf16
-        hook.apply(m, SimpleNamespace(autocast_dtype=torch.bfloat16))
-    assert enabled == []
-    assert hook.apply(m, SimpleNamespace(autocast_dtype=None)) is m and enabled == [(2, 1)]
-    _cp_options(fresh_options, "flash")
-    hook.apply(m, SimpleNamespace(autocast_dtype=torch.bfloat16))
-    assert enabled == [(2, 1), (2, 1)]
+    m = tiny()  # fp32 block parameters
+    assert any(p.dtype == torch.float32 for p in m.transformer_blocks.parameters())
+    assert cp_lib.ContextParallelBuildHook().apply(m, SimpleNamespace(autocast_dtype=torch.bfloat16)) is m
+    assert enabled == [(2, 1)]
+
+
+def test_the_engine_runs_the_backward_inside_autocast():
+    """The reason the sdpa combination above is not refused: ``forward_backward_batch`` calls ``backward`` inside its
+    autocast context, so a custom autograd function that re-runs an op in its backward (diffusers' native attention) sees
+    autocast on."""
+    m = tiny()
+    eng = DiffusersEngine(m, EngineConfig(lr=1e-3, autocast_dtype=torch.bfloat16))
+    eng.initialize()
+    x, t, cond = batch(m)
+    seen = []
+
+    def loss_fn(outputs, b):
+        loss = outputs.prediction.float().square().mean()
+        loss.register_hook(
+            lambda grad: seen.append(torch.is_autocast_enabled("cpu"))
+        )  # runs at the start of backward
+        return loss, {}
+
+    eng.optimizer_zero_grad()
+    eng.forward_backward_batch({"noisy_latents": x, "timesteps": t, "conditioning": cond}, loss_fn)
+    assert seen == [True]
+    eng.optimizer_zero_grad()
+    with torch.autocast(
+        "cpu", dtype=torch.bfloat16
+    ):  # the control: a caller's own loop, backward outside autocast
+        loss = loss_fn(eng._forward({"noisy_latents": x, "timesteps": t, "conditioning": cond}), {})[0]
+    loss.backward()
+    assert seen == [True, False]
+
+
+class _LogProbSampler:
+    """A sampler whose replay returns a fixed tensor: only the engine's own checks are under test."""
+
+    def replay_log_probs(self, predict, trajectory, conditioning, **kwargs):
+        return torch.zeros(2, 1)
+
+
+def _rl_engine(fresh_options, monkeypatch, model=None, autocast=torch.bfloat16, ulysses=2):
+    """An engine with a sampler and FLUX.2 on the native sdpa backend, context parallelism 2 (the plan is not installed:
+    only the degree is read)."""
+    _cp_options(fresh_options, "sdpa")
+    monkeypatch.setattr(cp_lib, "cp_degrees", lambda: (ulysses, 1))
+    monkeypatch.setattr(cp_lib, "enable_context_parallel", lambda m, u, r: m)
+    eng = DiffusersEngine(
+        model if model is not None else tiny(),
+        EngineConfig(lr=1e-3, autocast_dtype=autocast),
+        sampler=_LogProbSampler(),
+    )
+    eng.initialize()
+    return eng
+
+
+def test_compute_log_probs_refuses_a_backward_outside_autocast_for_fp32_blocks_with_cp_and_sdpa(
+    fresh_options, monkeypatch
+):
+    """The one case of the combination that is still refused: ``compute_log_probs`` called directly with gradients and
+    autocast off hands its graph to a backward outside autocast, which fails on the mixed dtypes on a GPU."""
+    eng = _rl_engine(fresh_options, monkeypatch)
+    with pytest.raises(ValueError, match=r"outside autocast.*train_batch.*backend: flash.*bf16_all_gather"):
+        eng.compute_log_probs(None, {})
+    with torch.no_grad():  # old-policy values: no graph, no backward
+        assert eng.compute_log_probs(None, {}).shape == (2, 1)
+    with torch.autocast("cpu", dtype=torch.bfloat16):  # the caller's own autocast around the call
+        assert eng.compute_log_probs(None, {}).shape == (2, 1)
+
+
+def test_compute_log_probs_inside_train_batch_is_not_refused(fresh_options, monkeypatch):
+    """The loss function of ``train_batch`` calls ``compute_log_probs``: the backward is the engine's, inside autocast."""
+    m = tiny()
+    eng = _rl_engine(fresh_options, monkeypatch, m)
+    x, t, cond = batch(m)
+    calls = []
+
+    def loss_fn(outputs, b):
+        calls.append(eng.compute_log_probs(None, {}).shape)
+        return outputs.prediction.float().square().mean(), {}
+
+    out = eng.train_batch({"noisy_latents": x, "timesteps": t, "conditioning": cond}, loss_fn)
+    assert calls == [(2, 1)] and out["metrics"]["grad_norm"] > 0
+
+
+@pytest.mark.parametrize("case", ["flash", "bf16_blocks", "no_autocast", "no_cp"])
+def test_compute_log_probs_is_not_refused_where_the_backward_outside_autocast_works(
+    fresh_options, monkeypatch, case
+):
+    from primus.backends.diffusion.diffusers.attention import turbo as attention_turbo
+
+    model = tiny().to(torch.bfloat16) if case == "bf16_blocks" else None
+    eng = _rl_engine(
+        fresh_options,
+        monkeypatch,
+        model,
+        autocast=None if case == "no_autocast" else torch.bfloat16,
+        ulysses=1 if case == "no_cp" else 2,
+    )
+    if (
+        case == "flash"
+    ):  # the Primus-Turbo flash backend does not take the native backward (not installable on CPU)
+        monkeypatch.setattr(attention_turbo, "_installed", "flash")
+    assert eng.compute_log_probs(None, {}).shape == (2, 1)
+
+
+def test_the_backward_outside_autocast_refusal_is_lifted_by_the_bf16_gather_only_under_fsdp(fresh_options):
+    m = tiny()  # fp32 block parameters
+    for gather in ("blocks", True):
+        _cp_options(fresh_options, "sdpa", bf16_all_gather=gather, sharding="zero3")
+        m.check_backward_outside_autocast(2, 1, torch.bfloat16)  # FSDP2 gathers the blocks in bf16
+    _cp_options(fresh_options, "sdpa", bf16_all_gather=False, sharding="zero3")
+    with pytest.raises(ValueError, match="fp32 block parameters"):
+        m.check_backward_outside_autocast(2, 1, torch.bfloat16)
+    _cp_options(fresh_options, "sdpa", bf16_all_gather="blocks", sharding="ddp")  # ddp has no gather
+    with pytest.raises(ValueError, match="fp32 block parameters"):
+        m.check_backward_outside_autocast(2, 1, torch.bfloat16)
 
 
 def test_quant_filters_exclude_norm_and_modulation_names():
@@ -374,7 +555,7 @@ def test_quant_filters_exclude_norm_and_modulation_names():
 def test_quant_filters_select_block_linears_only():
     m = tiny(DEV)
     expected = {n for n in bc.linears(m) if m.quant_filters().matches(n)}
-    swapped, report = bc.fp8_swap(m)
+    swapped, report = bc.fp8_swap(m, declare_fp8=False)
     assert swapped == expected and expected != set(bc.linears(m)) and report.total == len(expected)
     assert all(n.startswith(("transformer_blocks.", "single_transformer_blocks.")) for n in swapped)
     assert any(n.startswith("single_transformer_blocks.") for n in swapped)
@@ -514,3 +695,52 @@ def test_released_klein_4b_shape_builds_on_the_meta_device():
         3e9 < sum(p.numel() for p in m.parameters()) < 5e9
     )  # a 4B-class model (read off the shape, not a checkpoint)
     assert sum(1 for n, p in m.named_parameters() if n.startswith("transformer_blocks.")) > 0
+
+
+def _validation_trainer(model, **section):
+    """What ``ValidationSampler.on_train_begin`` reads of a trainer: the engine's mesh and base model."""
+    from types import SimpleNamespace
+
+    from primus.backends.diffusion.diffusers import components, options
+    from primus.backends.diffusion.diffusers.generate.validation import SECTION
+
+    components.load_all()
+    options.load({SECTION: {"every_n_steps": 2, "pipeline_path": "/unused", **section}})
+    options.validate()
+    return SimpleNamespace(engine=SimpleNamespace(_pmesh=lambda: None, _base_model=lambda: model))
+
+
+@pytest.mark.parametrize("decode", ["flux", "wan"])
+def test_validation_decode_is_refused_at_the_start_for_flux2(fresh_options, decode):
+    """FLUX.2 has no decode family (``flux`` is the FLUX.1 pipeline): the run is refused at the start, not with a VAE
+    shape error at the first validation sample."""
+    from primus.backends.diffusion.diffusers.generate.validation import (
+        ValidationSampler,
+    )
+
+    with pytest.raises(
+        ValueError, match=rf"decode: {decode} is not supported for PrimusFlux2Transformer.*none"
+    ):
+        ValidationSampler().on_train_begin(_validation_trainer(tiny(), decode=decode))
+
+
+def test_validation_without_decode_is_accepted_for_flux2(fresh_options):
+    from primus.backends.diffusion.diffusers.generate.validation import (
+        ValidationSampler,
+    )
+
+    ValidationSampler().on_train_begin(_validation_trainer(tiny()))  # latent files only
+
+
+@pytest.mark.parametrize("family", ["wan", "flux"])
+def test_validation_decode_is_still_accepted_for_the_models_without_a_declaration(fresh_options, family):
+    from primus.backends.diffusion.diffusers.generate.validation import (
+        ValidationSampler,
+    )
+    from primus.backends.diffusion.diffusers.models.flux.model import (
+        PrimusFluxTransformer,
+    )
+    from tests.unit_tests.backends.diffusion.diffusers.fixtures import tiny_models as tm
+
+    model = tm.tiny_wan() if family == "wan" else PrimusFluxTransformer(**tm.FLUX_CONFIG)
+    ValidationSampler().on_train_begin(_validation_trainer(model, decode=family))

@@ -214,6 +214,16 @@ def test_resolve_adapter_wraps_only_when_enabled():
         latents_mod.resolve_adapter(object(), "auto")
 
 
+def test_adapter_none_with_varlen_is_refused_when_the_adapter_is_resolved():
+    """The packing is attached by the conditioning adapter, so ``adapter: none`` has no source for it: refused with the
+    option named, not at the first ``predict`` (where the batch is found to carry no packing)."""
+    load()
+    assert latents_mod.resolve_adapter(_Model(), "none") is None  # varlen off: the raw batch, as before
+    load(primus_diffusion_varlen={"enable": True})
+    with pytest.raises(ValueError, match="primus_diffusion_varlen.enable needs .*adapter != none"):
+        latents_mod.resolve_adapter(_Model(), "none")
+
+
 def test_latents_batches_carry_the_text_packing_through_the_engine_move(tmp_path):
     from primus.backends.diffusion.diffusers.engine.engine import _to_device
 
@@ -257,7 +267,7 @@ def test_trainer_option_checks_refuse_varlen_combinations(sections, extra, msg):
     load(primus_diffusion_varlen={"enable": True}, **extra)
     with pytest.raises(ValueError, match=msg):
         DiffusersTrainer._validate_run_options(SimpleNamespace(sections=sections))
-    load(**extra)  # not enabled: the same sections pass the varlen checks
+    load(**extra)  # varlen not enabled: only options.validate() runs here, not the trainer's varlen checks
     options.validate()
 
 

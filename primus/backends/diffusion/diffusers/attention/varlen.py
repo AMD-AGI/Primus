@@ -45,6 +45,7 @@ import contextvars
 import functools
 import logging
 import re
+import types
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
@@ -82,8 +83,11 @@ def enabled() -> bool:
 
 
 # --------------------------------------------------------------------------- setup validation
-def validate_options(sections: Dict[str, Any]) -> None:
-    """Refuse the combinations v1 does not support (options only; called from the trainer's option checks)."""
+def validate_options(sections: Dict[str, Any], pp_degree: Optional[int] = None) -> None:
+    """Refuse the combinations v1 does not support (options only; called from the trainer's option checks).
+
+    ``pp_degree`` is the pipeline degree of the run when it is not ``parallelism.pp_size``: a slice run has ``pp_size: 1`` and
+    plays one rank of an emulated pipeline, which refuses what a real pipeline refuses."""
     if not enabled():
         return
     parallelism = sections.get("parallelism") or {}
@@ -107,6 +111,11 @@ def validate_options(sections: Dict[str, Any]) -> None:
             raise ValueError(
                 f"{SECTION}.enable is not supported with pipeline or expert parallelism (parallelism.{key}: {value}) in v1"
             )
+    if pp_degree is not None and pp_degree > 1:
+        raise ValueError(
+            f"{SECTION}.enable is not supported with pipeline or expert parallelism (a slice run of a pipeline of "
+            f"{pp_degree}: primus_diffusion_pp.virtual) in v1"
+        )
     if (options.integer(f"{VALIDATION_SECTION}.every_n_steps", 0) or 0) > 0:
         raise ValueError(
             f"{SECTION}.enable is not supported with {VALIDATION_SECTION}.every_n_steps > 0 in v1: validation sampling "
@@ -548,13 +557,23 @@ def _device_tensor(packing: Mapping[str, Any], key: str, shape: Tuple[int, ...],
 
 
 def wrap_predict(model, holder: Optional[StateHolder] = None) -> None:
-    """Open a :class:`VarlenState` around every ``predict`` of ``model`` (idempotent) and publish it on ``holder``."""
+    """Open a :class:`VarlenState` around every ``predict`` of ``model`` (idempotent) and publish it on ``holder``.
+
+    The wrapper is a method bound to the model, and it calls the model's own ``predict`` function on ``self``: a copy of
+    the model (``copy.deepcopy``, as ``engine.add_frozen_role`` makes) is re-bound to the copy by ``deepcopy``, so it runs
+    its own weights and publishes on its own holder. A ``predict`` that is not a bound method of ``model`` is called as it
+    is, so a copy of such a model still reaches the original."""
     inner = model.predict
     if getattr(inner, "_primus_varlen", False):
         return
-    holder = holder if holder is not None else _holder_of(model)
+    if holder is not None:
+        model._primus_varlen_holder = holder
+    _holder_of(model)  # the model carries a holder from here on (a copy of the model gets its own)
+    func = getattr(inner, "__func__", None)
+    own = func is not None and getattr(inner, "__self__", None) is model
+    unbound, as_given = (func, None) if own else (None, inner)  # the closure must not hold the model itself
 
-    def predict(latents, timestep, conditioning, guidance=None):
+    def predict(self, latents, timestep, conditioning, guidance=None):
         packing = conditioning.get(CONDITIONING_KEY)
         if packing is None:
             raise ValueError(
@@ -587,14 +606,18 @@ def wrap_predict(model, holder: Optional[StateHolder] = None) -> None:
                 _warn_once_host_build()
             mask = cu = None
         state = VarlenState(tp, text_len=text.shape[1], device=dev, text_mask=mask, cu_text=cu)
-        holder.state = state  # stays until the next predict: the checkpoint recompute in backward() reads it
+        _holder_of(self).state = (
+            state  # stays until the next predict: the checkpoint recompute in backward() reads it
+        )
         with use_state(state):
-            return inner(latents, timestep, conditioning, guidance)
+            if unbound is not None:
+                return unbound(self, latents, timestep, conditioning, guidance)
+            return as_given(latents, timestep, conditioning, guidance)
 
     predict._primus_varlen = True
-    model.predict = predict
+    model.predict = types.MethodType(predict, model)
     if not getattr(model, "_primus_varlen_guard", None):
-        model._primus_varlen_guard = model.register_forward_pre_hook(_direct_call_guard(model, holder))
+        model._primus_varlen_guard = model.register_forward_pre_hook(_direct_call_guard)
 
 
 def _has_checkpoint_wrappers(model) -> bool:
@@ -605,27 +628,26 @@ def _has_checkpoint_wrappers(model) -> bool:
     return any(isinstance(m, CheckpointWrapper) for m in model.modules())
 
 
-def _direct_call_guard(model, holder: StateHolder):
-    """Forward pre-hook: with activation checkpointing, a grad-enabled ``model(...)`` call outside ``predict`` after a
+def _direct_call_guard(module, args) -> None:
+    """Forward pre-hook: with activation checkpointing, a grad-enabled ``module(...)`` call outside ``predict`` after a
     ``predict`` would be recomputed in backward with that ``predict``'s stale state, so it is refused (no AC, or
-    no_grad, or no ``predict`` yet: a pass-through)."""
+    no_grad, or no ``predict`` yet: a pass-through). It reads the module and the holder from its own argument, so a
+    deep copy of the model (a frozen role) is guarded by its own holder, not the original's."""
+    import torch
 
-    def hook(module, args):
-        import torch
-
-        if (
-            holder.state is not None
-            and _STATE.get() is None
-            and torch.is_grad_enabled()
-            and _has_checkpoint_wrappers(model)
-        ):
-            raise RuntimeError(
-                f"{SECTION}: the model was called directly (not through predict) after a predict while activation "
-                "checkpointing is on: its backward would recompute with the previous predict's text packing. Call "
-                "model.predict(...) with a conditioning that carries the packing, or run the call under torch.no_grad()"
-            )
-
-    return hook
+    holder = getattr(module, "_primus_varlen_holder", None)
+    if (
+        holder is not None
+        and holder.state is not None
+        and _STATE.get() is None
+        and torch.is_grad_enabled()
+        and _has_checkpoint_wrappers(module)
+    ):
+        raise RuntimeError(
+            f"{SECTION}: the model was called directly (not through predict) after a predict while activation "
+            "checkpointing is on: its backward would recompute with the previous predict's text packing. Call "
+            "model.predict(...) with a conditioning that carries the packing, or run the call under torch.no_grad()"
+        )
 
 
 def _warn_once_host_build() -> None:

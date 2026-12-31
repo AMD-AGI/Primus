@@ -23,6 +23,7 @@ from diffusers import WanTransformer3DModel  # noqa: E402
 from torch import nn  # noqa: E402
 
 from primus.backends.diffusion.diffusers import options  # noqa: E402
+from primus.backends.diffusion.diffusers.distributed import ddp  # noqa: E402
 from primus.backends.diffusion.diffusers.models.wan import head_tail  # noqa: E402
 from primus.backends.diffusion.diffusers.models.wan.model import (  # noqa: E402
     PrimusWanTransformer,
@@ -307,6 +308,22 @@ def test_the_hook_installs_through_apply(fresh_options):
     assert getattr(model.forward, head_tail._MARKER, False)
 
 
+def test_the_hook_compiles_the_head_with_the_whole_compile_section(fresh_options, monkeypatch):
+    """Every entry of ``CompileConfig.compile_kwargs()`` but ``dynamic`` reaches the compiled head: a config that has
+    Inductor ``options`` (``primus_diffusion_compile.options``) must not lose them for the head while the blocks keep them.
+    """
+    from primus.backends.diffusion.diffusers.compile.config import CompileConfig
+
+    setup_keys(True, True)
+    seen = {}
+    monkeypatch.setattr(head_tail, "install", lambda model, compile_kwargs=None: seen.update(compile_kwargs))
+    entries = {**CompileConfig.from_options().compile_kwargs(), "options": {"inplace_buffers": False}}
+    monkeypatch.setattr(CompileConfig, "compile_kwargs", lambda self: dict(entries))
+    head_tail.HeadTailBuildHook().apply(wan(), None)
+    assert seen == {k: v for k, v in entries.items() if k != "dynamic"}
+    assert seen["options"] == {"inplace_buffers": False}
+
+
 # ---- refusals ---------------------------------------------------------------------------------------------------
 
 
@@ -374,6 +391,44 @@ def test_refuses_compile_head_tail_under_replicated_sharding(fresh_options, shar
     head_tail.check_sharding("zero2", 8)
     options.load({WAN: {"patch_embed_linear": True}})
     head_tail.check_sharding(sharding, 8)  # the linear alone has no compile
+
+
+@pytest.mark.parametrize("key", [head_tail.LINEAR_KEY, head_tail.COMPILE_KEY])
+def test_refuses_either_head_tail_key_under_zero1_flat(fresh_options, key):
+    """Under ``zero1_flat`` the weight all-gather is waited in a forward-pre-hook of the owning module: the linear form
+    reads the patch embedding's weight without calling it, and the compiled head puts the hook in the traced region.
+    """
+    section, name = key.split(".")
+    options.load({section: {name: True}})
+    with pytest.raises(ValueError, match=rf"{key}: not supported with sharding zero1_flat"):
+        head_tail.check_sharding("zero1_flat", 8)
+    head_tail.check_sharding("zero1_flat", 1)  # a single process has no buckets
+    head_tail.check_sharding("zero3", 8)
+    head_tail.check_sharding("zero2", 8)
+    options.load({section: {name: False}})
+    head_tail.check_sharding("zero1_flat", 8)  # off: not this feature's business
+
+
+def test_names_both_keys_when_both_are_on_under_zero1_flat(fresh_options):
+    options.load({WAN: {"patch_embed_linear": True, "compile_head_tail": True}})
+    with pytest.raises(ValueError) as e:
+        head_tail.check_sharding("zero1_flat", 2)
+    assert head_tail.LINEAR_KEY in str(e.value) and head_tail.COMPILE_KEY in str(e.value)
+
+
+@pytest.mark.skipif(
+    "zero1_flat" not in ddp.SHARDINGS, reason="sharding zero1_flat is added by another branch of the series"
+)
+@pytest.mark.parametrize("name", ["patch_embed_linear", "compile_head_tail"])
+def test_the_trainer_refuses_either_head_tail_key_under_zero1_flat(fresh_options, name):
+    from primus.backends.diffusion.diffusers.trainer.trainer import DiffusersTrainer
+
+    options.load({WAN: {name: True}, "primus_diffusion_parallel": {"sharding": "zero1_flat"}})
+    trainer = DiffusersTrainer.__new__(DiffusersTrainer)
+    trainer.module_world_size = 8
+    args = type("A", (), {"sections": {"parallelism": {}}})()
+    with pytest.raises(ValueError, match="not supported with sharding zero1_flat"):
+        trainer._validate_sharding(args)
 
 
 def test_the_trainer_refuses_compile_head_tail_under_ddp(fresh_options):

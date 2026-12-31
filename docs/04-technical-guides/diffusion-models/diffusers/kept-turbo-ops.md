@@ -18,12 +18,35 @@ that is deliberate: `kept_linear` is not a kernel but a custom op whose forward 
 linear's (so the checkpoint policy can keep its output by name), so it stays in Primus and the two backends share one
 op. The cost is a side effect: importing `primus.backends.automodel` registers the AutoModel adapter and trainer class in
 `BackendRegistry` inside a diffusers run, which the diffusers trainer does not use. Moving `kept_linear.py` to a module
-both backends import is a possible follow-up. There is no compile refusal and no compile pin for `keep_ffn_up_outputs`.
+both backends import is a possible follow-up. There is no compile pin for `keep_ffn_up_outputs`; the one compile refusal is a compile `mode` with a keep key and LoRA (next section).
 
 Scope with `activation_checkpointing_skip_last_blocks`: only the checkpointed blocks are routed through `kept_linear` /
 switched to the fused block. A skipped block has nothing to keep and keeps the stock forward. DTensor-weight linears
 (tensor parallelism) are not routed (AutoModel's own `route()` has no such exclusion). `ffn_down_fused` has no
 fallback: it raises when the op is missing.
+
+## Compile with LoRA
+
+A keep key (`keep_self_attention_outputs`, `keep_ffn_up_outputs`, `keep_qkv_outputs`) with LoRA (`primus_diffusion_lora.rank > 0`, or
+`EngineConfig(lora=...)` on an engine built directly: the compile hook reads both) and
+`primus_diffusion_compile` needs two Inductor options. The checkpoint policy holds a kept output by reference, outside the
+compiled block. Block 0's input needs no gradient, so where LoRA leaves the first layers of the block without an adapter the
+backward saves no output of those layers for itself; Inductor then sees their buffers as free after the last use inside the
+block and writes over them, and the recompute reads the overwritten tensor. The loss is unchanged, the gradients of block 0
+are wrong, and nothing raises (PyTorch's version check does not see the write). A step that keeps an FFN up-projection
+output with LoRA on `ffn.net.2` is enough to hit it, and so is keeping the q/k/v outputs with LoRA on `attn1.to_out.0` (LoRA on
+q/k/v itself is refused with `keep_qkv_outputs`, so any LoRA it accepts inside the blocks leaves block 0's q/k/v exposed).
+
+With a keep key, LoRA and compile all on, the compile hook passes `inplace_buffers: false` and `allow_buffer_reuse: false` to
+`torch.compile(options=...)` for every block (the first `[compile]` log line shows them). The blocks then reuse less memory
+inside their graphs. An option the caller already set is kept (`primus_diffusion_compile.options`, where the backend has the
+key). `torch.compile` takes a mode or options, never both, so setup refuses a compile `mode` with this combination: leave it
+unset. Other backends than `inductor` are left alone. `ffn_down_fused` gets no options: the output it keeps is the block's
+own output, which the compiled graph returns. Nor does full training without LoRA: every first layer of a block has a weight
+that needs a gradient, so its output is saved for the backward anyway.
+
+`test_kept_output_lora_compile_gpu.py` (in the `distributed` test directory) runs real Inductor on a GPU and compares the gradients with those
+of the same compiled graph that recomputes everything; `test_kept_output_compile_options.py` checks the option logic on CPU.
 
 ## Precision
 
@@ -119,7 +142,7 @@ comparison exists.
 `ffn_down_fused` and `keep_ffn_up_outputs` are not validated with tensor or pipeline parallelism. Under pipeline
 parallelism `ffn_down_fused` is refused at setup (a row of the table below: a stage forward walks only its slice of
 `model.blocks`, which may hold placeholders) and `keep_ffn_up_outputs` by the pipeline-parallel setup itself (the
-selective-AC rule counts GEMMs by block depth). Under tensor parallelism both are refused at build, on the DTensor
+`kept_linear` routing is not validated under a stage forward). Under tensor parallelism both are refused at build, on the DTensor
 weights (the fused op takes plain bf16 weights; the kept linear is not validated on DTensor weights).
 
 `keep_qkv_outputs` and `fused_qkv` are refused at setup with context, tensor and pipeline parallelism (and `ffn_down_fused` with context

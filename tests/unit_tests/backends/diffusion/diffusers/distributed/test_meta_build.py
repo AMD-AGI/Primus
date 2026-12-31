@@ -436,6 +436,44 @@ def test_a_checkpoint_that_does_not_match_the_model_is_refused_before_any_weight
     assert not spy.reads
 
 
+def _add_tensor(directory, key):
+    from safetensors.torch import load_file, save_file
+
+    path = os.path.join(directory, [p for p in os.listdir(directory) if p.endswith(".safetensors")][0])
+    state = load_file(path)
+    state[key] = torch.ones(3)
+    save_file(state, path, metadata={"format": "pt"})
+
+
+def test_a_key_the_class_ignores_on_load_is_not_unexpected_on_the_meta_path_either(tmp_path, spy):
+    """diffusers drops the keys that match ``_keys_to_ignore_on_load_unexpected`` before its own check (Wan lists
+    ``norm_added_q``), so the full build loads a checkpoint that carries one. The meta path took every key the model
+    lacks for unexpected and refused the same checkpoint."""
+    ref, config = _saved("wan", tmp_path)
+    assert PrimusWanTransformer._keys_to_ignore_on_load_unexpected == ["norm_added_q"]
+    _add_tensor(tmp_path, "blocks.0.attn2.norm_added_q.weight")
+    full = PrimusWanTransformer.load(dict(config), torch.float32)  # the full build accepts it
+    spy.reads.clear()
+    model = PrimusWanTransformer.load(dict(config), torch.float32, meta=True)
+    assert not spy.reads
+    mb.materialize(model, "cpu")
+    assert all(_same(v, full.state_dict()[k]) for k, v in model.state_dict().items())
+    assert "blocks.0.attn2.norm_added_q.weight" not in {
+        k for k, _ in spy.reads
+    }  # an ignored key is never read
+
+
+def test_an_unexpected_key_the_class_does_not_ignore_is_still_refused_on_the_meta_path(tmp_path, spy):
+    ref, config = _saved("wan", tmp_path)
+    _add_tensor(tmp_path, "blocks.0.attn2.some_other_key.weight")
+    with pytest.raises(
+        ValueError, match=r"does not match the model.*unexpected \['blocks.0.attn2.some_other_key"
+    ):
+        PrimusWanTransformer.load(dict(config), torch.float32, meta=True)
+    with pytest.raises(ValueError, match="does not match"):  # and the full build refuses it too
+        PrimusWanTransformer.load(dict(config), torch.float32)
+
+
 def test_meta_strict_refuses_a_checkpoint_that_is_not_a_local_safetensors_directory(tmp_path):
     config = {"load_from_pretrained_path": str(tmp_path / "no_such_dir"), "subfolder": ""}
     with pytest.raises(ValueError, match="local safetensors"):
