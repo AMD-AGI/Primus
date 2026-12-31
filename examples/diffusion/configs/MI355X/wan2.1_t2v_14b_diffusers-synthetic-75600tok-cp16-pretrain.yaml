@@ -56,7 +56,8 @@ modules:
         name: flow_matching
         profile: wan_reference
 
-      # backend: flash selects the Primus-Turbo flash attention kernel (bf16); sdpa leaves the hook off and runs torch SDPA.
+      # backend: flash selects the Primus-Turbo flash attention kernel (bf16). This file needs it: ring_degree is 2, and
+      # torch SDPA (backend: sdpa) cannot run a ring attention call, so a run on sdpa is refused at setup.
       # An explicit flash needs Primus-Turbo; the model build fails (after the weights load; nothing is silently downgraded) without it.
       primus_diffusion_attention:
         backend: flash
