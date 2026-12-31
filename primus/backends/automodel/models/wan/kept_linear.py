@@ -43,7 +43,8 @@ KEPT_LINEAR_OPS = ("primus_automodel::kept_linear.default",)
 # on Wan blocks with Inductor's reuse on, narrow and at a Wan model's width, including that the output leaves the
 # compiled forward (``test_keep_policy_inductor_reuse.py``). The declaration holds for Wan blocks only and is the
 # caller's to make: nothing checks the block type, so a caller wrapping other blocks must not pass it, or those blocks
-# compile with the reuse on. A kept op not declared safe compiles its blocks with the reuse off.
+# compile with the reuse on. A kept op not declared safe compiles its blocks with the reuse off, and so does every kept op
+# of a model that trains only partly (LoRA or frozen weights), where a block's backward may not save the output.
 REUSE_SAFE_OPS = ("primus_automodel::kept_linear",)
 
 

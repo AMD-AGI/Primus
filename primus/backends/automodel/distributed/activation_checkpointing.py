@@ -443,6 +443,15 @@ def compile_keeping_outputs_intact(module: Any) -> None:
     module.compile = functools.partial(_keep_safe_compile, module)
 
 
+def trains_partly(model: Any) -> bool:
+    """Whether only some of ``model``'s parameters train: it has LoRA adapters, or a frozen parameter.
+
+    AutoModel freezes a LoRA model's base weights only after the blocks are wrapped, sharded and compiled, so when the
+    keep policy is applied every parameter still asks for a gradient; the adapters' names (``lora_A``, ``lora_B``, as
+    AutoModel itself looks them up) show it."""
+    return any("lora_" in name or not param.requires_grad for name, param in model.named_parameters())
+
+
 def apply_keeping_self_attention(
     helpers: Any,
     model: Any,
@@ -485,6 +494,11 @@ def apply_keeping_self_attention(
     may recompute an attention output instead of saving it, which leaves the kept one exposed). Other compiled code
     keeps Inductor's settings either way.
 
+    All of this holds when every parameter trains. With LoRA or frozen weights (``trains_partly``) a block whose input
+    needs no gradient, such as the first one, has no backward for what it computes before its first trained layer:
+    nothing saves those outputs, the self-attention's included, so the wrapped blocks then compile keep-safe whatever
+    is declared.
+
     Upstream issue: https://github.com/pytorch/pytorch/issues/201158. Remove the keep-safe compile once the torch
     version in use has the fix.
     """
@@ -512,9 +526,10 @@ def apply_keeping_self_attention(
         targets = targets[:wrap_blocks]
     safe_names = {_op_name(op) for op in reuse_safe_ops}
     exposed = [op for op in extra_ops if _op_name(op) not in safe_names]
+    partly = trains_partly(model)
     context_fn = make_keep_self_attention_context_fn(helpers, extra_ops)
     for block_list, index in targets:
-        if exposed:
+        if exposed or partly:
             compile_keeping_outputs_intact(block_list[index])
         block_list[index] = checkpoint_wrapper(
             block_list[index],
@@ -529,15 +544,20 @@ def apply_keeping_self_attention(
         count if wrap_blocks is None else f"{count} of {total}",
         f" and those of {', '.join(extra_ops)}" if extra_ops else "",
     )
-    if extra_ops:
+    if extra_ops or partly:
+        reason = (
+            "the model has LoRA adapters or frozen parameters, whose blocks may not save a kept output for the backward"
+            if partly
+            else f"{', '.join(exposed)} not declared safe from buffer reuse"
+        )
         logger.info(
             "%s %s",
             log_prefix,
             (
-                f"{', '.join(exposed)} not declared safe from buffer reuse, so compile() on the wrapped blocks "
+                f"{reason}, so compile() on the wrapped blocks "
                 "will turn Inductor's in-place and buffer reuse off for them (logged when the first one compiles), "
                 "the process-wide config unchanged"
-                if exposed
+                if exposed or partly
                 else "Inductor's settings unchanged for the wrapped blocks (every kept op is declared safe from "
                 "buffer reuse)"
             ),

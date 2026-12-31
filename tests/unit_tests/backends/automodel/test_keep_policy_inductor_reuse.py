@@ -368,6 +368,70 @@ def test_automodels_per_layer_compile_passes_the_keep_safe_options(monkeypatch, 
     assert len(logged) == (0 if declared else 1)
 
 
+class _LoRALinear(nn.Linear):
+    """A linear with LoRA adapters named as AutoModel names them. The adapters start non-zero, so that both get a
+    gradient."""
+
+    def __init__(self, linear, rank=8):
+        super().__init__(
+            linear.in_features, linear.out_features, device=linear.weight.device, dtype=linear.weight.dtype
+        )
+        self.load_state_dict(linear.state_dict())
+        like = {"bias": False, "device": linear.weight.device, "dtype": linear.weight.dtype}
+        self.lora_A = nn.Linear(linear.in_features, rank, **like)
+        self.lora_B = nn.Linear(rank, linear.out_features, **like)
+
+    def forward(self, x):
+        return super().forward(x) + self.lora_B(self.lora_A(x))
+
+
+def _add_lora(model, target):
+    """LoRA on the linear at ``target`` in every block. Nothing is frozen, as when AutoModel wraps the blocks."""
+    for block in model.blocks:
+        parent, _, name = target.rpartition(".")
+        parent = block.get_submodule(parent)
+        setattr(parent, name, _LoRALinear(getattr(parent, name)))
+
+
+def _freeze_base(model):
+    """What AutoModel does after it has wrapped, sharded and compiled a LoRA model."""
+    for name, param in model.named_parameters():
+        param.requires_grad_("lora_" in name)
+
+
+@pytest.mark.parametrize("extra_ops", [(), KEPT_OPS], ids=["attention_only", "declared_safe"])
+@pytest.mark.parametrize("partly", ["lora", "frozen"])
+def test_a_partly_trained_model_compiles_keep_safe(caplog, extra_ops, partly):
+    """With LoRA (nothing frozen yet, as AutoModel wraps the blocks) or a frozen parameter, no kept output is known to
+    be saved by the backward: the wrapped blocks compile keep-safe, whatever is declared and with no extra kept op.
+    """
+    model = _Model()
+    if partly == "lora":
+        _add_lora(model, "down")
+        assert all(p.requires_grad for p in model.parameters())
+    else:
+        model.blocks[0].up.weight.requires_grad_(False)
+    with caplog.at_level("INFO", logger=ac.__name__):
+        ac.apply_keeping_self_attention(
+            KEEP_HELPERS, model, ("blocks",), log_prefix="[test]", extra_ops=extra_ops, reuse_safe_ops=SAFE
+        )
+    assert _keep_safe(model) == [True, True]
+    assert "LoRA adapters or frozen parameters" in caplog.text
+
+
+def test_automodels_lora_is_recognised():
+    """AutoModel's own adapters, injected as its diffusion pipeline does before it wraps the blocks (the base weights
+    still trainable), make the model partly trained."""
+    lora = pytest.importorskip("nemo_automodel.components._peft.lora")
+    model = _Model()
+    assert not ac.trains_partly(model)
+    lora.apply_lora_to_linear_modules(
+        model, lora.PeftConfig(target_modules=["*.down"], dim=4), skip_freeze=True
+    )
+    assert all(p.requires_grad for name, p in model.named_parameters() if "blocks.0.up" in name)
+    assert ac.trains_partly(model)
+
+
 @requires_automodel
 @pytest.mark.parametrize("value", ["full", "selective"])
 def test_plain_full_and_selective_ac_leave_inductor_alone(reuse_on, monkeypatch, value):
@@ -782,6 +846,107 @@ def test_a_wan_block_with_reuse_on_hands_back_the_kept_outputs(monkeypatch, kept
         assert all(
             all(leaving) for _, leaving in kept_calls
         ), f"a declared-safe kept op's output stays inside the compiled forward: {kept_calls}"
+
+
+def _record_kept(monkeypatch):
+    """Record each tensor the keep policy holds, with a copy of its values when its op returned. Returns the list."""
+    import torch.utils.checkpoint as checkpoint
+
+    kept = []
+    stock = checkpoint.create_selective_checkpoint_contexts
+
+    def contexts(policy_fn, *args, **kwargs):
+        def policy(ctx, func, *op_args, **op_kwargs):
+            decision = policy_fn(ctx, func, *op_args, **op_kwargs)
+            if decision == checkpoint.CheckpointPolicy.MUST_SAVE and not ctx.is_recompute:
+                out = ctx.op_output
+                out = out if torch.is_tensor(out) else out[0]
+                kept.append((out.detach(), out.detach().clone()))
+            return decision
+
+        return stock(policy, *args, **kwargs)
+
+    monkeypatch.setattr(checkpoint, "create_selective_checkpoint_contexts", contexts)
+    return kept
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+@pytest.mark.parametrize("shape", [NARROW, WIDE[:3] + (2,)], ids=["narrow", "wide"])
+@pytest.mark.parametrize("kept", ["attention", "kept_linear"])
+def test_a_wan_block_with_lora_on_a_later_layer_hands_back_the_kept_outputs(monkeypatch, kept, shape):
+    """LoRA on the FFN down-projection only: the first block's input needs no gradient, so its backward saves neither
+    the self-attention output nor the FFN up-projection's, which full training declares safe. The blocks compile
+    keep-safe: no kept output changes after its op returned, and the gradients are bit-identical to the same blocks
+    compiled with the same options without checkpointing. Canary: without the keep-safe compile a kept output does
+    change and the gradients differ."""
+    pytest.importorskip("diffusers")
+    from primus.backends.automodel.models.wan import kept_linear
+
+    monkeypatch.setattr(inductor_config, "inplace_buffers", True)
+    monkeypatch.setattr(inductor_config, "allow_buffer_reuse", True)
+    held = _record_kept(monkeypatch)
+    dim, _, heads, count = shape
+    torch.manual_seed(0)
+    reference = _WanBlocks(*shape).to("cuda", torch.bfloat16)
+    _add_lora(reference, "ffn.net.2")
+    B, S, T = 2, 256, 32
+    gen = torch.Generator(device="cuda").manual_seed(1)
+    hidden, enc, temb = (
+        torch.randn(size, generator=gen, device="cuda").to(torch.bfloat16)
+        for size in ((B, S, dim), (B, T, dim), (B, 6, dim))
+    )
+    rot = tuple(torch.randn((1, S, 1, dim // heads), generator=gen, device="cuda") for _ in range(2))
+
+    def run(checkpointed, keep_safe=True):
+        """Gradients, and how many kept outputs had changed when the forward was over."""
+        torch._dynamo.reset()
+        held.clear()
+        model = _WanBlocks(*shape).to("cuda", torch.bfloat16)
+        _add_lora(model, "ffn.net.2")
+        model.load_state_dict(reference.state_dict())
+        extra_ops, safe = (), ()
+        if kept == "kept_linear":
+            assert kept_linear.install(model, ffn_up=True, qkv=False, log_prefix="[test]") == count
+            extra_ops, safe = kept_linear.KEPT_LINEAR_OPS, kept_linear.REUSE_SAFE_OPS
+        if checkpointed:
+            ac.apply_keeping_self_attention(
+                KEEP_HELPERS,
+                model,
+                ("blocks",),
+                log_prefix="[test]",
+                extra_ops=extra_ops,
+                reuse_safe_ops=safe,
+            )
+            assert _keep_safe(model) == [True] * count
+        elif keep_safe:
+            for block in model.blocks:
+                ac.compile_keeping_outputs_intact(block)
+        for block in model.blocks:
+            inner = getattr(block, "_checkpoint_wrapped_module", block)
+            (inner.compile if keep_safe else type(inner).compile.__get__(inner))()
+        _freeze_base(model)
+        loss = model(hidden, enc, temb, rot).float().square().sum()
+        changed = sum(not torch.equal(now, then) for now, then in held)
+        assert len(held) == (count * (1 + len(extra_ops)) if checkpointed else 0)
+        loss.backward()
+        return [p.grad for p in model.parameters()], changed
+
+    try:
+        want, _ = run(False)
+        again, _ = run(False)
+        got, changed = run(True)
+        plain, _ = run(False, keep_safe=False)
+        canary, canary_changed = run(True, keep_safe=False)
+    finally:
+        torch._dynamo.reset()
+    assert sum(g is not None for g in want) == 2 * count, "the adapters, and nothing else, get a gradient"
+    assert _same_grads(again, want), "the reference is not deterministic"
+    assert changed == 0
+    assert _same_grads(got, want)
+    assert canary_changed and not _same_grads(canary, plain), (
+        f"canary: without the keep-safe compile {canary_changed} kept outputs changed and the gradients deviate by "
+        f"{_deviation(canary, plain):.3g} relative, so this block no longer shows the overwrite. {CANARY_PASSED}"
+    )
 
 
 @pytest.mark.parametrize("form", ["::", "."])
