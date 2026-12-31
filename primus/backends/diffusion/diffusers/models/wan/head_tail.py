@@ -373,5 +373,7 @@ class HeadTailBuildHook:
         ) > 0:
             raise ValueError(f"{LINEAR_KEY} / {COMPILE_KEY} is not supported with LoRA")
         cfg = CompileConfig.from_options()
-        kwargs = {"backend": cfg.backend, "fullgraph": cfg.fullgraph, "mode": cfg.compile_kwargs()["mode"]}
+        # the whole compile section but ``dynamic`` (``build_forward`` pins it to False): backend, fullgraph, mode and, where
+        # the config has them, the Inductor ``options``, so the head compiles under the same settings as the blocks
+        kwargs = {k: v for k, v in cfg.compile_kwargs().items() if k != "dynamic"}
         return install(model, kwargs)

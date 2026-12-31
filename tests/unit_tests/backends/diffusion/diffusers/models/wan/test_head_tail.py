@@ -308,6 +308,22 @@ def test_the_hook_installs_through_apply(fresh_options):
     assert getattr(model.forward, head_tail._MARKER, False)
 
 
+def test_the_hook_compiles_the_head_with_the_whole_compile_section(fresh_options, monkeypatch):
+    """Every entry of ``CompileConfig.compile_kwargs()`` but ``dynamic`` reaches the compiled head: a config that has
+    Inductor ``options`` (``primus_diffusion_compile.options``) must not lose them for the head while the blocks keep them.
+    """
+    from primus.backends.diffusion.diffusers.compile.config import CompileConfig
+
+    setup_keys(True, True)
+    seen = {}
+    monkeypatch.setattr(head_tail, "install", lambda model, compile_kwargs=None: seen.update(compile_kwargs))
+    entries = {**CompileConfig.from_options().compile_kwargs(), "options": {"inplace_buffers": False}}
+    monkeypatch.setattr(CompileConfig, "compile_kwargs", lambda self: dict(entries))
+    head_tail.HeadTailBuildHook().apply(wan(), None)
+    assert seen == {k: v for k, v in entries.items() if k != "dynamic"}
+    assert seen["options"] == {"inplace_buffers": False}
+
+
 # ---- refusals ---------------------------------------------------------------------------------------------------
 
 
