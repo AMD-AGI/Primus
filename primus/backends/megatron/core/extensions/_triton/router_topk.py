@@ -29,6 +29,7 @@ import triton
 import triton.language as tl
 
 from primus.backends.megatron.core.extensions._triton.direct_launch import direct_launch
+from primus.core.utils.gpu_arch import is_gfx1250
 
 
 @triton.jit
@@ -212,6 +213,9 @@ def _count_finish_kernel(SCR, TPE, E: tl.constexpr):
 
 
 _BLOCK_T = 8
+# The backward's rows are independent and each of its sums over experts has one nonzero term, so its warp count
+# changes no value. On gfx1250 two warps per _BLOCK_T rows are faster.
+_BWD_WARPS_GFX1250 = 2
 _TABLES = {}
 _SCRATCH = {}
 
@@ -378,7 +382,7 @@ class FusedSigmoidTopK(torch.autograd.Function):
             HAS_GP=gp is not None,
             HAS_GW=gw is not None,
             HAS_GA=ga is not None,
-            num_warps=4,
+            num_warps=_BWD_WARPS_GFX1250 if is_gfx1250() else 4,
             # no FMA contraction: every product rounds on its own, as in the eager ops
             enable_fp_fusion=False,
         )
