@@ -161,6 +161,65 @@ def test_diffusers_examples_resolve_to_the_diffusers_builder(path, tmp_path, mon
     assert args.stage == ("posttrain" if module == "post_trainer" else "pretrain")
     assert args.sections["training"]["steps"]
     from primus.backends.diffusion.diffusers.args import validate_public_keys
+    from primus.backends.diffusion.diffusers.trainer import trainer  # noqa: F401
 
+    # the trainer module declares primus_diffusion_objective: without importing it the check below fails when this
+    # test runs alone and passes only after another test imported the trainer
     validate_public_keys(args.sections)  # the setup() key check, after the components declared theirs
     options.validate()  # every option in the example is declared by a loaded package
+
+
+@pytest.mark.parametrize("path", _diffusers_example_configs(), ids=lambda p: f"{p.parent.name}/{p.name}")
+def test_diffusers_examples_pass_the_trainer_setup_checks(path, tmp_path, monkeypatch):
+    """The key-name check above reads names only. ``setup()`` also reads the values (perf policy, run options, engine
+    options, sharding, context parallel, the callbacks' setup checks, the model's capability requests): run it on every
+    shipped example, with the process group left out, so an example whose value setup refuses fails here and not on
+    the first launch."""
+    pytest.importorskip("yaml")
+    pytest.importorskip("diffusers")
+    from primus.backends.diffusion.diffusers import options
+    from primus.backends.diffusion.diffusers.trainer import trainer as trainer_module
+    from primus.core.config.primus_config import get_module_config, load_primus_config
+
+    monkeypatch.setenv("PRIMUS_WORKSPACE", str(tmp_path))
+    monkeypatch.setenv("OUTPUT_DIR", str(tmp_path / "run"))
+    monkeypatch.setattr(trainer_module.DiffusersTrainer, "_build_parallel_mesh", lambda self: None)
+    options.reset_for_tests()
+    try:
+        module = "post_trainer" if "posttrain" in path.name else "pre_trainer"
+        module_cfg = get_module_config(load_primus_config(path), module)
+        trainer = object.__new__(trainer_module.DiffusersTrainer)
+        trainer.backend_args = DiffusionAdapter().convert_config(module_cfg.params)
+        trainer.setup()
+        assert trainer.registration.name == trainer.backend_args.model["name"]
+    finally:
+        options.reset_for_tests()
+
+
+def test_generate_smoke_config_is_read_by_the_generation_cli(tmp_path):
+    """``smoke/generate`` holds a generation-CLI config (section ``primus_diffusion_generate``), which the glob of the
+    run-config examples above does not match: parse it as the documented command line does."""
+    pytest.importorskip("yaml")
+    pytest.importorskip("diffusers")
+    from primus.backends.diffusion.diffusers.generate import cli
+
+    root = Path(__file__).resolve().parents[5]
+    configs = sorted((root / "examples/diffusion/configs/smoke/generate").glob("*.yaml"))
+    assert configs, "no generate smoke config shipped"
+    model_dir = tmp_path / "model"
+    for path in configs:
+        args = cli.parse_args(
+            [
+                "--config",
+                str(path),
+                "--set",
+                f"model_path={model_dir}",
+                "--set",
+                f"pipeline_path={model_dir}",
+                "--set",
+                f"output_dir={tmp_path / 'out'}",
+            ]
+        )
+        config = cli.build_config(args)
+        assert config.model_path == str(model_dir) and config.output_dir == str(tmp_path / "out")
+        assert config.model and config.num_steps > 0
