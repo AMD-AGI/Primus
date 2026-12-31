@@ -41,7 +41,7 @@ CFG = dict(
 )  # fmt: skip
 #: (keep key, LoRA target): the adapter sits after the kept outputs of block 0 (``to_out`` follows the attention, ``ffn.net.2``
 #: the FFN up-projection), so they are not saved for the backward
-CASES = [("keep_ffn_up_outputs", "ffn.net.2")]
+CASES = [("keep_ffn_up_outputs", "ffn.net.2"), ("keep_qkv_outputs", "attn1.to_out.0")]
 #: the bar: the repeat of a compiled run differs by far less; the overwritten buffers gave errors of 0.1 to 2
 BAR = 1e-3
 

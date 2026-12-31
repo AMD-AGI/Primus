@@ -100,7 +100,12 @@ def _warn(message: str) -> None:
 #: not in the middle: the output it keeps is the block's own output, which the compiled graph returns and never reuses. Setup
 #: refuses ``ffn_down_fused`` with LoRA, so the two never meet in a run; with that refusal bypassed on a GPU, no kept output
 #: was overwritten in the compiled block either.
-KEEP_OPTIONS = {KEEP_ATTENTION_KEY: True, KEEP_FFN_UP_KEY: True, FFN_DOWN_FUSED_KEY: False}
+KEEP_OPTIONS = {
+    KEEP_ATTENTION_KEY: True,
+    KEEP_FFN_UP_KEY: True,
+    KEEP_QKV_KEY: True,
+    FFN_DOWN_FUSED_KEY: False,
+}
 #: The keys that keep an output the block computes in the middle of its compiled graph: a compiled block can write over it,
 #: so with LoRA it needs the Inductor options of :func:`kept_output_compile_kwargs`.
 KEPT_OUTPUT_KEYS = tuple(key for key, in_the_middle in KEEP_OPTIONS.items() if in_the_middle)

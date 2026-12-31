@@ -27,14 +27,15 @@ fallback: it raises when the op is missing.
 
 ## Compile with LoRA
 
-A keep key (`keep_self_attention_outputs`, `keep_ffn_up_outputs`) with LoRA (`primus_diffusion_lora.rank > 0`, or
+A keep key (`keep_self_attention_outputs`, `keep_ffn_up_outputs`, `keep_qkv_outputs`) with LoRA (`primus_diffusion_lora.rank > 0`, or
 `EngineConfig(lora=...)` on an engine built directly: the compile hook reads both) and
 `primus_diffusion_compile` needs two Inductor options. The checkpoint policy holds a kept output by reference, outside the
 compiled block. Block 0's input needs no gradient, so where LoRA leaves the first layers of the block without an adapter the
 backward saves no output of those layers for itself; Inductor then sees their buffers as free after the last use inside the
 block and writes over them, and the recompute reads the overwritten tensor. The loss is unchanged, the gradients of block 0
 are wrong, and nothing raises (PyTorch's version check does not see the write). A step that keeps an FFN up-projection
-output with LoRA on `ffn.net.2` is enough to hit it.
+output with LoRA on `ffn.net.2` is enough to hit it, and so is keeping the q/k/v outputs with LoRA on `attn1.to_out.0` (LoRA on
+q/k/v itself is refused with `keep_qkv_outputs`, so any LoRA it accepts inside the blocks leaves block 0's q/k/v exposed).
 
 With a keep key, LoRA and compile all on, the compile hook passes `inplace_buffers: false` and `allow_buffer_reuse: false` to
 `torch.compile(options=...)` for every block (the first `[compile]` log line shows them). The blocks then reuse less memory
