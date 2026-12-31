@@ -474,6 +474,62 @@ def test_the_online_source_refuses_a_prompt_that_is_not_a_string(opts):
         next(iter(src))
 
 
+def _media(root, names, captions):
+    """A directory of one tiny PNG per name and its captions file; returns the reader."""
+    import numpy as np
+    from PIL import Image
+
+    root.mkdir(parents=True, exist_ok=True)
+    with open(root / "captions.jsonl", "w") as f:
+        for n, c in zip(names, captions):
+            Image.fromarray(np.full((20, 30, 3), 9, dtype=np.uint8)).save(root / n)
+            f.write(json.dumps({"file": f"/orig/{n}", "caption": c}) + "\n")
+    return encoders.MediaReader(str(root), str(root / "captions.jsonl"), 1, 16, 16)
+
+
+def test_the_media_reader_fingerprint_follows_every_name_and_caption(tmp_path, opts):
+    """The fingerprint held the file count, the first and last names and the size, so a resume was accepted after every
+    caption changed or after a file in the middle was renamed or replaced."""
+    from primus.backends.diffusion.diffusers.data.online import OnlineEncodingSource
+
+    names = [f"c{i}.png" for i in range(5)]
+    caps = [f"w{i}" for i in range(5)]
+    base = _media(tmp_path / "a", names, caps)
+    assert _media(tmp_path / "same", names, caps).fingerprint == base.fingerprint  # deterministic
+    changed = {
+        "every caption changed": _media(tmp_path / "b", names, [f"w{i + 7}" for i in range(5)]),
+        "one middle caption changed": _media(
+            tmp_path / "c", names, [caps[0], caps[1], "w9", caps[3], caps[4]]
+        ),
+        "a middle file renamed": _media(tmp_path / "d", [*names[:2], "c2x.png", *names[3:]], caps),
+        "one renamed and another replaced": _media(
+            tmp_path / "e", [names[0], "n1.png", names[2], "n3.png", names[4]], caps
+        ),
+        "the last file renamed": _media(tmp_path / "f", [*names[:4], "c9.png"], caps),
+    }
+    for what, reader in changed.items():
+        assert reader.fingerprint != base.fingerprint, what
+    assert base.fingerprint.startswith("media:5:c0.png:c4.png:") and base.fingerprint.endswith(":16x16x1")
+
+    # a saved data state is refused by a source over other captions
+    class Vae:
+        def encode(self, pixels):
+            return pixels
+
+    class Text:
+        def encode(self, prompts):
+            raise AssertionError("not used")
+
+    opts(batch_size=1, prefetch=0, shuffle=False, bucketing="none", sync_shapes=False)
+    cfg = DataConfig.from_options()
+    saved = OnlineEncodingSource(base, Vae(), Text(), cfg, device="cpu").state_dict()
+    same = OnlineEncodingSource(_media(tmp_path / "same", names, caps), Vae(), Text(), cfg, device="cpu")
+    same.load_state_dict(saved)
+    other = OnlineEncodingSource(changed["every caption changed"], Vae(), Text(), cfg, device="cpu")
+    with pytest.raises(ValueError, match="fingerprint"):
+        other.load_state_dict(saved)
+
+
 def test_announce_falls_back_to_logging(monkeypatch, caplog):
     import primus.core.utils.module_utils as mu
 

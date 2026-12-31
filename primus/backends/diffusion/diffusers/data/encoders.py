@@ -74,7 +74,9 @@ Options: each route has its own list (``ROUTE_ONLY``); an option of the other ro
 misspelt name is refused as before.
 
 Reader: the captions file holds one ``{"file", "caption"}`` per line and the caption must be a string (a ``null`` would
-reach the text encoder as the prompt "None"); a line that is not is refused with its number and file.
+reach the text encoder as the prompt "None"); a line that is not is refused with its number and file. The reader's resume
+fingerprint hashes the name and the caption of every file used (not the pixels), so a state saved on other files or other
+captions is refused.
 
 Each route logs one INFO line when its encoders are loaded and :class:`~.online.OnlineEncodingSource` one on the first
 encode call. The in-tree Wan route does not change the options of the generic source: ``reader`` / ``vae`` /
@@ -83,6 +85,7 @@ encode call. The in-tree Wan route does not change the options of the generic so
 
 from __future__ import annotations
 
+import hashlib
 import html
 import json
 import os
@@ -295,7 +298,10 @@ class MediaReader:
         self.dir, self.names, self.caps = directory, names, caps
         self.frames, self.h, self.w = int(frames), int(height), int(width)
         self.shapes = [(self.h, self.w, self.frames)] * len(names)
-        self.fingerprint = f"media:{len(names)}:{names[0]}:{names[-1]}:{self.h}x{self.w}x{self.frames}"
+        digest = hashlib.sha256()
+        for name in names:  # every name and caption of the used files: a resume must see the same data
+            digest.update(f"{name}\0{caps[name]}\0".encode())
+        self.fingerprint = f"media:{len(names)}:{names[0]}:{names[-1]}:{digest.hexdigest()[:32]}:{self.h}x{self.w}x{self.frames}"
 
     def _load(self, i: int) -> torch.Tensor:
         """[T, H, W, 3] uint8."""
