@@ -169,6 +169,14 @@ def test_diffusers_examples_resolve_to_the_diffusers_builder(path, tmp_path, mon
     options.validate()  # every option in the example is declared by a loaded package
 
 
+def _turbo_ops_import():
+    try:
+        import primus_turbo.pytorch.ops  # noqa: F401
+    except (ImportError, RuntimeError):  # RuntimeError: Turbo initializes CUDA at import
+        return False
+    return True
+
+
 @pytest.mark.parametrize("path", _diffusers_example_configs(), ids=lambda p: f"{p.parent.name}/{p.name}")
 def test_diffusers_examples_pass_the_trainer_setup_checks(path, tmp_path, monkeypatch):
     """The key-name check above reads names only. ``setup()`` also reads the values (perf policy, run options, engine
@@ -190,7 +198,14 @@ def test_diffusers_examples_pass_the_trainer_setup_checks(path, tmp_path, monkey
         module_cfg = get_module_config(load_primus_config(path), module)
         trainer = object.__new__(trainer_module.DiffusersTrainer)
         trainer.backend_args = DiffusionAdapter().convert_config(module_cfg.params)
-        trainer.setup()
+        try:
+            trainer.setup()
+        except ValueError as exc:
+            # an example that asks for Primus-Turbo ops (``expert_backend: grouped_mm``, ``ffn_down_fused`` and the like)
+            # cannot pass setup where those ops do not import; where they do, the refusal still fails the test
+            if "Primus-Turbo" in str(exc) and not _turbo_ops_import():
+                pytest.skip(f"the example needs Primus-Turbo ops, which do not import here: {exc}")
+            raise
         assert trainer.registration.name == trainer.backend_args.model["name"]
     finally:
         options.reset_for_tests()
