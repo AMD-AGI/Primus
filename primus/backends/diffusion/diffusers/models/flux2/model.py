@@ -55,11 +55,12 @@ class PrimusFlux2Transformer(PrimusDiffusionModel, Flux2Transformer2DModel):
     INTERFACE_VERSION = 1
     # Declare only what is tested. ``cp``: the stock ``_cp_plan``; gloo CPU Ulysses 2 / 4 equivalence against one
     # process (output and parameter gradients, ``test_cp_flux2.py``); Ulysses 2 on two GPUs matched one GPU on a tiny
-    # model; the trainer's backward runs inside autocast, so fp32 blocks with native sdpa train under bf16 autocast;
-    # ring, Ulysses 4 on GPUs and full-size runs are not validated. ``lora``: PEFT on the diffusers linears
-    # (CPU-tested). ``fp8``: the block-linear swap (``quant_filters``) is CPU-tested with a fake backend, and the
-    # gradient and loss check against the real Primus-Turbo FP8 linear passed on a tiny Klein-config model on GPUs.
-    # ``mx``, ``tp``, ``pp``, ``varlen``: not declared.
+    # model; the trainer's backward runs inside autocast, so fp32 blocks with native sdpa train under bf16 autocast
+    # (only ``compute_log_probs`` called outside ``train_batch`` is refused, ``check_backward_outside_autocast``); ring,
+    # Ulysses 4 on GPUs and full-size runs are not validated. ``lora``: PEFT on the diffusers linears (CPU-tested).
+    # ``fp8``: the block-linear swap (``quant_filters``) is CPU-tested with a fake backend, and the gradient and loss
+    # check against the real Primus-Turbo FP8 linear passed on a tiny Klein-config model on GPUs. ``mx``, ``tp``,
+    # ``pp``, ``varlen``: not declared.
     capabilities = Capabilities(
         cp=True,
         fp8=True,
