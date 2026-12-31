@@ -554,12 +554,13 @@ _ROLES = {
 }
 
 
-def build_parts(
-    cfg: DataConfig, config: Mapping[str, Any], device: Optional[str], route: Optional[str] = None
-) -> Tuple[Any, Any, Any]:
-    """``(reader, vae, text_encoder)``: a ``primus_diffusion_data.reader|vae|text_encoder`` callable per role when given
-    (``'pkg.module:callable'``, called ``callable(config=<data section>, device=<str>)``), else the in-tree route of
-    ``primus_diffusion_data.online``. ``route`` (the source's own) must match the configured one."""
+#: the in-tree route each online data source reads
+SOURCE_ROUTES = {"online": "wan", "flux_online": "flux"}
+
+
+def _check_options(cfg: DataConfig, route: Optional[str]) -> Tuple[Optional[OnlineEncoderConfig], bool]:
+    """``(the parsed online section or None, whether an in-tree route serves some role)``; the checks that need no model
+    and no file: a bad section, a route the source cannot use, a Wan route without latent normalization."""
     enc = OnlineEncoderConfig.from_options()
     in_tree = enc is not None and not all(getattr(cfg, r) for r in ("reader", "vae", "text_encoder"))
     if in_tree and route is not None and enc.route != route:  # a route no role uses is not checked
@@ -570,6 +571,25 @@ def build_parts(
             f"{SECTION}.normalize_latents: true "
             "(the model's Wan 2.1 channel mean / std), else the model trains on unnormalized latents"
         )
+    return enc, in_tree
+
+
+def validate_for_run(data_section: Mapping[str, Any]) -> None:
+    """Setup-time check (called by the trainer) for an online data source: the checks of :func:`build_parts` that need
+    no model and no file, so a bad ``primus_diffusion_data.online`` section fails before the model is loaded, not when
+    the source is built after it."""
+    route = SOURCE_ROUTES.get(data_section.get("source"))
+    if route is not None:
+        _check_options(DataConfig.from_options(), route)
+
+
+def build_parts(
+    cfg: DataConfig, config: Mapping[str, Any], device: Optional[str], route: Optional[str] = None
+) -> Tuple[Any, Any, Any]:
+    """``(reader, vae, text_encoder)``: a ``primus_diffusion_data.reader|vae|text_encoder`` callable per role when given
+    (``'pkg.module:callable'``, called ``callable(config=<data section>, device=<str>)``), else the in-tree route of
+    ``primus_diffusion_data.online``. ``route`` (the source's own) must match the configured one."""
+    enc, _ = _check_options(cfg, route)
     out = []
     for role in ("reader", "vae", "text_encoder"):
         spec = getattr(cfg, role)

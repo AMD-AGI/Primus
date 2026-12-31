@@ -431,6 +431,11 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
         from primus.backends.diffusion.diffusers.data.synthetic import validate_for_run
 
         validate_for_run(args.sections["data"])  # the synthetic_latents shape, or a stray synthetic mapping
+        from primus.backends.diffusion.diffusers.data.encoders import (
+            validate_for_run as validate_online,
+        )
+
+        validate_online(args.sections["data"])  # the online section, before the model is built
         if args.sections["data"].get("rejected_path") and not provides_pairs(
             args.sections["data"].get("source", "unset")
         ):

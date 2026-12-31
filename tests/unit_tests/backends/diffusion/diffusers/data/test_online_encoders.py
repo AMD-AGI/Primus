@@ -749,6 +749,50 @@ def test_flux_online_refuses_prompt_dropout(pipelines, clips, opts):
         build_flux_online(config={})
 
 
+def test_the_online_section_is_checked_at_setup(opts):
+    """``validate_for_run`` (the trainer calls it at setup) runs the checks of ``build_parts`` that need no model: a bad
+    section, a route the source cannot use and a Wan route without normalization fail there, not after the model loads.
+    """
+    from primus.backends.diffusion.diffusers.data.encoders import validate_for_run
+
+    opts(online={"route": "flux", "sample": True})
+    with pytest.raises(ValueError, match="sample are for route: wan"):
+        validate_for_run({"source": "flux_online"})
+    opts(online={"route": "flux"})
+    with pytest.raises(ValueError, match="route is 'flux' but this data source needs 'wan'"):
+        validate_for_run({"source": "online"})
+    opts(online={"route": "wan"})
+    with pytest.raises(ValueError, match="normalize_latents: true"):
+        validate_for_run({"source": "online"})
+    opts(online={"route": "wan"}, normalize_latents=True)
+    validate_for_run({"source": "online"})
+    opts(online={"route": "flux"})
+    validate_for_run({"source": "flux_online"})
+    opts(
+        online={"route": "flux", "sample": True}
+    )  # a source that does not read the section does not check it
+    validate_for_run({"source": "latents"})
+
+
+def test_the_trainer_checks_the_online_section_before_the_model_is_built(fresh_options):
+    from primus.backends.diffusion.diffusers import components
+    from primus.backends.diffusion.diffusers.args import DiffusersArgBuilder
+    from primus.backends.diffusion.diffusers.trainer import DiffusersTrainer
+
+    components.load_all()
+    builder = DiffusersArgBuilder()
+    builder.update(
+        {
+            "model": {"name": "wan", "impl": "diffusers", "config": {}},
+            "training": {"steps": 1, "output_dir": "unused"},
+            "data": {"source": "online"},
+            "primus_diffusion_data": {"online": {"route": "flux", "sample": True}},
+        }
+    )
+    with pytest.raises(ValueError, match="sample are for route: wan"):
+        DiffusersTrainer._validate_run_options(builder.finalize())
+
+
 def test_vae_first_call_lines(pipelines, log):
     FluxVae(OnlineEncoderConfig(route="flux", model=pipelines["flux"]), "cpu").posterior(
         torch.zeros(1, 3, 16, 16)
