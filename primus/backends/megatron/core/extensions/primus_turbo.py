@@ -658,19 +658,43 @@ def _fuse_wgrad_accum_pattern(config, weight: torch.Tensor, grouped: bool = Fals
 _UNRESOLVED = object()
 
 
+def _wgrad_pattern_inputs(weight, grouped: bool) -> tuple:
+    """What :func:`_fuse_wgrad_accum_pattern` reads besides the module's config (fixed for its lifetime): the Turbo
+    FP4 / FP8 switches and quant config, the weight's dtype and its ``main_grad`` / ``grad_added_to_main_grad``.
+    """
+    state = PrimusTurboLowPrecisionGlobalStateManager
+    main_grad = getattr(weight, "main_grad", None)
+    if isinstance(main_grad, torch.Tensor):
+        main_grad = (torch.Tensor, main_grad.dtype, main_grad.is_contiguous())
+    elif main_grad is not None:
+        main_grad = type(main_grad)
+    return (
+        grouped,
+        state.is_turbo_fp4_enabled(),
+        state.is_turbo_fp8_enabled(),
+        state.get_turbo_quant_config(),
+        weight.dtype,
+        main_grad,
+        hasattr(weight, "grad_added_to_main_grad"),
+    )
+
+
 def _step_fuse_wgrad_accum_pattern(
     module, weight, is_first_microbatch, grouped: bool = False
 ) -> Optional[str]:
-    """:func:`_fuse_wgrad_accum_pattern` for ``module``'s ``weight``, resolved on a step's first micro-batch and
-    kept for its later ones: what it reads (the config, the Turbo backend settings, ``main_grad``) does not
-    change within a step."""
-    pattern = getattr(module, "_step_fuse_wgrad_accum_pattern", _UNRESOLVED)
-    if is_first_microbatch or pattern is _UNRESOLVED:
+    """:func:`_fuse_wgrad_accum_pattern` for ``module``'s ``weight``, kept while what it reads is unchanged
+    (:func:`_wgrad_pattern_inputs`) and resolved again on a step's first micro-batch. The inputs are compared on
+    every call because ``is_first_microbatch`` is only set again each step under Megatron's fp8 / fp4 / kitchen
+    (``set_is_first_microbatch``): a BF16 or Turbo-only FP8 / FP4 module sees it once, on its first forward.
+    """
+    inputs = _wgrad_pattern_inputs(weight, grouped)
+    cached = getattr(module, "_step_fuse_wgrad_accum_pattern", _UNRESOLVED)
+    if is_first_microbatch or cached is _UNRESOLVED or cached[0] != inputs:
         # grouped only when set: a recipe may replace _fuse_wgrad_accum_pattern with a (config, weight) wrapper
         # (mlperf_llama2_70b's _fuse_wgrad_accum_pattern_if_trainable), which these call sites called that way
         args = (module.config, weight, True) if grouped else (module.config, weight)
-        pattern = module._step_fuse_wgrad_accum_pattern = _fuse_wgrad_accum_pattern(*args)
-    return pattern
+        cached = module._step_fuse_wgrad_accum_pattern = (inputs, _fuse_wgrad_accum_pattern(*args))
+    return cached[1]
 
 
 try:
