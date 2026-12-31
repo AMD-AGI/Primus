@@ -13,7 +13,7 @@ Model interface version 1. Rows: `model.name` in a config; the diffusers class i
 | `model.name` | Primus class | diffusers class | `cp` | `tp` | `ep` | `pp` | `fp8` | `mx` | `mx_formats` | `lora` | `varlen` | `reference_objective_profiles` |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
 | `flux` | `PrimusFluxTransformer` | `FluxTransformer2DModel` | - | - | - | - | yes | yes | all | yes | - | - |
-| `flux2` | `PrimusFlux2Transformer` | `Flux2Transformer2DModel` | yes | - | - | - | - | - | - | yes | - | - |
+| `flux2` | `PrimusFlux2Transformer` | `Flux2Transformer2DModel` | yes | - | - | - | yes | - | - | yes | - | - |
 | `mochi` | `PrimusMochiTransformer` | `MochiTransformer3DModel` | - | - | - | - | - | - | - | yes | - | - |
 | `qwen_image` | `PrimusQwenImageTransformer` | `QwenImageTransformer2DModel` | - | - | - | - | yes | - | - | yes | - | - |
 | `wan` | `PrimusWanTransformer` | `WanTransformer3DModel` | yes | - | - | - | yes | yes | all | yes | - | yes |

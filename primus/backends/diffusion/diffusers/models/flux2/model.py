@@ -54,7 +54,7 @@ class PrimusFlux2Transformer(PrimusDiffusionModel, Flux2Transformer2DModel):
     # process (output and parameter gradients, ``test_cp_flux2.py``); the fp32-blocks + native sdpa combination is
     # refused (``check_context_parallel``); ring and GPU runs are not validated. ``lora``: PEFT on the diffusers
     # linears (CPU-tested). ``fp8``: the block-linear swap (``quant_filters``) is CPU-tested with a fake backend, and
-    # the gradient and loss check against the real Primus-Turbo FP8 linear passed on a FLUX.2 Klein model on GPUs.
+    # the gradient and loss check against the real Primus-Turbo FP8 linear passed on a tiny Klein-config model on GPUs.
     # ``mx``, ``tp``, ``pp``, ``varlen``: not declared.
     capabilities = Capabilities(
         cp=True,
