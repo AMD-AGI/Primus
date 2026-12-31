@@ -1307,21 +1307,30 @@ class DiffusersEngine:
             )
 
 
+#: Batch keys whose floating tensors are never cast to the model dtype: a timestep, a guidance value and a sigma
+#: are positions on a continuous scale, and bf16 rounds them (0.123456 becomes 0.12353515625) before the model, the
+#: noise schedule or the loss weights read them.
+KEEP_PRECISION_KEYS = ("timesteps", "guidance", "sigmas")
+
+
 def _to_device(batch: Batch, device: str, dtype: Optional[torch.dtype] = None) -> Batch:
     """Move a batch to the device. A CPU tensor bound for a CUDA device goes through pinned memory with
     ``non_blocking=True`` and ``record_stream`` (a pageable copy synchronizes the compute
     stream at every micro-batch when ``prefetch_to_device`` is off). The values are bitwise the blocking copy's.
+    Floating tensors follow ``dtype`` (bf16 training) except under :data:`KEEP_PRECISION_KEYS`, which keep their own
+    dtype, like the integer tensors and masks.
     """
 
-    def move(v):
+    def move(v, keep=False):
         if torch.is_tensor(v):
-            # floating inputs follow the model dtype (bf16 training); integer tensors and masks are kept
-            cast = dtype if (dtype is not None and v.is_floating_point()) else None
+            # floating inputs follow the model dtype (bf16 training); integer tensors, masks and the keys that
+            # keep their precision are not cast
+            cast = dtype if (dtype is not None and not keep and v.is_floating_point()) else None
             return to_device_async(v, torch.device(device), cast, record_stream=True)
         if isinstance(v, Mapping):
-            return {k: move(x) for k, x in v.items()}
+            return {k: move(x, keep or k in KEEP_PRECISION_KEYS) for k, x in v.items()}
         if isinstance(v, (list, tuple)) and v and torch.is_tensor(v[0]):
-            return type(v)(move(x) for x in v)
+            return type(v)(move(x, keep) for x in v)
         return v
 
-    return {k: move(v) for k, v in batch.items()}
+    return {k: move(v, k in KEEP_PRECISION_KEYS) for k, v in batch.items()}
