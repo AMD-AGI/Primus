@@ -11,6 +11,7 @@ from __future__ import annotations
 import inspect
 import logging
 import os
+import sys
 from typing import Any
 
 from primus.backends.diffusion.diffusers import options, registry
@@ -750,13 +751,20 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
 
     def cleanup(self, on_error: bool = False):
         """End and abort path (called by the runtime in both cases): the process-wide parallel mesh set by
-        ``setup`` must not leak into the next trainer or test of this process. The process group is destroyed only
-        when ``_build_parallel_mesh`` created it (a group the launcher or a test made stays), best effort."""
+        ``setup`` and the attention backend its build hook recorded must not leak into the next trainer or test of
+        this process (the diffusers registry keeps the entries the hook rebound; the next build records and restores
+        them). The process group is destroyed only when ``_build_parallel_mesh`` created it (a group the launcher or
+        a test made stays), best effort."""
         from primus.backends.diffusion.diffusers.distributed.state import (
             set_parallel_mesh,
         )
 
         set_parallel_mesh(None)
+        # a later trainer asks ``installed_backend()`` at setup, before its own build hook has run, and must get what its
+        # options select, not this run's answer; nothing to forget when no build hook module was ever imported
+        attention_turbo = sys.modules.get("primus.backends.diffusion.diffusers.attention.turbo")
+        if attention_turbo is not None:
+            attention_turbo.reset_installed()
         if self._owns_process_group:
             self._owns_process_group = False
             try:
