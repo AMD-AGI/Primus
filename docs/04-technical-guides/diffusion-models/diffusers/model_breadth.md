@@ -67,6 +67,8 @@ config decides. Preset: `primus/configs/models/diffusion/flux2_klein_diffusers.y
   the run (`validation_decode_families = ()` on the model), not at the first sample. Mochi-1 is the same.
 * Context parallelism with fp32 block parameters under bf16 autocast and the native `sdpa` backend trains: tiny FLUX.2 on
   2 GPUs with Ulysses 2, one engine step, gave the loss and the parameter gradients of one GPU within bf16 tolerance.
+  A tiny Qwen-Image, which has the same dtypes and is not refused, followed one GPU as well with Ulysses 2 and `sdpa`
+  (two steps, same sample and noise).
   diffusers' `_native_attention_backward_op` (0.43.0) re-runs `scaled_dot_product_attention` on the saved q, k, v in the
   backward pass, and the fp32 QK-norm weights leave those tensors a mix of float and bfloat16, which SDPA accepts only
   under autocast. The engine (and so the trainer) calls `backward` inside its autocast context, so the combination is
