@@ -42,7 +42,7 @@ unset. Other backends than `inductor` are left alone. `ffn_down_fused` gets no o
 own output, which the compiled graph returns. Nor does full training without LoRA: every first layer of a block has a weight
 that needs a gradient, so its output is saved for the backward anyway.
 
-`tests/.../distributed/test_kept_output_lora_compile_gpu.py` runs real Inductor on a GPU and compares the gradients with those
+`test_kept_output_lora_compile_gpu.py` (in the `distributed` test directory) runs real Inductor on a GPU and compares the gradients with those
 of the same compiled graph that recomputes everything; `test_kept_output_compile_options.py` checks the option logic on CPU.
 
 ## Precision
