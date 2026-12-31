@@ -27,7 +27,9 @@ def load_pretrained_strict(model_cls, path, *, subfolder=None, **kwargs):
     Stock diffusers only warns. A key the checkpoint lacks leaves that parameter on the meta device (the run then
     fails at the first device move with "Cannot copy out of meta tensor"), and a key the model does not have is
     dropped, so the run trains on weights other than the ones that were asked for. Both are refused here, with the
-    key names, before any step. A shape mismatch is refused by diffusers itself.
+    key names, before any step. A shape mismatch is refused by diffusers itself, unless a caller passes
+    ``ignore_mismatched_sizes=True``: diffusers then keeps the model's initial value for that key and lists it in
+    ``mismatched_keys``, which is refused here as well.
 
     A sharded checkpoint is checked against its index, not its shards: diffusers takes the key lists from the index
     and skips a tensor that its shard does not hold, so the parameter stays on the meta device and the lists show
@@ -38,9 +40,15 @@ def load_pretrained_strict(model_cls, path, *, subfolder=None, **kwargs):
     model, info = model_cls.from_pretrained(path, subfolder=subfolder, output_loading_info=True, **kwargs)
     missing = set(info.get("missing_keys") or ())
     unexpected = set(info.get("unexpected_keys") or ())
+    mismatched = {entry[0]: entry[1:] for entry in info.get("mismatched_keys") or ()}
     where = f"{path}" + (f" (subfolder {subfolder!r})" if subfolder else "")
-    if missing or unexpected:
+    if missing or unexpected or mismatched:
         parts = []
+        if mismatched:
+            parts.append(
+                f"{len(mismatched)} key(s) whose shape differs (a caller passed ignore_mismatched_sizes, which "
+                f"keeps the model's initial value for them): {_names(mismatched)}"
+            )
         if missing:
             parts.append(f"{len(missing)} key(s) the model has and the checkpoint lacks: {_names(missing)}")
         if unexpected:

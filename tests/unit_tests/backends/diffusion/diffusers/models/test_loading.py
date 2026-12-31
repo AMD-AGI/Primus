@@ -88,6 +88,18 @@ def test_a_shape_mismatch_is_still_refused(tmp_path):
         load_pretrained_strict(WanTransformer3DModel, str(tmp_path))
 
 
+def test_a_shape_mismatch_diffusers_was_told_to_ignore_is_refused_too(tmp_path):
+    """``ignore_mismatched_sizes=True`` keeps the model's initial value for the key and reports it in
+    ``mismatched_keys``: the run would train on a random projection, so it is refused with the key named."""
+    ckpt.save_stock(WanTransformer3DModel(**CFG), tmp_path, "single")
+    path = os.path.join(tmp_path, "diffusion_pytorch_model.safetensors")
+    tensors = load_file(path)
+    tensors["proj_out.weight"] = torch.zeros(3, 3)
+    save_file(tensors, path, metadata={"format": "pt"})
+    with pytest.raises(ValueError, match=r"1 key\(s\) whose shape differs.*'proj_out.weight'"):
+        load_pretrained_strict(WanTransformer3DModel, str(tmp_path), ignore_mismatched_sizes=True)
+
+
 @pytest.mark.parametrize("sub", ["", "transformer"])
 @pytest.mark.parametrize("layout", ["single", "sharded"])
 def test_the_default_load_of_a_registered_model_refuses_bad_keys(isolated_registry, tmp_path, layout, sub):
