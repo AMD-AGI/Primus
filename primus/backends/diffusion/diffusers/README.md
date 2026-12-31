@@ -306,12 +306,13 @@ units, quantization filters and FLOPs). Wan 2.2 A14B is two 14B transformers spl
   pipeline's `model_index.json`).
 * `load` refuses a `model.config.subfolder` that names the other expert's stock folder (`transformer` with
   `stage: low_noise`, `transformer_2` with `stage: high_noise`) when the pipeline's `model_index.json` lists a
-  `transformer_2` or cannot be read, as for a hub id (a stock pipeline directory has no sidecar that would tell, so the
-  wrong expert would train silently; a readable index that lists none, as in a Wan 2.1 pipeline, takes the subfolder as
-  given), a `load_from_pretrained_path` that is itself the other expert's stock
+  `transformer_2` with a class or cannot be read, as for a hub id (a stock pipeline directory has no sidecar that would
+  tell, so the wrong expert would train silently; a readable index that lists none, as in a Wan 2.1 pipeline or a
+  single-expert Wan 2.2 one that writes `[null, null]`, takes the subfolder as given), a `load_from_pretrained_path`
+  that is itself the other expert's stock
   folder (a `transformer` or `transformer_2` directory inside a pipeline directory whose `model_index.json` lists a
-  `transformer_2`, without a `primus_wan.json`: it takes its expert from the folder name, and a `stage` that says the
-  other expert is refused), and any `model.config` key it does not read (a misspelled `sigma_window_mod`, say), with a did-you-mean hint.
+  `transformer_2` with a class, without a `primus_wan.json`: it takes its expert from the folder name, and a `stage`
+  that says the other expert is refused), and any `model.config` key it does not read (a misspelled `sigma_window_mod`, say), with a did-you-mean hint.
 
 Checkpoints and export. A run writes its expert in stock diffusers layout (`final/`, `step_N` for resume; a bare
 `WanTransformer3DModel` directory) plus the `primus_wan.json` sidecar with `stage` and `boundary_ratio`. A resume (and a
