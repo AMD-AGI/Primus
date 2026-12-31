@@ -285,17 +285,73 @@ def _stock_pipeline(root):
     return high, low
 
 
+#: ``model_index.json`` of a pipeline that has one expert: Wan 2.1, and a single-expert Wan 2.2 one
+ONE_EXPERT_INDEXES = [
+    pytest.param(
+        {"_class_name": "WanPipeline", "transformer": ["diffusers", "WanTransformer3DModel"]}, id="wan21"
+    ),
+    pytest.param(
+        {
+            "_class_name": "WanPipeline",
+            "transformer": ["diffusers", "WanTransformer3DModel"],
+            "transformer_2": [None, None],
+        },
+        id="single_expert",
+    ),
+]
+
+
 @pytest.mark.parametrize("stage,sub", [(LOW_NOISE, "transformer"), (HIGH_NOISE, "transformer_2")])
-def test_a_subfolder_that_is_the_other_experts_is_refused(tmp_path, stage, sub):
+@pytest.mark.parametrize("index", ["a14b_index", "no_index", "unreadable_index"])
+def test_a_subfolder_that_is_the_other_experts_is_refused(tmp_path, stage, sub, index):
     """An explicit ``subfolder`` skipped the stage-to-folder mapping: ``stage: low_noise`` with ``subfolder:
     transformer`` loaded the high-noise weights and trained them as the low-noise expert, with nothing to say so.
-    """
+    It is refused when the pipeline's ``model_index.json`` lists a ``transformer_2`` and when nothing readable says
+    that the pipeline has one expert (a hub id has no local index to read); the message does not say what the path
+    is."""
     _stock_pipeline(tmp_path)
+    if index == "no_index":
+        (tmp_path / "model_index.json").unlink()
+    elif index == "unreadable_index":
+        (tmp_path / "model_index.json").write_text("{not json")
     other = HIGH_NOISE if stage == LOW_NOISE else LOW_NOISE
-    with pytest.raises(ValueError, match=rf"subfolder '{sub}' is the {other} expert.*stage is {stage}"):
+    with pytest.raises(
+        ValueError,
+        match=rf"subfolder '{sub}' is the folder of the {other} expert in a Wan 2.2 A14B pipeline.*"
+        rf"stage is {stage}.*Remove subfolder.*set stage: {other}",
+    ) as err:
         PrimusWan22A14BTransformer.load(
-            {"load_from_pretrained_path": str(tmp_path), "stage": stage, "subfolder": sub}
+            {
+                "load_from_pretrained_path": str(tmp_path),
+                "stage": stage,
+                "subfolder": sub,
+                "boundary_ratio": B,
+            }
         )
+    assert str(tmp_path) not in str(err.value)
+
+
+@pytest.mark.parametrize("index", ONE_EXPERT_INDEXES)
+@pytest.mark.parametrize("stage,sub", [(LOW_NOISE, "transformer"), (HIGH_NOISE, "transformer_2")])
+def test_an_explicit_subfolder_is_used_as_given_when_the_index_lists_one_expert(tmp_path, index, stage, sub):
+    """The same ``subfolder`` under the ``model_index.json`` of a pipeline with one expert is no other expert's
+    folder (the bare-folder rule reads the same index the same way): it loads, as the stage it was given."""
+    high, low = _stock_pipeline(tmp_path)
+    (tmp_path / "model_index.json").write_text(json.dumps(index))
+    x, t, text = inputs()
+    cond = {"encoder_hidden_states": text}
+    expected = high if sub == "transformer" else low
+    with torch.no_grad():
+        model = PrimusWan22A14BTransformer.load(
+            {
+                "load_from_pretrained_path": str(tmp_path),
+                "stage": stage,
+                "subfolder": sub,
+                "boundary_ratio": B,
+            }
+        )
+        torch.testing.assert_close(model.predict(x, t, cond), expected.predict(x, t, cond))
+    assert model.stage == stage
 
 
 def _bare(path):
@@ -344,18 +400,7 @@ def test_a_bare_folder_that_is_not_a_stock_expert_is_left_to_the_stage(tmp_path)
         PrimusWan22A14BTransformer.load({**_bare(other / "transformer"), "stage": LOW_NOISE})
 
 
-@pytest.mark.parametrize(
-    "index",
-    [
-        {"_class_name": "WanPipeline", "transformer": ["diffusers", "WanTransformer3DModel"]},  # Wan 2.1
-        {
-            "_class_name": "WanPipeline",
-            "transformer": ["diffusers", "WanTransformer3DModel"],
-            "transformer_2": [None, None],
-        },
-    ],
-    ids=["wan21", "single_expert"],
-)
+@pytest.mark.parametrize("index", ONE_EXPERT_INDEXES)
 def test_the_name_rule_is_for_a_pipeline_with_two_experts_only(tmp_path, index):
     """A ``transformer`` folder under the ``model_index.json`` of a pipeline that has one expert is not an A14B expert
     folder: it is not refused for a ``stage``, and no message calls it an A14B pipeline."""

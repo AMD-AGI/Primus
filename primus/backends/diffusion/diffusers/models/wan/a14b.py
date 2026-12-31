@@ -202,7 +202,9 @@ class PrimusWan22A14BTransformer(PrimusWanTransformer):
         expert directory such as a previous run's ``final/``), ``stage`` (required), ``boundary_ratio`` (explicit,
         else the sidecar of a bare expert directory, else the pipeline's ``model_index.json``), ``subfolder``
         (explicit wins; by default ``transformer`` for ``high_noise`` and ``transformer_2`` for ``low_noise``; the
-        stock name of the other expert is refused), ``sigma_window_mode``. Any other key is refused. A bare stock
+        stock name of the other expert is refused when ``<path>/model_index.json`` lists a ``transformer_2`` or
+        cannot be read, as for a hub id, and used as given when that index is readable and lists none, as in a Wan 2.1
+        pipeline), ``sigma_window_mode``. Any other key is refused. A bare stock
         expert folder (``.../transformer`` or ``.../transformer_2`` under a ``model_index.json`` that lists
         ``transformer_2``, without a ``primus_wan.json``) is the expert its name says; a ``stage`` of the other expert
         is refused.
@@ -227,12 +229,14 @@ class PrimusWan22A14BTransformer(PrimusWanTransformer):
                 f"model.config.stage is required for wan2_2_a14b and must be one of {list(STAGES)}, got {stage!r}"
             )
         explicit = config.get("subfolder")
+        index = os.path.join(str(path), "model_index.json")
         for other, name in SUBFOLDER.items():
-            if explicit == name and other != stage:
+            # a pipeline whose index is readable and lists no second expert has no other expert: explicit wins
+            if explicit == name and other != stage and _reads_two_experts(index) is not False:
                 raise ValueError(
-                    f"model.config.subfolder {explicit!r} is the {other} expert of a Wan 2.2 A14B pipeline, but "
-                    f"model.config.stage is {stage}: it would train the {other} weights as the {stage} expert. "
-                    f"Remove subfolder (the stage picks {SUBFOLDER[stage]!r}) or set stage: {other}"
+                    f"model.config.subfolder {explicit!r} is the folder of the {other} expert in a Wan 2.2 A14B "
+                    f"pipeline, but model.config.stage is {stage}: it would train the {other} weights as the "
+                    f"{stage} expert. Remove subfolder (the stage picks {SUBFOLDER[stage]!r}) or set stage: {other}"
                 )
         subfolder = resolve_subfolder(path, config.get("subfolder"))
         named = None if subfolder else _stock_expert_stage(str(path))
@@ -295,16 +299,23 @@ def _stock_expert_stage(path: str) -> Optional[str]:
     return stage if _lists_two_experts(os.path.join(os.path.dirname(folder), "model_index.json")) else None
 
 
-def _lists_two_experts(index: str) -> bool:
-    """Whether a pipeline's ``model_index.json`` names a second expert: a Wan 2.2 A14B pipeline lists
-    ``transformer_2`` with a class, a Wan 2.1 pipeline has no such entry and a single-expert Wan 2.2 one lists it
-    as ``[null, null]``. ``False`` for a missing or unreadable file."""
+def _reads_two_experts(index: str) -> Optional[bool]:
+    """What a pipeline's ``model_index.json`` says about a second expert: ``True`` when it lists ``transformer_2``
+    with a class (a Wan 2.2 A14B pipeline), ``False`` when it is readable and lists none (a Wan 2.1 pipeline has no
+    such entry, a single-expert Wan 2.2 one lists it as ``[null, null]``), ``None`` when it cannot be read (no
+    file, as for a hub id, or not a JSON object)."""
     try:
         with open(index) as f:
             entry = json.load(f).get("transformer_2")
     except (OSError, ValueError, AttributeError):
-        return False
+        return None
     return isinstance(entry, (list, tuple)) and bool(entry) and entry[0] is not None
+
+
+def _lists_two_experts(index: str) -> bool:
+    """Whether a pipeline's ``model_index.json`` names a second expert (:func:`_reads_two_experts` is ``True``).
+    ``False`` for a missing or unreadable file."""
+    return _reads_two_experts(index) is True
 
 
 def _pipeline_boundary_ratio(path: str) -> Optional[float]:
