@@ -670,6 +670,19 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
         return export
 
     def train(self):
+        """Run the loop. An exception that carries an integer ``exit_status`` (the persisting loss spike, whose
+        status tells the restart wrapper that a relaunch cannot help) ends the process with that status instead of
+        the interpreter's 1; every other exception, and the loop's own cleanup before it, are unchanged."""
+        try:
+            self._train()
+        except Exception as exc:
+            status = getattr(exc, "exit_status", None)
+            if isinstance(status, int) and not isinstance(status, bool):
+                _LOG.error("%s: ending the process with exit status %d", exc, status)
+                raise SystemExit(status) from exc
+            raise
+
+    def _train(self):
         mode = perf_policy.census_mode()
         if mode == "off":
             self.loop.run(resume=self._resume)
