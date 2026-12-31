@@ -96,6 +96,11 @@ Preset: `primus/configs/models/diffusion/mochi_diffusers.yaml` (`model.name: moc
   directory, a random-init model or a VAE config without the key gives 1.0, the diffusers default. The released files confirm
   both points that were open: the released VAE config's `scaling_factor` is that default, and the released scheduler config
   sets `invert_sigmas: true`.
+* Zero gradients: the last block is built with `context_pre_only`, so its text output is dropped and the text query of
+  its attention gets a gradient of exactly zero. `grad_zero_prefixes()` declares `attn1.add_q_proj.weight` and
+  `attn1.norm_added_q.weight` of that block (a zero tensor, not `None`; they still run their backward, so the FLOPs count
+  keeps them). Every other parameter gets a non-zero gradient. A check that wants a non-zero gradient on every
+  parameter should skip the declared ones; the declared set is checked against a measured backward on a tiny model.
 * Known perf limit: the stock `MochiAttnProcessor2_0` does a `torch.nonzero` per sample per block, which is a host
   sync each time. That defeats the sync-free loop (it still resolves on under `policy: performance` when nothing else
   pins it off, and `sync_census: error` would raise) and is slow at batch > 1. The processor is correct otherwise; this is a limit of the
