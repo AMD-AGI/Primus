@@ -18,11 +18,12 @@ in the VAE (see ``conditioning.py``). Only text-to-image is supported: the refer
 stock forward (``kv_cache``, ``num_ref_tokens``) are not exposed by ``predict``.
 
 Context parallelism uses the stock diffusers ``_cp_plan`` (it splits hidden states, text states and both id tensors
-along dim 1, so the image and text lengths must divide by the CP degree; ids must be 3-D). It needs the Primus-Turbo
-flash backend (``primus_diffusion_attention.backend: flash``) when the blocks run in fp32 under bf16 autocast:
-diffusers' native attention backward re-runs ``scaled_dot_product_attention`` outside autocast and rejects the mixed
-float and bfloat16 q, k, v that the fp32 QK-norm weights produce, so :meth:`check_context_parallel` refuses the
-combination at build time instead of at the first backward.
+along dim 1, so the image and text lengths must divide by the CP degree; ids must be 3-D). With the blocks in fp32
+under bf16 autocast and the native sdpa backend, diffusers' native attention backward re-runs
+``scaled_dot_product_attention`` on the saved q, k, v, which the fp32 QK-norm weights leave a mix of float and
+bfloat16, so that backward has to run inside the same autocast. The engine's backward does, so nothing is refused. A
+caller whose backward runs outside autocast must use the Primus-Turbo flash backend
+(``primus_diffusion_attention.backend: flash``).
 """
 
 from __future__ import annotations
