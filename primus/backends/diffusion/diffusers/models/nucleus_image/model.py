@@ -160,14 +160,19 @@ class NucleusConditioningAdapter(QwenImageConditioningAdapter):
 
 
 def _active_experts_per_token(layer) -> float:
-    """Routed experts one token runs through: the capacity factor of an expert-choice layer (the average number of experts
-    that pick a token), ``top_k`` of a token-choice layer."""
-    for name in ("capacity_factor", "top_k"):
-        value = getattr(layer, name, None)
+    """Routed experts one token runs through: ``top_k`` of a layer that carries a token-choice router config (``cfg``
+    on the layer or on its gate), else the capacity factor of an expert-choice layer (the average number of experts
+    that pick a token). The router config comes first: a layer swapped to token choice keeps the stock layer's
+    ``capacity_factor`` attribute, which says nothing about how it routes."""
+    cfg = getattr(layer, "cfg", None) or getattr(getattr(layer, "gate", None), "cfg", None)
+    for value in (
+        getattr(cfg, "top_k", None),
+        getattr(layer, "top_k", None),
+        getattr(layer, "capacity_factor", None),
+    ):
         if value:
             return float(value)
-    cfg = getattr(layer, "cfg", None) or getattr(getattr(layer, "gate", None), "cfg", None)
-    return float(getattr(cfg, "top_k", 1) or 1)
+    return 1.0
 
 
 def nucleus_stage_forward(
@@ -322,6 +327,9 @@ class PrimusNucleusMoEImageTransformer(PrimusDiffusionModel, NucleusMoEImageTran
         packed expert weights are 3-D parameters the default count cannot see), and the bytes one token moves through the
         expert-parallel all-to-alls (dispatch + combine, at the activation width of 2 bytes). Total parameters, which decide memory,
         are counted from the modules by the layout report. Shapes only: works on a meta model."""
+        from primus.backends.diffusion.diffusers.distributed.ep_token_choice import (
+            TokenChoiceMoE,
+        )
         from primus.backends.diffusion.diffusers.metrics.flops import layer_flops
 
         blocks = self.transformer_blocks
@@ -330,7 +338,7 @@ class PrimusNucleusMoEImageTransformer(PrimusDiffusionModel, NucleusMoEImageTran
         for block in blocks:
             f = float(sum(layer_flops(m, 1) for m in block.modules()))
             moved = 0.0
-            for layer in (m for m in block.modules() if isinstance(m, NucleusMoELayer)):
+            for layer in (m for m in block.modules() if isinstance(m, (NucleusMoELayer, TokenChoiceMoE))):
                 experts = layer.experts
                 # one expert's tensor (the shape after the leading expert dim): a local-slice build holds fewer experts than
                 # ``num_experts`` counts, so numel // num_experts would undercount
