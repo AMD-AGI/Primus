@@ -631,3 +631,57 @@ def test_cli_backoff_option_is_parsed_and_passed_on(tmp_path, monkeypatch):
     assert seen["backoff_s"] == 2.5
     assert restart.main(["--output-dir", str(tmp_path), "--", "true"]) == 0
     assert seen["backoff_s"] == 0.0
+
+
+def _side(out, step, suffix, payload):
+    """A complete checkpoint directory under the side name ``step_<step>.<suffix>`` that an end-of-run re-save uses."""
+    d = out / f"step_{step}.{suffix}"
+    _make(out, step)
+    os.rename(out / f"step_{step}", d)
+    (d / "payload").write_text(payload)
+    return d
+
+
+def test_a_kill_between_the_two_renames_of_a_re_save_is_not_a_launch_without_progress(tmp_path):
+    """The swap of an end-of-run re-save (``step_4`` to ``step_4.deleting``, ``step_4.resave`` to ``step_4``) was killed
+    between its renames: no ``step_4`` exists. The wrapper finishes it before it looks, sees step 4, counts progress and
+    relaunches from it; it used to see no checkpoint and gave up with ``max_restarts`` 0."""
+    calls = []
+
+    def launch(path, step):
+        calls.append((path, step))
+        if len(calls) == 1:
+            _side(tmp_path, 4, "deleting", "old")
+            _side(tmp_path, 4, "resave", "new")
+            return -9
+        return 0
+
+    assert restart.run_with_restarts(launch, str(tmp_path), max_restarts=0) == 0
+    assert calls == [(None, 0), (str(tmp_path / "step_4"), 4)]
+    assert sorted(os.listdir(tmp_path)) == ["step_4"]
+    assert (tmp_path / "step_4" / "payload").read_text() == "new"
+
+
+def test_a_re_save_that_did_not_finish_is_removed_and_the_old_checkpoint_stays(tmp_path):
+    """A kill while the re-save was written: the old ``step_4`` is valid, ``step_4.resave`` is not quarantined or kept."""
+    calls = []
+
+    def launch(path, step):
+        calls.append((path, step))
+        if len(calls) == 1:
+            side = _side(tmp_path, 4, "resave", "half")
+            os.remove(side / "COMPLETE")
+            _make(tmp_path, 4)  # the old, complete step_4
+            return -9
+        return 0
+
+    assert restart.run_with_restarts(launch, str(tmp_path), max_restarts=0) == 0
+    assert calls == [(None, 0), (str(tmp_path / "step_4"), 4)]
+    assert sorted(os.listdir(tmp_path)) == ["step_4"]
+
+
+def test_the_side_names_of_a_re_save_are_no_step_directories_to_the_wrapper(tmp_path):
+    _side(tmp_path, 4, "resave", "x")
+    _side(tmp_path, 4, "deleting", "x")
+    assert restart.list_checkpoints(str(tmp_path)) == []
+    assert restart.quarantine_partial(str(tmp_path)) == []
