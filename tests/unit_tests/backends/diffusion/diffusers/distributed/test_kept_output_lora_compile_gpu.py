@@ -25,7 +25,7 @@ from primus.backends.diffusion.diffusers.compile import hook as chook  # noqa: E
 from primus.backends.diffusion.diffusers.compile.config import (  # noqa: E402
     CompileConfig,
 )
-from primus.backends.diffusion.diffusers.distributed import (  # noqa: E402,F401  (registers the op); noqa: E402
+from primus.backends.diffusion.diffusers.distributed import (  # noqa: E402,F401  (registers the op)
     fsdp,
     kept_linear,
     selective_ac,
