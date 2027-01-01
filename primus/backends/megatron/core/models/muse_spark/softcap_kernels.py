@@ -27,9 +27,13 @@ probes the installed torch once per device and the kernels follow it).
   soft-cap followed by the deferred cross entropy: the reductions keep TE's geometry, and the forward reads z
   from a 65536-entry table built once per ``(m, cap)`` with the eager ops (indexed by the logit's bit pattern).
   The backward reads t3 and z by the same index from a table of the kernels' own formulas (``softcap_tz_table``),
-  each row's columns split over several programs. On gfx1250 both passes run as persistent Gluon kernels that
-  hold their table in LDS (``softcap_gluon``), with the same bits.
+  each row's columns split over several programs. On gfx1250 both passes run as Primus-Turbo's persistent FlyDSL
+  kernels that hold their table in LDS (``muse_softcap_ce_impl``), with the same bits. Both passes are custom ops
+  (``primus::muse_softcap_ce_fwd`` / ``_bwd``), so torch.compile keeps them in its graph and they pick their
+  kernels when they run.
 """
+
+from typing import Tuple
 
 import torch
 import triton
@@ -272,50 +276,146 @@ def _softcap_ce_grad_kernel(
         tl.store(XI + offsets, _softcap_dx(g, t3, m, cap, ROUND_DT).to(tl.int16, bitcast=True), mask)
 
 
-_GLUON = []
+_T3_HALF = {}
+_TURBO = []
 
 
-def _gluon_kernels(x, cap, tz):
-    """``softcap_gluon`` where its kernels take ``x`` (gfx1250, a Triton with Gluon, eager), else None."""
-    if torch.compiler.is_compiling():
-        return None
-    if not _GLUON:
+def _turbo():
+    """Primus-Turbo's gfx1250 soft-capped cross entropy: (its ``muse_softcap_ce_supported``, its FlyDSL launchers),
+    or None where the installed Primus-Turbo has none."""
+    if not _TURBO:
         try:
-            from primus.backends.megatron.core.models.muse_spark import softcap_gluon
+            from primus_turbo import capabilities
         except ImportError:
-            softcap_gluon = None
-        _GLUON.append(softcap_gluon)
-    mod = _GLUON[0]
-    return mod if mod is not None and mod.usable(x, cap, tz) else None
+            capabilities = None
+        if capabilities is not None and capabilities.has("cross_entropy.flydsl.muse_softcap", arch="gfx1250"):
+            from primus_turbo.flydsl.cross_entropy.gfx1250 import muse_softcap_ce_kernel
+            from primus_turbo.pytorch.kernels.cross_entropy.muse_softcap_ce_impl import (
+                muse_softcap_ce_supported,
+            )
+
+            _TURBO.append((muse_softcap_ce_supported, muse_softcap_ce_kernel))
+        else:
+            _TURBO.append(None)
+    return _TURBO[0]
+
+
+def _t3_half(tz: torch.Tensor):
+    """t3 (bf16) of the logits >= +0 from ``softcap_tz_table``, or None unless t3(-x) = -t3(x) bit for bit."""
+    key = (tz.data_ptr(), tz.device)
+    if key not in _T3_HALF:
+        t3 = (tz >> 16) & 0xFFFF
+        odd = torch.equal(t3[32768:], t3[:32768] ^ 0x8000)
+        _T3_HALF[key] = t3[:32768].to(torch.int16).view(torch.bfloat16).contiguous() if odd else None
+    return _T3_HALF[key]
+
+
+def _lds_kernels(x, m, cap):
+    """Primus-Turbo's FlyDSL launchers where they take ``x`` (gfx1250, rows of >= 32768 columns in 16-byte
+    multiples, cap <= 32, t3 odd), else None."""
+    turbo = _turbo()
+    if turbo is None or not turbo[0](x, cap) or _t3_half(softcap_tz_table(m, cap, x.device)) is None:
+        return None
+    return turbo[1]
+
+
+def _softcap_ce_fwd_eager(
+    x: torch.Tensor, target: torch.Tensor, m: float, cap: float
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    vocab = x.shape[-1]
+    rows = target.numel()
+    table = softcap_table(m, cap, x.device)
+    stats = torch.empty((rows, 2), dtype=torch.float32, device=x.device)
+    loss = torch.empty(target.shape, dtype=torch.float32, device=x.device)
+    lds = _lds_kernels(x, m, cap)
+    with torch.cuda.device(x.device):
+        if lds is not None:
+            lds.muse_softcap_ce_stats(x, table, target, stats, loss, IGNORE_INDEX)
+        else:
+            _softcap_ce_stats_kernel[(rows,)](
+                x.view(torch.int16),
+                table,
+                target,
+                stats,
+                loss,
+                vocab,
+                IGNORE_INDEX,
+                min(MAX_BLOCK, triton.next_power_of_2(vocab)),
+                num_warps=NUM_WARPS,
+            )
+    return loss, stats
+
+
+def _softcap_ce_bwd_eager(
+    x: torch.Tensor,
+    target: torch.Tensor,
+    stats: torch.Tensor,
+    grad_output: torch.Tensor,
+    m: float,
+    cap: float,
+    round_once: bool,
+    zero_ignored: bool,
+) -> None:
+    vocab = x.shape[-1]
+    tz = softcap_tz_table(m, cap, x.device)
+    lds = _lds_kernels(x, m, cap)
+    with torch.cuda.device(x.device):
+        if lds is not None:
+            lds.muse_softcap_ce_grad(
+                x, _t3_half(tz), target, stats, grad_output, m, cap, IGNORE_INDEX, round_once, zero_ignored,
+                tanh_backward_rounds(x.device),
+            )  # fmt: skip
+        else:
+            block = min(CE_GRAD_BLOCK, MAX_BLOCK, triton.next_power_of_2(vocab))
+            cols = triton.cdiv(triton.cdiv(vocab, CE_GRAD_SPLITS), block) * block
+            _softcap_ce_grad_kernel[(target.numel(), triton.cdiv(vocab, cols))](
+                x.view(torch.int16), tz, target, stats, grad_output, vocab, cols, m, cap, IGNORE_INDEX, round_once,
+                zero_ignored, tanh_backward_rounds(x.device), block, num_warps=CE_GRAD_NUM_WARPS,
+            )  # fmt: skip
+
+
+@torch.library.custom_op("primus::muse_softcap_ce_fwd", mutates_args=(), device_types="cuda")
+def _softcap_ce_fwd(
+    x: torch.Tensor, target: torch.Tensor, m: float, cap: float
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """(loss, per-row (max, sum of exp)) of the soft-capped cross entropy of ``x``."""
+    return _softcap_ce_fwd_eager(x, target, m, cap)
+
+
+@_softcap_ce_fwd.register_fake
+def _(x, target, m, cap):
+    return x.new_empty(target.shape, dtype=torch.float32), x.new_empty(
+        (target.numel(), 2), dtype=torch.float32
+    )
+
+
+@torch.library.custom_op("primus::muse_softcap_ce_bwd", mutates_args=("x",), device_types="cuda")
+def _softcap_ce_bwd(
+    x: torch.Tensor,
+    target: torch.Tensor,
+    stats: torch.Tensor,
+    grad_output: torch.Tensor,
+    m: float,
+    cap: float,
+    round_once: bool,
+    zero_ignored: bool,
+) -> None:
+    """Writes the gradient of ``sum(loss * grad_output)`` over ``x``."""
+    _softcap_ce_bwd_eager(x, target, stats, grad_output, m, cap, round_once, zero_ignored)
+
+
+@_softcap_ce_bwd.register_fake
+def _(x, target, stats, grad_output, m, cap, round_once, zero_ignored):
+    return None
 
 
 class _SoftcapCrossEntropy(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, target, m, cap, round_once, zero_ignored):
-        vocab = x.shape[-1]
-        rows = target.numel()
-        block = min(MAX_BLOCK, triton.next_power_of_2(vocab))
-        table = softcap_table(m, cap, x.device)
-        stats = torch.empty((rows, 2), dtype=torch.float32, device=x.device)
-        loss = torch.empty(target.shape, dtype=torch.float32, device=x.device)
-        lds = _gluon_kernels(x, cap, softcap_tz_table(m, cap, x.device))
-        with torch.cuda.device(x.device):
-            if lds is not None:
-                lds.stats(x, table, target, stats, loss, IGNORE_INDEX, block, NUM_WARPS)
-            else:
-                _softcap_ce_stats_kernel[(rows,)](
-                    x.view(torch.int16),
-                    table,
-                    target,
-                    stats,
-                    loss,
-                    vocab,
-                    IGNORE_INDEX,
-                    block,
-                    num_warps=NUM_WARPS,
-                )
+        fwd = _softcap_ce_fwd if torch.compiler.is_compiling() else _softcap_ce_fwd_eager
+        loss, stats = fwd(x, target, m, cap)
         ctx.save_for_backward(x.detach(), target, stats)
-        ctx.block, ctx.m, ctx.cap, ctx.round_once = block, m, cap, bool(round_once)
+        ctx.m, ctx.cap, ctx.round_once = m, cap, bool(round_once)
         ctx.zero_ignored = bool(zero_ignored)
         ctx.consumed = False
         return loss
@@ -328,24 +428,13 @@ class _SoftcapCrossEntropy(torch.autograd.Function):
         ctx.consumed = True
         x, target, stats = ctx.saved_tensors
         grad_output = grad_output.float().contiguous()
-        vocab = x.shape[-1]
-        block = min(CE_GRAD_BLOCK, ctx.block)
-        cols = triton.cdiv(triton.cdiv(vocab, CE_GRAD_SPLITS), block) * block
-        tz = softcap_tz_table(ctx.m, ctx.cap, x.device)
-        lds = _gluon_kernels(x, ctx.cap, tz)
-        with torch.cuda.device(x.device):
-            if lds is not None:
-                lds.grad(
-                    x, tz, target, stats, grad_output, ctx.m, ctx.cap, IGNORE_INDEX, ctx.round_once,
-                    ctx.zero_ignored, tanh_backward_rounds(x.device),
-                )  # fmt: skip
-            else:
-                _softcap_ce_grad_kernel[(target.numel(), triton.cdiv(vocab, cols))](
-                    x.view(torch.int16), tz, target, stats, grad_output, vocab, cols, ctx.m, ctx.cap,
-                    IGNORE_INDEX, ctx.round_once, ctx.zero_ignored, tanh_backward_rounds(x.device), block,
-                    num_warps=CE_GRAD_NUM_WARPS,
-                )  # fmt: skip
-        torch.autograd.graph.increment_version(x)
+        if torch.compiler.is_compiling():
+            _softcap_ce_bwd(x, target, stats, grad_output, ctx.m, ctx.cap, ctx.round_once, ctx.zero_ignored)
+        else:
+            _softcap_ce_bwd_eager(
+                x, target, stats, grad_output, ctx.m, ctx.cap, ctx.round_once, ctx.zero_ignored
+            )
+            torch.autograd.graph.increment_version(x)
         return x, None, None, None, None, None
 
 
