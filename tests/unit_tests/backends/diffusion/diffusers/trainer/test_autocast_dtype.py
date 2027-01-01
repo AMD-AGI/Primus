@@ -181,6 +181,24 @@ def test_bf16_parameter_storage_is_in_the_table_and_refused_with_fp32_autocast(f
         Precision.from_options().validate_autocast_compat()
 
 
+def test_zero1_flat_is_in_the_table_and_refused_with_fp32_autocast(fresh_options):
+    # ``sharding: zero1_flat`` trains bf16 views of its flat buckets and runs no autocast (the trainer passes none for
+    # ``fp32``, and the engine then casts the inputs to the dtype of most parameters): ``autocast_dtype: fp32`` would compute
+    # in bf16 without a word. The key and its value belong to another component; where they are not declared the row is inert.
+    assert ("primus_diffusion_parallel.sharding", "zero1_flat") in {row[:2] for row in BF16_AUTOCAST_ONLY}
+    parallel = "primus_diffusion_parallel"
+    fresh_options.load({SECTION: {"autocast_dtype": "fp32"}, **SDPA, parallel: {"sharding": "zero1_flat"}})
+    with pytest.raises(
+        ValueError,
+        match=r"autocast_dtype=fp32 with primus_diffusion_parallel\.sharding=zero1_flat.*another sharding, such as zero1",
+    ):
+        Precision.from_options().validate_autocast_compat()
+    # fp32 compute over the sharding that keeps fp32 weights, and zero1_flat with bf16 autocast, are not refused
+    for autocast, sharding in (("fp32", "zero1"), ("fp32", "ddp"), ("bf16", "zero1_flat")):
+        fresh_options.load({SECTION: {"autocast_dtype": autocast}, **SDPA, parallel: {"sharding": sharding}})
+        Precision.from_options().validate_autocast_compat()
+
+
 def test_a_listed_option_that_is_off_does_not_refuse(fresh_options):
     fresh_options.load(
         {
