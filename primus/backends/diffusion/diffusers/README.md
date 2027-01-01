@@ -1282,7 +1282,7 @@ setup when no `groups` entry runs `fp8` (the key would be ignored; with such a g
 * `torch.compile` with the switch: the flip is a guard change, so one more compiled entry per block class and per mode and shape. Turbo passes the readiness of each operand
   of a forward scaling state to `gemm_fp8` as Python bools, so a switched block has two FP8 training graphs (the first forward after the states were made or reset, and every later one,
   after the first `recipe.step()`), plus the evaluation graph and the evaluation tail's. The count against the recompile budget of the `compile` row is read off those guards, not measured;
-  apart from the 2-GPU smoke of the rank-major gather below (run at an earlier head, compiled blocks across the switch with `combo_kernels` only),
+  of this code, apart from the 2-GPU smoke of the rank-major gather below (run at an earlier head, compiled blocks across the switch with `combo_kernels` only),
   no compiled run has been made on a GPU. The MLPerf warm-up builds the graphs in a second pass in the switched forward, with at least two training steps and the recipe stepped after each
   (`TrainerLoop.precompile_scope`, `warmup_step_end`; the FP8 gather payloads are put back and the recipe is reset afterwards; the MLPerf mode itself is refused with the switch keys, see above);
   any other run builds them at the switch step. The `performance` policy keeps the compile default off for a switch run; an explicit `compile.enable: true` is honoured. No CUDA graphs.
