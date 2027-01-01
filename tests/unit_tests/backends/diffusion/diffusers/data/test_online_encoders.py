@@ -868,3 +868,72 @@ def test_the_component_path_is_named_in_the_refusal_when_it_is_given_explicitly(
     with pytest.raises(ValueError, match="does not match") as err:
         WanVae(cfg, "cpu")
     assert key in str(err.value) and pipe + "/vae" in str(err.value)
+
+
+def _sharded_copy(pipelines, tmp_path, kind, role, builder_cls):
+    """A copy of the tiny pipeline's ``role`` checkpoint saved in small shards, with one shard lacking a tensor that the
+    index still lists; returns ``(pipeline dir, the key)``."""
+    from safetensors.torch import load_file, save_file
+
+    dst = tmp_path / "sharded" / kind
+    model = builder_cls.from_pretrained(pipelines[kind], subfolder=role)
+    model.save_pretrained(dst / role, max_shard_size="3KB")
+    (index,) = (dst / role).glob("*.index.json")
+    shards = sorted(set(json.loads(index.read_text())["weight_map"].values()))
+    assert len(shards) >= 2
+    for name in reversed(shards):  # the last shard that holds a tensor other than a (tied) embedding
+        tensors = load_file(str(dst / role / name))
+        keys = sorted(k for k in tensors if "embed" not in k and k != "shared.weight")
+        if keys:
+            break
+    key = keys[-1]
+    del tensors[key]
+    save_file(tensors, str(dst / role / name), metadata={"format": "pt"})
+    return str(dst), key
+
+
+_BUILDER_CLASSES = {
+    "AutoencoderKLWan": "diffusers",
+    "UMT5EncoderModel": "transformers",
+    "AutoencoderKL": "diffusers",
+    "CLIPTextModel": "transformers",
+    "T5EncoderModel": "transformers",
+}
+
+
+@pytest.mark.parametrize("kind,role,builder,cls_name", _COMPONENTS)
+def test_a_sharded_checkpoint_whose_shard_lacks_a_tensor_of_its_index_is_refused(
+    pipelines, tmp_path, kind, role, builder, cls_name
+):
+    """Diffusers takes the key lists of a sharded checkpoint from its index: a tensor that the index lists and the shard
+    lacks shows in no list and stays on the meta device, so the encoder would fail at its first device move instead of
+    at the load (or, for a text encoder whose own check lists it as missing, be refused already by the key lists).
+    """
+    import importlib
+
+    cls = getattr(importlib.import_module(_BUILDER_CLASSES[cls_name]), cls_name)
+    pipe, key = _sharded_copy(pipelines, tmp_path, kind, role, cls)
+    with pytest.raises(ValueError, match="does not match") as err:
+        encoders._load_strict(cls, OnlineEncoderConfig(route=kind, model=pipe), role, role)
+    assert key in str(err.value) and cls_name in str(err.value)
+    # a VAE (diffusers) is found on the meta device; a text encoder (transformers) is found by its own key lists
+    assert ("meta device" if "Autoencoder" in cls_name else "the checkpoint lacks") in str(err.value)
+
+
+def test_a_key_that_diffusers_kept_at_its_initial_value_is_refused(pipelines, tmp_path):
+    """With ``ignore_mismatched_sizes`` diffusers keeps the model's own value for a key whose shape differs and lists it
+    in ``mismatched_keys`` (no warning-free load): the encoder would run with a random weight."""
+    from diffusers import AutoencoderKL
+    from safetensors.torch import load_file, save_file
+
+    dst = tmp_path / "mismatch"
+    shutil.copytree(pipelines["flux"], dst)
+    (weights,) = (dst / "vae").glob("*.safetensors")
+    tensors = load_file(str(weights))
+    key = sorted(k for k in tensors if k.endswith("conv_in.bias"))[0]
+    tensors[key] = torch.zeros(tensors[key].numel() + 1)
+    save_file(tensors, str(weights), metadata={"format": "pt"})
+    cfg = OnlineEncoderConfig(route="flux", model=str(dst))
+    with pytest.raises(ValueError, match="does not match") as err:
+        encoders._load_strict(AutoencoderKL, cfg, "vae", "vae", ignore_mismatched_sizes=True)
+    assert key in str(err.value) and "whose shape differs" in str(err.value)
