@@ -9,6 +9,7 @@ fake run directory. Pure Python; no GPU, no model."""
 
 import copy
 import json
+import math
 
 import pytest
 from diffusion_parity import curves_from_runs as cr
@@ -156,6 +157,21 @@ def test_tensor_parity():
     assert p["rel_err"] == pytest.approx(1e-4) and p["cosine"] > 0.9999
     with pytest.raises(ValueError):
         pg.tensor_parity(r, r[:3])
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf")], ids=["nan", "inf"])
+@pytest.mark.parametrize("where", ["cand", "ref"])
+@pytest.mark.parametrize("position", [0, 3], ids=["first", "last"])
+def test_a_non_finite_element_is_not_dropped_from_the_tensor_parity_and_fails_the_gate(bad, where, position):
+    """``max`` over the elements keeps what it holds when a comparison is false, so a nan after the first element did
+    not reach the relative error (the gate then passed the blocks criterion on the finite part)."""
+    r, c = [1.0, -2.0, 3.0, 4.0], [1.0, -2.0, 3.0, 4.0]
+    (c if where == "cand" else r)[position] = bad
+    p = pg.tensor_parity(r, c)
+    assert not math.isfinite(p["rel_err"])
+    cand = make_curve()
+    cand["metadata"]["parity"] = {"block_fp32_rel_err": p["rel_err"], "full_bf16_cosine": 0.99999}
+    assert status(pg.run_gate(make_curve(), cand))["blocks"] == pg.FAIL
 
 
 @pytest.mark.parametrize("key,value", [("model", "other"), ("config", "c2"), ("hardware", "other-node")])

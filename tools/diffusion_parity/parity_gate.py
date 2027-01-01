@@ -45,6 +45,11 @@ import sys
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Sequence
 
+try:
+    from diffusion_parity.finite import worst_max
+except ModuleNotFoundError:  # run as a script (``python parity_gate.py``): the module next to this file
+    from finite import worst_max
+
 SCHEMA_VERSION = 1
 REQUIRED_META = ("model", "config", "commit", "hardware")
 COMPARABLE_META = ("model", "config", "hardware")  # must be equal for the curves to be comparable
@@ -227,8 +232,9 @@ def tensor_parity(ref: Any, cand: Any) -> Dict[str, float]:
     c = cand.detach().double().flatten().tolist() if hasattr(cand, "detach") else [float(x) for x in cand]
     if len(r) != len(c) or not r:
         raise ValueError(f"tensor sizes differ: {len(r)} vs {len(c)}")
-    scale = max(abs(x) for x in r) or 1.0
-    rel = max(abs(a - b) for a, b in zip(r, c)) / scale
+    # worst_max: a nan element is the result (``max`` over a generator would skip it), and the gate then fails it
+    scale = worst_max(*(abs(x) for x in r)) or 1.0
+    rel = worst_max(*(abs(a - b) for a, b in zip(r, c))) / scale
     nr, nc = math.sqrt(sum(x * x for x in r)), math.sqrt(sum(x * x for x in c))
     cos = sum(a * b for a, b in zip(r, c)) / (nr * nc) if nr and nc else 0.0
     return {"rel_err": rel, "cosine": cos}

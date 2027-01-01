@@ -40,6 +40,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import torch
 from diffusion_parity import wan as parity
+from diffusion_parity.finite import is_finite, nonfinite, worst_max, worst_min
 
 SUB_BLOCKS = tuple(range(17, 25))
 M1 = {"loss_rel": 1e-5, "out_cos": 0.999999, "block_rel": 1e-4, "tensor_cos": 0.9999, "global_rel": 1e-3}
@@ -118,7 +119,15 @@ def compare_grads(g: Mapping[str, torch.Tensor], ref: Mapping[str, torch.Tensor]
         groups[gk] = groups.get(gk, torch.zeros(8, dtype=torch.float64)) + v
         total = total + v
     tensors = {k: vec_metrics(v) for k, v in per.items()}
-    worst = min(tensors.items(), key=lambda kv: kv[1]["cos"] if not math.isnan(kv[1]["cos"]) else 1.0)
+
+    def cos_key(kv):
+        # a tensor with a non-finite value is the worst one; only a cosine that is undefined because a norm is zero
+        # (finite sums, no direction) is left out of the pick
+        if not all(is_finite(x) for x in per[kv[0]]):
+            return float("-inf")
+        return kv[1]["cos"] if not math.isnan(kv[1]["cos"]) else 1.0
+
+    worst = min(tensors.items(), key=cos_key)
     return {
         "global": vec_metrics(total),
         "groups": {k: vec_metrics(v) for k, v in sorted(groups.items())},
@@ -918,13 +927,22 @@ def evaluate(draws: Sequence[Dict[str, Any]], accumulate: Optional[Dict[str, Any
         "tensor_cos": 1.0,
         "global_rel": 0.0,
     }
-    for d in draws:
+    for i, d in enumerate(draws):
         m = d["m1"]
-        worst["loss_rel"] = max(worst["loss_rel"], m["loss_rel"])
-        worst["out_cos"] = min(worst["out_cos"], m["out_cos"])
-        worst["block_rel"] = max(worst["block_rel"], max(m["block_rel"]))
-        worst["tensor_cos"] = min(worst["tensor_cos"], m["grads"]["min_tensor_cos"][1])
-        worst["global_rel"] = max(worst["global_rel"], m["grads"]["global"]["rel"])
+        metrics = {
+            "loss_rel": m["loss_rel"],
+            "out_cos": m["out_cos"],
+            "block_rel": m["block_rel"],
+            "tensor_cos": m["grads"]["min_tensor_cos"][1],
+            "global_rel": m["grads"]["global"]["rel"],
+        }
+        # a metric that is not finite fails M1, and stays in the worst case below (max / min would drop a nan)
+        m1_fail += [f"draw {d.get('label', i)}: {k} is not finite" for k in nonfinite(metrics)]
+        worst["loss_rel"] = worst_max(worst["loss_rel"], metrics["loss_rel"])
+        worst["out_cos"] = worst_min(worst["out_cos"], metrics["out_cos"])
+        worst["block_rel"] = worst_max(worst["block_rel"], *metrics["block_rel"])
+        worst["tensor_cos"] = worst_min(worst["tensor_cos"], metrics["tensor_cos"])
+        worst["global_rel"] = worst_max(worst["global_rel"], metrics["global_rel"])
     for k in ("loss_rel", "block_rel", "global_rel"):
         if not worst[k] <= M1[k]:
             m1_fail.append(f"{k} {worst[k]:.3e} > {M1[k]:.0e}")

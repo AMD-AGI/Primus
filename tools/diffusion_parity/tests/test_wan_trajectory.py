@@ -467,6 +467,61 @@ def test_holm_and_group_deficit_flags():
     assert v["loss_error"]["ratio"]["mean"] == pytest.approx(2 / 3)  # |0.002| / |0.003|
 
 
+def _m1_draw(label, **bad):
+    m1 = {
+        "loss_rel": 0.0,
+        "out_cos": 1.0,
+        "block_rel": [0.0, 0.0],
+        "grads": {"min_tensor_cos": ["w", 1.0], "global": {"rel": 0.0}},
+    }
+    for key, value in bad.items():
+        if key == "tensor_cos":
+            m1["grads"]["min_tensor_cos"][1] = value
+        elif key == "global_rel":
+            m1["grads"]["global"]["rel"] = value
+        elif key == "block_rel":
+            m1["block_rel"][1] = value
+        else:
+            m1[key] = value
+    return {"label": label, "m1": m1}
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf")], ids=["nan", "inf"])
+@pytest.mark.parametrize("metric", ["loss_rel", "out_cos", "block_rel", "tensor_cos", "global_rel"])
+@pytest.mark.parametrize("draw", [0, 2], ids=["first_draw", "last_draw"])
+def test_m1_fails_a_draw_with_a_non_finite_metric(metric, bad, draw):
+    """``max(0.0, nan)`` is 0.0 and ``min(1.0, nan)`` is 1.0, so a nan draw never became the worst case and M1 passed."""
+    from diffusion_parity import wan_census as wc
+
+    draws = [_m1_draw(f"d{i}", **({metric: bad} if i == draw else {})) for i in range(3)]
+    res = wc.evaluate(draws)["M1"]
+    assert res["pass"] is False
+    assert f"draw d{draw}: {metric} is not finite" in res["failures"]
+    assert not math.isfinite(
+        res["worst"][metric]
+    )  # the report shows the bad value, not the best of the others
+    assert wc.evaluate([_m1_draw(f"d{i}") for i in range(3)])["M1"]["pass"] is True  # control
+
+
+def test_the_worst_tensor_is_one_with_a_non_finite_gradient_and_a_zero_gradient_is_not():
+    from diffusion_parity import wan_census as wc
+
+    ones = torch.ones(8)
+    ref = {"a": ones.clone(), "b": ones.clone(), "c": ones.clone(), "zero": torch.zeros(4)}
+    cand = {"a": ones.clone(), "b": ones.clone(), "c": ones.clone(), "zero": torch.zeros(4)}
+    clean = wc.compare_grads(cand, ref)
+    assert clean["min_tensor_cos"][1] == pytest.approx(1.0) and clean["min_tensor_cos"][0] != "zero"
+    cand["b"][3] = float(
+        "nan"
+    )  # its cosine is nan: it used to be treated as 1.0 and lost to "a" (the first of the ties)
+    bad = wc.compare_grads(cand, ref)
+    name, cos = bad["min_tensor_cos"]
+    assert name == "b" and math.isnan(cos)
+    assert (
+        wc.evaluate([dict(_m1_draw("d0"), m1={**_m1_draw("d0")["m1"], "grads": bad})])["M1"]["pass"] is False
+    )
+
+
 def test_tail_probes_are_excluded_from_the_statistics():
     from diffusion_parity import wan_census as wc
 
