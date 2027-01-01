@@ -63,6 +63,10 @@ class PrimusQwenImageTransformer(PrimusDiffusionModel, QwenImageTransformer2DMod
         fp8=True,
         lora=True,
     )
+    # No ``primus_diffusion_validation.decode`` family: ``flux`` decodes FLUX.1's 16-channel VAE latents and ``wan`` the Wan
+    # pipeline; Qwen-Image's packed latents need its own pipeline's decode, which this path does not wire. A ``decode``
+    # request is refused at the start of the run (``ValidationSampler._check_decode``), not at the first sample.
+    validation_decode_families = ()
 
     def predict(self, latents, timestep, conditioning, guidance=None):
         """``latents`` packed ``[B, N, 4*C]``; ``timestep`` ``[B]`` in [0, 1]; ``conditioning`` from the adapter.
