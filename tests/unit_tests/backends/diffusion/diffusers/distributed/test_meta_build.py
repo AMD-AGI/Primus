@@ -1017,3 +1017,41 @@ def test_a_partial_checkpoint_snapshot_is_not_a_meta_build_source(tmp_path, monk
     with pytest.raises(ValueError, match="local safetensors checkpoint directory") as err:
         mb.pretrained_on_meta(cls, str(tmp_path), None, torch.float32, "meta")
     assert shards[-1].name in str(err.value)
+
+
+def test_two_slice_ranks_log_the_names_of_the_whole_models_moe_layers(fresh_options):
+    """The two stages of a 2-stage slice of the token-choice Nucleus model each run the load-balance callback on the gates they
+    hold: together they log the names the whole model logs, and no name twice (each stage numbered its layers from 0 before).
+    """
+    from primus.backends.diffusion.diffusers.distributed import ep_token_choice as tc
+    from tests.unit_tests.backends.diffusion.diffusers.distributed.test_ep_token_choice import (
+        _load,
+    )
+
+    _load(primus_diffusion_moe={"router": "token_choice", "metrics": "detailed"})
+    arch = dict(NUCLEUS_ARCH, num_layers=6)  # block 0 is dense: MoE layers 0..4 are blocks 1..5
+
+    def build(rank=None):
+        model = PrimusNucleusMoEImageTransformer.load({"arch": arch, "seed": SEED}, torch.float32, meta=True)
+        model.to_token_choice(top_k=2, shared_expert=True)
+        if rank is not None:
+            model = build_virtual_stage(model, 2, 1, rank)
+        return mb.materialize(model, "cpu").train()
+
+    def layer_names(model):
+        cb = tc.TokenChoiceCallback()
+        trainer = SimpleNamespace(engine=SimpleNamespace(module=model), grad_accum=1)
+        cb.on_train_begin(trainer)
+        cb.on_step_begin(trainer, 1)
+        for gate in cb._gates:
+            gate(torch.randn(30, gate.weight.shape[1], generator=torch.Generator().manual_seed(1)))
+        cb.on_optimizer_step(trainer, 1)
+        metrics = {}
+        cb.on_step_end(trainer, 1, metrics)
+        return sorted(n for n in metrics if n.endswith("/tokens"))
+
+    whole = layer_names(build())
+    first, second = layer_names(build(0)), layer_names(build(1))
+    assert whole == [f"moe/layer_{i}/tokens" for i in range(5)]
+    assert not set(first) & set(second), (first, second)
+    assert sorted(first + second) == whole
