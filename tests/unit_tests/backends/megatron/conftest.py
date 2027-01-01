@@ -21,12 +21,15 @@ from primus.core.utils import logger
 def setup_logger(monkeypatch):
     """Give megatron tests a Primus logger for ``log_rank_0``, and take it away afterwards.
 
-    The Primus ``_logger`` global is ``None`` until configured, so tests that
-    log (e.g. test_warmup_convergence.py) raise ``AttributeError`` without a
-    logger. This fixture removes that ordering dependency without leaking: it
-    only sets the ``_logger`` global (monkeypatch restores it after each test)
-    and leaves loguru's sinks, the root logging handlers and the root level
-    alone. Do not call the real ``logger.setup_logger`` here or in a
+    The Primus ``_logger`` global is ``None`` until configured. Without a
+    logger ``debug``, ``log``, ``log_kv``, ``info``, ``warning``, ``error``,
+    ``debug_with_caller`` and ``log_kv_with_caller`` raise ``AttributeError``
+    (so tests that log, e.g. test_warmup_convergence.py, fail), while
+    ``info_with_caller``, ``warning_with_caller`` and ``error_with_caller``
+    degrade to stdout. This fixture removes that ordering dependency without
+    leaking: it only sets the ``_logger`` global (monkeypatch restores it after
+    each test) and leaves loguru's sinks, the root logging handlers and the
+    root level alone. Do not call the real ``logger.setup_logger`` here or in a
     subdirectory override: it is a once-per-process call that replaces the root
     handlers, sets the root level to NOTSET and keeps a stderr sink, so tests
     that read ``capsys`` / ``caplog`` could fail when they run later in the
