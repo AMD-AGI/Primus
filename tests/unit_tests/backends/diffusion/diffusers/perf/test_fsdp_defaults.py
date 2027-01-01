@@ -188,3 +188,12 @@ def test_blank_reshard_root_after_forward_is_unset_not_false(
     assert by_module(calls)[id(model)][2] is root_reshards
     res = pp.resolve(pp.Facts(fsdp=True), {})
     assert res.items[pp.K_ROOT].source != "explicit"
+
+
+def test_wrap_units_that_are_not_modules_are_refused():
+    class Names(torch.nn.Module):
+        def fsdp_wrap_units(self):
+            return ["blocks.0", "blocks.1"]
+
+    with pytest.raises(TypeError, match="must return nn.Module objects"):
+        fsdp._units(Names(), "fsdp_wrap_units")

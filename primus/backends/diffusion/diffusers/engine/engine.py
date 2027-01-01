@@ -57,6 +57,8 @@ from primus.backends.diffusion.diffusers.sync_free.device_metrics import (
 LORA_ORDER = LORA_SLOT
 
 _LOG = logging.getLogger(__name__)
+#: key of the pipeline layout record in a checkpoint's ``extra`` state (``trainer_state.pt``), written by a pipeline run
+PP_LAYOUT_KEY = "pp_layout"
 
 
 def _fsync_file(path: str) -> None:
@@ -69,6 +71,13 @@ def _fsync_file(path: str) -> None:
         os.fsync(fd)
     finally:
         os.close(fd)
+
+
+def _providers_file(local_path: str, dp_rank: int, pp_rank: int = 0) -> str:
+    """The provider-state file of one data-parallel group and pipeline stage. Stage 0, and every run without a
+    pipeline, keeps the name ``providers_dp<k>.pt`` checkpoints have always had; a later stage ``s`` adds ``_pp<s>``.
+    """
+    return os.path.join(local_path, f"providers_dp{dp_rank}{f'_pp{pp_rank}' if pp_rank else ''}.pt")
 
 
 def _fsync_dir(path: str) -> None:
@@ -297,6 +306,12 @@ def _record_stock_class_name(path: str, model: Any) -> None:
 
 
 class DiffusersEngine:
+    #: debug callable ``(engine, stage)`` at ``optimizer_step`` ('pre_sync' / 'post_sync': before / after the TP-replica
+    #: gradient average; before the norm and the clip). Set by the gradient debugging tool (tools/diffusion/grad_probe.py).
+    grad_probe: Optional[Any] = None
+    #: the dynamo graph-break counter is read once, at the first optimizer step (:meth:`_check_compile_breaks_once`)
+    _compile_breaks_checked: bool = False
+
     def __init__(
         self,
         model: PrimusDiffusionModel,
@@ -349,6 +364,12 @@ class DiffusersEngine:
             None  #: device bool of the latest sync-free optimizer step
         )
 
+    def aux_loss_scale(self, grad_accum: int) -> float:
+        """The factor ``AuxLossAutoScaler`` sends into a router's auxiliary loss, so that the aux gradient is weighted exactly like the
+        gradient of a micro-batch's main loss (``1 / grad_accum``). A pipeline engine overrides it (its schedule divides again).
+        """
+        return 1.0 / max(1, int(grad_accum))
+
     # ------------------------------------------------------------------ build
     def _require_mesh_when_distributed(self) -> None:
         """Several ranks and no parallel mesh would leave every rank training its own replica: no data-parallel
@@ -380,7 +401,7 @@ class DiffusersEngine:
             model.requires_grad_(True)
         model = self.extension_points.build_model(model, cfg, min_order=LORA_ORDER + 1)
         self.module = model.to(cfg.device)
-        params = [p for p in self.module.parameters() if p.requires_grad]
+        params = self._trainable_parameters()
         if not params:
             raise ValueError("no trainable parameters")
         if self._is_ddp() and self.sampler is not None:
@@ -436,6 +457,11 @@ class DiffusersEngine:
             raise ValueError(f"unknown lr_scheduler {cfg.lr_scheduler!r}")
         self.lr_scheduler = torch.optim.lr_scheduler.LambdaLR(self.optimizer, fn)
         self._initialized = True
+
+    def _trainable_parameters(self) -> list:
+        """The parameters the optimizer updates (and the clip and the checkpoint cover): the model's trainable ones. An engine whose
+        trainable parameters are not the model's own objects at this point overrides it."""
+        return [p for p in self.module.parameters() if p.requires_grad]
 
     def _decide_fold(self, params) -> bool:
         """Whether the clip folds into the optimizer step; a failed safety condition pins it off with a note."""
@@ -557,9 +583,9 @@ class DiffusersEngine:
         return torch.distributed.group.WORLD if torch.distributed.is_initialized() else None
 
     def is_mp_src_rank_with_outputs(self) -> bool:
-        """True on one rank per model-parallel group: the ranks of a CP group hold the same outputs."""
+        """True on one rank per model-parallel group: the ranks of a CP x TP group hold the same outputs."""
         pm = self._pmesh()
-        return pm is None or pm.rank % pm.dims.cp == 0
+        return pm is None or pm.dims.is_mp_src(pm.rank)
 
     @contextlib.contextmanager
     def train_mode(self, **kwargs: Any):
@@ -587,7 +613,47 @@ class DiffusersEngine:
     def optimizer_zero_grad(self) -> None:
         self.optimizer.zero_grad(set_to_none=True)
 
+    def sync_tp_replicated_grads(self) -> int:
+        """Combine the TP-replicated parameters' gradients over the TP group: averaged, or summed for the parameters that
+        hold a partial gradient (see ``tp.sync_tp_replicated_grads``); a
+        no-op without tensor parallelism. Called by ``optimizer_step`` before the norm and the clip."""
+        from primus.backends.diffusion.diffusers.distributed.state import (
+            get_parallel_mesh,
+        )
+        from primus.backends.diffusion.diffusers.distributed.tp import (
+            sync_tp_replicated_grads,
+        )
+
+        pmesh = get_parallel_mesh()
+        group = None if pmesh is None else pmesh.tp_group
+        if group is None:
+            return 0
+        return sync_tp_replicated_grads(self.module, group)
+
+    def _check_compile_breaks_once(self) -> None:
+        """Rank 0 warns, once, at the first optimizer step of a compiled run (every compile of the first step has happened), when dynamo
+        counted a graph break other than a MoE layer run eagerly. The pipeline engine does the same after its second schedule step.
+        """
+        if self._compile_breaks_checked:
+            return
+        self._compile_breaks_checked = True
+        from primus.backends.diffusion.diffusers.compile.config import CompileConfig
+
+        rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
+        if CompileConfig.from_options().enable and rank == 0:
+            from primus.backends.diffusion.diffusers.compile.hook import (
+                warn_unexpected_graph_breaks,
+            )
+
+            warn_unexpected_graph_breaks()
+
     def optimizer_step(self) -> float:
+        self._check_compile_breaks_once()
+        if self.grad_probe is not None:
+            self.grad_probe(self, "pre_sync")
+        self.sync_tp_replicated_grads()
+        if self.grad_probe is not None:
+            self.grad_probe(self, "post_sync")
         params = [p for g in self.optimizer.param_groups for p in g["params"]]
         # clip_grad_norm_ is DTensor-aware (the norm is global over FSDP shards); an infinite max only measures
         max_norm = self.config.max_grad_norm if self.config.max_grad_norm is not None else float("inf")
@@ -595,7 +661,11 @@ class DiffusersEngine:
         if self.fold_grad_clip and self._can_fold(params):
             gn_t, scale = self._norm_and_scale(params, max_norm)
         else:
-            gn_t = torch.nn.utils.clip_grad_norm_(params, max_norm)
+            groups = _mesh_groups(params)
+            if len(groups) > 1:  # parameters on different meshes (see ``_mixed_mesh_clip``)
+                gn_t = _mixed_mesh_clip(groups, max_norm)
+            else:
+                gn_t = torch.nn.utils.clip_grad_norm_(params, max_norm)
         if self.config.sync_free:
             return self._step_on_device(gn_t, scale)
         gn = gn_t
@@ -679,15 +749,24 @@ class DiffusersEngine:
         rec.setdefault("pinned", {})[key] = note
 
     @staticmethod
+    def grad_norm_sq_by_mesh(params) -> torch.Tensor:
+        """The squared global gradient norm as a plain fp32 tensor (see the module function of the same name)."""
+        return grad_norm_sq_by_mesh(params)
+
+    @staticmethod
     def _norm_and_scale(params, max_norm: float):
         """Global gradient norm (the call ``clip_grad_norm_`` makes, so the same value; returned already gathered
         over the shards, a replicated tensor) and the fp32 device scale ``max(1, (norm + 1e-6) / max_norm)`` the
         fused kernel divides the gradients by. Not clipping gives exactly 1.0, a division that changes no bit. The
         fused kernel writes the clipped gradient back into ``p.grad`` (the post-step state equals the explicit
         clip's)."""
-        grads = [p.grad for p in params if p.grad is not None]
-        norm = torch.nn.utils.get_total_norm(grads, 2.0, False, None)
-        full = norm.full_tensor() if hasattr(norm, "full_tensor") else norm
+        groups = _mesh_groups(params)
+        if len(groups) > 1:
+            full = _mixed_mesh_norm(groups)
+        else:
+            grads = [p.grad for p in params if p.grad is not None]
+            norm = torch.nn.utils.get_total_norm(grads, 2.0, False, None)
+            full = norm.full_tensor() if hasattr(norm, "full_tensor") else norm
         if max_norm == float("inf"):
             return full, None  # nothing to clip: no scale at all
         ratio = (full + 1e-6) / max_norm
@@ -891,9 +970,13 @@ class DiffusersEngine:
 
             dtype = ExportConfig.from_options().torch_dtype()
 
-        def cast(t: torch.Tensor) -> torch.Tensor:
+        from primus.backends.diffusion.diffusers.export.exporter import keeps_fp32
+
+        def cast(t: torch.Tensor, name: str = "") -> torch.Tensor:
             t = t.detach()
-            return t.to(dtype) if (dtype is not None and t.is_floating_point()) else t
+            return (
+                t.to(dtype) if (dtype is not None and t.is_floating_point() and not keeps_fp32(name)) else t
+            )
 
         full = self._gather_full_state()  # a collective under FSDP: every rank calls it
         # With several ranks only rank 0 writes (DDP replicas hold the same weights; the others have nothing to add),
@@ -917,23 +1000,23 @@ class DiffusersEngine:
             else:  # sharded: PEFT would save DTensors, so write the gathered adapter itself
                 self.module.peft_config["default"].save_pretrained(path)
                 save_file(
-                    {k: cast(v).contiguous().cpu() for k, v in adapter.items()},
+                    {k: cast(v, k).contiguous().cpu() for k, v in adapter.items()},
                     os.path.join(path, "adapter_model.safetensors"),
                 )
             # also the diffusers LoRA layout, which stock `load_lora_adapter` / `load_lora_weights` read
             state = diffusers_lora_names(adapter)
             save_file(
-                {k: cast(v).contiguous().cpu() for k, v in state.items()},
+                {k: cast(v, k).contiguous().cpu() for k, v in state.items()},
                 os.path.join(path, "pytorch_lora_weights.safetensors"),
             )
         elif full is not None or dtype is not None:
             # not sharded but a dtype cast: cast on the host
             if full is not None:  # cast in place, one tensor at a time: the host never holds both copies
                 for k in list(full):
-                    full[k] = cast(full.pop(k)).cpu()
+                    full[k] = cast(full.pop(k), k).cpu()
                 weights = full
             else:
-                weights = {k: cast(v).cpu() for k, v in self.module.state_dict().items()}
+                weights = {k: cast(v, k).cpu() for k, v in self.module.state_dict().items()}
             # diffusers' save_pretrained reads the module's own (sharded) state, so load the gathered tensors
             # into a meta-device copy (assign: no second copy of the weights) and save that
             base = self._base_model()
@@ -1136,10 +1219,11 @@ class DiffusersEngine:
         # the loop step: without a caller-supplied step, applied updates plus skipped steps is that count
         step = self.global_step + self.skipped_steps if global_step is None else global_step
         os.makedirs(local_path, exist_ok=True)
-        if pm is not None and pm.rank % pm.dims.cp == 0:
-            # provider state (noise generator, data position) differs per data-parallel rank; the ranks of a CP
-            # group share it, so one of them writes it
-            providers = os.path.join(local_path, f"providers_dp{pm.dp_rank}.pt")
+        if pm is not None and pm.dims.is_state_writer(pm.rank):
+            # provider state (noise generator, process-wide generators, data position) differs per data-parallel
+            # rank and, where a pipeline has stages that draw different amounts, per stage; the CP / TP peers of a
+            # stage share it, so one of them writes it
+            providers = _providers_file(local_path, pm.dp_rank, pm.pp_rank)
             torch.save(extra, providers)
             _fsync_file(providers)
         if not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0:
@@ -1149,6 +1233,9 @@ class DiffusersEngine:
                     "engine_step": self.global_step,
                     # data-parallel size of the writer: a rank at or above it has no state of its own on resume
                     "dp_size": 1 if pm is None else pm.dp_size,
+                    # one provider file per data-parallel group and pipeline stage (``providers_dp<k>[_pp<s>].pt``):
+                    # a stage's file missing from such a checkpoint is an error, not a fallback to stage 0's
+                    "providers_per_stage": pm is not None,
                     "skipped_steps": self.skipped_steps,
                     "scheduler": self.lr_scheduler.state_dict(),
                     "extra": extra,
@@ -1276,6 +1363,7 @@ class DiffusersEngine:
         # weights_only: these files hold tensors, numbers, strings and plain containers, so a checkpoint directory
         # written by someone else cannot unpickle code. A state provider must return the same kinds of values.
         meta = torch.load(os.path.join(local_path, "trainer_state.pt"), weights_only=True)
+        self._refuse_pipeline_checkpoint(local_path, meta)
         check = getattr(self._base_model(), "check_resume_state", None)
         if check is not None:  # a checkpoint of another expert / setting fails before any state is applied
             check(meta.get("model_runtime"))
@@ -1299,8 +1387,9 @@ class DiffusersEngine:
 
         reassert_impl(self.optimizer, self.optimizer_impl)
         pm = self._pmesh()
-        own = os.path.join(local_path, f"providers_dp{pm.dp_rank}.pt") if pm is not None else None
-        if own and os.path.exists(own):  # this data-parallel rank's own generator / data position
+        own = self._own_providers_file(local_path, pm, meta)
+        # this rank's own (data-parallel group, stage) generators / data position
+        if own and os.path.exists(own):
             meta["extra"] = torch.load(own, weights_only=True)
         elif own and self._no_state_of_its_own(meta, pm, local_path):
             # more data-parallel ranks than wrote this checkpoint: ``meta["extra"]`` is rank 0's, so taking its
@@ -1320,6 +1409,50 @@ class DiffusersEngine:
         self._dev_applied, self._dev_attempts, self.last_step_ok = None, 0, None
         self._compare_perf_policy(meta.get("perf_policy"))
         return meta
+
+    def _refuse_pipeline_checkpoint(self, local_path: str, meta: Dict[str, Any]) -> None:
+        """A checkpoint written by a pipeline run holds stage-local names and per-stage optimizer groups: a run
+        without a pipeline cannot load it. Refuse it with the layout message, before the distributed checkpoint load
+        fails on a key. The pipeline engine checks the layout itself."""
+        saved = (meta.get("extra") or {}).get(PP_LAYOUT_KEY)
+        if saved is not None:
+            raise ValueError(
+                f"{local_path} was written with another pipeline layout and cannot be resumed here: "
+                f"pp: checkpoint {saved.get('pp')} vs this run 1 "
+                "(a PP checkpoint resumes only under the same pp_size, block split and data-parallel size)"
+            )
+
+    @staticmethod
+    def _own_providers_file(local_path: str, pm: Any, meta: Dict[str, Any]) -> Optional[str]:
+        """The provider-state file this rank loads: its pipeline stage's own.
+
+        A checkpoint written since each stage kept its own says so (``providers_per_stage`` in ``trainer_state.pt``):
+        a stage's file missing from it is an error, because the checkpoint is incomplete or was copied in part, and the
+        rank would otherwise continue another stage's stream. A checkpoint from before has only the data-parallel
+        rank's file (stage 0's state): a later stage then continues that stream, with a warning."""
+        if pm is None:
+            return None
+        staged = _providers_file(local_path, pm.dp_rank, pm.pp_rank)
+        base = _providers_file(local_path, pm.dp_rank)
+        if os.path.exists(staged):
+            return staged
+        if meta.get("providers_per_stage"):
+            if DiffusersEngine._no_state_of_its_own(meta, pm, local_path):
+                return staged  # more data-parallel ranks than wrote it: the caller keeps this rank's own generator
+            raise FileNotFoundError(
+                f"{local_path} records one provider state per data-parallel group and pipeline stage, and "
+                f"{os.path.basename(staged)} (data-parallel group {pm.dp_rank}, stage {pm.pp_rank}) is missing: the "
+                "checkpoint is incomplete or was copied in part. Restore the file or resume from another checkpoint"
+            )
+        if staged != base and os.path.exists(base):
+            _LOG.warning(
+                "%s has no provider state for pipeline stage %d (it was written before each stage kept its own): "
+                "this rank continues stage 0's process-wide random streams, so its draws after the resume are not "
+                "those of an uninterrupted run",
+                local_path, pm.pp_rank,
+            )  # fmt: skip
+            return base
+        return staged
 
     @staticmethod
     def _no_state_of_its_own(meta: Dict[str, Any], pm: Any, local_path: str) -> bool:
@@ -1356,6 +1489,47 @@ class DiffusersEngine:
             )
 
 
+def _mesh_groups(params) -> Dict[Any, list]:
+    """Parameters with a gradient grouped by the device mesh of the gradient (``None``: a plain tensor). One group is the
+    ordinary case (FSDP2 only, or no sharding); parameters sharded on different meshes (for example experts on
+    ``(ep_shard, ep)`` and the rest on ``dp_shard_cp``) have norms that ``torch.stack`` refuses to combine."""
+    groups: Dict[Any, list] = {}
+    for p in params:
+        if p.grad is not None:
+            groups.setdefault(getattr(p.grad, "device_mesh", None), []).append(p)
+    if None in groups and len(groups) > 1:
+        raise ValueError(
+            "gradient clipping found plain tensor gradients next to DTensor gradients: a plain gradient has no mesh, so "
+            "its norm would be rank-local while the others are global (shard every trainable parameter, or freeze the rest)"
+        )
+    return groups
+
+
+def _group_norm_sq(groups) -> torch.Tensor:
+    """The sum over the mesh groups of the squared 2-norm of the group's gradients, as a plain fp32 0-dim tensor: each
+    group's norm is gathered to a plain tensor (a DTensor norm is a ``_NormPartial``; ``full_tensor`` reduces it over
+    the group's own mesh)."""
+    sq = []
+    for group in groups.values():
+        n = torch.nn.utils.get_total_norm([p.grad for p in group], 2.0, False, None)
+        sq.append((n.full_tensor() if hasattr(n, "full_tensor") else n).float().pow(2))
+    return torch.stack(sq).sum()
+
+
+def _mixed_mesh_norm(groups) -> torch.Tensor:
+    """The global 2-norm over parameters on several meshes: the root of the sum of the groups' squared norms."""
+    return _group_norm_sq(groups).sqrt()
+
+
+def _mixed_mesh_clip(groups, max_norm: float) -> torch.Tensor:
+    """``clip_grad_norm_`` for gradients on several meshes: the global norm, then every group scaled by the same
+    coefficient ``min(1, max_norm / (norm + 1e-6))`` (the stock formula). Returns the (plain) norm."""
+    total = _mixed_mesh_norm(groups)
+    for group in groups.values():
+        torch.nn.utils.clip_grads_with_norm_(list(group), max_norm, total)
+    return total
+
+
 #: Batch keys whose floating tensors are never cast to the model dtype: a timestep, a guidance value and a sigma
 #: are positions on a continuous scale, and bf16 rounds them (0.123456 becomes 0.12353515625) before the model, the
 #: noise schedule or the loss weights read them.
@@ -1383,3 +1557,10 @@ def _to_device(batch: Batch, device: str, dtype: Optional[torch.dtype] = None) -
         return v
 
     return {k: move(v, k in KEEP_PRECISION_KEYS) for k, v in batch.items()}
+
+
+def grad_norm_sq_by_mesh(params) -> torch.Tensor:
+    """The squared global gradient 2-norm of ``params`` as a plain fp32 0-dim tensor, correct for gradients on several
+    device meshes (tensor parallelism). It is the quantity a pipeline-parallel step all-reduces over the stage group
+    before taking the root and calling ``torch.nn.utils.clip_grads_with_norm_``."""
+    return _group_norm_sq(_mesh_groups(params))

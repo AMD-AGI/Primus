@@ -1,0 +1,67 @@
+work_group: ${PRIMUS_TEAM:local}
+user_name: ${PRIMUS_USER:local}
+exp_name: ${PRIMUS_EXP_NAME:wan2.1_t2v_14b_diffusers-zero3_tp2}
+workspace: ${PRIMUS_WORKSPACE:./output}
+
+platform:
+  config: platform_local.yaml
+
+# TP equivalence configs: Wan 2.1 14B, zero3_tp2 (TP case)
+# 200 steps, fixed seed, bf16, Turbo flash attention, non-deterministic backward (TP does not require `deterministic: true`), compile off, conservative policy, activation checkpointing on, memory metrics on: only the sharding / TP setting differs
+# between the files of this directory. Compare runs at EQUAL data-parallel size only (dp = GPUs / tp_size): then the
+# global batch, the per-rank samples and the noise seeds (seed + dp_rank) are identical and the per-step losses differ
+# by reduction order and bf16 only. A TP run on tp x N GPUs is compared with the reference on N GPUs, never with
+# the reference on the same GPU count (that is a different global batch).
+# Launch on 8 GPUs (dp 4; compare with zero3 on 4 GPUs).
+# The TP-replica check (primus_diffusion_metrics.tp_replica_check_steps) logs tp_replica_diff at steps 1, 100 and 200: the largest
+# difference between the TP peers' copies of the replicated parameters (norms, embedders, ...): 0 or bounded.
+modules:
+  pre_trainer:
+    framework: diffusion
+    config: pre_trainer.yaml
+
+    model: wan2.1_t2v_14b_diffusers.yaml
+    overrides:
+      training:
+        steps: ${MAX_STEPS:200}
+        gradient_accumulation_steps: 1
+        output_dir: ${OUTPUT_DIR:./output/wan2.1_t2v_14b_diffusers-zero3_tp2}
+        save_steps: 0
+        seed: 10007
+
+      data:
+        source: ${DATA_SOURCE:latents}
+        path: ${DATASET_PATH:/data/openvid_1m/encoded/wan2.1_t2v_480x832_81f}
+
+      optimizer:
+        lr: 1.0e-5
+        weight_decay: 0.01
+
+      lr_scheduler:
+        type: constant
+
+      parallelism:
+        sp_size: 1
+        tp_size: 2
+
+      primus_diffusion_objective:
+        name: flow_matching
+        profile: wan_reference
+
+      primus_diffusion_parallel:
+        sharding: zero3
+        activation_checkpointing: true
+
+      primus_diffusion_attention:
+        backend: flash
+        deterministic: false
+
+      primus_diffusion_compile:
+        enable: false
+
+      primus_diffusion_perf:
+        policy: conservative
+
+      primus_diffusion_metrics:
+        memory: true
+        tp_replica_check_steps: [1, 100, 200]

@@ -61,6 +61,7 @@ def test_hook_orders_and_discovery(fresh_options):
         AC_HOOK_ORDER,
         FSDP_HOOK_ORDER,
     )
+    from primus.backends.diffusion.diffusers.distributed.tp import TP_HOOK_ORDER
     from primus.backends.diffusion.diffusers.engine.engine import LORA_ORDER
     from primus.backends.diffusion.diffusers.quantization.hook import (
         QUANTIZATION_HOOK_ORDER,
@@ -71,13 +72,14 @@ def test_hook_orders_and_discovery(fresh_options):
         QUANTIZATION_HOOK_ORDER,
         LORA_ORDER,  # applied by the engine between the <= 249 and >= 251 halves
         CP_HOOK_ORDER,
+        TP_HOOK_ORDER,  # after CP, before the AC wrapper and FSDP: FSDP2 shards parameters that are already TP DTensors
         COMPILE_PREPARE_HOOK_ORDER,
         AC_HOOK_ORDER,
         FSDP_HOOK_ORDER,
     ]
 
     chain.append(COMPILE_HOOK_ORDER)  # compile runs after FSDP wrapping
-    assert chain == [100, 200, 250, 260, 290, 300, 400, 500] and chain == sorted(chain)
+    assert chain == [100, 200, 250, 260, 270, 290, 300, 400, 500] and chain == sorted(chain)
     # the registered hooks, strictly, in a fresh interpreter (other tests in this process swap the registry's contents)
     code = (
         "from primus.backends.diffusion.diffusers import components\n"
@@ -90,10 +92,26 @@ def test_hook_orders_and_discovery(fresh_options):
         ("attention", 100),
         ("quantization", 200),
         ("context_parallel", 260),
+        ("tensor_parallel", 270),
+        (
+            "token_choice_layer_swap",
+            271,
+        ),  # first of the MoE hooks: the swapped layers are what 272-275 act on
+        ("expert_choice_bmm_ep1", 272),
+        ("token_choice_expert_backend", 273),
+        ("moe_router_fp32", 274),
+        ("expert_parallel", 275),
         ("compile_prepare", 290),
         ("activation_checkpointing", 300),
+        ("pipeline_parallel", 350),
+        ("pipeline_slice", 350),
+        ("expert_parallel_fsdp", 390),
         ("fsdp", 400),
+        ("pipeline_slice_fsdp", 400),  # registered between the FSDP and DDP hooks (distributed/register.py)
         ("ddp", 400),
+        # a meta-built stage is allocated and filled last: after the pipeline trim and the FSDP / DDP wrapping (4xx) that run on the meta
+        # model, before compile (500), which wants real parameters
+        ("meta_materialize", 450),
         ("compile", 500),
     ]
 
@@ -134,11 +152,29 @@ def test_capability_requests_are_merged_from_every_hook(fresh_options):
     for hook in (AttentionBuildHook(), QuantizationBuildHook(), Plain()):
         ext.add_model_build_hook(hook)
     components.load_all()
-    assert ext.capability_requests(None) == {"fp8": False, "mx": False, "mxfp8": False, "mxfp4": False}
+    assert ext.capability_requests(None) == {
+        "fp8": False,
+        "mx": False,
+        "mxfp8": False,
+        "mxfp6": False,
+        "mxfp4": False,
+    }
     fresh_options.load({"primus_diffusion_attention": {"backend": "fp8"}})
-    assert ext.capability_requests(None) == {"fp8": True, "mx": False, "mxfp8": False, "mxfp4": False}
+    assert ext.capability_requests(None) == {
+        "fp8": True,
+        "mx": False,
+        "mxfp8": False,
+        "mxfp6": False,
+        "mxfp4": False,
+    }
     fresh_options.load({"primus_diffusion_precision": {"linear": "mxfp8"}})
-    assert ext.capability_requests(None) == {"fp8": False, "mx": True, "mxfp8": True, "mxfp4": False}
+    assert ext.capability_requests(None) == {
+        "fp8": False,
+        "mx": True,
+        "mxfp8": True,
+        "mxfp6": False,
+        "mxfp4": False,
+    }
     fresh_options.load(
         {
             "primus_diffusion_attention": {"backend": "fp8"},
@@ -149,13 +185,20 @@ def test_capability_requests_are_merged_from_every_hook(fresh_options):
         "fp8": True,
         "mx": True,
         "mxfp8": False,
+        "mxfp6": False,
         "mxfp4": True,
     }  # band in tw_fp8 runs FP8 kernels
     fresh_options.load(
         {"primus_diffusion_precision": {"linear": "mxfp4", "mxfp4_sensitive_layers": True,
                                         "mxfp4_sensitive_precision": "bf16"}}
     )  # fmt: skip
-    assert ext.capability_requests(None) == {"fp8": False, "mx": True, "mxfp8": False, "mxfp4": True}
+    assert ext.capability_requests(None) == {
+        "fp8": False,
+        "mx": True,
+        "mxfp8": False,
+        "mxfp6": False,
+        "mxfp4": True,
+    }
 
 
 def test_precision_state_is_recorded_and_a_changed_mode_warns_on_resume(fresh_options, caplog):
@@ -189,10 +232,10 @@ def test_precision_section_validates_and_requests_reach_the_capability_check(fre
         fresh_options.load({"primus_diffusion_precision": {"linear": linear}})
         return Precision.from_options().capability_requests()
 
-    assert requests("bf16") == {"fp8": False, "mx": False, "mxfp8": False, "mxfp4": False}
-    assert requests("fp8") == {"fp8": True, "mx": False, "mxfp8": False, "mxfp4": False}
-    assert requests("mxfp8") == {"fp8": False, "mx": True, "mxfp8": True, "mxfp4": False}
-    assert requests("mxfp4") == {"fp8": False, "mx": True, "mxfp8": False, "mxfp4": True}
+    assert requests("bf16") == {"fp8": False, "mx": False, "mxfp8": False, "mxfp6": False, "mxfp4": False}
+    assert requests("fp8") == {"fp8": True, "mx": False, "mxfp8": False, "mxfp6": False, "mxfp4": False}
+    assert requests("mxfp8") == {"fp8": False, "mx": True, "mxfp8": True, "mxfp6": False, "mxfp4": False}
+    assert requests("mxfp4") == {"fp8": False, "mx": True, "mxfp8": False, "mxfp6": False, "mxfp4": True}
 
     from primus.backends.diffusion.diffusers.models.flux.model import (
         PrimusFluxTransformer,
@@ -206,8 +249,9 @@ def test_precision_section_validates_and_requests_reach_the_capability_check(fre
 
     for linear in ("fp8", "mxfp8", "mxfp4"):  # Flux declares fp8 and mx
         registry.validate_requests(PrimusFluxTransformer, requests(linear))
+    registry.validate_requests(PrimusFluxTransformer, {"cp": 2, **requests("fp8")})  # and cp
     with pytest.raises(registry.RegistryError):  # but not what it has not tested
-        registry.validate_requests(PrimusFluxTransformer, {"cp": 2, **requests("fp8")})
+        registry.validate_requests(PrimusFluxTransformer, {"ep": 2, **requests("fp8")})
     registry.validate_requests(PrimusWanTransformer, {"cp": 2, "lora": True, **requests("mxfp4")})
     registry.validate_requests(PrimusWanTransformer, requests("fp8"))
     registry.validate_requests(PrimusQwenImageTransformer, requests("fp8"))

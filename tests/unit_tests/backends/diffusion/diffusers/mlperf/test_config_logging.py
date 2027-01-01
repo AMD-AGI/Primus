@@ -143,6 +143,7 @@ def test_objective_options_the_mlperf_objective_ignores_are_refused(fresh_option
         ("mxfp8", "fp8", True, "float32", ("fp8", "fp8", "bfloat16")),
         ("mxfp4", "flash", True, "float32", ("mxfp4", "bfloat16", "bfloat16")),
         ("mxfp4", "flash", False, "float32", ("mxfp4", "bfloat16", "fp32")),
+        ("mxfp6", "flash", True, "float32", ("mxfp6", "bfloat16", "bfloat16")),
     ],
 )
 def test_lowest_precisions_are_derived_from_the_run_options(linear, attn, bf16_ag, dtype, want):
@@ -151,6 +152,12 @@ def test_lowest_precisions_are_derived_from_the_run_options(linear, attn, bf16_a
     assert set(got.values()) <= ml.ALLOWED_NUMERICAL_PRECISIONS
     with pytest.raises(ValueError, match="unknown"):
         ml.derived_precisions("int3", "flash", True)
+
+
+def test_an_mxfp4_backward_makes_mxfp4_the_lowest_linear_precision():
+    got = ml.derived_precisions("mxfp6", "flash", True, "float32", "mxfp4")
+    assert got["linear"] == "mxfp4" and set(got.values()) <= ml.ALLOWED_NUMERICAL_PRECISIONS
+    assert {"mxfp6_backward", "mxfp6_backend"} <= ml.UNDERSTOOD_KEYS["primus_diffusion_precision"]
 
 
 def test_an_unknown_parameter_dtype_is_refused_not_guessed():
@@ -323,3 +330,21 @@ def test_models_flux_alone_does_not_register_the_callback():
         capture_output=True, text=True,
     )  # fmt: skip
     assert "ok" in out.stdout, out.stderr[-2000:]
+
+
+def test_the_disclosure_reports_the_mesh_tp_and_cp_degrees_not_a_constant():
+    from types import SimpleNamespace
+
+    from primus.backends.diffusion.diffusers.distributed.mesh import resolve_dims
+    from primus.backends.diffusion.diffusers.distributed.state import set_parallel_mesh
+    from primus.backends.diffusion.diffusers.mlperf.callback import parallelism_degrees
+
+    try:
+        set_parallel_mesh(None)
+        assert parallelism_degrees() == (1, 1)
+        set_parallel_mesh(SimpleNamespace(dims=resolve_dims(8, tp=2, cp=2)))
+        assert parallelism_degrees() == (2, 2)
+        set_parallel_mesh(SimpleNamespace(dims=resolve_dims(8, tp=4)))
+        assert parallelism_degrees() == (4, 1)
+    finally:
+        set_parallel_mesh(None)

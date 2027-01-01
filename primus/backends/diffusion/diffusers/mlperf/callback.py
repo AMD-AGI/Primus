@@ -107,6 +107,14 @@ def _base_seed(trainer: Any) -> int:
     return int(trainer.data.dropout_seed)
 
 
+def parallelism_degrees():
+    """``(tensor, context)`` parallel degrees of the run's mesh for the MLPerf disclosure; ``(1, 1)`` without a mesh."""
+    from primus.backends.diffusion.diffusers.distributed.state import get_parallel_mesh
+
+    pmesh = get_parallel_mesh()
+    return (pmesh.dims.tp, pmesh.dims.cp) if pmesh is not None else (1, 1)
+
+
 class MLPerfCallback(BaseStepCallback):
     priority = 60  #: after resilience (50), before metrics (100): the metrics see ``eval_loss``
 
@@ -311,6 +319,7 @@ class MLPerfCallback(BaseStepCallback):
             # rank the mode stays in the options but is inert (nothing is gathered), so the fp32 params are the comm dtype.
             fsdp_options.bf16_gather_mode_from_options() != "off" and bool(trainer.engine._is_fsdp()),
             param_dtype,
+            Precision.from_options().mxfp6_backward,
         )
 
     def _check_run(self, trainer: Any, cfg: MlperfConfig) -> None:
@@ -326,6 +335,29 @@ class MLPerfCallback(BaseStepCallback):
                 f"MLPerf mode does not resume: the loop restored a checkpoint (step {trainer.step}) and the log would "
                 "claim a fresh run with a nonzero samples_count; set checkpoint.resume: false and start from an empty "
                 "output_dir"
+            )
+        from primus.backends.diffusion.diffusers.distributed.state import (
+            get_parallel_mesh,
+        )
+
+        pmesh = get_parallel_mesh()
+        tp = int(pmesh.dims.tp) if pmesh is not None else 1
+        if tp > 1:
+            raise ValueError(
+                f"MLPerf mode does not support tensor parallelism (parallelism.tp_size {tp}): tensor parallelism is "
+                "experimental and the warm-up gradient clip is not mesh-aware; run with tp_size: 1"
+            )
+        pp = int(pmesh.dims.pp) if pmesh is not None else 1
+        if pp > 1:
+            raise ValueError(
+                f"MLPerf mode does not support pipeline parallelism (parallelism.pp_size {pp}): the log discloses "
+                "pipeline_parallelism 1 and the gradient accounting is the data-parallel one; run with pp_size: 1"
+            )
+        ep = int(pmesh.dims.ep) if pmesh is not None else 1
+        if ep > 1:
+            raise ValueError(
+                f"MLPerf mode does not support expert parallelism (parallelism.ep_size {ep}): the log discloses "
+                "expert_parallelism 1; run with ep_size: 1"
             )
         if engine.config.autocast_dtype != torch.bfloat16:
             raise ValueError(
@@ -440,16 +472,12 @@ class MLPerfCallback(BaseStepCallback):
         self.mbs = int(trainer.data.cfg.batch_size)
         self.eval_freq_steps = max(1, math.ceil(cfg.eval_interval_samples / self._gbs()))
         self._check_run(trainer, cfg)
-        from primus.backends.diffusion.diffusers.distributed.state import (
-            get_parallel_mesh,
-        )
-
-        pmesh = get_parallel_mesh()
+        tp_degree, cp_degree = parallelism_degrees()
         self.disclosure = mllog_utils.disclosure(
             precisions=self._precisions(trainer),
-            tensor_parallelism=1,
+            tensor_parallelism=tp_degree,
             pipeline_parallelism=1,
-            context_parallelism=pmesh.dims.cp if pmesh is not None else 1,
+            context_parallelism=cp_degree,
             expert_parallelism=1,
             micro_batch_size=self.mbs,
             config_filename=cfg.config_filename,

@@ -6,7 +6,7 @@
 
 """The diffusers package does not depend on the native diffusion backend: no import statement reaches
 ``primus.backends.diffusion`` outside ``primus.backends.diffusion.diffusers``, and importing every module of the
-package loads no native module."""
+package loads no native module (the parity tools that compare against native live in ``tools/diffusion_parity``)."""
 
 import ast
 import json

@@ -8,7 +8,8 @@
 """FP8 / MXFP8 / MXFP4 swap on CPU with a fake backend (no Primus-Turbo, no GPU).
 
 The Turbo linears themselves are tested in ``test_turbo_numerics.py`` (padding, compute dtype, the backward recipes against
-a fake Primus-Turbo on CPU, and the FP8 / MXFP8 / MXFP4 linears against bf16 on a gfx950 GPU).
+a fake Primus-Turbo on CPU, and the FP8 / MXFP8 / MXFP4 linears against bf16 on a gfx950 GPU). The precision gate is in
+tests/integration_tests/backends/diffusion/diffusers/quantization/.
 """
 
 import pytest
@@ -546,6 +547,19 @@ def test_a_key_that_no_linear_reads_warns_once(caplog, monkeypatch):
                 "mxfp4_sensitive_layers": True,
             },
             "the FP8 of the sensitive band and the fp8 backward is tensorwise hybrid",
+        ),
+        (  # no MXFP4 linear: the fp8 backward does not run, so the reason does not name it
+            {"linear": "mxfp6", "fp8_format": "hybrid", "mxfp4_backward": "fp8"},
+            "no linear runs fp8 or mxfp8",
+        ),
+        (  # an MXFP4 group next to the MXFP6 linears: the fp8 backward runs
+            {
+                "linear": "mxfp6",
+                "groups": {"attn": "mxfp4"},
+                "fp8_format": "hybrid",
+                "mxfp4_backward": "fp8",
+            },
+            "the FP8 of the fp8 backward is tensorwise hybrid",
         ),
         (  # a bf16 band runs no FP8
             {

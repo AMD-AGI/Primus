@@ -35,11 +35,12 @@ from primus.backends.diffusion.diffusers.resilience.retention import (
 class _RngState:
     """The loop's noise generator and the process-wide generators. The latter feed what the forward pass draws (LoRA
     dropout, any module with dropout), so a resume continues that stream instead of starting it over. One rank of
-    each model-parallel group writes ``providers_dp*.pt`` and the other ranks of the group load that file, so after a
-    resume every rank of the group continues from the writing rank's stream: a rank that drew a different amount than
-    the writer (a pipeline stage, where the layout has stages) does not continue its own stream bitwise. A
-    checkpoint from before the global state was saved has only ``generator``; loading it leaves the global state as
-    it is.
+    each model-parallel group and pipeline stage writes its ``providers_dp*.pt`` file and the other ranks of that
+    stage load it, so after a resume every stage continues its own stream, also when stages draw different amounts.
+    A checkpoint records that (``providers_per_stage``), and a stage's file missing from such a checkpoint is an error.
+    A checkpoint from before, with no record and stage 0's file only, loads: a later stage reads that file, and does
+    not continue its own stream bitwise. A checkpoint from before the global state was saved has only
+    ``generator``; loading it leaves the global state as it is.
     """
 
     name = "rng"
@@ -729,6 +730,11 @@ class TrainerLoop:
                     metrics["grad_norm"] = float("nan")
                 else:
                     grad_norm = self.engine.optimizer_step()
+                    # token-choice gate bias update: after an optimizer step that moved the parameters. The sync loop knows a step
+                    # the engine skipped (non-finite gradient) and does not fire; the sync-free loop cannot know without a host
+                    # read, the hook reads the engine's device ``last_step_ok`` flag and gates its update with it.
+                    if not getattr(self.engine, "_skipped", False):
+                        self.ext.fire_if_present("on_optimizer_step", self, self.step + 1)
                     if sf:
                         ok = self.engine.last_step_ok
                     else:
