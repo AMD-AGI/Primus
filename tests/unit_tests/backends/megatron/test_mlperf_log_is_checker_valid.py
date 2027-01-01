@@ -111,6 +111,7 @@ def _make_ctx(output_file, **overrides):
         context_parallel_size=1,
         expert_model_parallel_size=1,
         transformer_impl="local",
+        fp8="hybrid",  # the switch the fp8 claim below is checked against
         wall_clock_step_timer=False,
         mlperf_submission_org="AMD",
         mlperf_submission_division="closed",

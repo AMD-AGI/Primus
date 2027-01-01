@@ -104,6 +104,7 @@ _FLUX_CLAIMS = dict(
     mlperf_lowest_numerical_precision_in_attn="bfloat16",
     mlperf_lowest_numerical_precision_in_comm="bfloat16",
     mlperf_output_file=os.devnull,
+    fp8="hybrid",  # the switch the fp8 claim above is checked against
 )
 
 

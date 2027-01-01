@@ -18,9 +18,10 @@ A run of a benchmark with a compliance ruleset (``flux1``) states claims its log
 submitted it, how it was configured, at what precision it ran. They come from config keys
 (``mlperf_submission_*``, ``mlperf_lowest_numerical_precision_in_*``, ``mlperf_config_filename``,
 ``mlperf_cache_cleared``, the result file) with no defaults, and the run refuses to start while one is
-missing, on every rank, instead of logging a value the run did not choose. The patch raises before
-anything is logged, but the patch runner only logs an exception of a patch and goes on, so the refusal
-that stops the run is ``validate_mlperf_mode`` in the argument validation.
+missing, on every rank, instead of logging a value the run did not choose. It also refuses a precision
+claim that a switch of the same config contradicts (``bfloat16`` attention with an fp8 attention switch
+on). The patch raises before anything is logged, but the patch runner only logs an exception of a patch
+and goes on, so the refusal that stops the run is ``validate_mlperf_mode`` in the argument validation.
 
 The benchmark name is ``mlperf_benchmark`` (default ``flux1``). The quality target is
 ``target_val_loss`` (an eval loss, lower is better) unless ``mlperf_target_accuracy`` is set:
@@ -68,6 +69,10 @@ _PRECISION_VALUES = frozenset(
     }
 )
 
+# The values above that mean nothing runs below 16 bits. The others (fp8, mxfp6, mxfp4, nvfp4, int8, ...)
+# are narrower.
+_WIDE_PRECISIONS = frozenset({"fp64", "fp32", "tf32", "fp16", "bfloat16", "Graphcore FLOAT 16.16"})
+
 # MLLOG key -> the config key that supplies it
 _PRECISION_KEYS = {
     "lowest_numerical_precision_in_linear": "mlperf_lowest_numerical_precision_in_linear",
@@ -110,6 +115,78 @@ class SubmissionClaims:
 
 def _text(value) -> str:
     return "" if value is None else str(value).strip()
+
+
+def _precision_contradictions(args, precisions: dict) -> list:
+    """The precision claims that a switch in the same config contradicts, each as a sentence.
+
+    A claim is a literal in the recipe, so a derived recipe that changes a switch keeps claiming what the
+    original ran at. For each of the three parts the table below lists the switches that put it below 16
+    bits. A wide claim (``bfloat16``, ``fp32``, ...) with one of them on is refused, and so is ``fp8``
+    with none of them on. With ``fp4`` set the claim must be the format that runs: ``mxfp4`` on the local
+    spec, which never reads ``fp4_recipe``, and the ``fp4_recipe`` format otherwise (a recipe that is not
+    one of the allowed values is not compared). Nothing else is checked: a claim no listed switch backs
+    (``mxfp6``, ``int8``, ``mxfp4`` or ``nvfp4`` without ``fp4``) and the choice between wide values
+    (``bfloat16`` or ``fp32``, which no single switch decides) pass as they are, so a path this table
+    does not know is not refused.
+    Claims outside the allowed set are left to the caller, which reports them.
+    """
+
+    def on(key):
+        return bool(getattr(args, key, None))
+
+    fp8_run, fp4_run = on("fp8"), on("fp4")
+    local_spec = _text(getattr(args, "transformer_impl", None)) == "local"
+    # The local spec runs MXFP4 for any fp4 value and ignores fp4_recipe, whose Megatron default (nvfp4)
+    # reaches the namespace; the transformer_engine spec runs the fp4_recipe format
+    fp4_format = "mxfp4" if local_spec else _text(getattr(args, "fp4_recipe", None))
+    # The local spec builds PrimusTurboLocalAttention, which runs fp8 on this flag alone; the
+    # transformer_engine spec only routes attention through Turbo when use_turbo_attention is on
+    turbo_fp8_attention = on("enable_turbo_attention_float8") and (local_spec or on("use_turbo_attention"))
+    # MLLOG key -> (what the switches are, fp8-class switches, fp4-class switches); switch -> is on
+    rows = {
+        "lowest_numerical_precision_in_linear": (
+            "a low-precision linear path",
+            {"fp8": fp8_run},
+            {"fp4": fp4_run},
+        ),
+        "lowest_numerical_precision_in_attn": (
+            "a switch that selects fp8 attention",
+            {
+                "fp8_dot_product_attention": on("fp8_dot_product_attention"),
+                "fp8_multi_head_attention": on("fp8_multi_head_attention"),
+                "enable_turbo_attention_float8 (local spec or use_turbo_attention)": turbo_fp8_attention,
+            },
+            {},
+        ),
+        # the patch reads these before validate_args and validate_mlperf_mode after it (FSDP2 can reset them)
+        "lowest_numerical_precision_in_comm": (
+            "a low-precision parameter gather",
+            {"fp8_param_gather (with fp8)": on("fp8_param_gather") and fp8_run},
+            {"fp4_param_gather (with fp4)": on("fp4_param_gather") and fp4_run},
+        ),
+    }
+
+    problems = []
+    for mllog_key, (path, fp8_switches, fp4_switches) in rows.items():
+        claim = precisions.get(mllog_key)
+        if claim not in _PRECISION_VALUES:
+            continue
+        config_key = _PRECISION_KEYS[mllog_key]
+        switches = {**fp8_switches, **fp4_switches}
+        active = [name for name, is_on in switches.items() if is_on]
+        fp4_active = [name for name, is_on in fp4_switches.items() if is_on]
+        if active and claim in _WIDE_PRECISIONS:
+            problems.append(f"{config_key}={claim!r} but {', '.join(active)} is on ({path})")
+        elif fp4_active and fp4_format in _PRECISION_VALUES and claim != fp4_format:
+            runs = "and the local spec runs mxfp4" if local_spec else f"with fp4_recipe={fp4_format!r}"
+            problems.append(
+                f"{config_key}={claim!r} but {', '.join(fp4_active)} is on {runs} "
+                "(the lowest precision is that format)"
+            )
+        elif not active and claim == "fp8":
+            problems.append(f"{config_key}={claim!r} but none of {', '.join(switches)} is on")
+    return problems
 
 
 def resolve_submission_claims(args, benchmark: str):
@@ -172,6 +249,7 @@ def resolve_submission_claims(args, benchmark: str):
         if value and value not in _PRECISION_VALUES:
             invalid.append(f"{config_key}={value!r} (one of: {', '.join(sorted(_PRECISION_VALUES))})")
         precisions[mllog_key] = value
+    invalid.extend(_precision_contradictions(args, precisions))
 
     # The log also states values it reads from the training keys: a key that is empty is not made up
     # (an evaluation frequency of 0, a clip norm of 1.0), and a warmup that lr_warmup_iters does not

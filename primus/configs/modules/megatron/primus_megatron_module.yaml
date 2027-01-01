@@ -194,7 +194,10 @@ mlperf_submission_status: onprem     # onprem, cloud or research
 mlperf_cache_cleared: null           # true or false: whether the launcher dropped the page cache before this run
 mlperf_config_filename: null         # the submission's configuration file, as a reviewer finds it in the code package
 # lowest numerical precision the run uses in linear layers, attention and communication: fp64, fp32,
-# tf32, fp16, fp8, mxfp6, nvfp4, mxfp4, bfloat16, int8, uint8, int4, uint4 or "Graphcore FLOAT 16.16"
+# tf32, fp16, fp8, mxfp6, nvfp4, mxfp4, bfloat16, int8, uint8, int4, uint4 or "Graphcore FLOAT 16.16".
+# A claim that a switch of the same config contradicts is refused too (bfloat16 attention with
+# fp8_dot_product_attention on, fp8 linear layers with fp8 unset, ...); the list is in the parameter
+# reference (docs/03-configuration-reference/megatron-parameters.md, "MLPerf logging claims").
 mlperf_lowest_numerical_precision_in_linear: null
 mlperf_lowest_numerical_precision_in_attn: null
 mlperf_lowest_numerical_precision_in_comm: null
