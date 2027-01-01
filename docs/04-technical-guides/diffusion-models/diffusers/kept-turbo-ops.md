@@ -1,22 +1,22 @@
 # Kept Primus-Turbo ops in selective activation checkpointing (diffusers backend)
 
 Two custom ops let selective AC keep an output by op identity instead of recomputing it in the backward.
-Primus only wires them; the FFN-down kernel lives in Primus-Turbo, the FFN-up op is the AutoModel backend's.
+Primus only wires them; the FFN-down kernel lives in Primus-Turbo, the FFN-up op is this backend's own copy of the AutoModel backend's.
 
 | Option | Op | What is kept | Needs |
 |---|---|---|---|
-| `primus_diffusion_parallel.keep_ffn_up_outputs` | `primus_automodel::kept_linear` (shared with the AutoModel backend; no Turbo version needed) | the FFN up-projection output of each block | AC on; accepted under `primus_diffusion_compile` (a custom op stays one dispatcher call), CPU-tested only: the pair has not run on a GPU on this backend |
+| `primus_diffusion_parallel.keep_ffn_up_outputs` | `primus_diffusion::kept_linear` (a copy of the AutoModel backend's op under this backend's namespace; no Turbo version needed) | the FFN up-projection output of each block | AC on; accepted under `primus_diffusion_compile` (a custom op stays one dispatcher call), CPU-tested only: the pair has not run on a GPU on this backend |
 | `primus_diffusion_wan.ffn_down_fused` (Wan only) | `primus_turbo::ffn_down_gated_residual` | the block output (= the next block's checkpoint input: zero extra memory) | AC on; **Primus-Turbo >= v0.8.0** (the public fused FFN-down op, AMD-AGI/Primus-Turbo#745) |
 
 Dependencies: `ffn_down_fused` needs Primus-Turbo >= v0.8.0, whose public `primus_turbo.pytorch.ops.ffn_down_gated_residual` it calls (AMD-AGI/Primus-Turbo#745); it raises at setup on an older Turbo (the v26.8 and v26.10 images ship Turbo 0.5.1 and 0.6.1, which lack it). Primus calls no aiter API: the only Turbo names it uses are that public op and the registered op names it matches in the checkpoint policy.
 The op's `wgrad_dtype` argument stays at its fp32 default (not an option). `keep_ffn_up_outputs` needs no Turbo: it
-imports `primus.backends.automodel.models.wan.kept_linear`, which registers `primus_automodel::kept_linear` (measured on
-CPU: the import pulls no NeMo / AutoModel; it only registers the automodel adapter). This import crosses backends, and
-that is deliberate: `kept_linear` is not a kernel but a custom op whose forward is `F.linear` and whose backward is the
-linear's (so the checkpoint policy can keep its output by name), so it stays in Primus and the two backends share one
-op. The cost is a side effect: importing `primus.backends.automodel` registers the AutoModel adapter and trainer class in
-`BackendRegistry` inside a diffusers run, which the diffusers trainer does not use. Moving `kept_linear.py` to a module
-both backends import is a possible follow-up. There is no compile pin for `keep_ffn_up_outputs`; the one compile refusal is a compile `mode` with a keep key and LoRA (next section).
+imports `distributed/kept_linear.py`, which registers `primus_diffusion::kept_linear`. The op is copied from the AutoModel
+backend's `primus/backends/automodel/models/wan/kept_linear.py`, as `models/flux/fused_forwards.py` copies the AutoModel
+FLUX forwards, so that a diffusers run does not import `primus.backends.automodel` (importing it registers the AutoModel
+adapter and trainer class in `BackendRegistry`); the AutoModel file is unchanged and registers its own
+`primus_automodel::kept_linear`, so both backends load in one process. `kept_linear` is not a kernel but a custom op whose forward
+is `F.linear` and whose backward is the linear's (so the checkpoint policy can keep its output by name), which is why it
+is in Primus and not in Primus-Turbo. Moving it to a module both backends import is a possible follow-up. There is no compile pin for `keep_ffn_up_outputs`; the one compile refusal is a compile `mode` with a keep key and LoRA (next section).
 
 Scope with `activation_checkpointing_skip_last_blocks`: only the checkpointed blocks are routed through `kept_linear` /
 switched to the fused block. A skipped block has nothing to keep and keeps the stock forward. DTensor-weight linears

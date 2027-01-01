@@ -17,9 +17,9 @@ Every checkpointed block is still recomputed in the backward, except for the out
 Everything else is ``PREFER_RECOMPUTE``, so the backward sees the same tensors as under full AC (keeping an output is
 not approximating it). This is what AutoModel's ``primus_wan.ac_keep_self_attention`` / ``ac_keep_ffn_up`` do.
 
-FFN-up keeping: each plain ``nn.Linear`` up-projection is routed through ``primus_automodel::kept_linear`` (the
-functional custom op the AutoModel backend uses, ``primus.backends.automodel.models.wan.kept_linear``; no Turbo
-needed) and the policy saves the op's output by op identity (nothing thread-local). A custom op stays one dispatcher
+FFN-up keeping: each plain ``nn.Linear`` up-projection is routed through ``primus_diffusion::kept_linear`` (the
+functional custom op of ``distributed/kept_linear.py``, copied from the AutoModel backend's so that this backend does not
+import that package; no Turbo needed) and the policy saves the op's output by op identity (nothing thread-local). A custom op stays one dispatcher
 call under ``torch.compile`` (Inductor emits a fallback kernel for it), so this also works under
 ``primus_diffusion_compile``.
 
@@ -57,9 +57,9 @@ ATTENTION_FORWARD_OPS = (
     "aten._scaled_dot_product_cudnn_attention",
     "aten._scaled_dot_product_fused_attention_overrideable",
 )
-#: the AutoModel backend's registered linear (``primus_automodel::kept_linear``, no Turbo): the output of each routed FFN
-#: up-projection is kept by identity
-KEPT_LINEAR_OPS = ("primus_automodel.kept_linear",)
+#: this backend's registered linear (``primus_diffusion::kept_linear``, ``distributed/kept_linear.py``, no Turbo): the output
+#: of each routed FFN up-projection is kept by identity
+KEPT_LINEAR_OPS = ("primus_diffusion.kept_linear",)
 #: Primus-Turbo's gated-residual FFN down-projection (``ops.ffn_down_gated_residual``): its output is kept by identity
 FFN_DOWN_OPS = ("primus_turbo.ffn_down_gated_residual",)
 
@@ -252,7 +252,7 @@ def is_self_attention(args: Sequence[Any]) -> bool:
     return hasattr(q, "shape") and hasattr(k, "shape") and tuple(q.shape) == tuple(k.shape)
 
 
-_kept_linear: Any = None  # primus.backends.automodel.models.wan.kept_linear, imported at the first route
+_kept_linear: Any = None  # distributed/kept_linear.py (registers the op), imported at the first route
 
 
 def _routed_forward(self, x):
@@ -260,24 +260,23 @@ def _routed_forward(self, x):
     weights). The inputs are cast as ``nn.Linear`` sees them under autocast, then run through the kept op."""
     import torch
 
-    return torch.ops.primus_automodel.kept_linear(*_kept_linear._autocast(x, self.weight, self.bias))
+    return torch.ops.primus_diffusion.kept_linear(*_kept_linear._autocast(x, self.weight, self.bias))
 
 
 def route_linears(linears: Sequence[Any]) -> int:
     """Route each plain ``nn.Linear`` (not a quantized / LoRA-wrapped one, not a DTensor-weight TP shard) through
-    ``primus_automodel::kept_linear`` so its output is a kept-by-identity op; returns how many are routed. The
+    ``primus_diffusion::kept_linear`` so its output is a kept-by-identity op; returns how many are routed. The
     forward reads ``self.weight`` at call time (FSDP2's unsharded parameter, the same for the recompute).
 
-    The op lives in the AutoModel backend (``primus/backends/automodel/models/wan/kept_linear.py``) and is imported from
-    there, so the two backends share one op. It stays in Primus because it is not a kernel: a custom op whose forward is
-    ``F.linear`` and whose backward is the linear's, so that the checkpoint policy can keep its output by name. The
-    import pulls no NeMo / AutoModel, but it runs ``primus/backends/automodel/__init__.py``, which registers the
-    AutoModel adapter and trainer class in ``BackendRegistry`` inside a diffusers run (no effect on the diffusers
-    trainer)."""
+    The op is this backend's own copy (``distributed/kept_linear.py``) of the AutoModel backend's
+    (``primus/backends/automodel/models/wan/kept_linear.py``), imported here at the first route, so that a diffusers run
+    does not import ``primus.backends.automodel`` (which registers the AutoModel adapter). It is not a kernel: a custom op
+    whose forward is ``F.linear`` and whose backward is the linear's, so that the checkpoint policy can keep its output by
+    name."""
     global _kept_linear
     import torch
 
-    from primus.backends.automodel.models.wan import kept_linear
+    from primus.backends.diffusion.diffusers.distributed import kept_linear
 
     _kept_linear = kept_linear
     routed = 0
@@ -365,7 +364,7 @@ class SelectiveContext:
             if self.routed_ffn_up and not self.kept_linear_ops:
                 raise RuntimeError(
                     f"{KEEP_FFN_UP_KEY}: the FFN up-projections are routed through kept_linear but "
-                    "primus_automodel::kept_linear is not registered: nothing would be kept"
+                    "primus_diffusion::kept_linear is not registered: nothing would be kept"
                 )
             if self.keep_ffn_down and not self.ffn_down_ops:
                 raise RuntimeError(
@@ -465,7 +464,7 @@ def prepare(
         routed_up = True
         _log(
             f"selective AC: keeping the outputs of {done} of {len(linears)} FFN up-projections, "
-            "routed through primus_automodel::kept_linear"
+            "routed through primus_diffusion::kept_linear"
         )
         if not done:
             if linears and all(_is_dtensor(getattr(m, "weight", None)) for m in linears):

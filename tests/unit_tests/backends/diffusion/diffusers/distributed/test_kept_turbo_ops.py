@@ -4,7 +4,7 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""Selective AC keeping op outputs by op identity: ``primus_automodel::kept_linear`` (FFN up, the real op, no Turbo) and
+"""Selective AC keeping op outputs by op identity: ``primus_diffusion::kept_linear`` (FFN up, the real op, no Turbo) and
 ``ffn_down_gated_residual`` (``primus_diffusion_wan.ffn_down_fused``), eager and under ``torch.compile`` (CPU).
 
 ``ffn_down_gated_residual`` is in Primus-Turbo >= v0.8.0 (the public fused FFN-down op, AMD-AGI/Primus-Turbo#745); the ``ffn_down_fused`` tests use it when the build registers
@@ -20,16 +20,14 @@ import pytest
 torch = pytest.importorskip("torch")
 pytest.importorskip("diffusers")
 
-from primus.backends.automodel.models.wan import (  # noqa: E402  (registers the op)
-    kept_linear,
-)
 from primus.backends.diffusion.diffusers import options  # noqa: E402
 from primus.backends.diffusion.diffusers.compile import hook as chook  # noqa: E402
 from primus.backends.diffusion.diffusers.compile.config import (  # noqa: E402
     CompileConfig,
 )
-from primus.backends.diffusion.diffusers.distributed import (  # noqa: E402
+from primus.backends.diffusion.diffusers.distributed import (  # noqa: E402  (registers the op); noqa: E402
     fsdp,
+    kept_linear,
     selective_ac,
 )
 from primus.backends.diffusion.diffusers.models.wan import (  # noqa: E402,F401  (declares the Wan options)
@@ -175,7 +173,7 @@ def build(model, compile_on=False):
 
 
 def test_compile_with_keep_ffn_up_is_allowed_without_turbo(load, monkeypatch):
-    """The kept op is ``primus_automodel::kept_linear``: no Turbo, no compile refusal."""
+    """The kept op is ``primus_diffusion::kept_linear``: no Turbo, no compile refusal."""
     monkeypatch.setattr(selective_ac, "load_turbo_ops", lambda strict=True: False)
     load(keep_ffn_up_outputs=True, compile_on=True)
     assert selective_ac.keep_options() == (False, True)
@@ -206,7 +204,7 @@ def test_kept_op_requested_but_unregistered_fails_loudly_at_the_first_region(mon
     the op is not registered."""
     monkeypatch.setattr(selective_ac, "load_turbo_ops", lambda strict=True: False)
     monkeypatch.setattr(selective_ac, "resolve_ops", lambda paths: frozenset())
-    with pytest.raises(RuntimeError, match="primus_automodel::kept_linear"):
+    with pytest.raises(RuntimeError, match="primus_diffusion::kept_linear"):
         selective_ac.SelectiveContext(False, True, False, routed_ffn_up=True)()
     with pytest.raises(RuntimeError, match="ffn_down_gated_residual"):
         selective_ac.SelectiveContext(False, False, True)()
@@ -232,7 +230,7 @@ def test_policy_saves_by_op_identity_not_by_thread_state(monkeypatch):
     selective_ac.SelectiveContext(False, True, True, routed_ffn_up=True)()
     policy = captured[0]
     ctx = types.SimpleNamespace(is_recompute=False)
-    up = torch.ops.primus_automodel.kept_linear.default
+    up = torch.ops.primus_diffusion.kept_linear.default
     down = torch.ops.primus_turbo.ffn_down_gated_residual.default
     assert policy(ctx, up) == ckpt.CheckpointPolicy.MUST_SAVE
     assert policy(ctx, down) == ckpt.CheckpointPolicy.MUST_SAVE
