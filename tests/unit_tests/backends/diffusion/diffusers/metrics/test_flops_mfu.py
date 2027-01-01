@@ -436,6 +436,39 @@ def test_run_summary_counts_the_dpo_pair_factor_like_the_throughput_figure():
     assert logged == pytest.approx(recorded * 2 / 1e12)  # the batch holds 2 samples, one GPU, dt 1 s
 
 
+def test_the_flops_cache_stays_bounded_when_every_batch_has_a_new_packing():
+    """Packed text puts the prompt lengths into the conditioning, so each step can be a new cache key. The cache keeps
+    the last ``CACHE_ENTRIES`` shapes, and every count is the one the hook gives."""
+
+    class Hook:
+        calls = 0
+
+        def flops_per_sample(self, latents, conditioning):
+            Hook.calls += 1
+            return float(sum(conditioning["text_packing"]) * latents.shape[1])
+
+    class Loop:
+        def __init__(self):
+            self.engine = _Engine(Hook())
+
+    def batch(lengths):
+        return {"latents": torch.zeros(1, 4), "conditioning": {"text_packing": tuple(lengths)}}
+
+    cb = ThroughputCallback()
+    loop, limit = Loop(), ThroughputCallback.CACHE_ENTRIES
+    lengths = [(n, 7 + n % 5, 3) for n in range(limit * 4)]  # four cache sizes of distinct packings
+    for lens in lengths:
+        assert cb._batch_flops(loop, batch(lens)) == float(sum(lens) * 4)  # what the hook gives, uncached
+        assert len(cb._cache) <= limit
+    assert len(cb._cache) == limit and Hook.calls == len(lengths)
+    cb._batch_flops(loop, batch(lengths[-1]))  # the most recent packing is still cached
+    assert Hook.calls == len(lengths)
+    assert cb._batch_flops(loop, batch(lengths[0])) == float(
+        sum(lengths[0]) * 4
+    )  # dropped: counted again, same value
+    assert Hook.calls == len(lengths) + 1
+
+
 def test_throughput_divides_by_world_size_with_data_parallel():
     cb = ThroughputCallback(peak_tflops=1.0)
     cb.world_and_dp = staticmethod(lambda trainer: (4, 2))  # 4 GPUs: dp 2 x cp 2
