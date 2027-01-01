@@ -646,7 +646,12 @@ REFERENCE_START = {"variant": "schnell", "init": "torchtitan", "load_from_pretra
         ({"init": "default"}, 7, r"model\.config\.init 'default' != 'torchtitan'"),
         ({"variant": "dev"}, 7, r"model\.config\.variant 'dev' != 'schnell'"),
         ({"variant": None}, 7, r"model\.config\.variant None != 'schnell'"),
-        ({"arch": {"num_layers": 2}}, 7, r"model\.config\.arch \['num_layers'\] overrides the model's shape"),
+        ({"arch": {"num_layers": 2}}, 7, r"model\.config\.arch \['num_layers'\] is set: .*leave arch unset"),
+        (  # values equal to the schnell shape's: still refused, and the message says why
+            {"arch": {"guidance_embeds": False}},
+            7,
+            r"model\.config\.arch \['guidance_embeds'\] is set: .*leave arch unset",
+        ),
         ({"seed": 8}, 7, r"model\.config\.seed 8 != training\.seed 7"),
         ({"seed": 3}, None, r"model\.config\.seed 3 != training\.seed 0"),
     ],

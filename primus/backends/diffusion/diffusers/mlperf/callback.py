@@ -66,7 +66,7 @@ def _optimizer_problems(betas, eps, weight_decay, max_grad_norm) -> list:
 def _start_problems(model_config: Any, training_seed: Any, lora_rank: Any) -> list:
     """Where the run starts that the reference does not: the reference trains the full weights of a FLUX.1-schnell model
     it initializes itself (the torchtitan init, drawn from the run seed), so the closed division refuses stock weights,
-    the stock diffusers init, another variant (``dev``), an ``arch`` override of the model's shape, LoRA, and a weight
+    the stock diffusers init, another variant (``dev``), any ``arch`` (even one whose values equal the schnell shape), LoRA, and a weight
     seed that is not the seed the log states. Each message names its YAML key.
     """
     config = model_config if isinstance(model_config, dict) else {}
@@ -85,8 +85,8 @@ def _start_problems(model_config: Any, training_seed: Any, lora_rank: Any) -> li
         )
     if config.get("arch"):
         problems.append(
-            f"model.config.arch {sorted(config['arch'])} overrides the model's shape, the reference trains the "
-            "FLUX.1-schnell shape as it is"
+            f"model.config.arch {sorted(config['arch'])} is set: the reference trains the FLUX.1-schnell shape as it "
+            "is, leave arch unset"
         )
     if int(lora_rank or 0) > 0:
         problems.append(
