@@ -601,6 +601,23 @@ def test_pp1_meta_opt_in_gives_the_same_weights_as_every_pipeline_layout():
     assert not all(_same(legacy[k], seeded[k]) for k in seeded)
 
 
+def test_the_default_nucleus_build_and_the_meta_build_share_the_experts_and_nothing_else_that_is_drawn():
+    """Why a no-pipeline reference of a pipeline run needs ``primus_diffusion_pp.build: meta`` (the Nucleus example pair):
+    without it the packed experts are the same as in the meta build, but every drawn weight outside them (the embedders,
+    modulations, attention projections, gates and the shared experts) differs."""
+    seeded = _reference("nucleus").state_dict()
+    default = PrimusNucleusMoEImageTransformer.load(dict(NUCLEUS), torch.float32).state_dict()
+    assert seeded.keys() == default.keys()
+    packed = [k for k in seeded if k.endswith((".gate_up_proj", ".down_proj"))]
+    assert packed and all(_same(default[k], seeded[k]) for k in packed)
+    drawn = [
+        k
+        for k in seeded
+        if k.endswith((".bias", "proj.weight", ".1.weight", "net.2.weight", "img_in.weight"))
+    ]
+    assert drawn and not any(_same(default[k], seeded[k]) for k in drawn)
+
+
 # ---------------------------------------------------------------- Nucleus costs and the expert shard in the report
 
 

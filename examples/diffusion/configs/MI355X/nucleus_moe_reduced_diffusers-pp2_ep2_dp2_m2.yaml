@@ -14,7 +14,10 @@ platform:
 # validated with pipeline parallelism. The data are the same in both configs of the pair (synthetic latents, same seed,
 # 2 micro-batches per step of 1 sample, drop_last true), so the pair is a "no breakage" check, not a convergence claim.
 # Common to the pair: bf16 autocast over fp32 masters, sdpa attention, conservative perf policy, zero3, activation checkpointing,
-# router_dtype: model (the stock bf16-autocast router in both runs), collective timeout 600 s.
+# router_dtype: model (the stock bf16-autocast router in both runs), collective timeout 600 s, and the build on the meta device
+# (primus_diffusion_pp.build: meta in both). The pipeline build seeds every module by name, so a run starts from the same weights
+# at any pipeline layout; the default build without a pipeline draws the attention, norms, gates and embedders from one global
+# seed (only the experts agree), so the reference must ask for the meta build too or the pair starts from different weights.
 modules:
   pre_trainer:
     framework: diffusion
@@ -50,6 +53,7 @@ modules:
 
       primus_diffusion_pp:
         schedule: 1f1b
+        build: meta  # stated, as in the reference (it is what auto picks for this model)
 
       primus_diffusion_moe:
         router_dtype: model
