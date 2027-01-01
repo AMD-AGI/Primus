@@ -136,7 +136,9 @@ adaln_plain_ops: false
 #     enable_primus_turbo: false (Primus-Turbo is off for the run).
 #   adaln_wgrad_main_grad: the linear's weight gradient goes into main_grad (a beta=0 store when it is the
 #     step's single contribution and the GEMM is Turbo's, else an add; on "hipblaslt" it is an add on torch, which
-#     enable_primus_turbo: false allows). Needs Megatron DDP: refused under Megatron-FSDP.
+#     enable_primus_turbo: false allows). With PRIMUS_TURBO_GRAD_OWNERSHIP=1 the grad-buffer clear skips the
+#     slices a beta=0 store overwrote (only with adaln_gemm_backend: turbo). Needs Megatron DDP: refused under
+#     Megatron-FSDP.
 adaln_gemm_backend: hipblaslt
 adaln_wgrad_main_grad: false
 

@@ -20,12 +20,13 @@ not need ``fp6``) build that linear as ``AdaLNModulationLinear``, whose forward 
   torch (hipBLASLt), as ``hipblaslt`` (the default) does.
 * ``adaln_wgrad_main_grad`` -- the weight gradient goes into ``weight.main_grad`` by the rules of the
   MXFP6 linears (``primus_turbo_mxfp6_local._select_wgrad_mode``): stored there with beta=0 and recorded in
-  ``primus_turbo.pytorch.core.grad_ownership`` (so the ownership patch may skip clearing it) when it is the
-  step's single contribution -- one microbatch, first use of the weight, contiguous bf16 ``main_grad``, no
-  CUDA graphs -- and on a Turbo GEMM; added into ``main_grad`` otherwise. Off, it goes back to autograd. The store
-  needs no alignment rule under ``torch.compile``: ``adaln_gemm_wgrad_out`` is an opaque op that reads ``out``'s address
-  when it runs and writes through a temporary where it is not 16-byte aligned (the MXFP6 linears' compiled layers
-  cannot read the address, so they add where Megatron's grad buffer is not padded).
+  ``primus_turbo.pytorch.core.grad_ownership`` (so the ownership patch, ``PRIMUS_TURBO_GRAD_OWNERSHIP=1``, may
+  skip clearing it) when it is the step's single contribution -- one microbatch, first use of the weight,
+  contiguous bf16 ``main_grad``, no CUDA graphs -- and on a Turbo GEMM; added into ``main_grad`` otherwise.
+  Off, it goes back to autograd. The store needs no alignment rule under ``torch.compile``:
+  ``adaln_gemm_wgrad_out`` is an opaque op that reads ``out``'s address when it runs and writes through a
+  temporary where it is not 16-byte aligned (the MXFP6 linears' compiled layers cannot read the address, so
+  they add where Megatron's grad buffer is not padded).
 
 The bias gradient (``grad.sum(0)``, as Megatron's linear computes it) always goes back to autograd. Values:
 torch's GEMMs and Turbo's differ only in the forward's bias (Megatron adds it to the bf16 GEMM output, a
