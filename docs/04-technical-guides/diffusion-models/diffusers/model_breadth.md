@@ -124,7 +124,7 @@ Preset: `primus/configs/models/diffusion/mochi_diffusers.yaml` (`model.name: moc
   (`optimizer.weight_decay`, default 0, which no Mochi preset sets) the optimizer shrinks each of them by
   `1 - lr * weight_decay` per step, and nothing else moves them. That holds under every sharding of this backend
   (`zero3`, `zero2`, `zero1` and `ddp` alike: each one reduces and steps the zero tensor like any other gradient), and with
-  weight decay 0 they stay at their loaded values. The forward never reads their values (the output of a tiny model
+  weight decay 0 they stay at their loaded values. The forward still computes with them, but the output does not depend on their values (the output of a tiny model
   is bit-equal with their initial values put back), so the shrinkage changes no output, and the checkpoint and the
   export keep both parameters. (Measured on a tiny Mochi-1 on CPU, 2 ranks for the sharded runs; not run on a GPU.)
 * Known perf limit: the stock `MochiAttnProcessor2_0` does a `torch.nonzero` per sample per block, which is a host
