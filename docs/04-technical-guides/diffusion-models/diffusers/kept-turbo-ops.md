@@ -141,9 +141,11 @@ comparison exists.
 
 `ffn_down_fused` and `keep_ffn_up_outputs` are not validated with tensor or pipeline parallelism. Under pipeline
 parallelism `ffn_down_fused` is refused at setup (a row of the table below: a stage forward walks only its slice of
-`model.blocks`, which may hold placeholders) and `keep_ffn_up_outputs` by the pipeline-parallel setup itself (the
-`kept_linear` routing is not validated under a stage forward). Under tensor parallelism both are refused at build, on the DTensor
-weights (the fused op takes plain bf16 weights; the kept linear is not validated on DTensor weights).
+`model.blocks`, which may hold placeholders), and `keep_self_attention_outputs` and `keep_ffn_up_outputs` by the
+pipeline-parallel setup itself, each with its own reason (the attention keep is by op identity, the FFN keep routes the
+GEMM through `kept_linear`; neither is validated under a stage forward). Under tensor parallelism `ffn_down_fused` and
+`keep_ffn_up_outputs` are refused at build, on the DTensor weights (the fused op takes plain bf16 weights; the kept
+linear is not validated on DTensor weights); `keep_self_attention_outputs` is allowed.
 
 `keep_qkv_outputs` and `fused_qkv` are refused at setup with context, tensor and pipeline parallelism (and `ffn_down_fused` with context
 and pipeline parallelism), one row per key in
