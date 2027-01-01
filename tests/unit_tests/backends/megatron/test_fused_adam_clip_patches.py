@@ -19,6 +19,7 @@ from primus.backends.megatron.patches.te_patches.fused_adam_clip_patches import 
     _forget_scale_on_optimizer_zero_grad,
     _get_decoupled_grads_for_grad_norm,
     _get_grad_norm_tensor,
+    _grad_norm_to_log,
     _grad_prescale,
     _install_token_grad_scale,
     _load_extension,
@@ -127,6 +128,73 @@ def test_chained_step_forwards_device_norm_to_each_adam(monkeypatch):
     assert optimizer.stepped
     assert [child.optimizer._primus_clip_norm for child in optimizer.chained_optimizers] == [norm, norm]
     assert [child.optimizer._primus_clip_max_norm for child in optimizer.chained_optimizers] == [1.0, 2.0]
+
+
+def _megatron_args(monkeypatch, **kw):
+    import megatron.training
+
+    args = type("Args", (), kw)()
+    monkeypatch.setattr(megatron.training, "get_args", lambda: args)
+
+
+@pytest.mark.parametrize(
+    ("iteration", "log_interval", "tensorboard_dir", "logged"),
+    [
+        (0, 1, None, True),
+        (3, 5, None, False),
+        (4, 5, None, True),  # Megatron logs iteration 5
+        (2, 5, "/tb", True),  # TensorBoard every 3 steps
+        (3, 5, "/tb", False),
+        (None, 1, None, False),
+    ],
+)
+def test_grad_norm_is_returned_on_the_steps_megatron_logs(
+    monkeypatch, iteration, log_interval, tensorboard_dir, logged
+):
+    _megatron_args(
+        monkeypatch,
+        curr_iteration=iteration,
+        log_interval=log_interval,
+        tensorboard_dir=tensorboard_dir,
+        tensorboard_log_interval=3,
+    )
+    got = _grad_norm_to_log(torch.tensor([3.0]))
+    if logged:
+        # Megatron formats it with f"{grad_norm:.3f}", which a 0-d tensor takes
+        assert got.shape == () and f"{got:.3f}" == "3.000"
+    else:
+        assert got is None
+
+
+def test_chained_step_returns_the_norm_on_a_logged_step(monkeypatch):
+    _megatron_args(monkeypatch, curr_iteration=9, log_interval=10)
+    adam_type = type("FakeAdam", (), {})
+    child = type(
+        "Child",
+        (),
+        {
+            "optimizer": adam_type(),
+            "config": type("Config", (), {"clip_grad": 1.0})(),
+            "get_parameters": lambda self: [object()],
+        },
+    )()
+    optimizer = type(
+        "Chained",
+        (),
+        {
+            "chained_optimizers": [child],
+            "config": type("Config", (), {"log_num_zeros_in_grad": False})(),
+            "prepare_grads": lambda self: False,
+            "grads_states_parallel_group_is_shared": lambda self: True,
+            "step_with_ready_grads": lambda self: True,
+        },
+    )()
+    monkeypatch.setattr(
+        "primus.backends.megatron.patches.te_patches.fused_adam_clip_patches._get_grad_norm_tensor",
+        lambda optimizer: torch.tensor([2.5]),
+    )
+    success, norm, _ = _chained_step_with_device_clip(optimizer, adam_type)
+    assert success and float(norm) == 2.5
 
 
 def test_grad_norm_uses_megatron_019_getter(monkeypatch):
