@@ -38,9 +38,11 @@ KEEP_ATTENTION_KEY = f"{SECTION}.keep_self_attention_outputs"
 KEEP_FFN_UP_KEY = f"{SECTION}.keep_ffn_up_outputs"
 
 #: attention forwards whose outputs are kept, as ``torch.ops`` paths: Primus-Turbo's aiter flash attention (a custom op
-#: inside its autograd function) and PyTorch's fused SDPA forwards. Ops missing from the running build are skipped.
+#: inside its autograd function; ``attention.backend: flash``), its Triton attention forward (the op the FP8 attention
+#: runs, ``attention.backend: fp8``) and PyTorch's fused SDPA forwards. Ops missing from the running build are skipped.
 ATTENTION_FORWARD_OPS = (
     "primus_turbo.attention_aiter_forward_impl",
+    "primus_turbo.attention_triton_forward_impl",
     "aten._scaled_dot_product_flash_attention",
     "aten._scaled_dot_product_flash_attention_for_cpu",
     "aten._scaled_dot_product_efficient_attention",
