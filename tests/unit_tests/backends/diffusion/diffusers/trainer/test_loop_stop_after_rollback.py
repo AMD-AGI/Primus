@@ -362,8 +362,30 @@ def test_swap_without_an_old_directory_puts_the_re_save_in_place(tmp_path):
     assert sorted(os.listdir(tmp_path)) == ["step_4"]
 
 
+def test_discard_removes_the_side_directories_of_that_step_only(tmp_path):
+    for name in ("step_2", "step_4", "step_4.resave", "step_4.deleting", "step_6.resave"):
+        _make(tmp_path, name)
+    retention.discard_resave(str(tmp_path), 4)
+    assert sorted(os.listdir(tmp_path)) == ["step_2", "step_4", "step_6.resave"]
+    retention.discard_resave(str(tmp_path), 8)  # nothing there: no error
+    assert sorted(os.listdir(tmp_path)) == ["step_2", "step_4", "step_6.resave"]
+
+
+def test_a_re_save_is_written_into_an_empty_directory_when_an_earlier_attempt_left_one(tmp_path):
+    """A start that does not settle (``checkpoint.resume: false``) leaves an old ``step_4.resave`` where it was: the files
+    in it (another data-parallel size's provider file, a ZeRO-1 state) must not end up in the new checkpoint.
+    """
+    stale = tmp_path / "step_4.resave"
+    stale.mkdir()
+    (stale / "providers_dp9.pt").write_text("stale")
+    _run_to_the_stop(tmp_path, keep=1)
+    assert _listing(tmp_path) == ["step_4"]
+    assert not (tmp_path / "step_4" / "providers_dp9.pt").exists()
+    assert _resumed_position(tmp_path, keep=1) == (4, 5)
+
+
 def test_the_side_names_are_not_step_directories(tmp_path):
-    """What no loader, retention pass or wrapper may match."""
+    """What no loader or retention pass may match."""
     _make(tmp_path, "step_4.resave")
     _make(tmp_path, "step_4.deleting")
     assert latest_checkpoint(str(tmp_path)) is None
