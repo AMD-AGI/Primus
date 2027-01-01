@@ -61,6 +61,9 @@ def test_hook_orders_and_discovery(fresh_options):
         AC_HOOK_ORDER,
         FSDP_HOOK_ORDER,
     )
+    from primus.backends.diffusion.diffusers.distributed.mx6_prequant_gather import (
+        PREQUANT_HOOK_ORDER,
+    )
     from primus.backends.diffusion.diffusers.engine.engine import LORA_ORDER
     from primus.backends.diffusion.diffusers.quantization.hook import (
         QUANTIZATION_HOOK_ORDER,
@@ -68,16 +71,18 @@ def test_hook_orders_and_discovery(fresh_options):
 
     chain = [
         ATTENTION_HOOK_ORDER,
+        150,  # projection fusion (fused_qkv)
         QUANTIZATION_HOOK_ORDER,
         LORA_ORDER,  # applied by the engine between the <= 249 and >= 251 halves
         CP_HOOK_ORDER,
         COMPILE_PREPARE_HOOK_ORDER,
         AC_HOOK_ORDER,
+        PREQUANT_HOOK_ORDER,  # the pre-quantized FSDP2 all-gather wraps the weights FSDP is about to shard
         FSDP_HOOK_ORDER,
     ]
 
     chain.append(COMPILE_HOOK_ORDER)  # compile runs after FSDP wrapping
-    assert chain == [100, 200, 250, 260, 290, 300, 400, 500] and chain == sorted(chain)
+    assert chain == [100, 150, 200, 250, 260, 290, 300, 350, 400, 500] and chain == sorted(chain)
     # the registered hooks, strictly, in a fresh interpreter (other tests in this process swap the registry's contents)
     code = (
         "from primus.backends.diffusion.diffusers import components\n"
@@ -88,12 +93,15 @@ def test_hook_orders_and_discovery(fresh_options):
     out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True, cwd=ROOT)
     assert ast.literal_eval(out.stdout.strip().splitlines()[-1]) == [
         ("attention", 100),
+        ("projection_fusion", 150),
         ("quantization", 200),
         ("context_parallel", 260),
         ("compile_prepare", 290),
         ("activation_checkpointing", 300),
+        ("mxfp6_prequant_gather", 350),
         ("fsdp", 400),
         ("ddp", 400),
+        ("zero1_flat", 400),
         ("compile", 500),
     ]
 
@@ -134,11 +142,29 @@ def test_capability_requests_are_merged_from_every_hook(fresh_options):
     for hook in (AttentionBuildHook(), QuantizationBuildHook(), Plain()):
         ext.add_model_build_hook(hook)
     components.load_all()
-    assert ext.capability_requests(None) == {"fp8": False, "mx": False, "mxfp8": False, "mxfp4": False}
+    assert ext.capability_requests(None) == {
+        "fp8": False,
+        "mx": False,
+        "mxfp8": False,
+        "mxfp6": False,
+        "mxfp4": False,
+    }
     fresh_options.load({"primus_diffusion_attention": {"backend": "fp8"}})
-    assert ext.capability_requests(None) == {"fp8": True, "mx": False, "mxfp8": False, "mxfp4": False}
+    assert ext.capability_requests(None) == {
+        "fp8": True,
+        "mx": False,
+        "mxfp8": False,
+        "mxfp6": False,
+        "mxfp4": False,
+    }
     fresh_options.load({"primus_diffusion_precision": {"linear": "mxfp8"}})
-    assert ext.capability_requests(None) == {"fp8": False, "mx": True, "mxfp8": True, "mxfp4": False}
+    assert ext.capability_requests(None) == {
+        "fp8": False,
+        "mx": True,
+        "mxfp8": True,
+        "mxfp6": False,
+        "mxfp4": False,
+    }
     fresh_options.load(
         {
             "primus_diffusion_attention": {"backend": "fp8"},
@@ -149,13 +175,20 @@ def test_capability_requests_are_merged_from_every_hook(fresh_options):
         "fp8": True,
         "mx": True,
         "mxfp8": False,
+        "mxfp6": False,
         "mxfp4": True,
     }  # band in tw_fp8 runs FP8 kernels
     fresh_options.load(
         {"primus_diffusion_precision": {"linear": "mxfp4", "mxfp4_sensitive_layers": True,
                                         "mxfp4_sensitive_precision": "bf16"}}
     )  # fmt: skip
-    assert ext.capability_requests(None) == {"fp8": False, "mx": True, "mxfp8": False, "mxfp4": True}
+    assert ext.capability_requests(None) == {
+        "fp8": False,
+        "mx": True,
+        "mxfp8": False,
+        "mxfp6": False,
+        "mxfp4": True,
+    }
 
 
 def test_precision_state_is_recorded_and_a_changed_mode_warns_on_resume(fresh_options, caplog):
@@ -189,10 +222,10 @@ def test_precision_section_validates_and_requests_reach_the_capability_check(fre
         fresh_options.load({"primus_diffusion_precision": {"linear": linear}})
         return Precision.from_options().capability_requests()
 
-    assert requests("bf16") == {"fp8": False, "mx": False, "mxfp8": False, "mxfp4": False}
-    assert requests("fp8") == {"fp8": True, "mx": False, "mxfp8": False, "mxfp4": False}
-    assert requests("mxfp8") == {"fp8": False, "mx": True, "mxfp8": True, "mxfp4": False}
-    assert requests("mxfp4") == {"fp8": False, "mx": True, "mxfp8": False, "mxfp4": True}
+    assert requests("bf16") == {"fp8": False, "mx": False, "mxfp8": False, "mxfp6": False, "mxfp4": False}
+    assert requests("fp8") == {"fp8": True, "mx": False, "mxfp8": False, "mxfp6": False, "mxfp4": False}
+    assert requests("mxfp8") == {"fp8": False, "mx": True, "mxfp8": True, "mxfp6": False, "mxfp4": False}
+    assert requests("mxfp4") == {"fp8": False, "mx": True, "mxfp8": False, "mxfp6": False, "mxfp4": True}
 
     from primus.backends.diffusion.diffusers.models.flux.model import (
         PrimusFluxTransformer,

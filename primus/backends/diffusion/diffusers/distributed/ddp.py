@@ -4,7 +4,7 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""``primus_diffusion_parallel.sharding``: ``zero3`` (default) | ``zero2`` | ``zero1`` | ``ddp``.
+"""``primus_diffusion_parallel.sharding``: ``zero3`` (default) | ``zero2`` | ``zero1`` | ``ddp`` | ``zero1_flat``.
 
 * ``zero3``: FSDP2 as always (the FSDP build hook).
 * ``zero2``: FSDP2 with ``reshard_after_forward: false`` on every unit and the root (parameters stay gathered
@@ -14,6 +14,9 @@
   optimizer state is partitioned, parameters and gradients are replicated. This is optimizer-state sharding only,
   not Megatron's ``DistributedOptimizer`` (``zero2`` + ``bf16_all_gather`` + ``reduce_dtype: bfloat16`` is the closest
   equivalent, not an identical one). Its checkpoint is a consolidated state saved by rank 0 (synchronous).
+* ``zero1_flat``: bf16 weights and gradients as views of flat bucket buffers on every rank, gradients reduce-scattered
+  per bucket during backward, fp32 masters and Adam state sharded 1/DP, the bf16 shards all-gathered per bucket after the
+  step and overlapped with the next forward (``distributed/flat_buckets.py``). Not DDP: its own hook, no wrapper module.
 
 DDP options (YAML only): ``ddp_bucket_cap_mb`` (positive; unset: not passed, torch's own default incl. its small first bucket), ``gradient_as_bucket_view`` is always on,
 ``reduce_dtype: bfloat16`` registers torch's ``bf16_compress_hook`` (the gradient all-reduce moves bf16; the
@@ -46,8 +49,9 @@ DDP_HOOK_ORDER = 400  # same slot as FSDP: the two hooks are mutually exclusive
 
 options.declare("primus_diffusion_parallel", "sharding", "ddp_bucket_cap_mb")
 
-SHARDINGS = ("zero3", "zero2", "zero1", "ddp")
+SHARDINGS = ("zero3", "zero2", "zero1", "ddp", "zero1_flat")
 REPLICATED = ("zero1", "ddp")
+FLAT_SHARDINGS = ("zero1_flat",)  #: bf16 flat buckets with sharded masters (``distributed/flat_buckets.py``)
 FSDP_SHARDINGS = ("zero3", "zero2")
 KEY = "primus_diffusion_parallel.sharding"
 BUCKET_CAP_KEY = "primus_diffusion_parallel.ddp_bucket_cap_mb"
@@ -95,9 +99,24 @@ def sharding_from_options() -> str:
     return text
 
 
-def validate_sharding(sharding: str, world: int, dp_replicate: int, cp: int, async_checkpoint: bool) -> None:
-    """The composition rules, enforced at setup. ``world`` is the launched world size."""
+def validate_sharding(
+    sharding: str, world: int, dp_replicate: int, cp: int, async_checkpoint: bool, grad_accum: int = 1
+) -> None:
+    """The composition rules, enforced at setup. ``world`` is the launched world size; ``grad_accum`` is
+    ``training.gradient_accumulation_steps``."""
     bucket_cap_mb_from_options()  # a non-positive / malformed ddp_bucket_cap_mb fails at setup, for every sharding
+    if sharding not in FLAT_SHARDINGS:
+        from primus.backends.diffusion.diffusers.distributed.flat_buckets import (
+            KEY_OPTIMIZER,
+            flat_optimizer_from_options,
+        )
+
+        mode = flat_optimizer_from_options()
+        if mode != "stock":
+            raise ValueError(
+                f"{KEY_OPTIMIZER}: {mode} steps the zero1_flat master buckets one at a time and needs "
+                f"{KEY}: zero1_flat (got {sharding}); remove it or use sharding: zero1_flat"
+            )
     if sharding == "zero2":
         for key in ("reshard_after_forward", "reshard_root_after_forward"):
             path = f"primus_diffusion_parallel.{key}"
@@ -106,9 +125,45 @@ def validate_sharding(sharding: str, world: int, dp_replicate: int, cp: int, asy
                     f"{KEY}: zero2 means no reshard after forward, but {path}: true is set; remove it "
                     "(or use sharding: zero3)"
                 )
+    if sharding in FLAT_SHARDINGS:
+        from primus.backends.diffusion.diffusers.distributed.flat_buckets import (
+            validate_flat,
+        )
+
+        validate_flat(dp_replicate, cp, grad_accum)
+        return
+    from primus.backends.diffusion.diffusers.distributed.flat_buckets import (
+        FLAT,
+        KEY_FUSED_WGRAD,
+        KEY_SMALL_GRAD_BYTES,
+        fused_wgrad_from_options,
+        small_grad_bytes_from_options,
+    )
+
+    if fused_wgrad_from_options():
+        raise ValueError(
+            f"{KEY_FUSED_WGRAD} writes the weight gradients into the flat gradient buffer, which only {KEY}: {FLAT} has; "
+            f"it has nothing to attach to with {sharding}: remove it or use {KEY}: {FLAT}"
+        )
+
+    if small_grad_bytes_from_options():
+        raise ValueError(
+            f"{KEY_SMALL_GRAD_BYTES} batches the gradient copy-in of the flat buckets, which only {KEY}: {FLAT} has; "
+            f"it has nothing to attach to with {sharding}: remove it, set it to 0, or use {KEY}: {FLAT}"
+        )
     if sharding not in REPLICATED:
         return
     ddp_reduce_dtype()  # a bad reduce_dtype fails at setup under ddp / zero1 too (FSDP validates it when it applies)
+    from primus.backends.diffusion.diffusers.distributed.sdma_all_gather import (
+        BACKEND_KEY,
+        all_gather_backend_from_options,
+    )
+
+    if all_gather_backend_from_options() != "nccl":
+        raise ValueError(
+            f"{KEY}: {sharding} has no FSDP parameter all-gather, so {BACKEND_KEY} has nothing to replace; "
+            f"remove it or use sharding: zero2 / zero3"
+        )
     if dp_replicate > 1:
         raise ValueError(
             f"{KEY}: {sharding} is refused with parallelism.dp_replicate > 1 (HSDP exists for zero2 / zero3 only; "
