@@ -86,25 +86,40 @@ def swap_resave(output_dir: str, step: int) -> None:
     shutil.rmtree(old, ignore_errors=True)
 
 
+def unsettled_resaves(output_dir: str) -> List[tuple]:
+    """``(step, path of step_N.resave)`` of every complete ``step_N.resave`` whose ``step_N`` is gone, ascending: the
+    crash between the two renames of :func:`swap_resave`, and what :func:`settle_resaves` puts in place. Read only, so
+    a check that runs before the start of a run (on any rank) can count these as checkpoints."""
+    if not os.path.isdir(output_dir):
+        return []
+    found = []
+    for name in os.listdir(output_dir):
+        m = _RESAVE.match(name)
+        if not m:
+            continue
+        side = os.path.join(output_dir, name)
+        if not os.path.exists(os.path.join(output_dir, f"step_{m.group(1)}")) and os.path.isfile(
+            os.path.join(side, "COMPLETE")
+        ):
+            found.append((int(m.group(1)), side))
+    return sorted(found)
+
+
 def settle_resaves(output_dir: str) -> List[str]:
     """Finish or discard what an interrupted re-save left in ``output_dir``. Rank 0 only, at the start of a run, before
     the newest checkpoint is chosen and before any retention pass.
 
-    A complete ``step_N.resave`` with no ``step_N`` is the crash between the two renames of :func:`swap_resave`: it is
-    renamed into place. Every other ``.resave`` (a write that did not finish, or one whose ``step_N`` is still there)
-    and every ``.deleting`` is removed. Returns the checkpoints put into place."""
+    A complete ``step_N.resave`` with no ``step_N`` (:func:`unsettled_resaves`) is the crash between the two renames of
+    :func:`swap_resave`: it is renamed into place. Every other ``.resave`` (a write that did not finish, or one whose
+    ``step_N`` is still there) and every ``.deleting`` is removed. Returns the checkpoints put into place."""
     if not os.path.isdir(output_dir):
         return []
     restored = []
-    for name in sorted(os.listdir(output_dir)):
-        m = _RESAVE.match(name)
-        if not m:
-            continue
-        side, final = os.path.join(output_dir, name), os.path.join(output_dir, f"step_{m.group(1)}")
-        if not os.path.exists(final) and os.path.isfile(os.path.join(side, "COMPLETE")):
-            os.rename(side, final)
-            restored.append(final)
-            _LOG.warning("completed an interrupted re-save: %s is in place", final)
+    for step, side in unsettled_resaves(output_dir):
+        final = os.path.join(output_dir, f"step_{step}")
+        os.rename(side, final)
+        restored.append(final)
+        _LOG.warning("completed an interrupted re-save: %s is in place", final)
     if restored:
         _fsync_dir(output_dir)
     for name in os.listdir(output_dir):

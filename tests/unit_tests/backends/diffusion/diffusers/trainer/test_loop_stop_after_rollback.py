@@ -324,6 +324,25 @@ def test_settle_puts_a_complete_re_save_in_place_when_the_step_directory_is_gone
     )
 
 
+def test_unsettled_resaves_names_what_settle_puts_in_place_and_changes_nothing(tmp_path):
+    """Read only, so a check before the start of a run can count a re-save the crash left as a checkpoint; ascending by
+    step number, not by name."""
+    _make(tmp_path, "step_10.resave")  # complete, no step_10: unsettled
+    _make(tmp_path, "step_9.resave")  # the same, and it comes first by number
+    _make(tmp_path, "step_4")
+    _make(tmp_path, "step_4.resave")  # step_4 is still there: not unsettled
+    _make(tmp_path, "step_6.resave", complete=False)  # a write that did not finish
+    before = sorted(os.listdir(tmp_path))
+    assert retention.unsettled_resaves(str(tmp_path)) == [
+        (9, str(tmp_path / "step_9.resave")),
+        (10, str(tmp_path / "step_10.resave")),
+    ]
+    assert sorted(os.listdir(tmp_path)) == before
+    assert retention.settle_resaves(str(tmp_path)) == [str(tmp_path / "step_9"), str(tmp_path / "step_10")]
+    assert retention.unsettled_resaves(str(tmp_path)) == []
+    assert retention.unsettled_resaves(str(tmp_path / "missing")) == []
+
+
 def test_settle_discards_a_re_save_that_did_not_finish(tmp_path):
     _make(tmp_path, "step_4")
     _make(tmp_path, "step_4.resave", complete=False)
