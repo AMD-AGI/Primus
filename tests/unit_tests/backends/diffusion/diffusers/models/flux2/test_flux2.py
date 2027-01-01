@@ -97,7 +97,7 @@ def test_fp8_and_mxfp8_are_declared_and_the_other_mx_formats_are_not():
     for fmt in ("mxfp4", "mxfp6"):
         with pytest.raises(
             registry.RegistryError,
-            match=rf"does not declare support for: {fmt} \(mx_formats: mxfp8\) \(declares: cp, fp8, mx, mx_formats, lora\)",
+            match=rf"does not declare support for: {fmt} \(mx_formats: mxfp8\) \(declares: cp, fp8, mx \(mxfp8 only\), lora\)",
         ):
             registry.validate_requests(PrimusFlux2Transformer, {"mx": True, "mxfp8": True, fmt: True})
 
