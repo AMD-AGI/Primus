@@ -60,6 +60,10 @@ def test_checkpoint_round_trip_resumes_exactly_and_a_layout_mismatch_is_refused(
     _spawn("resume", world)
 
 
+def test_every_checkpoint_writer_of_a_flat_save_passes_overwrite():
+    _spawn("overwrite", 2)
+
+
 def test_small_gradients_copied_in_one_batch_per_bucket_leave_the_buckets_the_masters_and_the_weights_bit_equal():
     _spawn("smallgrad", 2)
 

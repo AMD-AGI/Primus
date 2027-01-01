@@ -1208,12 +1208,17 @@ class DiffusersEngine:
             # every rank writes its own shard of the masters and of the Adam state (DCP, no consolidation); the bf16
             # weights are round(master) and are rebuilt on load
             state = {"flat": flat.state_dict(self.optimizer)}
+            # ``overwrite`` is passed here as for the layouts below: torch plans to flip its default to False
+            writer = FileSystemWriter(local_path, overwrite=True)
             if use_async:
                 future = dcp.async_save(
-                    state, checkpoint_id=local_path, process_group=self._checkpoint_group()
+                    state,
+                    checkpoint_id=local_path,
+                    storage_writer=writer,
+                    process_group=self._checkpoint_group(),
                 )
             else:
-                dcp.save(state, checkpoint_id=local_path)
+                dcp.save(state, checkpoint_id=local_path, storage_writer=writer)
         else:
             self._init_unstepped_optimizer_state()
             msd, osd = get_state_dict(
