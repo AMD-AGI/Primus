@@ -496,8 +496,9 @@ class TestContextParallel:
         assert sum("first context-parallel call served" in m for m in messages) == 1
 
     def test_the_nondeterministic_cp_kernel_passes_both_groups(self, monkeypatch):
-        """Turbo reads a missing ring group as the world group, so the size-1 ring
-        group of a pure-ulysses config has to be passed explicitly."""
+        """The size-1 ring group of a pure-ulysses config is always passed explicitly,
+        so the result does not depend on how Turbo reads a missing ring group (the
+        default group, or no ring)."""
         from primus.backends.automodel.attention import nondeterministic
 
         seen = {}

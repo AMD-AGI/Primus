@@ -73,8 +73,10 @@ def flash_attn_bf16_nondet_cp(q, k, v, softmax_scale=None, causal: bool = False,
     sequence-parallel entry exchanges heads inside the ulysses group and runs its
     ring over the ring group, with the forward and backward ``flash_attn_func``
     uses. Both groups are passed even at size 1: Turbo takes the ulysses degree
-    from its group's size, and it reads a missing ring group as the default
-    (world) group, which also spans the data-parallel ranks.
+    from its group's size, and this call always names its ring group (a size-1
+    group for a pure-ulysses config), so the result does not depend on how Turbo
+    reads a missing one (the default group, which also spans the data-parallel
+    ranks, or no ring).
     """
     from primus_turbo.pytorch.ops import flash_attn_usp_func
 
