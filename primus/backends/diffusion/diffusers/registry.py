@@ -23,10 +23,13 @@ from primus.backends.diffusion.diffusers.interface import (
     DEGREE_REQUESTS,
     FLAG_REQUESTS,
     INTERFACE_VERSION,
+    MX_FORMATS,
     Capabilities,
     PrimusDiffusionModel,
     as_degree,
     as_flag,
+    declared_mx_formats,
+    has_capability,
 )
 
 
@@ -141,8 +144,10 @@ def validate_requests(model_or_cls: Any, requests: Mapping[str, Any]) -> None:
     """Fail early when a config asks for something the model does not declare.
 
     ``requests`` holds the config values keyed by capability name: parallel degrees for
-    ``cp``/``tp``/``ep``/``pp`` (``> 1`` means requested) and booleans for ``fp8``/``mx``/``lora``/``varlen``.
-    Missing or ``None`` entries count as not requested; unknown keys raise.
+    ``cp``/``tp``/``ep``/``pp`` (``> 1`` means requested) and booleans for ``fp8``/``mx``/``lora``/``varlen`` and for
+    the MX formats ``mxfp8``/``mxfp6``/``mxfp4`` (requested when a GEMM of the run uses the format; the model must
+    name it in ``Capabilities.mx_formats`` or leave that ``None``). Missing or ``None`` entries count as not
+    requested; unknown keys raise.
     """
     caps: Capabilities = capabilities_of(model_or_cls)
     label = (model_or_cls if isinstance(model_or_cls, type) else type(model_or_cls)).__name__
@@ -152,8 +157,13 @@ def validate_requests(model_or_cls: Any, requests: Mapping[str, Any]) -> None:
     missing = [
         key
         for key, value in requests.items()
-        if value is not None and _CAPABILITY_REQUESTS[key](value) and not getattr(caps, key)
+        if value is not None and _CAPABILITY_REQUESTS[key](value) and not has_capability(caps, key)
     ]
+    if "mx" in missing:  # no MX format at all: the format keys add nothing
+        missing = [key for key in missing if key not in MX_FORMATS]
+    elif declared_mx_formats(caps):  # some formats are declared: say which
+        formats = ", ".join(declared_mx_formats(caps))
+        missing = [f"{key} (mx_formats: {formats})" if key in MX_FORMATS else key for key in missing]
     if missing:
         raise RegistryError(f"{label} does not declare support for: " f"{', '.join(missing)}")
 

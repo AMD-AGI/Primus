@@ -31,7 +31,7 @@ from __future__ import annotations
 
 import fnmatch
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, ClassVar, Mapping, Optional, Sequence
+from typing import TYPE_CHECKING, Any, ClassVar, Mapping, Optional, Sequence, Tuple
 
 if TYPE_CHECKING:  # pragma: no cover
     import torch
@@ -39,6 +39,10 @@ if TYPE_CHECKING:  # pragma: no cover
 
 #: Bumped on any breaking change to the hooks below. Registered models must match it.
 INTERFACE_VERSION = 1
+
+#: The MX linear formats a model can declare in ``Capabilities.mx_formats``. Each name is also a capability request key:
+#: a recipe requests the format of every MX GEMM it runs (``Precision.capability_requests``).
+MX_FORMATS = ("mxfp8", "mxfp6", "mxfp4")
 
 #: Model-specific conditioning tensors (text embeddings, masks, image latents, ...), keyed
 #: by the names the model's ``predict`` reads. Built by the model's conditioning adapter.
@@ -67,16 +71,48 @@ class Capabilities:
     pp: bool = False  #: pipeline parallelism
     fp8: bool = False  #: FP8 linears / attention
     mx: bool = False  #: MXFP8 / MXFP4 linears
+    #: The MX formats ``mx`` covers: names from ``MX_FORMATS``, or ``None`` (default) for every MX format. A model
+    #: checked for one format declares ``mx=True`` with ``mx_formats=("mxfp8",)``, and a recipe that runs another MX
+    #: format is refused.
+    mx_formats: Optional[Tuple[str, ...]] = None
     lora: bool = False  #: PEFT LoRA on the diffusers modules
     varlen: bool = False  #: packed variable-length batches
     reference_objective_profiles: bool = (
         False  #: ``primus_diffusion_objective.profile: wan_reference`` (Wan 2.1 T2V only)
     )
 
+    def __post_init__(self) -> None:
+        if self.mx_formats is None:
+            return
+        if not self.mx:
+            raise ValueError(f"mx_formats={self.mx_formats!r} needs mx=True")
+        unknown = [f for f in self.mx_formats if f not in MX_FORMATS]
+        if unknown or not self.mx_formats:
+            raise ValueError(
+                f"mx_formats={self.mx_formats!r}: names must come from {MX_FORMATS} and at least one is needed "
+                "(leave it None for every MX format)"
+            )
 
-#: Capability request keys: parallel degrees (``> 1`` means requested) and boolean flags.
+
+def declared_mx_formats(caps: Capabilities) -> Tuple[str, ...]:
+    """The MX formats ``caps`` declares: none without ``mx``, every format in ``MX_FORMATS`` when ``mx_formats`` is None."""
+    if not caps.mx:
+        return ()
+    return MX_FORMATS if caps.mx_formats is None else tuple(f for f in MX_FORMATS if f in caps.mx_formats)
+
+
+def has_capability(caps: Capabilities, name: str) -> bool:
+    """Whether ``caps`` declares the request key ``name``. An MX format (``mxfp8``, ``mxfp6``, ``mxfp4``) is declared
+    when ``mx`` is set and ``mx_formats`` is None or names it."""
+    if name in MX_FORMATS:
+        return name in declared_mx_formats(caps)
+    return bool(getattr(caps, name))
+
+
+#: Capability request keys: parallel degrees (``> 1`` means requested) and boolean flags. The MX format keys are flags:
+#: the set of MX formats a run uses is the set of those flags that are true.
 DEGREE_REQUESTS = ("cp", "tp", "ep", "pp")
-FLAG_REQUESTS = ("fp8", "mx", "lora", "varlen")
+FLAG_REQUESTS = ("fp8", "mx", *MX_FORMATS, "lora", "varlen")
 _TRUE_TEXT = frozenset({"1", "true", "yes", "on"})
 _FALSE_TEXT = frozenset({"0", "false", "no", "off", "none", "null", ""})
 
