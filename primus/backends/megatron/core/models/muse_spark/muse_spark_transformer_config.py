@@ -217,7 +217,7 @@ class MuseSparkTransformerConfig(TransformerConfig):
     92 % error in the tower's parameter gradients, so training it in bf16 trains it on rounding
     noise. About 1.9B parameters: weights 4 instead of 2 bytes each."""
     muse_spark_vision_flydsl_attention: bool = False
-    """Run the vision tower's attention on Primus-Turbo's gfx1250 FlyDSL flash attention (with
+    """Run the vision tower's attention on Primus-Turbo's FlyDSL flash attention (gfx950, gfx1250; with
     ``muse_spark_vision``) instead of ``scaled_dot_product_attention``: bf16 kernels, so an fp32
     tower (``muse_spark_vision_fp32``) casts q / k / v to bf16 and the output back. A segment
     the kernels cannot take raises; there is no fallback."""
@@ -236,7 +236,7 @@ class MuseSparkTransformerConfig(TransformerConfig):
     as three bf16 GEMMs with fp32 output and accumulation over the bf16 hi + lo pieces of its
     two operands (16 significant bits of each; a few 1e-6 relative error per GEMM, against
     about 1e-6 for an fp32 GEMM and 2e-3 for a bf16 one), and the weight gradient summed
-    straight into the weight's fp32 ``main_grad``. gfx1250 with Primus-Turbo and the ``local``
+    straight into the weight's fp32 ``main_grad``. gfx950 or gfx1250 with Primus-Turbo and the ``local``
     linear backend; anywhere else, and in a bf16 tower, the linears run as without the flag."""
 
     muse_spark_vision_bf16x1_backward: bool = False

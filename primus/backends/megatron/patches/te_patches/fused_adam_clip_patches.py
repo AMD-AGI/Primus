@@ -673,11 +673,33 @@ def _chained_step_with_device_clip(optimizer, fused_adam_type):
 
     num_zeros_in_grad = optimizer.count_zeros() if optimizer.config.log_num_zeros_in_grad else None
     update_successful = optimizer.step_with_ready_grads()
-    # Returning the device tensor would make Megatron's per-step logger format
-    # it as a Python float, reinstating the synchronization this patch removes.
-    # The norm has already served its training purpose inside Adam, so suppress
-    # the optional logging statistic.
-    return update_successful, None, num_zeros_in_grad
+    return update_successful, _grad_norm_to_log(grad_norm), num_zeros_in_grad
+
+
+def _grad_norm_to_log(grad_norm):
+    """The device norm (0-d) on a step whose log line or TensorBoard record prints it, else None.
+
+    Megatron reads it only there, as a Python float: on those steps the host waits for the norm after
+    Adam has been launched, not before it (``light_log_sync_events`` copies it without a wait; with TP or
+    PP > 1 Megatron's model-parallel max reads every step's norm on the host anyway). On the other steps
+    nothing would read it, and returning it would only hold the tensor. None where Megatron's args are
+    not initialized."""
+    try:
+        from megatron.training import get_args
+
+        args = get_args()
+    except Exception:  # noqa: BLE001 - no Megatron args (a unit test, a caller outside training)
+        return None
+    iteration = getattr(args, "curr_iteration", None)
+    if iteration is None:
+        return None
+    intervals = [getattr(args, "log_interval", None)]
+    if getattr(args, "tensorboard_dir", None):
+        intervals.append(getattr(args, "tensorboard_log_interval", None))
+    # Megatron logs iteration + 1 (it counts the step once it has run)
+    if any(interval and (iteration + 1) % int(interval) == 0 for interval in intervals):
+        return grad_norm.reshape(())
+    return None
 
 
 def _deferred_passthrough_reduce_max(value, *args, **kwargs):
@@ -896,8 +918,8 @@ def _install_patch() -> None:
         inner_optimizer._primus_clip_norm = grad_norm
         inner_optimizer._primus_clip_max_norm = float(clip_grad)
         inner_optimizer._primus_grad_prescale = _grad_prescale(self)
-        # Megatron only uses this return value for optional logging after the
-        # update. Falling through with None avoids a device-to-host synchronization.
+        # Megatron only uses this return value for logging after the update.
+        return _grad_norm_to_log(grad_norm)
 
     @torch.no_grad()
     def patched_chained_step(self):

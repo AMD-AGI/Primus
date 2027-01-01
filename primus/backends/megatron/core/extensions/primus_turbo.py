@@ -138,7 +138,7 @@ from primus.backends.megatron.core.transformer.moe.replica.scheduler import (
     ReplicaScheduler,
     ReplicaSlots,
 )
-from primus.core.utils.gpu_arch import is_gfx1250
+from primus.core.utils.gpu_arch import is_gfx950, is_gfx1250
 from primus.core.utils.module_utils import warning_rank_0
 from primus.core.utils.turbo_capability import turbo_has
 
@@ -411,9 +411,15 @@ def _is_gfx1250() -> bool:
 
     Used to route ``main_grad`` accumulation through the single-launch Triton
     in-place add (:func:`inplace_add_triton_`) only on gfx1250, keeping Torch's
-    ``add_`` on every other architecture.
+    ``add_`` on every other architecture, and by the FlyDSL wgrad gate.
     """
     return is_gfx1250()
+
+
+def _is_gfx950() -> bool:
+    """Return True iff the local GPU is a gfx950 device (:func:`primus.core.utils.gpu_arch.is_gfx950`);
+    used by the FlyDSL wgrad gate."""
+    return is_gfx950()
 
 
 # The BF16 variable-K (wgrad) backends with a beta = 1 epilogue; CK has none, FlyDSL see below.
@@ -421,10 +427,26 @@ _BF16_WGRAD_ACCUM_BACKENDS = ("TRITON", "HIPBLASLT")
 
 
 def _flydsl_bf16_wgrad_can_accumulate(main_grad: Optional[torch.Tensor]) -> bool:
-    """FlyDSL's BF16 variable-K wgrad adds into ``main_grad`` on gfx1250 only, into a buffer of whole
-    256 x 256 output tiles that the Primus-Turbo build's accumulate gate admits: an fp32 one, or another
-    dtype (a bf16 one, added in one rounding) from the build whose gate takes ``out_dtype``."""
-    if not (_is_gfx1250() and isinstance(main_grad, torch.Tensor)):
+    """FlyDSL's BF16 variable-K wgrad adds into ``main_grad``, where the Primus-Turbo build has it
+    (``grouped_gemm.flydsl.bf16.wgrad_accum`` for the architecture, :func:`turbo_has`):
+
+    * on gfx950, into a contiguous, 16-byte aligned ``[experts, rows, cols]`` fp32 or bf16 buffer on the
+      GPU of any size (what Turbo's backend admits: AMD-AGI/Primus-Turbo#983);
+    * on gfx1250, into a buffer of whole 256 x 256 output tiles that the build's accumulate gate admits: an
+      fp32 one, or another dtype (a bf16 one, added in one rounding) from the build whose gate takes
+      ``out_dtype``."""
+    if not isinstance(main_grad, torch.Tensor):
+        return False
+    if _is_gfx950():
+        return (
+            main_grad.is_cuda
+            and main_grad.dim() == 3
+            and main_grad.is_contiguous()
+            and main_grad.data_ptr() % 16 == 0
+            and main_grad.dtype in (torch.float32, torch.bfloat16)
+            and turbo_has("grouped_gemm.flydsl.bf16.wgrad_accum", "gfx950")
+        )
+    if not _is_gfx1250():
         return False
     if main_grad.dim() < 2 or main_grad.shape[-2] % 256 or main_grad.shape[-1] % 256:
         return False

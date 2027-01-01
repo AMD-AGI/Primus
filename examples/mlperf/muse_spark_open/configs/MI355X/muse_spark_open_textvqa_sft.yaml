@@ -35,6 +35,13 @@ modules:
       muse_spark_vision_trainable: true
       # the tower in fp32 (bf16 tower gradients are mostly rounding noise: README.md, "Validation")
       muse_spark_vision_fp32: true
+      # the tower's fast kernels (Primus-Turbo), off in the reference: its attention in bf16 on the FlyDSL
+      # varlen kernels, the QKV split and RoPE fused into it, the layers as one loop, and each fp32 GEMM as
+      # three bf16 ones
+      muse_spark_vision_flydsl_attention: ${PRIMUS_VISION_FLYDSL_ATTENTION:false}
+      muse_spark_vision_fused_attention: ${PRIMUS_VISION_FUSED_ATTENTION:false}
+      muse_spark_vision_lean_layers: ${PRIMUS_VISION_LEAN_LAYERS:false}
+      muse_spark_vision_bf16x3_gemm: ${PRIMUS_VISION_BF16X3_GEMM:false}
       hidden_dropout: 0.0
       attention_dropout: 0.0
 

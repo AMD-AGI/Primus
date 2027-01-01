@@ -118,7 +118,7 @@ class MuseSparkVisionTransformerConfig(TransformerConfig):
     modules where that applies (``muse_spark_vision_lean_layers``; ``vision_lean.lean_stack``):
     the same operations and bits, without the host time between them."""
     vision_flydsl_attention: bool = False
-    """The attention runs on Primus-Turbo's gfx1250 FlyDSL kernels
+    """The attention runs on Primus-Turbo's FlyDSL varlen kernels
     (``muse_spark_vision_flydsl_attention``; :class:`MuseSparkVisionCoreAttention`)."""
 
     def __post_init__(self):

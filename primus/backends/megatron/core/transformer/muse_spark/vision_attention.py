@@ -17,7 +17,7 @@ The math is the eager reference (HF ``eager_attention_forward`` per segment):
 ``softmax(q k^T * scale) v`` with ``scale = head_dim ** -0.5`` (``softmax_scale`` when set),
 run per segment with ``torch.nn.functional.scaled_dot_product_attention`` (a fused kernel
 on GPU, the math kernel on CPU), or, all segments of a layer in one launch, with
-Primus-Turbo's gfx1250 FlyDSL varlen flash attention (``flydsl``, :func:`flydsl_attention`).
+Primus-Turbo's FlyDSL varlen flash attention (gfx950, gfx1250) (``flydsl``, :func:`flydsl_attention`).
 No mask inside a segment, no dropout.
 
 :class:`MuseSparkVisionSelfAttention` (``muse_spark_vision_fused_attention``, with ``flydsl``) is
@@ -30,7 +30,7 @@ part of a layer was about twenty launches per direction; it becomes two or three
 import logging
 from dataclasses import dataclass, field
 from functools import lru_cache
-from typing import Optional
+from typing import Callable, NamedTuple, Optional
 
 import torch
 import torch.nn.functional as F
@@ -175,40 +175,65 @@ def _equal_length_runs(bounds):
     return runs
 
 
-def _flydsl_impl():
+class _Varlen(NamedTuple):
+    """Primus-Turbo's FlyDSL varlen attention for the GPU at hand: ``forward(q, k, v, segments, scale)
+    -> (o, lse)``, ``backward(do, q, k, v, o, lse, segments, scale) -> (dq, dk, dv)`` and
+    ``unsupported_reason(q, k, v, segments) -> str | None``."""
+
+    forward: Callable
+    backward: Callable
+    unsupported_reason: Callable
+
+
+@lru_cache(maxsize=1)
+def _flydsl_impl() -> _Varlen:
+    from primus.core.utils.gpu_arch import is_gfx950
+
+    if is_gfx950():
+        from primus_turbo.pytorch.kernels.attention import (
+            attention_flydsl_gfx950_varlen_impl as impl,
+        )
+
+        return _Varlen(
+            impl.flash_attn_flydsl_gfx950_varlen_forward_impl,
+            impl.flash_attn_flydsl_gfx950_varlen_backward_impl,
+            impl.flydsl_gfx950_varlen_unsupported_reason,
+        )
     from primus_turbo.pytorch.kernels.attention import (
         attention_flydsl_gfx1250_mha_impl as impl,
     )
 
-    return impl
+    return _Varlen(
+        impl.flash_attn_flydsl_gfx1250_varlen_forward_impl,
+        impl.flash_attn_flydsl_gfx1250_varlen_backward_impl,
+        impl.flydsl_gfx1250_varlen_unsupported_reason,
+    )
 
 
 class _FlyDSLAttention(torch.autograd.Function):
     @staticmethod
     def forward(ctx, q, k, v, segments, scale):
-        o, lse = _flydsl_impl().flash_attn_flydsl_gfx1250_varlen_forward_impl(q, k, v, segments, scale)
+        o, lse = _flydsl_impl().forward(q, k, v, segments, scale)
         ctx.save_for_backward(q, k, v, o, lse)
         ctx.segments, ctx.scale = segments, scale
         return o
 
     @staticmethod
     def backward(ctx, do):
-        dq, dk, dv = _flydsl_impl().flash_attn_flydsl_gfx1250_varlen_backward_impl(
-            do, *ctx.saved_tensors, ctx.segments, ctx.scale
-        )
+        dq, dk, dv = _flydsl_impl().backward(do, *ctx.saved_tensors, ctx.segments, ctx.scale)
         return dq, dk, dv, None, None
 
 
 def flydsl_attention(q, k, v, segments, scale):
     """Bidirectional attention within each ``[segments[i], segments[i+1])`` of packed
-    ``[tokens, heads, head_dim]`` q / k / v, in one launch per kernel, on Primus-Turbo's gfx1250
-    FlyDSL varlen kernels (any lengths; deterministic backward). The kernels are bf16: other
+    ``[tokens, heads, head_dim]`` q / k / v, in one launch per kernel, on Primus-Turbo's
+    FlyDSL varlen kernels (gfx950 or gfx1250) (any lengths; deterministic backward). The kernels are bf16: other
     dtypes are cast to bf16 and the output back. Raises RuntimeError when the kernels cannot
     take the problem: no silent fallback (Turbo's Triton attention backward is wrong at lengths
     off its block size)."""
     dtype = q.dtype
     q, k, v = (t.to(torch.bfloat16).contiguous() for t in (q, k, v))
-    reason = _flydsl_impl().flydsl_gfx1250_varlen_unsupported_reason(q, k, v, segments)
+    reason = _flydsl_impl().unsupported_reason(q, k, v, segments)
     if reason is not None:
         raise RuntimeError(f"vision attention on FlyDSL: {reason}")
     return _FlyDSLAttention.apply(q, k, v, list(segments), float(scale)).to(dtype)
@@ -240,19 +265,18 @@ _FUSED_DEVICE = "cuda"
 
 def _resolve_fused():
     try:
-        from primus_turbo.pytorch.core.utils import is_gfx1250
-
         from primus.backends.megatron.core.extensions._triton import vision_pack
+        from primus.core.utils.gpu_arch import is_gfx950, is_gfx1250
 
-        if not torch.cuda.is_available() or not is_gfx1250():
-            return "no gfx1250 GPU"
+        if not (is_gfx950() or is_gfx1250()):
+            return "no gfx950 or gfx1250 GPU"
         impl = _flydsl_impl()
         reason = _varlen_reason((0, 64), 1, 64)
         if reason is not None:
             return str(reason)
         return (
-            impl.flash_attn_flydsl_gfx1250_varlen_forward_impl,
-            impl.flash_attn_flydsl_gfx1250_varlen_backward_impl,
+            impl.forward,
+            impl.backward,
             vision_pack.pack_qkv,
             vision_pack.unpack_qkv_grad,
         )
@@ -280,7 +304,7 @@ def _varlen_reason(bounds: tuple, heads: int, head_dim: int) -> Optional[str]:
     """Why the varlen kernels cannot take the segments ``bounds`` of ``[tokens, heads, head_dim]``
     operands, or None. Cached: every layer of a forward reads the same bounds."""
     probe = torch.empty(bounds[-1], heads, head_dim, dtype=torch.bfloat16, device="meta")
-    return _flydsl_impl().flydsl_gfx1250_varlen_unsupported_reason(probe, probe, probe, list(bounds))
+    return _flydsl_impl().unsupported_reason(probe, probe, probe, list(bounds))
 
 
 class _FusedSegmentAttention(torch.autograd.Function):
@@ -392,7 +416,7 @@ class MuseSparkVisionSelfAttention(SelfAttention):
     :func:`flydsl_attention` as its core attention).
 
     It applies to the tower's own call: one sequence (``[s, 1, hidden]``, fp32 or bf16) on a
-    gfx1250 GPU with Primus-Turbo's varlen kernels and Triton, the layer's segments in
+    gfx950 or gfx1250 GPU with Primus-Turbo's varlen kernels and Triton, the layer's segments in
     :class:`MuseSparkVisionPackedSeqParams`, rotate-half RoPE angles ``[s, 1, 1, head_dim]``,
     as many key / value heads as query heads on this rank, no QK norm, output gate, inference
     context, cross attention, attention checkpointing or activation offloading."""

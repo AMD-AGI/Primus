@@ -896,7 +896,7 @@ def test_segment_attention_guards():
 
 
 def _fake_varlen_kernels(calls, reasons=None):
-    """A stand-in for Primus-Turbo's gfx1250 varlen attention module (``vision_attention._flydsl_impl()``)
+    """A stand-in for Primus-Turbo's varlen attention (``vision_attention._flydsl_impl()``)
     with the kernels' contract: packed ``[tokens, heads, head_dim]`` contiguous bf16 q / k / v, the
     segments' boundaries as ints, a bf16 output and an fp32 lse ``[heads, tokens]``; computed in
     float64 on the CPU. ``reasons``: what the shape gate answers per head dim (default: takes all)."""
@@ -931,9 +931,9 @@ def _fake_varlen_kernels(calls, reasons=None):
         return (reasons or {}).get(q.shape[-1])
 
     return SimpleNamespace(
-        flash_attn_flydsl_gfx1250_varlen_forward_impl=forward,
-        flash_attn_flydsl_gfx1250_varlen_backward_impl=backward,
-        flydsl_gfx1250_varlen_unsupported_reason=reason,
+        forward=forward,
+        backward=backward,
+        unsupported_reason=reason,
     )
 
 
@@ -970,8 +970,8 @@ def fused(monkeypatch):
         va,
         "_FUSED",
         (
-            impl.flash_attn_flydsl_gfx1250_varlen_forward_impl,
-            impl.flash_attn_flydsl_gfx1250_varlen_backward_impl,
+            impl.forward,
+            impl.backward,
             counted("pack", vp.reference_pack_qkv),
             counted("unpack_grad", vp.reference_unpack_qkv_grad),
         ),
@@ -3783,3 +3783,39 @@ def test_a_conversion_without_its_vision_record_is_not_reused(tmp_path):
         f.write(want)
     msg = conv._cut_record_check(None, vision=True)(str(d))
     assert msg is not None and "has no muse_spark_vision.json" in msg
+
+
+@pytest.mark.parametrize("arch", ["gfx950", "gfx1250"])
+def test_the_varlen_kernels_follow_the_gpu(arch, monkeypatch):
+    """Each GPU gets its own Primus-Turbo functions, behind one interface."""
+    import sys
+    import types
+
+    pytest.importorskip("megatron.core")
+    from primus.backends.megatron.core.transformer.muse_spark import (
+        vision_attention as va,
+    )
+    from primus.core.utils import gpu_arch
+
+    package = types.ModuleType("primus_turbo.pytorch.kernels.attention")
+    for name, infix in (
+        ("attention_flydsl_gfx950_varlen_impl", "gfx950"),
+        ("attention_flydsl_gfx1250_mha_impl", "gfx1250"),
+    ):
+        module = types.SimpleNamespace(
+            **{
+                f"flash_attn_flydsl_{infix}_varlen_forward_impl": f"{infix} forward",
+                f"flash_attn_flydsl_{infix}_varlen_backward_impl": f"{infix} backward",
+                f"flydsl_{infix}_varlen_unsupported_reason": f"{infix} reason",
+            }
+        )
+        setattr(package, name, module)
+    for name in ("primus_turbo", "primus_turbo.pytorch", "primus_turbo.pytorch.kernels"):
+        monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
+    monkeypatch.setitem(sys.modules, package.__name__, package)
+    monkeypatch.setattr(gpu_arch, "is_gfx950", lambda: arch == "gfx950")
+    va._flydsl_impl.cache_clear()
+    try:
+        assert tuple(va._flydsl_impl()) == (f"{arch} forward", f"{arch} backward", f"{arch} reason")
+    finally:
+        va._flydsl_impl.cache_clear()

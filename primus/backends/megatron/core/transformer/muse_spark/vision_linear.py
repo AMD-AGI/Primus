@@ -7,7 +7,8 @@
 """The fp32 vision tower's linear layers on bf16 matrix cores (``muse_spark_vision_bf16x3_gemm``).
 
 gfx1250 has matrix cores for bf16 operands and none for fp32: the fp32 GEMMs of an fp32 tower
-(``muse_spark_vision_fp32``) run at about a tenth of the bf16 rate and are half of its time. An
+(``muse_spark_vision_fp32``) run at about a tenth of the bf16 rate and are half of its time. gfx950
+has fp32 matrix cores, but three bf16 GEMMs still take about half the time of an fp32 one. An
 fp32 value is, to 16 significant bits, the sum of two bf16 pieces (``hi = bf16(x)``,
 ``lo = bf16(x - hi)``), so
 
@@ -41,7 +42,7 @@ for the norms).
 
 :class:`MuseSparkVisionColumnParallelLinear` / :class:`MuseSparkVisionRowParallelLinear` are
 Megatron's parallel linears with this GEMM where it applies: fp32 input and weight on a
-gfx1250 GPU with Primus-Turbo, no tensor-parallel communication inside the GEMM. Anywhere
+gfx950 or gfx1250 GPU with Primus-Turbo, no tensor-parallel communication inside the GEMM. Anywhere
 else (a bf16 tower, another GPU, the CPU, TP > 1 with sequence parallelism, a linear function
 that a patch replaced) they are Megatron's linears unchanged. An input too small to gain
 (below a few hundred patches) runs the fp32 GEMMs of Megatron's linear function
@@ -87,7 +88,8 @@ _DEVICE = "cuda"
 _MAX_NUMEL = 2**31
 # Below this much work (rows x in x out) the fp32 GEMM is the faster one: forward and backward
 # are nine bf16 GEMMs and three splits against three fp32 GEMMs, and the launches cost more than
-# the matrix cores save (MI455X: the two meet at 5e9..6.5e9; a 32x32-patch image is 2e9..1.4e10).
+# the matrix cores save (MI455X: the two meet at 5e9..6.5e9, MI355X: between 4e9 and 7e9; a 32x32-patch
+# image is 2e9..1.4e10).
 _MIN_WORK = 6 * 10**9
 # Optimizer steps seen in this process (any torch optimizer): part of the weight pieces' key.
 _OPTIMIZER_STEPS = [0]
@@ -115,10 +117,10 @@ def _resolve_backend():
             return f"Megatron's linear function is replaced by {replaced}"
         if not torch.cuda.is_available():
             return "no GPU"
-        from primus.core.utils.gpu_arch import is_gfx1250
+        from primus.core.utils.gpu_arch import is_gfx950, is_gfx1250
 
-        if not is_gfx1250():
-            return "not a gfx1250 GPU"
+        if not (is_gfx950() or is_gfx1250()):
+            return "not a gfx950 or gfx1250 GPU"
         import primus_turbo.pytorch  # noqa: F401 -- loads the extension that registers the GEMM
 
         from primus.backends.megatron.core.extensions._triton import router_gemm
@@ -304,7 +306,7 @@ class _Bf16x3Linear(torch.autograd.Function):
 def bf16x3_linear(holder, input, weight, bias=None, **kwargs):
     """``F.linear(input, weight, bias)`` as :class:`_Bf16x3Linear`, or as :class:`_Fp32Linear`
     for an input too small to gain (``_MIN_WORK``) or a tensor too large for the split kernel;
-    None where neither applies: operands that are not fp32 on a gfx1250 GPU, no Primus-Turbo,
+    None where neither applies: operands that are not fp32 on a gfx950 or gfx1250 GPU, no Primus-Turbo,
     an FSDP2-sharded weight, a linear function that a patch replaced, or tensor-parallel work
     inside Megatron's linear (``kwargs``: the arguments Megatron's parallel linears pass to
     their GEMM). None never follows from the input's size: the caller's own linear, which leaves

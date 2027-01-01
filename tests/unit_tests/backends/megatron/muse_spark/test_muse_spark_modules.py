@@ -1258,6 +1258,7 @@ def test_a_rejected_setting_stops_the_run_through_the_patch_runner():
         "megatron.args.muse_spark_mfsdp_turbo_grouped_gemm",
         "megatron.args.muse_spark_cp_comm",
         "megatron.args.muse_spark_no_fused_router",
+        "megatron.args.muse_spark_gfx950_turbo_kernels",
         "megatron.muse_spark.memory_check",
         "megatron.muse_spark.fp16_optimizer_fp32_param_ckpt",
         "megatron.muse_spark.chained_optimizer_relayout_load",

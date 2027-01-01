@@ -63,6 +63,9 @@ from primus.backends.megatron.core.transformer.muse_spark.norms import (
 from primus.backends.megatron.core.transformer.muse_spark.post_expert_norm import (
     post_expert_norm_probs,
 )
+from primus.backends.megatron.core.transformer.muse_spark.turbo_kernels import (
+    flydsl_kernels,
+)
 from primus.core.utils.module_utils import log_rank_0
 
 try:
@@ -344,26 +347,19 @@ _FLYDSL_SWIGLU = []
 
 
 def _flydsl_swiglu_bwd(x):
-    """Primus-Turbo's FlyDSL SwiGLU backward when it takes ``x`` (gfx1250, a supported width), else None."""
+    """Primus-Turbo's FlyDSL SwiGLU backward when it takes ``x`` (gfx950 or gfx1250, a supported width),
+    else None."""
     if not _FLYDSL_SWIGLU:
-        kernels = None
-        try:
-            from primus.core.utils.gpu_arch import is_gfx1250
-
-            if is_gfx1250():
-                from primus_turbo.flydsl.activation import (
-                    muse_swiglu_bwd_kernel as kernels,
-                )
-        except ImportError:
-            kernels = None
-        _FLYDSL_SWIGLU.append(kernels)
+        _FLYDSL_SWIGLU.append(
+            flydsl_kernels("activation.muse_swiglu_bwd_kernel", "activation.flydsl.muse_swiglu_bwd")
+        )
     kernels = _FLYDSL_SWIGLU[0]
     return kernels if kernels is not None and kernels.muse_swiglu_bwd_supported(x) else None
 
 
 class _SwiGLUFlyDSLBackward(torch.autograd.Function):
-    """``compiled(swiglu_math)`` forward; the backward as Primus-Turbo's FlyDSL kernel (the eager bf16 formula, at
-    about three times the bandwidth of the compiled region's backward on gfx1250)."""
+    """``compiled(swiglu_math)`` forward; the backward as Primus-Turbo's FlyDSL kernel on gfx950 and gfx1250 (the eager
+    bf16 formula, at about three times the bandwidth of the compiled region's backward on gfx1250)."""
 
     @staticmethod
     def forward(ctx, x, kernels):
