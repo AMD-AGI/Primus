@@ -486,7 +486,7 @@ mlperf_flux1/
 - Bounded disk usage via semaphore (`prefetch_depth` Arrow files on disk at once)
 - Automatic retry with exponential backoff for HTTP 429/503 and MD5 mismatches
 - Resume support -- re-run to skip already-completed shards
-- Skip-and-log for individual file failures (`failed_files.json`)
+- Skip-and-log for individual file failures (`failed_files.json`): the other files are still converted, then the command exits non-zero without finalizing; re-run it to retry only the failed files, and a run over the whole manifest that fails nothing removes the old `failed_files.json` (a `--max-files` run keeps it)
 
 ---
 

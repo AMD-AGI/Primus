@@ -25,6 +25,8 @@ from typing import Dict, List, Optional, Tuple, Union
 
 import pyarrow.ipc
 
+from primus.backends.megatron.training.eval_timesteps import NUM_VALIDATION_TIMESTEPS
+
 from ..download import download_with_backoff, fetch_manifest
 from .base import DatasetPipeline
 
@@ -51,7 +53,10 @@ def _arrow_to_tar(
     The val split additionally carries a ``timestep`` column, which MLPerf
     validation is defined in terms of (sigma = t / 8). It is copied into the
     JSON sidecar rather than ``ARROW_COLUMNS`` because it is scalar metadata,
-    not a tensor entry. The train split has no such column and is unaffected.
+    not a tensor entry. A value that is not an integer in [0, 7] (a null, a
+    bool, a float, an out-of-range integer) raises, as the sidecar reader of
+    the task encoders would refuse it at the first evaluation. The train split
+    has no such column and is unaffected.
 
     Returns the number of samples written.
     """
@@ -91,6 +96,20 @@ def _arrow_to_tar(
                     raise ValueError(
                         f"'timestep' is null for sample {base_name!r} (row {row_idx}) in a file "
                         f"whose schema carries the column; refusing to write a sidecar without it."
+                    )
+                if (
+                    isinstance(timestep, bool)
+                    or not isinstance(timestep, int)
+                    or not 0 <= timestep < NUM_VALIDATION_TIMESTEPS
+                ):
+                    # The sidecar reader refuses the same values when the sample is read, which
+                    # would stop the run at its first evaluation; refuse them here, where the
+                    # file is reported as failed.
+                    raise ValueError(
+                        f"'timestep' must be an integer in [0, {NUM_VALIDATION_TIMESTEPS - 1}]; "
+                        f"sample {base_name!r} (row {row_idx}) carries {timestep!r} "
+                        f"({type(timestep).__name__}); refusing to write a sidecar the evaluation "
+                        f"would reject."
                     )
                 metadata["timestep"] = timestep
 
@@ -141,6 +160,9 @@ class StreamingIngestPipeline(DatasetPipeline):
 
     def run(self, **kwargs) -> Dict[str, int]:
         """Execute the streaming conversion pipeline.
+
+        A run that fails some files writes ``failed_files.json`` into the split directory; a run over the
+        whole manifest that fails none removes the one an earlier run left.
 
         Returns:
             Dict with 'files_processed', 'samples_written', 'shards_created',
@@ -309,10 +331,25 @@ class StreamingIngestPipeline(DatasetPipeline):
         if producer_error:
             raise RuntimeError(f"Download failed: {producer_error[0]}") from producer_error[0]
 
+        manifest_path = self.output_dir / "failed_files.json"
         if failed_files:
-            manifest_path = self.output_dir / "failed_files.json"
             manifest_path.write_text(json.dumps(failed_files, indent=2))
             logger.warning(f"{len(failed_files)} file(s) failed. " f"See {manifest_path}")
+        elif manifest_path.exists():
+            # The manifest is the record of an earlier run's failures, and a failed run's record is what
+            # a reader uses to tell an incomplete split from a complete one. A run over the whole manifest
+            # that failed nothing has left every file with its shard, so the record is stale. A run
+            # limited by max_files did not look at the rest, so it keeps the record.
+            if self.max_files is None:
+                manifest_path.unlink()
+                logger.info(
+                    f"Removed {manifest_path} of an earlier run: every file of the manifest has its shard"
+                )
+            else:
+                logger.info(
+                    f"Kept {manifest_path} of an earlier run: this run was limited by max_files, so it "
+                    "does not show that every file of the manifest has its shard"
+                )
 
         skipped = skipped_count[0]
         failed = len(failed_files)

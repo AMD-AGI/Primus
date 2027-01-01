@@ -581,6 +581,7 @@ def _prepare_ingest(args):
     logger.info("=" * 80)
 
     total_failed = 0
+    failed_manifests = []
     for ds in config["datasets"]:
         logger.info(f"Processing dataset: {ds['name']} (split: {ds['split_name']})")
         pipeline = StreamingIngestPipeline(
@@ -593,11 +594,26 @@ def _prepare_ingest(args):
             prefetch_depth=config["prefetch_depth"],
         )
         result = pipeline.run()
-        total_failed += result.get("files_failed", 0)
+        files_failed = result.get("files_failed", 0)
+        if files_failed:
+            total_failed += files_failed
+            failed_manifests.append(pipeline.output_dir / "failed_files.json")
 
     if "empty_encodings" in config:
         logger.info("Downloading empty encodings...")
         _download_empty_encodings(config)
+
+    # The pipeline skips a failed file and goes on, so that one run reports every failure. A split
+    # missing a file is loadable, and finalizing it would leave a dataset that looks complete: stop
+    # here, with the shards already written kept, so that the next run retries the failed files only
+    # (a shard that exists is skipped) and finalizes once nothing is missing.
+    if total_failed:
+        raise RuntimeError(
+            f"{total_failed} file(s) failed to download or convert; see "
+            f"{', '.join(str(path) for path in failed_manifests)}. The dataset was not finalized. "
+            f"Re-running the same command keeps the shards already written and retries only the "
+            f"failed files."
+        )
 
     if not config.get("no_finalize"):
         from primus.backends.megatron.data.diffusion.preprocessing.finalize import (
@@ -617,11 +633,6 @@ def _prepare_ingest(args):
     logger.info("=" * 80)
     logger.info("Ingest complete!")
     logger.info(f"  Output: {config['output_dir']}")
-    if total_failed:
-        logger.warning(
-            f"  {total_failed} file(s) failed across all datasets. "
-            f"Check failed_files.json in each split directory."
-        )
     logger.info("=" * 80)
 
 
@@ -798,6 +809,9 @@ def register_data_subcommands(data_subparsers: argparse._SubParsersAction) -> No
             "producer-consumer prefetch architecture. Minimizes disk usage by\n"
             "deleting each Arrow file after conversion.\n\n"
             "Requires a YAML config file specifying datasets and parameters.\n\n"
+            "If a file fails to download or convert, the other files are still\n"
+            "processed, but the command then exits non-zero without finalizing;\n"
+            "re-run it to retry only the failed files (finished shards are kept).\n\n"
             "Example:\n"
             "  primus data diffusion-ingest \\\n"
             "    --config primus/configs/data/megatron/diffusion/"
