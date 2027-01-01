@@ -58,7 +58,7 @@ class Case:
     ``examples/diffusion/configs/smoke``) or ``config`` (a YAML run as it is)."""
 
     id: str  #: file stem of the golden and the pytest id
-    label: str  #: short name in reports (``G1`` ... ``G5``)
+    label: str  #: short name in reports (``G1`` ... ``G6``)
     kind: str
     config: str  #: repo-relative path of the YAML the case runs
     gpus: int
@@ -107,6 +107,14 @@ CASES: Dict[str, Case] = {
             "examples/diffusion/configs/smoke/tiny_flux_diffusers-smoke.yaml",
             2,
             "FSDP2 over 2 ranks: sharded engine, gradient reduce-scatter, global gradient norm",
+        ),
+        Case(
+            "g6_flux_tiny_accum_warmup",
+            "G6",
+            "config",
+            f"{_E2E}/golden/golden_flux_tiny_accum_warmup.yaml",
+            1,
+            "Gradient accumulation (2 micro-batches), a linear learning-rate warm-up and weight decay on the default path",
         ),
     )
 }

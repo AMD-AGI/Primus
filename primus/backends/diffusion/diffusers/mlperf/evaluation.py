@@ -200,3 +200,8 @@ def warmup(
         torch.random.set_rng_state(cpu_state)
         if cuda_state is not None:
             torch.cuda.set_rng_state_all(cuda_state)
+        # the RNG states are put back, and so is an objective's early draw (``noise_ahead``): the warm-up drew it from
+        # the generator above, which the run never uses, so it would only be dropped at the first real step and counted
+        reset = getattr(objective, "reset_noise_ahead", None)
+        if callable(reset):
+            reset()

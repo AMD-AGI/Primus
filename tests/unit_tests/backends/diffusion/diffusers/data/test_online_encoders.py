@@ -488,6 +488,21 @@ def _media(root, names, captions):
     return encoders.MediaReader(str(root), str(root / "captions.jsonl"), 1, 16, 16)
 
 
+def test_a_file_replaced_under_the_same_name_keeps_the_media_reader_fingerprint(tmp_path):
+    """The documented limit of the resume check: names and captions are hashed, pixels are not, so a file whose pixels
+    were replaced under the same name is not detected."""
+    import numpy as np
+    from PIL import Image
+
+    names, caps = [f"c{i}.png" for i in range(3)], [f"w{i}" for i in range(3)]
+    before = _media(tmp_path / "a", names, caps)
+    old_pixels = before._load(1)
+    Image.fromarray(np.full((20, 30, 3), 200, dtype=np.uint8)).save(tmp_path / "a" / "c1.png")
+    after = encoders.MediaReader(str(tmp_path / "a"), str(tmp_path / "a" / "captions.jsonl"), 1, 16, 16)
+    assert not torch.equal(old_pixels, after._load(1))  # the pixels did change
+    assert after.fingerprint == before.fingerprint
+
+
 def test_the_media_reader_fingerprint_follows_every_name_and_caption(tmp_path, opts):
     """The fingerprint held the file count, the first and last names and the size, so a resume was accepted after every
     caption changed or after a file in the middle was renamed or replaced."""
@@ -742,12 +757,27 @@ def test_route_is_not_checked_when_callables_replace_every_role(opts, pipelines,
     build_parts(DataConfig(reader=spec, vae=spec, text_encoder=spec), {}, "cpu", route="wan")
 
 
-def test_flux_online_refuses_prompt_dropout(pipelines, clips, opts):
+def test_flux_online_takes_prompt_dropout_through_the_route(pipelines, clips, opts, tmp_path):
+    """``prompt_dropout`` on the real tiny encoders: it needs ``empty_encodings_path`` (the same options as
+    ``flux_precomputed``), and a dropped sample's T5 and CLIP encodings are the empty-prompt ones."""
+    import numpy as np
+
     from primus.backends.diffusion.diffusers.models.flux.online import build_flux_online
 
     opts(prompt_dropout=0.1, online=route("flux", pipelines["flux"], clips, size=16))
-    with pytest.raises(ValueError, match="prompt_dropout"):
+    with pytest.raises(ValueError, match="needs primus_diffusion_data.empty_encodings_path"):
         build_flux_online(config={})
+    np.save(tmp_path / "t5_empty.npy", np.full((1, 12, 16), -7.0, dtype=np.float16))
+    np.save(tmp_path / "clip_empty.npy", np.full((1, 8), -3.0, dtype=np.float16))
+    opts(
+        batch_size=2, prefetch=0, shuffle=False, bucketing="none", sync_shapes=False,
+        prompt_dropout=0.999, empty_encodings_path=str(tmp_path),
+        online=route("flux", pipelines["flux"], clips, size=16),
+    )  # fmt: skip
+    b = next(iter(build_flux_online(config={"training_seed": 1})))
+    assert (b["conditioning"]["encoder_hidden_states"] == -7).all()  # every sample of this batch was dropped
+    assert (b["conditioning"]["pooled_projections"] == -3).all()
+    assert b["mean"].shape == (2, 4, 8, 8)  # the image side is untouched
 
 
 def test_the_online_section_is_checked_at_setup(opts):
@@ -853,3 +883,99 @@ def test_the_component_path_is_named_in_the_refusal_when_it_is_given_explicitly(
     with pytest.raises(ValueError, match="does not match") as err:
         WanVae(cfg, "cpu")
     assert key in str(err.value) and pipe + "/vae" in str(err.value)
+
+
+def _sharded_copy(pipelines, tmp_path, kind, role, builder_cls):
+    """A copy of the tiny pipeline's ``role`` checkpoint saved in small shards, with one shard lacking a tensor that the
+    index still lists; returns ``(pipeline dir, the key)``."""
+    from safetensors.torch import load_file, save_file
+
+    dst = tmp_path / "sharded" / kind
+    model = builder_cls.from_pretrained(pipelines[kind], subfolder=role)
+    model.save_pretrained(dst / role, max_shard_size="3KB")
+    (index,) = (dst / role).glob("*.index.json")
+    shards = sorted(set(json.loads(index.read_text())["weight_map"].values()))
+    assert len(shards) >= 2
+    for name in reversed(shards):  # the last shard that holds a tensor other than a (tied) embedding
+        tensors = load_file(str(dst / role / name))
+        keys = sorted(k for k in tensors if "embed" not in k and k != "shared.weight")
+        if keys:
+            break
+    key = keys[-1]
+    del tensors[key]
+    save_file(tensors, str(dst / role / name), metadata={"format": "pt"})
+    return str(dst), key
+
+
+_BUILDER_CLASSES = {
+    "AutoencoderKLWan": "diffusers",
+    "UMT5EncoderModel": "transformers",
+    "AutoencoderKL": "diffusers",
+    "CLIPTextModel": "transformers",
+    "T5EncoderModel": "transformers",
+}
+
+
+@pytest.mark.parametrize("kind,role,builder,cls_name", _COMPONENTS)
+def test_a_sharded_checkpoint_whose_shard_lacks_a_tensor_of_its_index_is_refused(
+    pipelines, tmp_path, kind, role, builder, cls_name
+):
+    """Diffusers takes the key lists of a sharded checkpoint from its index: a tensor that the index lists and the shard
+    lacks shows in no list and stays on the meta device, so the encoder would fail at its first device move instead of
+    at the load (or, for a text encoder whose own check lists it as missing, be refused already by the key lists).
+    """
+    import importlib
+
+    cls = getattr(importlib.import_module(_BUILDER_CLASSES[cls_name]), cls_name)
+    pipe, key = _sharded_copy(pipelines, tmp_path, kind, role, cls)
+    with pytest.raises(ValueError, match="does not match") as err:
+        encoders._load_strict(cls, OnlineEncoderConfig(route=kind, model=pipe), role, role)
+    assert key in str(err.value) and cls_name in str(err.value)
+    # a VAE (diffusers) is found on the meta device; a text encoder (transformers) is found by its own key lists
+    assert ("meta device" if "Autoencoder" in cls_name else "the checkpoint lacks") in str(err.value)
+
+
+def test_a_key_that_diffusers_kept_at_its_initial_value_is_refused(pipelines, tmp_path):
+    """With ``ignore_mismatched_sizes`` diffusers keeps the model's own value for a key whose shape differs and lists it
+    in ``mismatched_keys`` (no warning-free load): the encoder would run with a random weight."""
+    from diffusers import AutoencoderKL
+    from safetensors.torch import load_file, save_file
+
+    dst = tmp_path / "mismatch"
+    shutil.copytree(pipelines["flux"], dst)
+    (weights,) = (dst / "vae").glob("*.safetensors")
+    tensors = load_file(str(weights))
+    key = sorted(k for k in tensors if k.endswith("conv_in.bias"))[0]
+    tensors[key] = torch.zeros(tensors[key].numel() + 1)
+    save_file(tensors, str(weights), metadata={"format": "pt"})
+    cfg = OnlineEncoderConfig(route="flux", model=str(dst))
+    with pytest.raises(ValueError, match="does not match") as err:
+        encoders._load_strict(AutoencoderKL, cfg, "vae", "vae", ignore_mismatched_sizes=True)
+    assert key in str(err.value) and "whose shape differs" in str(err.value)
+
+
+@pytest.mark.parametrize("keys", ["encoder.embed_tokens.weight", "shared.weight"])
+@pytest.mark.parametrize(
+    "kind,role,cls_name",
+    [("wan", "text_encoder", "UMT5EncoderModel"), ("flux", "text_encoder_2", "T5EncoderModel")],
+)
+def test_a_t5_checkpoint_that_names_its_embedding_either_way_loads(
+    pipelines, tmp_path, kind, role, cls_name, keys
+):
+    """The embedding is tied (``shared`` and ``encoder.embed_tokens``): a checkpoint that stores it under only one of the
+    two names has no missing key, and the loaded embedding is the stored one."""
+    import importlib
+
+    from safetensors.torch import load_file, save_file
+
+    dst = tmp_path / kind
+    shutil.copytree(pipelines[kind], dst)
+    (weights,) = (dst / role).glob("*.safetensors")
+    tensors = load_file(str(weights))
+    embedding = tensors.get("shared.weight", tensors.get("encoder.embed_tokens.weight"))
+    tensors = {k: v for k, v in tensors.items() if k not in ("shared.weight", "encoder.embed_tokens.weight")}
+    tensors[keys] = embedding.clone()
+    save_file(tensors, str(weights), metadata={"format": "pt"})
+    cls = getattr(importlib.import_module("transformers"), cls_name)
+    model = encoders._load_strict(cls, OnlineEncoderConfig(route=kind, model=str(dst)), role, role)
+    assert torch.equal(model.shared.weight, embedding) and not model.shared.weight.is_meta

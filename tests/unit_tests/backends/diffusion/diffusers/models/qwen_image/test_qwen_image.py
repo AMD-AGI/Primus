@@ -227,3 +227,38 @@ def test_load_rejects_unsupported_variants(tmp_path, flag):
     PrimusQwenImageTransformer(**cfg).save_pretrained(tmp_path / flag)
     with pytest.raises(ValueError, match=flag):
         PrimusQwenImageTransformer.load({"load_from_pretrained_path": str(tmp_path / flag)})
+
+
+def _validation_trainer(model, **section):
+    """What ``ValidationSampler.on_train_begin`` reads of a trainer: the engine's mesh and base model."""
+    from types import SimpleNamespace
+
+    from primus.backends.diffusion.diffusers import components, options
+    from primus.backends.diffusion.diffusers.generate.validation import SECTION
+
+    components.load_all()
+    options.load({SECTION: {"every_n_steps": 2, "pipeline_path": "/unused", **section}})
+    options.validate()
+    return SimpleNamespace(engine=SimpleNamespace(_pmesh=lambda: None, _base_model=lambda: model))
+
+
+@pytest.mark.parametrize("decode", ["flux", "wan"])
+def test_validation_decode_is_refused_at_the_start_for_qwen_image(fresh_options, decode):
+    """Qwen-Image has no decode family (``flux`` is FLUX.1's VAE and ``wan`` the Wan pipeline): the run is refused at the
+    start, not with a VAE shape error at the first validation sample."""
+    from primus.backends.diffusion.diffusers.generate.validation import (
+        ValidationSampler,
+    )
+
+    with pytest.raises(
+        ValueError, match=rf"decode: {decode} is not supported for PrimusQwenImageTransformer.*none"
+    ):
+        ValidationSampler().on_train_begin(_validation_trainer(tiny(), decode=decode))
+
+
+def test_validation_without_decode_is_accepted_for_qwen_image(fresh_options):
+    from primus.backends.diffusion.diffusers.generate.validation import (
+        ValidationSampler,
+    )
+
+    ValidationSampler().on_train_begin(_validation_trainer(tiny()))  # latent files only

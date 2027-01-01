@@ -314,10 +314,18 @@ class PrimusFluxTransformer(PrimusDiffusionModel, FluxTransformer2DModel):
         return quant.PRECISION_GROUPS
 
     def flops_per_sample(self, latents, conditioning):
-        """Training FLOPs of one sample: linears (3x forward) + 3x the joint attention of every block."""
+        """Training FLOPs of one sample: linears (3x forward) + 3x the joint attention of every block. The text is at
+        its padded width, except with packed text (``primus_diffusion_varlen``): then each sample's real length (the
+        ``text_packing`` of the conditioning), the mean over the batch."""
+        padded = conditioning["encoder_hidden_states"].shape[1]
+        return flops_lib.per_sample_over_text_rows(
+            lambda txt: self._flops_at(latents, txt), conditioning, padded
+        )
+
+    def _flops_at(self, latents, txt):
+        """:meth:`flops_per_sample` of one sample whose text has ``txt`` positions."""
         c = self.config
         img = latents.shape[1]
-        txt = conditioning["encoder_hidden_states"].shape[1]
         rules = [  # first match wins; unlisted linears see the image tokens
             ("time_text_embed.*", 1),  # one position per sample
             ("transformer_blocks.*.norm1.*", 1),  # modulation: one position per sample

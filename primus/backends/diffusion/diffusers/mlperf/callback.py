@@ -64,9 +64,10 @@ def _optimizer_problems(betas, eps, weight_decay, max_grad_norm) -> list:
 
 
 def _start_problems(model_config: Any, training_seed: Any, lora_rank: Any) -> list:
-    """Where the run starts that the reference does not: the reference trains the full weights of a model it
-    initializes itself (the torchtitan init, drawn from the run seed), so the closed division refuses stock weights, the
-    stock diffusers init, LoRA, and a weight seed that is not the seed the log states. Each message names its YAML key.
+    """Where the run starts that the reference does not: the reference trains the full weights of a FLUX.1-schnell model
+    it initializes itself (the torchtitan init, drawn from the run seed), so the closed division refuses stock weights,
+    the stock diffusers init, another variant (``dev``), any ``arch`` (even one whose values equal the schnell shape), LoRA, and a weight
+    seed that is not the seed the log states. Each message names its YAML key.
     """
     config = model_config if isinstance(model_config, dict) else {}
     problems = []
@@ -77,6 +78,16 @@ def _start_problems(model_config: Any, training_seed: Any, lora_rank: Any) -> li
         )
     if config.get("init", "torchtitan") != "torchtitan":
         problems.append(f"model.config.init {config.get('init')!r} != 'torchtitan' (the reference's init)")
+    variant = config.get("variant", "schnell")
+    if variant != "schnell":
+        problems.append(
+            f"model.config.variant {variant!r} != 'schnell' (the reference is the FLUX.1-schnell shape)"
+        )
+    if config.get("arch"):
+        problems.append(
+            f"model.config.arch {sorted(config['arch'])} is set: the reference trains the FLUX.1-schnell shape as it "
+            "is, leave arch unset"
+        )
     if int(lora_rank or 0) > 0:
         problems.append(
             f"primus_diffusion_lora.rank {lora_rank} trains an adapter, the reference trains the full weights"
@@ -225,12 +236,20 @@ class MLPerfCallback(BaseStepCallback):
         if self._logger_factory is MLPerfCallback._open_logger:  # the default logger needs the package
             mllog_utils.import_mllog()  # on every rank: a missing package fails everywhere
         self._log_path(cfg, output_dir)
+        self._check_no_slice_run()
         if bool((sections.get("checkpoint") or {}).get("resume", True)) and output_dir:
+            from primus.backends.diffusion.diffusers.resilience.retention import (
+                unsettled_resaves,
+            )
             from primus.backends.diffusion.diffusers.trainer.loop import (
                 latest_checkpoint,
             )
 
             latest = latest_checkpoint(output_dir)
+            # a complete re-save that a crash left unswapped is one too: the loop settles it and restores it
+            pending = unsettled_resaves(output_dir)
+            if not latest and pending:
+                latest = pending[-1][1]
             if latest:
                 raise ValueError(
                     f"MLPerf mode does not resume: checkpoint.resume is on (the default) and {output_dir} holds the "
@@ -258,6 +277,23 @@ class MLPerfCallback(BaseStepCallback):
                 raise ValueError(
                     "closed division: the run does not start as the reference does: " + "; ".join(problems)
                 )
+
+    @staticmethod
+    def _check_no_slice_run() -> None:
+        """Refuse a slice run (``primus_diffusion_pp.virtual``): it plays one rank of a pipeline with ``parallelism.pp_size: 1``, so the
+        mesh check of :meth:`_check_run` does not see the pipeline, and the log would disclose ``pipeline_parallelism`` 1 for it. The
+        key is read by name: the slice run may not be merged, and without it nothing is refused here."""
+        if not options.explicit("primus_diffusion_pp.virtual"):
+            return
+        from primus.backends.diffusion.diffusers.distributed.slice_engine import (
+            slice_config,
+        )
+
+        raise ValueError(
+            f"MLPerf mode does not support pipeline parallelism (a slice run of a pipeline of {slice_config().pp}: "
+            "primus_diffusion_pp.virtual): the log discloses pipeline_parallelism 1 and the gradient accounting is the "
+            "data-parallel one; run with pp_size: 1 and without primus_diffusion_pp.virtual"
+        )
 
     # ------------------------------------------------------------------------------------------ wiring checks
     def _check_wiring(self, trainer: Any, cfg: MlperfConfig) -> None:

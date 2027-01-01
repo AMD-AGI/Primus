@@ -78,7 +78,8 @@ reach the text encoder as the prompt "None"); a line that is not is refused with
 to files by base name, so two lines with the same base name are refused (the second would replace the first); files
 without a caption and captions without a file are not used, and the reader logs both counts. The reader's resume
 fingerprint hashes the name and the caption of every file used (not the pixels), so a state saved on other files or other
-captions is refused.
+captions is refused. A file replaced under the same name by one with other pixels is not detected: the resume
+continues on the new pixels. Keep the files of a run as they are, or give a replaced file a new name.
 
 Each route logs one INFO line when its encoders are loaded and :class:`~.online.OnlineEncodingSource` one on the first
 encode call. The in-tree Wan route does not change the options of the generic source: ``reader`` / ``vae`` /
@@ -94,7 +95,7 @@ import os
 import re
 import threading
 from dataclasses import dataclass, fields
-from typing import Any, Mapping, Optional, Tuple
+from typing import Any, List, Mapping, Optional, Tuple
 
 import torch
 
@@ -234,17 +235,30 @@ def _load_strict(model_cls: Any, cfg: "OnlineEncoderConfig", role: str, subfolde
     """``model_cls.from_pretrained`` on one component of the pipeline, refused when the checkpoint and the model do not
     have the same keys. Stock ``from_pretrained`` only warns: a key the checkpoint lacks leaves that weight at its
     random initialisation, and a key the model lacks is dropped, so every sample would be encoded by weights other than
-    the ones that were asked for. The stock Wan 2.2 and FLUX.1 VAEs and text encoders load with neither."""
+    the ones that were asked for. The stock Wan 2.2 and FLUX.1 VAEs and text encoders load with neither.
+
+    Two more cases are refused, as ``load_pretrained_strict`` does for the transformer: a key whose shape differs that
+    diffusers kept at the model's initial value (``mismatched_keys``, when a caller passes ``ignore_mismatched_sizes``),
+    and a tensor left on the meta device. A sharded checkpoint is checked by diffusers against its index, not its
+    shards, so a tensor that the index lists and its shard lacks shows in no key list and stays on the meta device.
+    """
     name, kw = cfg.component(role, subfolder)
     model, info = model_cls.from_pretrained(name, output_loading_info=True, **kw, **kwargs)
     missing = sorted(info.get("missing_keys") or ())
     unexpected = sorted(info.get("unexpected_keys") or ())
-    if missing or unexpected:
+    mismatched = sorted(
+        str(e[0] if isinstance(e, (tuple, list)) else e) for e in info.get("mismatched_keys") or ()
+    )
+    on_meta = [] if (missing or unexpected or mismatched) else _meta_tensors(model)
+    if missing or unexpected or mismatched or on_meta:
         parts = []
         for keys, what in (
+            (mismatched, "whose shape differs, which the model keeps at its initial value"),
             (missing, "the model has and the checkpoint lacks"),
             (unexpected, "the checkpoint has and the model lacks"),
-        ):
+            (on_meta, "left on the meta device, which no checkpoint file supplied (a sharded checkpoint whose "
+                      "index lists a tensor that its shard lacks)"),
+        ):  # fmt: skip
             if keys:
                 more = f", and {len(keys) - _SHOWN_KEYS} more" if len(keys) > _SHOWN_KEYS else ""
                 parts.append(
@@ -256,6 +270,10 @@ def _load_strict(model_cls: Any, cfg: "OnlineEncoderConfig", role: str, subfolde
             + f". The encoder would run with uninitialised or dropped weights. Check {KEY}.model or {KEY}.{role}_path."
         )  # fmt: skip
     return model
+
+
+def _meta_tensors(model: torch.nn.Module) -> List[str]:
+    return sorted(name for name, tensor in model.state_dict().items() if tensor.is_meta)
 
 
 def _frozen(module: torch.nn.Module, device: Optional[str]) -> torch.nn.Module:
@@ -347,7 +365,9 @@ class MediaReader:
         self.frames, self.h, self.w = int(frames), int(height), int(width)
         self.shapes = [(self.h, self.w, self.frames)] * len(names)
         digest = hashlib.sha256()
-        for name in names:  # every name and caption of the used files: a resume must see the same data
+        # every name and caption of the used files: a resume must see the same data. Not the pixels: reading and
+        # decoding every file at setup is what this source avoids, so a replaced file of the same name is not seen.
+        for name in names:
             digest.update(f"{name}\0{caps[name]}\0".encode())
         self.fingerprint = f"media:{len(names)}:{names[0]}:{names[-1]}:{digest.hexdigest()[:32]}:{self.h}x{self.w}x{self.frames}"
 

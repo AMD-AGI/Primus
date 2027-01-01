@@ -128,7 +128,7 @@ class FluxMLPerfObjective:
         self.dtype = dtype
         self.noise_ahead = bool(noise_ahead)  #: draw the next micro-batch's noise at the end of this one
         self._ahead: Optional[_Ahead] = None
-        #: early draws made, used, and thrown away as stale (a resume, a reseed, an evaluation's generator, a new shape)
+        #: early draws made, used, and thrown away as stale (a resume, a reseed, another generator, a new shape)
         self.early_drawn = self.early_taken = self.early_dropped = 0
 
     # ------------------------------------------------------------------------------------------ pieces
@@ -223,11 +223,20 @@ class FluxMLPerfObjective:
         self.early_drawn += 1
         self._ahead = _Ahead(state, after, tuple(mean.shape), dtype, mean.device, eps, noise, t)
 
+    def reset_noise_ahead(self) -> None:
+        """Forget the early draw and the counters. The MLPerf warm-up calls it when it is done: it runs this objective
+        on a generator of its own, which the run never uses, so its last early draw would be dropped at the first real
+        step and counted as stale. Values are not affected: an early draw is a function of the generator state and the
+        shapes, so taking one gives the values of drawing in place, and one that does not match is dropped."""
+        self._ahead = None
+        self.early_drawn = self.early_taken = self.early_dropped = 0
+
     def noise_ahead_record(self) -> Optional[dict]:
         """What the early draws did, for ``run_summary.json``: ``early_drawn`` (made), ``early_taken`` (used by the
         next call) and ``early_dropped`` (stale: a resume, a reseed, another generator, a new shape or autocast state).
         With the key on and working ``early_taken`` is ``early_drawn - 1`` (the run's last draw is never used) and
-        ``early_dropped`` is 0. ``None`` with the key off."""
+        ``early_dropped`` is 0; the MLPerf warm-up's own draws are not counted (``reset_noise_ahead``). ``None`` with
+        the key off."""
         if not self.noise_ahead:
             return None
         return {

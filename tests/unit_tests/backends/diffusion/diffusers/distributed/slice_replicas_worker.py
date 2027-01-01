@@ -60,7 +60,7 @@ CASES = {
     # ZBV: reshard_after_forward false (with true the weight half of torch's I / W split finds the sharded parameters and drops gradients),
     # and the gradients are compared with the real rank's
     "wan_zbv_r4s1": dict(model="wan", schedule="zbv", pp=2, V=2, R=4, S=1, M=4, reshard=False, vs_real=True),
-    # (the proxy's ``attn.norm_added_q.weight`` has no gradient in the real run either)
+    # (the Nucleus attention's ``norm_added_q.weight`` has no gradient in the real run either: the model declares it, ``grad_free_prefixes``)
     "nucleus_tc_zbv_r2s2": dict(
         model="nucleus",
         tc=True,
@@ -72,7 +72,6 @@ CASES = {
         M=4,
         reshard=False,
         vs_real=True,
-        unused=("attn.norm_added_q.weight",),
     ),
 }
 

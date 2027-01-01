@@ -89,6 +89,9 @@ _LOG = logging.getLogger(__name__)
 
 CHUNKS_ATTR = "_primus_slice_chunks"  #: the model's chunks (made by the slice build hook or, for two chunks per rank, ``pp_virtual``'s; sharded by the shard hook)
 SHARD_HOOK_ORDER = FSDP_HOOK_ORDER
+#: the flat-bucket shardings, by name: ``sharding: zero1_flat`` exists once the flat-bucket sharding is merged, and the check
+#: that uses this is inert before (as ``flat_buckets.refuse_model_parallel`` reads the parallelism keys by name)
+_FLAT_SHARDINGS = ("zero1_flat",)
 
 
 def slice_config() -> Optional[SliceConfig]:
@@ -173,6 +176,13 @@ def validate_slice(
             f"{SKIP_LAST_KEY} (a slice is validated with activation checkpointing off or on for every block)"
         )
     _refuse_unsupported_runs(where, sharding, quantized, lora, objective, data_source)
+    if (
+        sharding in _FLAT_SHARDINGS
+    ):  # a real pipeline refuses it too (``flat_buckets.refuse_model_parallel``, ``pp_size > 1``)
+        raise ValueError(
+            f"{where} is refused with primus_diffusion_parallel.sharding: {sharding}: the flat buckets and the sharded optimizer "
+            "are not tested with pipeline parallelism, and a slice plays one rank of a pipeline (use zero2 / zero3)"
+        )
     if ep > 1:
         from primus.backends.diffusion.diffusers.distributed.ep import EpConfig
 

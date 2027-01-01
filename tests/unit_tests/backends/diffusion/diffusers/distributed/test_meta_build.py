@@ -601,6 +601,23 @@ def test_pp1_meta_opt_in_gives_the_same_weights_as_every_pipeline_layout():
     assert not all(_same(legacy[k], seeded[k]) for k in seeded)
 
 
+def test_the_default_nucleus_build_and_the_meta_build_share_the_experts_and_nothing_else_that_is_drawn():
+    """Why a no-pipeline reference of a pipeline run needs ``primus_diffusion_pp.build: meta`` (the Nucleus example pair):
+    without it the packed experts are the same as in the meta build, but every drawn weight outside them (the embedders,
+    modulations, attention projections, gates and the shared experts) differs."""
+    seeded = _reference("nucleus").state_dict()
+    default = PrimusNucleusMoEImageTransformer.load(dict(NUCLEUS), torch.float32).state_dict()
+    assert seeded.keys() == default.keys()
+    packed = [k for k in seeded if k.endswith((".gate_up_proj", ".down_proj"))]
+    assert packed and all(_same(default[k], seeded[k]) for k in packed)
+    drawn = [
+        k
+        for k in seeded
+        if k.endswith((".bias", "proj.weight", ".1.weight", "net.2.weight", "img_in.weight"))
+    ]
+    assert drawn and not any(_same(default[k], seeded[k]) for k in drawn)
+
+
 # ---------------------------------------------------------------- Nucleus costs and the expert shard in the report
 
 
@@ -621,6 +638,33 @@ def test_nucleus_block_costs_count_active_experts_and_the_all_to_all():
         costs.blocks[1] == linear + NUCLEUS_ARCH["capacity_factors"] * per_expert
     )  # active experts, not all E
     assert costs.blocks[1] < linear + experts.num_experts * per_expert
+
+
+def test_a_token_choice_model_is_costed_with_its_top_k_not_the_capacity_factor():
+    """``to_token_choice`` swaps the class of every MoE layer in place and the layer keeps the stock ``capacity_factor``
+    attribute (``capacity_factors`` of the arch): the expert FLOPs and all-to-all bytes follow ``top_k``."""
+    model = PrimusNucleusMoEImageTransformer.load(dict(NUCLEUS), torch.float32, meta=True)
+    capacity = NUCLEUS_ARCH["capacity_factors"]
+    low, high = 3, 5
+    assert capacity not in (low, high)
+    expert_choice = model.pp_block_costs()
+    model.to_token_choice(top_k=low)
+    k_low = model.pp_block_costs()
+    model.to_token_choice(top_k=high)  # an already swapped model takes the new top_k
+    k_high = model.pp_block_costs()
+    layer = model.transformer_blocks[1].img_mlp
+    assert layer.capacity_factor == capacity  # the attribute the swap leaves behind
+    experts = layer.experts
+    per_expert = 2 * (experts.gate_up_proj[0].numel() + experts.down_proj[0].numel())
+    hidden = experts.gate_up_proj.shape[1]
+    assert (
+        k_high.blocks[1] - k_low.blocks[1] == (high - low) * per_expert
+    )  # equal (0) when costed by capacity_factors
+    assert k_high.a2a_bytes[1] - k_low.a2a_bytes[1] == 2.0 * (high - low) * 2 * hidden
+    assert (
+        k_low.blocks[0] == k_high.blocks[0] == expert_choice.blocks[0]
+    )  # the dense block holds no MoE layer
+    assert k_low.a2a_bytes[0] == k_high.a2a_bytes[0] == 0
 
 
 def test_balance_cost_works_for_the_moe_model_through_its_own_costs():

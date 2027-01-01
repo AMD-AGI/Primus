@@ -20,16 +20,14 @@ torch = pytest.importorskip("torch")
 pytest.importorskip("diffusers")
 pytest.importorskip("peft")
 
-from primus.backends.automodel.models.wan import (  # noqa: E402,F401  (registers the op)
-    kept_linear,
-)
 from primus.backends.diffusion.diffusers import options  # noqa: E402
 from primus.backends.diffusion.diffusers.compile import hook as chook  # noqa: E402
 from primus.backends.diffusion.diffusers.compile.config import (  # noqa: E402
     CompileConfig,
 )
-from primus.backends.diffusion.diffusers.distributed import (  # noqa: E402
+from primus.backends.diffusion.diffusers.distributed import (  # noqa: E402,F401  (registers the op)
     fsdp,
+    kept_linear,
     selective_ac,
 )
 

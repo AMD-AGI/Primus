@@ -24,8 +24,9 @@ under bf16 autocast and the native sdpa backend, diffusers' native attention bac
 bfloat16, so that backward has to run inside the same autocast. The engine's backward does (``train_batch``, also with
 ``compute_log_probs`` inside its loss function), so the combination is not refused at build time. A caller whose backward
 runs outside autocast must use the Primus-Turbo flash backend (``primus_diffusion_attention.backend: flash``): the one
-case still refused is ``DiffusersEngine.compute_log_probs`` with gradients, called with autocast off and so outside
-``train_batch`` (:meth:`check_backward_outside_autocast`); any other loop of your own is not checked.
+case still refused is the backward of ``DiffusersEngine.compute_log_probs`` with gradients when it starts outside
+autocast (a hook on the result calls :meth:`check_backward_outside_autocast`; the autocast state at the call does not
+matter); any other loop of your own is not checked.
 """
 
 from __future__ import annotations
@@ -56,19 +57,47 @@ class PrimusFlux2Transformer(PrimusDiffusionModel, Flux2Transformer2DModel):
     # Declare only what is tested. ``cp``: the stock ``_cp_plan``; gloo CPU Ulysses 2 / 4 equivalence against one
     # process (output and parameter gradients, ``test_cp_flux2.py``); Ulysses 2 on two GPUs matched one GPU on a tiny
     # model; the trainer's backward runs inside autocast, so fp32 blocks with native sdpa train under bf16 autocast
-    # (only ``compute_log_probs`` called outside ``train_batch`` is refused, ``check_backward_outside_autocast``); ring,
+    # (only the backward of ``compute_log_probs`` that starts outside autocast is refused, ``check_backward_outside_autocast``); ring,
     # Ulysses 4 on GPUs and full-size runs are not validated. ``lora``: PEFT on the diffusers linears (CPU-tested).
     # ``fp8``: the block-linear swap (``quant_filters``) is CPU-tested with a fake backend, and the gradient and loss
-    # check against the real Primus-Turbo FP8 linear passed on a tiny Klein-config model on GPUs. ``mx``, ``tp``,
-    # ``pp``, ``varlen``: not declared.
+    # check against the real Primus-Turbo FP8 linear passed on a tiny Klein-config model on GPUs. That check did not
+    # run FP8 attention, so ``primus_diffusion_attention.backend: fp8`` is refused for this model
+    # (:meth:`_refuse_fp8_attention`) although the ``fp8`` flag is declared. ``mx`` with ``mx_formats=("mxfp8",)``: MXFP8
+    # linears only. The same check through the real MXFP8 linear passed on that model; no check has run any other MX
+    # format on it, so a recipe that runs a GEMM in one is refused (for example ``linear: mxfp4``, or a group in another
+    # MX format). ``tp``, ``pp``, ``varlen``: not declared.
     capabilities = Capabilities(
         cp=True,
         fp8=True,
+        mx=True,
+        mx_formats=("mxfp8",),
         lora=True,
     )
     # No ``primus_diffusion_validation.decode`` family: ``flux`` is the FLUX.1 pipeline's decode (a 16-channel VAE on
     # unpacked latents), while FLUX.2's latents are patchified 4x wider with the batch-norm statistics kept in the VAE.
     validation_decode_families = ()
+
+    @staticmethod
+    def _refuse_fp8_attention() -> None:
+        """Refuse ``primus_diffusion_attention.backend: fp8``: the ``fp8`` capability covers the FP8 linears, and no
+        gradient or loss check has run FP8 attention on FLUX.2 (the check that declared the capability ran the linears
+        only). Until one does, the request fails at setup instead of training on an unchecked kernel."""
+        from primus.backends.diffusion.diffusers.attention import (
+            turbo as attention_turbo,
+        )
+
+        if attention_turbo.configured_backend() == "fp8":
+            raise ValueError(
+                "FLUX.2 does not support primus_diffusion_attention.backend: fp8: the FP8 linears (linear: fp8) are "
+                "checked for this model, FP8 attention is not, and no gradient or loss check covers it yet. Use "
+                "primus_diffusion_attention.backend: flash or sdpa (the linears can stay FP8)."
+            )
+
+    def set_attention_backend(self, backend, *args, **kwargs):
+        """Refuse the FP8 attention backend (the attention build hook selects it through ``set_attention_backend``, with
+        the diffusers name of the Turbo entry), then let diffusers select the backend."""
+        self._refuse_fp8_attention()
+        return super().set_attention_backend(backend, *args, **kwargs)
 
     def check_backward_outside_autocast(self, ulysses_degree, ring_degree=1, autocast_dtype=None):
         """Refuse a backward outside autocast for context parallelism with fp32 block parameters, bf16 autocast and the
@@ -87,10 +116,10 @@ class PrimusFlux2Transformer(PrimusDiffusionModel, Flux2Transformer2DModel):
         raise ValueError(
             "FLUX.2 with context parallelism (sp_size > 1), fp32 block parameters, bf16 autocast and "
             "primus_diffusion_attention.backend: sdpa fails in a backward that runs outside autocast (diffusers' "
-            "native attention backward rejects mixed float and bfloat16 q, k, v), and compute_log_probs outside "
-            "train_batch hands the graph to such a backward. Run the backward under torch.autocast (train_batch "
-            "does), use primus_diffusion_attention.backend: flash, gather the blocks in bf16 "
-            "(primus_diffusion_parallel.bf16_all_gather: blocks) or load the model in bf16"
+            "native attention backward rejects mixed float and bfloat16 q, k, v), and the backward of "
+            "compute_log_probs started outside autocast. Call compute_log_probs and run its backward inside "
+            "torch.autocast (train_batch does), use primus_diffusion_attention.backend: flash, gather the blocks "
+            "in bf16 (primus_diffusion_parallel.bf16_all_gather: blocks) or load the model in bf16"
         )
 
     def _blocks_run_in_fp32(self) -> bool:
@@ -227,6 +256,7 @@ class PrimusFlux2Transformer(PrimusDiffusionModel, Flux2Transformer2DModel):
           random-init model, with an optional ``seed`` for the draw. Klein shapes are not preset here: read them from
           the released ``transformer/config.json`` and pass them as ``arch``.
         """
+        cls._refuse_fp8_attention()  # before any weights are read
         path = config.get("load_from_pretrained_path")
         if path:
             given = [k for k in ("arch", "seed") if k in config]

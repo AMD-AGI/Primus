@@ -15,7 +15,10 @@ python -m primus.backends.diffusion.diffusers.resilience.restart --output-dir /r
 The command is generic (torchrun, a scheduler's step launcher, a script). It resumes by itself from the
 newest ``step_N`` under ``--output-dir`` that has the COMPLETE marker (``checkpoint.resume`` is on by
 default), so the wrapper only has to make sure a half-written step directory cannot be picked: before each
-launch it validates the checkpoints and renames an incomplete one to ``step_N.partial`` (never deleted). The
+launch it validates the checkpoints and renames an incomplete one to ``step_N.partial`` (never deleted). Before
+that it finishes or discards what an interrupted end-of-run re-save left (``step_N.resave``, ``step_N.deleting``:
+``retention.settle_resaves``, which the trainer also runs at its start), so a run killed between the two
+renames of that swap is seen with the checkpoint it has, not as a launch without one. The
 placeholders ``{latest}`` and ``{step}`` in the command are replaced by the latest valid checkpoint path and
 step (empty and ``0`` when there is none), for launchers that take a resume path.
 
@@ -54,6 +57,8 @@ import subprocess
 import sys
 import time
 from typing import Callable, List, Optional, Sequence, Tuple
+
+from primus.backends.diffusion.diffusers.resilience.retention import settle_resaves
 
 _LOG = logging.getLogger(__name__)
 
@@ -167,6 +172,8 @@ def run_with_restarts(
         if sig is not None:  # a signal between two launches: nothing is running to forward it to
             _LOG.warning("interrupted by signal %d: not relaunching", sig)
             return 128 + sig
+        # nothing runs here: a swap the last launch left half done is finished first
+        settle_resaves(output_dir)
         quarantine_partial(output_dir)
         latest = latest_valid_checkpoint(output_dir)
         step, path = latest if latest else (0, None)

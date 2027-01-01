@@ -33,6 +33,7 @@ from dataclasses import dataclass, field
 from typing import Dict, Optional
 
 import torch
+from diffusion_parity.finite import is_finite
 
 from primus.backends.diffusion.diffusers.models.flux.convert import (
     diffusers_to_native,
@@ -346,7 +347,9 @@ def compare_grads(
                 return GradReport(_rel(x_d.grad, x_n.grad), float("inf"), name)
             continue
         r = _rel(p.grad, ref)
-        if r > worst:
+        if not is_finite(worst):
+            continue  # a parameter whose gradient is not finite is the worst one and stays recorded
+        if not is_finite(r) or r > worst:
             worst, worst_name = r, name
     return GradReport(_rel(x_d.grad, x_n.grad), worst, worst_name)
 

@@ -132,8 +132,43 @@ def precision(**opts):
 def test_mxfp6_is_a_mode_with_the_mx_capability(fresh_options):
     p = precision(linear="mxfp6")
     assert p.enabled and p.required_capability() == "mx"
-    assert p.capability_requests() == {"fp8": False, "mx": True}
+    assert p.capability_requests() == {
+        "fp8": False,
+        "mx": True,
+        "mxfp8": False,
+        "mxfp6": True,
+        "mxfp4": False,
+    }
     assert (p.mxfp6_backward, p.mxfp6_backend) == ("mxfp6", "default")
+
+
+def test_an_mxfp6_linear_with_an_mxfp4_backward_requests_mxfp4_as_well(fresh_options):
+    """The MXFP4 backward GEMMs are MX GEMMs in a second format: the recipe asks for it, in a group too."""
+    assert precision(linear="mxfp6", mxfp6_backward="mxfp4").capability_requests() == {
+        "fp8": False,
+        "mx": True,
+        "mxfp8": False,
+        "mxfp6": True,
+        "mxfp4": True,
+    }
+    assert precision(
+        linear="mxfp8", groups={"text": "mxfp6"}, mxfp6_backward="mxfp4"
+    ).capability_requests() == {"fp8": False, "mx": True, "mxfp8": True, "mxfp6": True, "mxfp4": True}
+    assert precision(linear="mxfp8", groups={"text": "mxfp6"}).capability_requests() == {
+        "fp8": False,
+        "mx": True,
+        "mxfp8": True,
+        "mxfp6": True,
+        "mxfp4": False,
+    }
+    # the backward key does nothing without an mxfp6 linear, and asks for nothing
+    assert precision(linear="mxfp8").capability_requests() == {
+        "fp8": False,
+        "mx": True,
+        "mxfp8": True,
+        "mxfp6": False,
+        "mxfp4": False,
+    }
 
 
 def test_explicit_defaults_equal_the_absent_keys(fresh_options):
@@ -607,6 +642,45 @@ def test_requires_mx_capability(fresh_options, monkeypatch):
     model.capabilities = Capabilities()
     with pytest.raises(ValueError, match="capabilities.mx"):
         apply_precision(model, precision(linear="mxfp6"), turbo.TurboBackend())
+
+
+@pytest.mark.parametrize(
+    "opts, declared, runs",
+    [
+        (dict(linear="mxfp6"), ("mxfp8",), "mxfp6"),
+        (dict(linear="mxfp6", mxfp6_backward="mxfp4"), ("mxfp8",), "mxfp6, mxfp4"),
+        (dict(linear="mxfp6", mxfp6_backward="mxfp4"), ("mxfp8", "mxfp6"), "mxfp4"),
+        (dict(linear="mxfp8", groups={"text": "mxfp6"}), ("mxfp8",), "mxfp6"),
+        (dict(linear="mxfp6"), ("mxfp4",), "mxfp6"),
+    ],
+)
+def test_a_model_that_lists_its_mx_formats_is_refused_for_a_format_it_did_not_list(
+    fresh_options, monkeypatch, opts, declared, runs
+):
+    """The stand-in for a model checked for MXFP8 only (``mx_formats=("mxfp8",)``, what FLUX.2 declares): MXFP6, and MXFP4
+    inside an MXFP6 recipe (the backward GEMMs), are refused before any linear is swapped, naming the formats.
+    """
+    install_fake_turbo(monkeypatch)
+    model = _Model([(256, 256)])
+    model.capabilities = Capabilities(mx=True, mx_formats=declared)
+    with pytest.raises(
+        ValueError, match=rf"runs MX GEMMs in {runs}, and capabilities\.mx_formats of _Model declares"
+    ):
+        apply_precision(model, precision(**opts), turbo.TurboBackend())
+    assert type(model.text.l0) is nn.Linear
+
+
+def test_a_model_that_lists_the_formats_of_the_recipe_is_accepted(fresh_options, monkeypatch):
+    install_fake_turbo(monkeypatch)
+    for declared in (("mxfp6", "mxfp4"), None):  # the formats the recipe runs, and no allow-list at all
+        model = _Model([(256, 256)])
+        model.capabilities = Capabilities(mx=True, mx_formats=declared)
+        apply_precision(model, precision(linear="mxfp6", mxfp6_backward="mxfp4"), turbo.TurboBackend())
+        assert type(model.text.l0) is turbo.Float6Linear
+    model = _Model([(256, 256)])
+    model.capabilities = Capabilities(mx=True, mx_formats=("mxfp6",))  # an A6W6 recipe runs MXFP6 only
+    apply_precision(model, precision(linear="mxfp6"), turbo.TurboBackend())
+    assert type(model.text.l0) is turbo.Float6Linear
 
 
 def test_absent_op_refuses_before_any_swap(fresh_options, monkeypatch):

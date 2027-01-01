@@ -50,13 +50,22 @@ error. `FAILED_PLUGINS` is keyed by `<entry point name>=<value>`.
 ## Capability declarations
 
 `Capabilities` (frozen dataclass in `interface.py`) lists what a model supports: `cp`, `tp`, `ep`, `pp`, `fp8`,
-`mx`, `lora`, `varlen`, `reference_objective_profiles`. Declare only what you tested. Config requests are checked at
-`DiffusersTrainer.setup()` by `registry.validate_requests`, and a refusal lists what the model does declare:
+`mx`, `lora`, `varlen`, `reference_objective_profiles`. Declare only what you tested. `mx` covers every MX format
+(the names in `interface.MX_FORMATS`); a model that was checked for some of them sets `mx_formats` to those names, for
+example `mx_formats=("mxfp8",)`, and a recipe that runs a GEMM in another format is refused. `mx_formats` needs `mx=True`.
+Config requests are checked at `DiffusersTrainer.setup()` by `registry.validate_requests`, and a refusal lists what
+the model does declare:
 
 ```
 PrimusFooTransformer does not declare support for: fp8, tp (declares: cp, lora)
 ```
 
 The listing is generated from the dataclass fields, so a field added later appears in it without a change here.
-`registry.declared_capabilities(caps)` returns the same list. The request keys `validate_requests` understands are
-`interface.DEGREE_REQUESTS` (parallel degrees) and `interface.FLAG_REQUESTS` (booleans).
+`registry.declared_capabilities(caps)` returns the same list; a model that sets `mx_formats` shows it on `mx`, for
+example `mx (mxfp8 only)`. The request keys `validate_requests` understands are `interface.DEGREE_REQUESTS` (parallel
+degrees) and `interface.FLAG_REQUESTS` (booleans, including one per name in `MX_FORMATS`). A refused format is followed
+by the formats the model declares:
+
+```
+PrimusFooTransformer does not declare support for: mxfp4 (mx_formats: mxfp8) (declares: cp, mx (mxfp8 only))
+```

@@ -132,8 +132,11 @@ numbers of that submission: the MXFP6 activation x MXFP4 weight forward, the MXF
 gather and, from the switch step, the delayed tensorwise FP8 forward.
 
 > [!NOTE]
-> This recipe has run only as a short 2-GPU smoke on a reduced Flux on torch 2.15, including `all_gather_backend: rccl_sdma` with
-> the FP8 payloads across the switch. It has not run at full size or on more than one node. The YAML sets
+> This recipe has run only as a short 2-GPU smoke, at an earlier head, on a reduced Flux with synthetic latents on torch 2.15,
+> including `all_gather_backend: rccl_sdma` with the FP8 payloads across the switch. That smoke had the recipe's fused Flux keys and
+> `torch.compile` (the `combo_kernels` option only) on. It did not run in MLPerf mode, so the warm-up's second compile pass in the
+> switched forward has not run on a GPU, it did not set the other two Inductor options of the YAML or read the MLPerf data, and it did
+> not run at full size or on more than one node. The YAML sets
 > `all_gather_backend: rccl_sdma`: from the switch step the copy-engine gather carries the FP8 payloads, and the setup checks
 > accept that pair. Do not quote a time-to-train for it.
 

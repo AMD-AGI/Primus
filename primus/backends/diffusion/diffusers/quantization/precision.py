@@ -74,8 +74,8 @@ Torch-free, so the choices are validated (and a typo fails) before Primus-Turbo 
                       evaluation; ``quantization/schedule.py``)
 ``autocast_dtype``    ``bf16`` (default) | ``fp32``: the compute dtype over the fp32 master weights; ``fp32`` turns
                       autocast off (fp32 compute). Refused with a low-precision linear (they quantize bf16
-                      activations) and, at setup, with the options that need bf16 autocast
-                      (:meth:`Precision.validate_autocast_compat`)
+                      activations) and, at setup, with the options that need bf16 autocast and with bf16 parameter
+                      storage, which runs no autocast (:meth:`Precision.validate_autocast_compat`)
 ``mxfp6_prequant_gather``  false (default): pack each FSDP2 shard of the ``mxfp6`` linears' weights on the all-gather stream and
                       gather the MXFP6 / MXFP4 packs instead of the bf16 weight (``distributed/mx6_prequant_gather.py``). The
                       gathered packs are bit for bit those the forward packs from the bf16 weight (an eager run is bitwise the
@@ -93,7 +93,10 @@ Torch-free, so the choices are validated (and a typo fails) before Primus-Turbo 
                       would be ignored). Refused false with the A6W4 -> FP8 switch: the FP8 gather of a torch with AllGatherInput has no bf16 payloads
                       (the check does not look at the torch)
 
-Capabilities a mode needs: ``fp8`` -> ``fp8``; ``mxfp8``, ``mxfp6`` and ``mxfp4`` -> ``mx``.
+Capabilities a mode needs: ``fp8`` -> ``fp8``; ``mxfp8``, ``mxfp6`` and ``mxfp4`` -> ``mx`` and the format itself in the
+model's ``mx_formats`` (a model that declares ``mx`` alone covers every MX format). An ``mxfp6`` linear with
+``mxfp6_backward: mxfp4`` also runs MXFP4 GEMMs, so it needs ``mxfp4`` as well. An ``mxfp4`` linear whose backward runs in
+FP8 (``mxfp4_backward: fp8``, or the tw_fp8 sensitive band) needs ``fp8`` as well.
 
 A key that no linear of the recipe reads is accepted and has no effect: the ``mxfp4_*`` keys without an MXFP4 linear, the
 band keys with ``mxfp4_sensitive_layers`` off, ``mxfp4_gradient_sr`` unless ``mxfp4_backward`` is ``mxfp4``, and
@@ -190,6 +193,12 @@ BF16_AUTOCAST_ONLY = (
     ("primus_diffusion_flux.fused_gelu", True, _FLUX_FUSED_WHY),
     ("primus_diffusion_flux.fused_adaln", True, _FLUX_FUSED_WHY),
     ("primus_diffusion_flux.fused_adaln_dual", True, _FLUX_FUSED_WHY),
+    (
+        "primus_diffusion_parallel.param_dtype",
+        "bfloat16",
+        "bf16 parameter storage computes in bf16 and runs no autocast, so fp32 compute cannot happen "
+        "(fp32 compute needs param_dtype: float32)",
+    ),
 )
 
 #: Every Turbo FP8 GEMM works on multiples of 16 (the MFMA tile); MXFP8 scales blocks of 32 along K.
@@ -612,13 +621,22 @@ class Precision:
     def capability_requests(self) -> Dict[str, bool]:
         """``registry.validate_requests`` entries for this mode: every capability it needs is requested.
 
-        ``mxfp4`` with a tw_fp8 sensitive band also runs FP8 kernels (the band), so it needs ``fp8`` too."""
+        ``mxfp4`` with a tw_fp8 sensitive band also runs FP8 kernels (the band), and so does ``mxfp4`` with
+        ``mxfp4_backward: fp8`` (tensorwise FP8 backward GEMMs), so both need ``fp8`` too. The MX formats
+        of the GEMMs the run uses (``mxfp8``, ``mxfp6``, ``mxfp4``) are requested one by one, so a model that declares
+        ``mx_formats`` refuses a recipe that runs a format it did not declare: an ``mxfp6`` linear whose backward is
+        ``mxfp4`` runs MXFP4 GEMMs, so it requests ``mxfp4`` as well as ``mxfp6``."""
         modes = self.modes_in_use()
         band_fp8 = "mxfp4" in modes and self.band and self.band_precision == "tw_fp8"
+        backward_fp8 = "mxfp4" in modes and self.mxfp4_backward == "fp8"
         switch_fp8 = self.fprop_switch_step > 0 and self.fprop_after_switch == "fp8"
+        fp4_in_fp6 = "mxfp6" in modes and self.mxfp6_backward == "mxfp4"
         return {
-            "fp8": "fp8" in modes or band_fp8 or switch_fp8,
+            "fp8": "fp8" in modes or band_fp8 or backward_fp8 or switch_fp8,
             "mx": "mxfp8" in modes or "mxfp6" in modes or "mxfp4" in modes,
+            "mxfp8": "mxfp8" in modes,
+            "mxfp6": "mxfp6" in modes,
+            "mxfp4": "mxfp4" in modes or fp4_in_fp6,
         }
 
     def feature_multiple(self) -> int:

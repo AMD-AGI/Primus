@@ -248,8 +248,8 @@ def test_the_direct_call_guard_follows_a_deep_copy_of_the_model(fresh_options):
     with pytest.raises(RuntimeError, match="called directly .* after a predict"):
         _direct(twin, latents, t, cond)
     model.predict(latents, t, packed).sum().backward()  # now the original has a state too
-    other = copy.deepcopy(model)
-    other._primus_varlen_holder.state = None  # a copy that has run no predict of its own
+    other = copy.deepcopy(model)  # copied after the original's predict: it carries no state of its own
+    assert other._primus_varlen_holder.state is None and model._primus_varlen_holder.state is not None
     _direct(other, latents, t, cond)  # nothing stale to recompute with: allowed
     with pytest.raises(RuntimeError, match="called directly .* after a predict"):
         _direct(model, latents, t, cond)  # the original is still refused
@@ -466,3 +466,27 @@ def test_the_gpu_check_helper_runs_on_cpu(kind, fresh_options):
     loss2, grads2 = model_grads(kind, "sdpa", device="cpu", dtype=torch.float32, ac=False)
     torch.testing.assert_close(loss, loss2, rtol=1e-5, atol=1e-7)
     assert set(grads) == set(grads2) and len(grads) > 10
+
+
+def test_a_copy_made_after_a_predict_has_an_empty_holder_shared_by_its_processors(fresh_options):
+    """``StateHolder`` copies as an empty holder (no ``VarlenState``, so none of its tensors is duplicated), and the
+    copy's processors publish and read on that one new holder, not on the original's."""
+    import copy
+
+    fresh_options.load(
+        {"primus_diffusion_varlen": {"enable": True}, "primus_diffusion_attention": {"backend": "sdpa"}}
+    )
+    latents, t, cond, mask = batch_for("wan")
+    model = hooked("wan")
+    model.predict(latents, t, packed_cond(cond, mask, "wan"))
+    assert model._primus_varlen_holder.state is not None
+    twin = copy.deepcopy(model)
+    assert twin._primus_varlen_holder is not model._primus_varlen_holder
+    assert twin._primus_varlen_holder.state is None
+    processors = [
+        p
+        for p in (getattr(m, "processor", None) for m in twin.modules())
+        if isinstance(p, varlen.VarlenProcessor)
+    ]
+    assert processors and all(p.holder is twin._primus_varlen_holder for p in processors)
+    assert copy.deepcopy(varlen.StateHolder()).state is None

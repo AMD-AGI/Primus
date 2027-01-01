@@ -4,7 +4,7 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""Golden-value regression of the diffusers path (gfx950): 20 steps of five short cases, ``loss`` and ``grad_norm`` of
+"""Golden-value regression of the diffusers path (gfx950): 20 steps of six short cases, ``loss`` and ``grad_norm`` of
 every step compared with the JSON next to this file (``golden/<case>_gfx950.json``, see ``golden.py`` for the file
 format and the tolerance rule).
 
@@ -14,6 +14,8 @@ format and the tolerance rule).
   A case listed in ``golden.UNRECORDED`` (no golden file yet) carries the ``weekly`` mark, so the slim CI tier skips it;
   recording the file takes the case out of that set and drops the mark.
 * G5: the G1 model with FSDP2 over 2 ranks, in a worker process group (as ``distributed/test_composed_gpu.py``).
+* G6: the G1 model with gradient accumulation 2 (two different micro-batches per step), a 5-step linear warm-up and
+  weight decay 0.1, 1 GPU: the case that runs accumulation and a learning-rate schedule.
 
 Every case runs in a fresh worker process (``golden_worker.py``), for the comparison and for ``--update-golden``
 alike, so the values a golden is made from and the values it is compared with come the same way. A change of the

@@ -61,8 +61,9 @@ _LOG = logging.getLogger(__name__)
 
 def _fsync_file(path: str) -> None:
     """Flush a file that ``torch.save`` or ``json.dump`` wrote to disk. DCP syncs the shard files it writes; the small
-    files next to them (``trainer_state.pt``, ``providers_dp*.pt``, ``COMPLETE``) were not, so after a node crash a
-    ``COMPLETE`` directory could hold a truncated one."""
+    files next to them (``trainer_state.pt``, ``providers_dp*.pt``, ``COMPLETE``) were not, and neither was the
+    consolidated ``zero1_state.pt``, so after a node crash a ``COMPLETE`` directory could hold a truncated one.
+    """
     fd = os.open(path, os.O_RDONLY)
     try:
         os.fsync(fd)
@@ -941,30 +942,39 @@ class DiffusersEngine:
         has them enabled (a training step); wrap in ``torch.no_grad()`` for the old-policy values.
 
         The forward runs under the engine's autocast, the backward runs wherever the caller calls it. Inside
-        ``train_batch`` (the loss function calls this) that is the engine's own backward, inside autocast. Called
-        directly with gradients and autocast off, a model whose attention backward cannot run outside autocast refuses
-        (``check_backward_outside_autocast``: FLUX.2 with context parallelism, fp32 blocks and the native sdpa
-        backend); run the backward under ``torch.autocast`` or use ``backend: flash`` there."""
+        ``train_batch`` (the loss function calls this) that is the engine's own backward, inside autocast. For a
+        model whose attention backward cannot run outside autocast (``check_backward_outside_autocast``: FLUX.2 with
+        context parallelism, fp32 blocks and the native sdpa backend) the result carries a hook that refuses a
+        backward outside autocast, when that backward starts: call this and run its backward inside
+        ``torch.autocast`` (the autocast state at the call does not matter), or use ``backend: flash``."""
         if self.sampler is None:
             raise NotImplementedError("compute_log_probs needs a Sampler; pass sampler= to the engine")
-        self._check_backward_outside_autocast()
         with self._autocast():
-            return self.sampler.replay_log_probs(self.module.predict, trajectory, conditioning, **kwargs)
+            log_probs = self.sampler.replay_log_probs(self.module.predict, trajectory, conditioning, **kwargs)
+        self._refuse_backward_outside_autocast(log_probs)
+        return log_probs
 
-    def _check_backward_outside_autocast(self) -> None:
-        """Ask the model whether it can take a backward outside autocast, for a graph built with gradients and
-        autocast off at the call (inside ``forward_backward_batch`` autocast is on: the engine's own backward).
-        """
-        if self.config.autocast_dtype is None or not torch.is_grad_enabled():
-            return
-        if torch.is_autocast_enabled(torch.device(self.config.device).type):
+    def _refuse_backward_outside_autocast(self, log_probs: Any) -> None:
+        """Put a hook on a result that has a graph: when its backward starts outside autocast, ask the model whether
+        its attention backward can run there (it raises if not). What fails is the backward, not the call, so the
+        autocast state at the call is not read; inside ``forward_backward_batch`` the engine's backward is inside
+        autocast and the hook passes."""
+        if self.config.autocast_dtype is None or not (torch.is_tensor(log_probs) and log_probs.requires_grad):
             return
         from primus.backends.diffusion.diffusers.attention import cp
 
         ulysses, ring = cp.cp_degrees()
         check = getattr(self._base_model(), "check_backward_outside_autocast", None)
-        if ulysses * ring > 1 and check is not None:
-            check(ulysses, ring, self.config.autocast_dtype)
+        if ulysses * ring <= 1 or check is None:
+            return
+        device_type = torch.device(self.config.device).type
+        dtype = self.config.autocast_dtype
+
+        def refuse(_grad: torch.Tensor) -> None:
+            if not torch.is_autocast_enabled(device_type):
+                check(ulysses, ring, dtype)
+
+        log_probs.register_hook(refuse)
 
     # ------------------------------------------------------------------ weights
     def get_per_tensor_param(
@@ -1317,6 +1327,7 @@ class DiffusersEngine:
         finish. One save is in flight: this call first waits for the previous one. The time this call blocked
         the caller is in ``self.checkpoint_stats["blocking_s"]``."""
         import torch.distributed.checkpoint as dcp
+        from torch.distributed.checkpoint import FileSystemWriter
         from torch.distributed.checkpoint.state_dict import (
             StateDictOptions,
             get_state_dict,
@@ -1353,24 +1364,37 @@ class DiffusersEngine:
             # every rank writes its own shard of the masters and of the Adam state (DCP, no consolidation); the bf16
             # weights are round(master) and are rebuilt on load
             state = {"flat": flat.state_dict(self.optimizer)}
+            # ``overwrite`` is passed here as for the layouts below: torch plans to flip its default to False
+            writer = FileSystemWriter(local_path, overwrite=True)
             if use_async:
                 future = dcp.async_save(
-                    state, checkpoint_id=local_path, process_group=self._checkpoint_group()
+                    state,
+                    checkpoint_id=local_path,
+                    storage_writer=writer,
+                    process_group=self._checkpoint_group(),
                 )
             else:
-                dcp.save(state, checkpoint_id=local_path)
+                dcp.save(state, checkpoint_id=local_path, storage_writer=writer)
         else:
             self._init_unstepped_optimizer_state()
             msd, osd = get_state_dict(
                 self.module, self.optimizer, options=StateDictOptions(ignore_frozen_params=True)
             )
             state = {"model": msd, "optim": osd}
+            # ``overwrite`` is passed, not left to torch's default (which torch plans to flip to False): a save into a
+            # directory that holds an earlier one replaces its files, as it always has
+            writer = FileSystemWriter(local_path, overwrite=True)
             if use_async:  # returns after staging to CPU: the live tensors may change from here on
                 future = dcp.async_save(
-                    state, checkpoint_id=local_path, process_group=self._checkpoint_group()
+                    state,
+                    checkpoint_id=local_path,
+                    storage_writer=writer,
+                    process_group=self._checkpoint_group(),
                 )
             else:
-                dcp.save(state, checkpoint_id=local_path)  # a collective: every rank is done here
+                dcp.save(
+                    state, checkpoint_id=local_path, storage_writer=writer
+                )  # a collective: every rank is done here
         pm = self._pmesh()
         extra = dict(extra_state or {})
         # the loop counts every attempted step, skipped ones included, and ``TrainerLoop.resume`` reads this value as
@@ -1451,6 +1475,8 @@ class DiffusersEngine:
             model = get_model_state_dict(self.module, options=StateDictOptions(ignore_frozen_params=True))
             tmp = os.path.join(local_path, self.ZERO1_FILE + ".tmp")
             torch.save({"model": model, "optim": self.optimizer.state_dict()}, tmp)
+            # not a DCP shard, so nothing else syncs it; the marker must not name a truncated file
+            _fsync_file(tmp)
             os.replace(tmp, os.path.join(local_path, self.ZERO1_FILE))
 
     def _load_zero1(self, local_path: str) -> None:

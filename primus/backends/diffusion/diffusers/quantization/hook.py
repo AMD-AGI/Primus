@@ -7,8 +7,8 @@
 """The quantization model-build hook (order 200: after attention, before LoRA, checkpointing, FSDP).
 
 Applies when ``primus_diffusion_precision.linear`` asks for a precision. The model must declare the
-capability for it (``fp8`` for ``fp8``; ``mx`` for ``mxfp8``, ``mxfp6`` and ``mxfp4``; a tw_fp8 MXFP4 band also ``fp8``), and ``model.quant_filters()``
-says which linears may be swapped.
+capability for it (``fp8`` for ``fp8``; ``mx`` for ``mxfp8``, ``mxfp6`` and ``mxfp4``, with the format in its ``mx_formats``; a tw_fp8
+MXFP4 band also ``fp8``), and ``model.quant_filters()`` says which linears may be swapped.
 
 LoRA (slot 250) runs after this hook and wraps the swapped linears: they are ``nn.Linear`` subclasses,
 so PEFT's ``all-linear`` and name-based targets still match, and the adapter's base layer is the
@@ -22,6 +22,11 @@ import logging
 from dataclasses import replace
 from typing import Any, Callable, Dict, Optional, Sequence
 
+from primus.backends.diffusion.diffusers.interface import (
+    MX_FORMATS,
+    declared_mx_formats,
+    has_capability,
+)
 from primus.backends.diffusion.diffusers.quantization import precision as prec
 from primus.backends.diffusion.diffusers.quantization.swap import (
     Chooser,
@@ -125,12 +130,19 @@ def apply_precision(model: Any, p: prec.Precision, backend: Any) -> SwapReport:
     if not p.enabled:
         return SwapReport()
     caps = getattr(model, "capabilities", None)
-    for need, wanted in p.capability_requests().items():
-        if wanted and (caps is None or not getattr(caps, need, False)):
+    requests = p.capability_requests()
+    for need, wanted in requests.items():
+        if wanted and need not in MX_FORMATS and (caps is None or not has_capability(caps, need)):
             raise ValueError(
                 f"primus_diffusion_precision.linear={p.linear} needs capabilities.{need}=True, which "
                 f"{type(model).__name__} does not declare"
             )
+    formats = [f for f in MX_FORMATS if requests.get(f) and caps is not None and not has_capability(caps, f)]
+    if formats:  # ``mx`` is declared, but not for every MX format the recipe runs
+        raise ValueError(
+            f"primus_diffusion_precision.linear={p.linear} runs MX GEMMs in {', '.join(formats)}, and "
+            f"capabilities.mx_formats of {type(model).__name__} declares {', '.join(declared_mx_formats(caps))} only"
+        )
     if "mxfp6" in p.modes_in_use():
         # gemm_fp6 returns bf16 only: a float16 model would fail at the first forward, after load and sharding
         half = next((n for n, q in model.named_parameters() if str(q.dtype) == "torch.float16"), None)

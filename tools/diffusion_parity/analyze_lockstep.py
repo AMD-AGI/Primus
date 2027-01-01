@@ -290,6 +290,8 @@ def render_census(d):
             out.append(
                 f"{k}: {'PASS' if v[k]['pass'] else 'FAIL'}  {v[k].get('worst', '')}  {v[k]['failures'][:8]}"
             )
+    if v.get("M1", {}).get("worst_tensor_rel"):  # a census file of an older run has none
+        out.append(f"M1 worst per-tensor relative error: {v['M1']['worst_tensor_rel']} (information only)")
     for dr in d["draws"]:
         out += [
             "",
@@ -303,6 +305,11 @@ def render_census(d):
         m1 = dr["m1"]
         out.append(
             f"M1 H_fp32 vs N_fp32: loss rel {m1['loss_rel']:.2e}, out cos {m1['out_cos']:.8f}, max block rel {max(m1['block_rel']):.2e}, min tensor cos {m1['grads']['min_tensor_cos']}, global grad rel {m1['grads']['global']['rel']:.2e}"
+            + (
+                f", max tensor rel {m1['grads']['max_tensor_rel']} (information only)"
+                if "max_tensor_rel" in m1["grads"]  # a census file of an older run has none
+                else ""
+            )
         )
         if "m2" in dr:
             for k, r in dr["m2"].items():

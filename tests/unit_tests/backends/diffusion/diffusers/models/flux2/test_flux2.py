@@ -75,25 +75,90 @@ def test_registered_and_capabilities():
     assert registry.lookup(Flux2Transformer2DModel).name == "flux2"
     m = tiny()
     caps = PrimusFlux2Transformer.capabilities
-    assert caps.cp and caps.fp8 and caps.lora
-    registry.validate_requests(m, {"cp": 2, "fp8": True, "lora": True})
-    for unsupported in ({"mx": True}, {"tp": 2}, {"ep": 2}):
+    assert caps.cp and caps.fp8 and caps.lora and caps.mx and caps.mx_formats == ("mxfp8",)
+    registry.validate_requests(m, {"cp": 2, "fp8": True, "mx": True, "mxfp8": True, "lora": True})
+    for unsupported in ({"mxfp4": True}, {"mxfp6": True}, {"tp": 2}, {"ep": 2}):
         with pytest.raises(registry.RegistryError):
             registry.validate_requests(m, unsupported)
-    assert not (caps.mx or caps.tp or caps.ep or caps.pp or caps.varlen)
+    assert not (caps.tp or caps.ep or caps.pp or caps.varlen)
     assert not caps.reference_objective_profiles
 
 
-def test_fp8_is_declared_and_mx_is_not():
-    """``fp8`` (linear and attention backend) is declared; the fp8 swap runs on the model's own capabilities, and an
-    MX linear request still names the missing capability."""
+def test_fp8_and_mxfp8_are_declared_and_the_other_mx_formats_are_not():
+    """``fp8`` (the linears) and ``mx`` with ``mx_formats=("mxfp8",)`` (MXFP8 linears only) are declared; the swaps run on
+    the model's own capabilities, and a request for another MX format names the format and what the model declares. The
+    attention backend ``fp8`` is refused separately (below)."""
     registry.validate_requests(PrimusFlux2Transformer, {"fp8": True})
+    registry.validate_requests(
+        PrimusFlux2Transformer, {"mx": True, "mxfp8": True}
+    )  # what an MXFP8 recipe asks for
     swapped, _ = bc.fp8_swap(tiny(), declare_fp8=False)  # no capability patched in: the declaration is enough
     assert swapped
-    with pytest.raises(
-        registry.RegistryError, match=r"does not declare support for: mx \(declares: cp, fp8, lora\)"
+    for fmt in ("mxfp4", "mxfp6"):
+        with pytest.raises(
+            registry.RegistryError,
+            match=rf"does not declare support for: {fmt} \(mx_formats: mxfp8\) \(declares: cp, fp8, mx \(mxfp8 only\), lora\)",
+        ):
+            registry.validate_requests(PrimusFlux2Transformer, {"mx": True, "mxfp8": True, fmt: True})
+
+
+def test_an_mxfp8_recipe_is_accepted_and_an_mxfp4_recipe_is_refused_by_the_precision_hook():
+    """Through ``apply_precision``, with the fake backend: an MXFP8 recipe swaps the block linears, and an MXFP4 recipe (as
+    ``linear`` or as a group) is refused, naming the format it runs and the one FLUX.2 declares."""
+    from primus.backends.diffusion.diffusers import options
+
+    refusal = (
+        r"runs MX GEMMs in mxfp4, and capabilities\.mx_formats of PrimusFlux2Transformer declares mxfp8 only"
+    )
+    try:
+        options.load({"primus_diffusion_precision": {"linear": "mxfp8"}})
+        report = bc.apply_precision(tiny(), bc.prec.Precision.from_options(), bc.FakeBackend())
+        assert report.total > 0
+        options.load({"primus_diffusion_precision": {"linear": "mxfp4"}})
+        with pytest.raises(ValueError, match=refusal):
+            bc.apply_precision(tiny(), bc.prec.Precision.from_options(), bc.FakeBackend())
+        options.load({"primus_diffusion_precision": {"linear": "mxfp8", "groups": {"*blocks.0*": "mxfp4"}}})
+        with pytest.raises(ValueError, match=refusal):
+            bc.apply_precision(tiny(), bc.prec.Precision.from_options(), bc.FakeBackend())
+    finally:
+        options.reset_for_tests()
+
+
+def test_the_fp8_attention_backend_is_refused_while_the_fp8_linears_stay_declared(fresh_options, monkeypatch):
+    """The capability check passes for ``attention.backend: fp8`` (it asks for ``fp8``, which is declared); the model
+    itself refuses it, at load (before any weights are read) and in ``set_attention_backend`` (what the attention build
+    hook calls), because no gate has run FP8 attention on FLUX.2."""
+
+    _cp_options(fresh_options, "fp8")
+    registry.validate_requests(PrimusFlux2Transformer, {"fp8": True})  # the linears: declared
+    for refusing in (
+        lambda: PrimusFlux2Transformer.load({"arch": DEV}),
+        lambda: tiny().set_attention_backend("flash"),  # the diffusers name the hook passes for Turbo
     ):
-        registry.validate_requests(PrimusFlux2Transformer, {"mx": True})
+        with pytest.raises(
+            ValueError, match=r"FLUX.2 does not support primus_diffusion_attention.backend: fp8"
+        ) as err:
+            refusing()
+        assert "backend: flash or sdpa" in str(err.value)
+
+
+@pytest.mark.parametrize("backend", ["flash", "sdpa", None])
+def test_the_other_attention_backends_reach_diffusers_and_load_is_not_refused(
+    fresh_options, monkeypatch, backend
+):
+    from diffusers import Flux2Transformer2DModel
+
+    seen = []
+    monkeypatch.setattr(
+        Flux2Transformer2DModel, "set_attention_backend", lambda self, name: seen.append(name)
+    )
+    if backend is None:
+        fresh_options.load({})
+    else:
+        _cp_options(fresh_options, backend)
+    assert isinstance(PrimusFlux2Transformer.load({"arch": DEV}), PrimusFlux2Transformer)
+    tiny().set_attention_backend("flash")
+    assert seen == ["flash"]
 
 
 def test_wrap_units_cover_every_block():
@@ -460,10 +525,14 @@ def test_the_engine_runs_the_backward_inside_autocast():
 
 
 class _LogProbSampler:
-    """A sampler whose replay returns a fixed tensor: only the engine's own checks are under test."""
+    """A sampler whose replay hangs off one parameter, so the result has a graph when gradients are on (and none under
+    ``no_grad``): only the engine's own checks are under test."""
+
+    def __init__(self):
+        self.weight = torch.nn.Parameter(torch.ones(2, 1))
 
     def replay_log_probs(self, predict, trajectory, conditioning, **kwargs):
-        return torch.zeros(2, 1)
+        return self.weight * 2
 
 
 def _rl_engine(fresh_options, monkeypatch, model=None, autocast=torch.bfloat16, ulysses=2):
@@ -481,18 +550,40 @@ def _rl_engine(fresh_options, monkeypatch, model=None, autocast=torch.bfloat16, 
     return eng
 
 
-def test_compute_log_probs_refuses_a_backward_outside_autocast_for_fp32_blocks_with_cp_and_sdpa(
-    fresh_options, monkeypatch
+_REFUSAL = r"outside autocast.*compute_log_probs.*inside torch.autocast.*backend: flash.*bf16_all_gather"
+
+
+@pytest.mark.parametrize("call_inside_autocast", [False, True])
+def test_compute_log_probs_refuses_a_backward_that_starts_outside_autocast(
+    fresh_options, monkeypatch, call_inside_autocast
 ):
-    """The one case of the combination that is still refused: ``compute_log_probs`` called directly with gradients and
-    autocast off hands its graph to a backward outside autocast, which fails on the mixed dtypes on a GPU."""
+    """What fails on a GPU is the backward (diffusers' native attention backward re-runs SDPA on mixed dtypes), so the
+    refusal is made when the backward starts, and the autocast state at the call does not decide it: the usual AMP
+    pattern (call inside the block, ``backward()`` after it) is refused too."""
     eng = _rl_engine(fresh_options, monkeypatch)
-    with pytest.raises(ValueError, match=r"outside autocast.*train_batch.*backend: flash.*bf16_all_gather"):
-        eng.compute_log_probs(None, {})
+
+    def call():
+        if not call_inside_autocast:
+            return eng.compute_log_probs(None, {})
+        with torch.autocast("cpu", dtype=torch.bfloat16):
+            return eng.compute_log_probs(None, {})
+
+    log_probs = call()  # the call itself is never refused
+    with pytest.raises(ValueError, match=_REFUSAL):
+        log_probs.sum().backward()
+    assert eng.sampler.weight.grad is None
+    log_probs = call()
+    # the backward inside autocast is the remedy the message gives
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        log_probs.sum().backward()
+    assert torch.equal(eng.sampler.weight.grad, torch.full((2, 1), 2.0))
+
+
+def test_compute_log_probs_without_a_graph_carries_no_refusal(fresh_options, monkeypatch):
+    eng = _rl_engine(fresh_options, monkeypatch)
     with torch.no_grad():  # old-policy values: no graph, no backward
-        assert eng.compute_log_probs(None, {}).shape == (2, 1)
-    with torch.autocast("cpu", dtype=torch.bfloat16):  # the caller's own autocast around the call
-        assert eng.compute_log_probs(None, {}).shape == (2, 1)
+        values = eng.compute_log_probs(None, {})
+    assert values.shape == (2, 1) and not values.requires_grad
 
 
 def test_compute_log_probs_inside_train_batch_is_not_refused(fresh_options, monkeypatch):
@@ -504,10 +595,11 @@ def test_compute_log_probs_inside_train_batch_is_not_refused(fresh_options, monk
 
     def loss_fn(outputs, b):
         calls.append(eng.compute_log_probs(None, {}).shape)
-        return outputs.prediction.float().square().mean(), {}
+        return outputs.prediction.float().square().mean() + eng.compute_log_probs(None, {}).sum(), {}
 
     out = eng.train_batch({"noisy_latents": x, "timesteps": t, "conditioning": cond}, loss_fn)
     assert calls == [(2, 1)] and out["metrics"]["grad_norm"] > 0
+    assert eng.sampler.weight.grad is not None  # the log-probabilities took part in the engine's backward
 
 
 @pytest.mark.parametrize("case", ["flash", "bf16_blocks", "no_autocast", "no_cp"])
@@ -528,7 +620,8 @@ def test_compute_log_probs_is_not_refused_where_the_backward_outside_autocast_wo
         case == "flash"
     ):  # the Primus-Turbo flash backend does not take the native backward (not installable on CPU)
         monkeypatch.setattr(attention_turbo, "_installed", "flash")
-    assert eng.compute_log_probs(None, {}).shape == (2, 1)
+    eng.compute_log_probs(None, {}).sum().backward()  # a backward outside autocast
+    assert eng.sampler.weight.grad is not None
 
 
 def test_the_backward_outside_autocast_refusal_is_lifted_by_the_bf16_gather_only_under_fsdp(fresh_options):

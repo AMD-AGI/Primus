@@ -764,6 +764,23 @@ def test_on_setup_validates_early(train_ds, val_ds, fresh_options):
     cb.on_setup(types.SimpleNamespace(objective_name="flow_matching"))  # off: inert
 
 
+def test_on_setup_refuses_a_slice_run_as_it_refuses_a_real_pipeline(fresh_options):
+    """A slice run (``primus_diffusion_pp.virtual``) plays one rank of a pipeline with ``parallelism.pp_size: 1``: the mesh check
+    does not see the pipeline, so setup reads the emulated degree."""
+    slice_run = {"pp": 2, "V": 1, "rank": 0, "microbatches": 2, "schedule": "1f1b", "neighbours": "synthetic"}
+    cb = MLPerfCallback()
+    options.load({SECTION: MLPERF, "primus_diffusion_pp": {"virtual": slice_run}})
+    with pytest.raises(
+        ValueError,
+        match=r"does not support pipeline parallelism \(a slice run of a pipeline of 2: primus_diffusion_pp\.virtual\)",
+    ):
+        cb.on_setup(_setup_trainer())
+    options.load({SECTION: MLPERF})
+    cb.on_setup(_setup_trainer())  # the same run without the slice passes
+    options.load({SECTION: {"enable": False}, "primus_diffusion_pp": {"virtual": slice_run}})
+    cb.on_setup(_setup_trainer())  # MLPerf mode off: nothing is refused here
+
+
 def test_mllog_file_and_line_name_the_callback(train_ds, val_ds, tmp_path, fresh_options):
     pytest.importorskip("mlperf_logging")
     path = tmp_path / "m.log"
@@ -839,6 +856,14 @@ REFERENCE_START = {"variant": "schnell", "init": "torchtitan", "load_from_pretra
             r"model\.config\.load_from_pretrained_path '/ckpt/flux'",
         ),
         ({"init": "default"}, 7, r"model\.config\.init 'default' != 'torchtitan'"),
+        ({"variant": "dev"}, 7, r"model\.config\.variant 'dev' != 'schnell'"),
+        ({"variant": None}, 7, r"model\.config\.variant None != 'schnell'"),
+        ({"arch": {"num_layers": 2}}, 7, r"model\.config\.arch \['num_layers'\] is set: .*leave arch unset"),
+        (  # values equal to the schnell shape's: still refused, and the message says why
+            {"arch": {"guidance_embeds": False}},
+            7,
+            r"model\.config\.arch \['guidance_embeds'\] is set: .*leave arch unset",
+        ),
         ({"seed": 8}, 7, r"model\.config\.seed 8 != training\.seed 7"),
         ({"seed": 3}, None, r"model\.config\.seed 3 != training\.seed 0"),
     ],
@@ -860,6 +885,17 @@ def test_closed_division_refuses_a_start_the_reference_does_not_use(fresh_option
     )
 
 
+@pytest.mark.parametrize(
+    "config", [{}, {"variant": "schnell"}, {"variant": "schnell", "arch": {}}, {"arch": None}]
+)
+def test_closed_division_accepts_the_reference_variant_with_no_arch_override(fresh_options, config):
+    """The default variant is schnell and an empty ``arch`` changes nothing: neither is a difference to name."""
+    options.load({SECTION: CLOSED})
+    MLPerfCallback().on_setup(
+        _setup_trainer(optimizer=REFERENCE_OPTIMIZER, model_config={"init": "torchtitan", **config})
+    )
+
+
 def test_closed_division_refuses_lora(fresh_options):
     options.load({SECTION: CLOSED, "primus_diffusion_lora": {"rank": 8}})
     with pytest.raises(
@@ -874,12 +910,20 @@ def test_closed_division_refuses_lora(fresh_options):
 
 def test_closed_division_names_every_start_difference_at_once(fresh_options):
     options.load({SECTION: CLOSED, "primus_diffusion_lora": {"rank": 4}})
-    config = {"load_from_pretrained_path": "/ckpt/flux", "init": "default", "seed": 9}
+    config = {
+        "load_from_pretrained_path": "/ckpt/flux",
+        "init": "default",
+        "seed": 9,
+        "variant": "dev",
+        "arch": {"num_layers": 2},
+    }
     with pytest.raises(ValueError) as err:
         MLPerfCallback().on_setup(_setup_trainer(optimizer=REFERENCE_OPTIMIZER, model_config=config, seed=1))
     for key in (
         "load_from_pretrained_path",
         "model.config.init",
+        "model.config.variant",
+        "model.config.arch",
         "primus_diffusion_lora.rank",
         "model.config.seed",
     ):
@@ -896,6 +940,22 @@ def test_on_setup_refuses_a_resume_when_the_output_dir_holds_a_checkpoint(tmp_pa
     (out / "step_3" / "COMPLETE").write_text("{}")
     with pytest.raises(ValueError, match=r"does not resume.*checkpoint\.resume.*step_3"):
         cb.on_setup(_setup_trainer(output_dir=str(out)))  # checkpoint.resume defaults to true
+    cb.on_setup(_setup_trainer(output_dir=str(out), checkpoint={"resume": False}))
+
+
+def test_on_setup_counts_a_complete_re_save_that_a_crash_left_alone_as_a_checkpoint(tmp_path, fresh_options):
+    """A kill between the two renames of a re-save leaves ``step_N.resave`` and no ``step_N``; the loop settles it into
+    place and restores it, so the refusal counts it before anything is built, and changes nothing in the directory.
+    """
+    options.load({SECTION: {**MLPERF, "output_file": str(tmp_path / "mlperf.log")}})
+    cb = MLPerfCallback()
+    out = tmp_path / "out"
+    (out / "step_3.resave").mkdir(parents=True)
+    cb.on_setup(_setup_trainer(output_dir=str(out)))  # a write that did not finish: nothing to resume
+    (out / "step_3.resave" / "COMPLETE").write_text("{}")
+    with pytest.raises(ValueError, match=r"does not resume.*checkpoint\.resume.*step_3\.resave"):
+        cb.on_setup(_setup_trainer(output_dir=str(out)))
+    assert os.listdir(out) == ["step_3.resave"]
     cb.on_setup(_setup_trainer(output_dir=str(out), checkpoint={"resume": False}))
 
 

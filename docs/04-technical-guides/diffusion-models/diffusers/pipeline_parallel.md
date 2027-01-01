@@ -4,7 +4,7 @@
 > stages, one stage per rank of the `pp` mesh axis, to fit models whose parameters, gradients and optimizer state do not fit
 > next to FSDP2 alone. It is tested on CPU (gloo). On MI355X GPUs (RCCL) the GPU smoke of the worker cases and the `pp4_uneven` case passed on the tiny Wan model with 2 and 4 GPUs; the other worker cases, Wan 2.2 A14B, real model sizes and the example configs below have not been run on a GPU. Only Wan 2.1, Wan 2.2 A14B and the Nucleus-Image MoE (`nucleus_moe`, with expert parallelism: see
 > [expert_parallel.md](expert_parallel.md)) declare it. No speedup and no memory saving is claimed; per-GPU memory is expected to be higher than FSDP over the same GPUs.
-> MLPerf mode refuses `parallelism.pp_size > 1`.
+> MLPerf mode refuses `parallelism.pp_size > 1` and a slice run (`primus_diffusion_pp.virtual`).
 
 ## Configuration
 
@@ -148,9 +148,9 @@ dispatch reads the expert token counts on the host, so each MoE block is two gra
 (`stage_metadata: static`) runs eagerly (`torch.compiler.set_stance("force_eager")`), so it builds no graph of its own. Rank 0 logs the
 dynamo graph count after step 1 and after step 2 with the number of graph breaks. A dense model has one graph per compiled block class and
 no graph break; a model with MoE layers has more, all created in step 1: its dense and MoE blocks are separate entries of one block
-class, and each MoE block is two graphs around its break (under bf16 autocast the input dtype of a Nucleus block does not change: the MoE
-layer returns the autocast compute dtype, as the dense FFN does, so the residual stream stays bf16 through the MoE blocks and a stage sends
-bf16 activations). A rise between the two logged counts is a recompile. The first step compiles the stages one after the other (a stage waits in
+class, and each MoE block is two graphs around its break (under GPU bf16 autocast the stock Nucleus MoE layer returns fp32, so the block input dtype
+changes after the first MoE block and each dtype is an entry of its own; with `primus_diffusion_moe.output_dtype: compute` the layer returns the
+autocast compute dtype, as the dense FFN does, so the residual stream stays bf16 through the MoE blocks and a stage sends bf16 activations). A rise between the two logged counts is a recompile. The first step compiles the stages one after the other (a stage waits in
 point-to-point for the previous stage's compile, and the first backwards wait in reverse order), so it is slow, and with
 `max-autotune-no-cudagraphs` at a real size it can reach the collective timeout: raise it for that step if it does. **Default.** The
 performance policy turns the compile default on under PP for `schedule: 1f1b` (one chunk or the interleaved 1F1B) and for `dualpipev` with
@@ -316,7 +316,8 @@ export (`training.save_steps` unset, no `training.output_dir` with `checkpoint.f
 `training.gradient_accumulation_steps`. Everything else is refused at setup with a message that names the key and says "not supported yet".
 A slice run is refused what a real pipeline is refused by the key table (`keep_qkv_outputs`, the Wan projection, fused-op and head/tail keys, the
 Flux fused-op keys) and by packed variable-length batches (`primus_diffusion_varlen.enable`): those checks read the emulated degree (`pp` of
-`primus_diffusion_pp.virtual`), because `parallelism.pp_size` is 1 in a slice run.
+`primus_diffusion_pp.virtual`), because `parallelism.pp_size` is 1 in a slice run. The flat-bucket sharding (`sharding: zero1_flat`) and MLPerf mode
+refuse a slice run as they refuse a real pipeline, each with its own message.
 
 A trainer-runnable slice of pipeline rank 1 of a 2-stage `1f1b` pipeline, replaying a recording of the real run:
 

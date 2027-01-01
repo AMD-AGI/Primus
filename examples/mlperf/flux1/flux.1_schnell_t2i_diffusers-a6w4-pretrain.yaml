@@ -5,7 +5,7 @@
 # Recipe:  A6W4 forward (MXFP6 E2M3 activation x MXFP4 E2M1 weight, 16-point Hadamard), MXFP4 backward (16-point Hadamard,
 #          round to nearest) on every block linear (228), bf16 attention / norms / RoPE / GELU / AdaLN / embedders.
 #          FSDP2 (HSDP at 8 nodes), fp32 master weights, bf16 reduce-scatter, FSDP2 pre-quantized weight gather (one-pass
-#          copy-out), the Flux fused ops, `fused_linear1`, torch.compile per block.
+#          copy-out), the Flux fused ops, `fused_linear1`, a sync-free step boundary, torch.compile per block.
 #          From `FLUX_FPROP_SWITCH_STEP` (4 nodes 7325, 8 nodes 4150, 1 node never) the forward runs in delayed tensorwise FP8
 #          and the fused ops of the A6W4 forward are turned off; the fused keys below are those of the steps before the switch.
 # Nodes:   config_MI355X_{1,4,8}x8x32_diffusers_a6w4.sh (batch, LR, warm-up, switch step, dp_replicate). The values below are the
@@ -13,8 +13,11 @@
 # Attention: `flash` (Primus-Turbo flash_attn_func on aiter FMHA v3, the "a16" kernels). The native submission ran its FlyDSL
 #          attention; this recipe does not select it. Both kernels are bf16.
 #
-# Status: this recipe has run only as a short 2-GPU smoke on a reduced Flux on torch 2.15 (see the README note), not at full
-#         size, and FSDP2 has not run on more than one node with the A6W4 forward.
+# Status: this recipe has run only as a short 2-GPU smoke, at an earlier head, on a reduced Flux with synthetic latents on
+#         torch 2.15 (see the README note), not at full size, and FSDP2 has not run on more than one node with the A6W4
+#         forward. The smoke had the fused Flux keys, `torch.compile` (`combo_kernels` only) and `rccl_sdma` on and crossed
+#         the FP8 switch. It did not run in MLPerf mode, so the warm-up's second compile pass has not run on a GPU, and it
+#         did not set the other two Inductor options below or read the MLPerf data.
 #
 # No checkpoint is written (the native recipe keeps none either): training.output_dir is unset.
 
@@ -81,8 +84,9 @@ modules:
         policy: performance
         sync_free: true
 
-      # The two Inductor settings are the environment variables TORCHINDUCTOR_COORDINATE_DESCENT_TUNING=1 and
-      # TORCHINDUCTOR_MAX_AUTOTUNE_POINTWISE=1 as compile options.
+      # `coordinate_descent_tuning` and `max_autotune_pointwise` are the environment variables
+      # TORCHINDUCTOR_COORDINATE_DESCENT_TUNING=1 and TORCHINDUCTOR_MAX_AUTOTUNE_POINTWISE=1 as compile options.
+      # `combo_kernels` is a third Inductor option, with no counterpart in the native recipe.
       primus_diffusion_compile:
         enable: true
         options:

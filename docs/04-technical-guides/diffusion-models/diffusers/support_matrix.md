@@ -12,25 +12,26 @@ they are never ignored.
 
 Model interface version 1. Rows: `model.name` in a config; the diffusers class is the stock class each Primus class extends.
 
-| `model.name` | Primus class | diffusers class | `cp` | `tp` | `ep` | `ep_routers` | `pp` | `pp_cp` | `fp8` | `mx` | `lora` | `varlen` | `reference_objective_profiles` |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `flux` | `PrimusFluxTransformer` | `FluxTransformer2DModel` | yes | yes | - | - | - | - | yes | yes | yes | - | - |
-| `flux2` | `PrimusFlux2Transformer` | `Flux2Transformer2DModel` | yes | - | - | - | - | - | yes | - | yes | - | - |
-| `mochi` | `PrimusMochiTransformer` | `MochiTransformer3DModel` | - | - | - | - | - | - | - | - | yes | - | - |
-| `nucleus_moe` | `PrimusNucleusMoEImageTransformer` | `NucleusMoEImageTransformer2DModel` | yes | - | yes | expert_choice, token_choice | yes | yes | - | - | - | - | - |
-| `qwen_image` | `PrimusQwenImageTransformer` | `QwenImageTransformer2DModel` | yes | yes | - | - | - | - | yes | - | yes | yes | - |
-| `wan` | `PrimusWanTransformer` | `WanTransformer3DModel` | yes | yes | - | - | yes | - | yes | yes | yes | yes | yes |
-| `wan2_2_a14b` | `PrimusWan22A14BTransformer` | `WanTransformer3DModel` | yes | yes | - | - | yes | - | yes | yes | yes | yes | - |
+| `model.name` | Primus class | diffusers class | `cp` | `tp` | `ep` | `ep_routers` | `pp` | `pp_cp` | `fp8` | `mx` | `mx_formats` | `lora` | `varlen` | `reference_objective_profiles` |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `flux` | `PrimusFluxTransformer` | `FluxTransformer2DModel` | yes | yes | - | - | - | - | yes | yes | all | yes | - | - |
+| `flux2` | `PrimusFlux2Transformer` | `Flux2Transformer2DModel` | yes | - | - | - | - | - | yes | yes | mxfp8 | yes | - | - |
+| `mochi` | `PrimusMochiTransformer` | `MochiTransformer3DModel` | - | - | - | - | - | - | - | - | - | yes | - | - |
+| `nucleus_moe` | `PrimusNucleusMoEImageTransformer` | `NucleusMoEImageTransformer2DModel` | yes | - | yes | expert_choice, token_choice | yes | yes | - | - | - | - | - | - |
+| `qwen_image` | `PrimusQwenImageTransformer` | `QwenImageTransformer2DModel` | yes | yes | - | - | - | - | yes | - | - | yes | yes | - |
+| `wan` | `PrimusWanTransformer` | `WanTransformer3DModel` | yes | yes | - | - | yes | - | yes | yes | all | yes | yes | yes |
+| `wan2_2_a14b` | `PrimusWan22A14BTransformer` | `WanTransformer3DModel` | yes | yes | - | - | yes | - | yes | yes | all | yes | yes | - |
 
 <!-- END GENERATED: capabilities -->
 
 Column meaning (`primus/backends/diffusion/diffusers/interface.py`, `Capabilities`): `cp` context parallelism (Ulysses /
 ring, `parallelism.sp_size`), `tp` tensor parallelism, `ep` expert parallelism (experimental, exercised on a GPU only at small scale; see [expert_parallel.md](expert_parallel.md)), `pp` pipeline parallelism, `pp_cp` pipeline parallelism together with context parallelism (a CP-aware stage entry; see
 [pipeline_parallel.md](pipeline_parallel.md)), `fp8` FP8
-linears / attention, `mx` MXFP8 / MXFP4 linears, `lora` PEFT LoRA, `varlen` packed variable-length batches,
+linears / attention, `mx` MXFP8 / MXFP4 linears, `mx_formats` the MX formats `mx` covers (`all` unless the model lists
+them: `mx` with `mx_formats=("mxfp8",)` is MXFP8 only), `lora` PEFT LoRA, `varlen` packed variable-length batches,
 `ep_routers` the routers an `ep` model accepts (`primus_diffusion_moe.router`; shown only when `ep` is declared),
-`reference_objective_profiles` the `wan_reference` objective profile (Wan 2.1 T2V only). A column with no `yes` row is a
-declared slot nobody fills yet. A `yes` in the `tp` column means the model declares a tensor-parallel plan, not that every use
+`reference_objective_profiles` the `wan_reference` objective profile (Wan 2.1 T2V only). A column that is `-` in every row
+is a declared slot nobody fills yet. A `yes` in the `tp` column means the model declares a tensor-parallel plan, not that every use
 is supported: TP 2 is supported for Wan 2.2 A14B (loss-curve check) and verified in fp32 for Flux (step-1 gradients and the
 optimizer path, not training steps) and Qwen-Image (step-1 gradients on synthetic input, not training steps or real data), in the
 configurations listed in [tensor_parallel.md](tensor_parallel.md), "Support levels", and every other TP use is experimental (that

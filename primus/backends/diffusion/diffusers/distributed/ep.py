@@ -45,6 +45,14 @@ The fp32 router needs the gate weight gathered in fp32, so ``bf16_all_gather`` (
 ``router_dtype: model`` and a ``bf16_all_gather`` policy the experts are gathered in bf16 (``param_dtype``): allowed, not
 validated.
 
+**Output dtype (Nucleus-Image, both routers).** Under GPU (CUDA or ROCm) bf16 autocast the block's pre-MLP ``LayerNorm`` runs in fp32,
+so the MoE layer is called with fp32 inputs and the stock layer returns fp32, which turns the residual stream of a MoE block (and its
+gradient) fp32 from the first MoE block on; the dense FFN ends in a ``Linear`` and returns bf16. ``output_dtype: stock`` (default) keeps that
+behaviour. ``output_dtype: compute`` rounds the layer's output once to the autocast compute dtype before the residual add, as a dense FFN's
+output is, so the stream, its gradient and a pipeline stage's activation sends stay bf16 (``models/nucleus_image/moe_dtype.py``). It changes
+the numerics of a GPU bf16-autocast run at bf16 rounding level (not a bit-identical change), and it is the identity without
+autocast and on CPU.
+
 **Memory at init.** Under EP the model is built with only the local expert slice: the experts are constructed on the
 meta device and replaced by real ``[E/ep, ...]`` tensors (``local_experts`` context, ``models/nucleus_image``), so a rank never
 holds the full expert set; the dense parameters are built normally (and still in full on every rank before FSDP2 shards them).
@@ -159,9 +167,11 @@ options.declare(
     "metrics_interval",  # token_choice: report the load-balance metrics every N steps (default 1)
     "top_k",  # token_choice, layer swap (Nucleus-Image): experts per token (default: the DeepSeek-V3 preset, 8)
     "shared_expert",  # token_choice, layer swap (Nucleus-Image): keep the shared expert (default true)
+    "output_dtype",  # Nucleus-Image: "stock" (default: the MoE layer returns what the stock layer returns) | "compute" (see below)
 )
 
 ROUTER_DTYPES = ("float32", "model")
+OUTPUT_DTYPES = ("stock", "compute")
 EXPERT_BACKENDS = ("bmm", "loop", "grouped_mm")
 ROUTERS = ("expert_choice", "token_choice")
 MOE_METRICS = ("off", "brief", "detailed")
@@ -191,6 +201,7 @@ class EpConfig:
     metrics_interval: int = 1
     top_k: Optional[int] = None  #: ``None`` = the model's token-choice preset (``to_token_choice``)
     shared_expert: bool = True
+    output_dtype: str = "stock"  #: Nucleus-Image MoE layer output: ``stock`` | ``compute`` (``moe_dtype.py``)
 
     @classmethod
     def from_options(cls) -> "EpConfig":
@@ -240,7 +251,10 @@ class EpConfig:
                 f"{SECTION}.top_k / shared_expert need {SECTION}.router: token_choice (they configure the token-choice layer "
                 "swap; expert-choice routing keeps the model's own layer)"
             )
-        return cls(router, backend, kind, aux, bias, metrics, interval, top_k, shared)
+        output = options.string(f"{SECTION}.output_dtype", "stock").lower()
+        if output not in OUTPUT_DTYPES:
+            raise ValueError(f"{SECTION}.output_dtype must be one of {OUTPUT_DTYPES}, got {output!r}")
+        return cls(router, backend, kind, aux, bias, metrics, interval, top_k, shared, output)
 
 
 # --------------------------------------------------------------------------------------------- refusals

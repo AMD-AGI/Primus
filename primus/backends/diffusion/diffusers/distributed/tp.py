@@ -47,7 +47,7 @@ compile               allowed with an explicit ``compile.enable: true`` (per-blo
                       eager on CPU for Wan, Qwen-Image and Flux, and the non-TP run on GPU with tiny models); refused with
                       context parallelism (``sp_size > 1``), as without TP; the policy default stays pinned off
                       (``perf.policy.COMPILE_TP_DEFAULT_ON``)
-keep_ffn_up_outputs   refused: the selective-AC GEMM count sees DTensor dispatch (not validated)
+keep_ffn_up_outputs   refused: the kept FFN up-projection output is not validated under DTensor dispatch
 model without tp      refused by the capability check (``Capabilities.tp``)
 sequence parallel     opt-in (``parallelism.tp_sequence_parallel: true``, default false), Wan only; refused with
                       ``tp_size`` 1, with context parallelism and with a model that has no ``tp_sequence_plan()``;
@@ -204,7 +204,7 @@ def validate_tp(
 
     if options.flag(KEEP_FFN_UP_KEY, False):
         raise ValueError(
-            f"{where} is refused with {KEEP_FFN_UP_KEY}: the selective-AC rule routes the kept GEMMs through kept_linear and "
+            f"{where} is refused with {KEEP_FFN_UP_KEY}: keeping the FFN up-projection output in selective AC "
             "has not been validated under DTensor dispatch (keep_self_attention_outputs is allowed)"
         )
 

@@ -40,6 +40,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import torch
 from diffusion_parity import wan as parity
+from diffusion_parity.finite import is_finite, nonfinite, worst_max, worst_min
 
 SUB_BLOCKS = tuple(range(17, 25))
 M1 = {"loss_rel": 1e-5, "out_cos": 0.999999, "block_rel": 1e-4, "tensor_cos": 0.9999, "global_rel": 1e-3}
@@ -98,16 +99,55 @@ def tensor_vec(g: torch.Tensor, ref: torch.Tensor) -> torch.Tensor:
 
 def vec_metrics(v: torch.Tensor) -> Dict[str, float]:
     dot, a2, r2, d2, dsn, dsd, ag, n = (float(x) for x in v)
+    nan = float("nan")
+    if not (math.isfinite(a2) and math.isfinite(r2)):
+        cos = nan
+    elif a2 > 0 and r2 > 0:
+        cos = dot / math.sqrt(a2 * r2)
+    elif a2 == 0 and r2 == 0:
+        cos = nan  # no direction in either run: nothing to compare (``cos_key`` leaves it out of the pick)
+    else:
+        cos = 0.0  # one run has a gradient and the other none (a lost one): no alignment, as ``tensor_parity`` says
     return {
-        "cos": dot / math.sqrt(a2 * r2) if a2 > 0 and r2 > 0 else float("nan"),
+        "cos": cos,
         "rel": math.sqrt(d2 / r2) if r2 > 0 else float("nan"),
         "ds": dsn / dsd if dsd > 0 else float("nan"),
         "sign_agree": ag / n if n else float("nan"),
     }
 
 
+def tensor_rel(v: torch.Tensor) -> float:
+    """Relative error ``|g - ref| / |ref|`` of one tensor from its ``tensor_vec`` sums, for the reader (no pass rule
+    reads it): 0 when the gradient is zero in both runs, ``inf`` when only the reference is zero, ``nan`` when a sum is
+    not finite."""
+    a2, r2, d2 = float(v[1]), float(v[2]), float(v[3])
+    if not all(is_finite(x) for x in v):
+        return float("nan")
+    if r2 == 0:
+        return 0.0 if a2 == 0 else float("inf")
+    return math.sqrt(d2 / r2)
+
+
+def rel_rank(r: float) -> Tuple[int, float]:
+    """Order of relative errors for the worst one: a ``nan`` (not finite) first, then ``inf``, then the value."""
+    return (2, 0.0) if math.isnan(r) else (1, 0.0) if math.isinf(r) else (0, r)
+
+
+def describe_worst_tensor_rel(info: Optional[Mapping[str, Any]]) -> str:
+    """The line the verdict prints for ``evaluate``'s ``worst_tensor_rel`` (information only)."""
+    if not info:
+        return "worst per-tensor relative error: not recorded (information only)"
+    return (
+        f"worst per-tensor relative error {info['rel']:.3e} ({info['tensor']}, draw {info['draw']}), "
+        "information only: not part of the M1 rule"
+    )
+
+
 def compare_grads(g: Mapping[str, torch.Tensor], ref: Mapping[str, torch.Tensor]) -> Dict[str, Any]:
-    """Per-tensor, per-group and global gradient metrics of ``g`` against ``ref`` (same native names)."""
+    """Per-tensor, per-group and global gradient metrics of ``g`` against ``ref`` (same native names).
+
+    ``max_tensor_rel`` is ``[name, relative error]`` of the tensor with the largest relative error (``tensor_rel``); it
+    is information for the reader, the M1 check reads the cosines."""
     if set(g) != set(ref):
         raise ValueError(f"gradient name sets differ: {sorted(set(g) ^ set(ref))[:5]}")
     per = {k: tensor_vec(g[k], ref[k]) for k in ref}
@@ -118,12 +158,26 @@ def compare_grads(g: Mapping[str, torch.Tensor], ref: Mapping[str, torch.Tensor]
         groups[gk] = groups.get(gk, torch.zeros(8, dtype=torch.float64)) + v
         total = total + v
     tensors = {k: vec_metrics(v) for k, v in per.items()}
-    worst = min(tensors.items(), key=lambda kv: kv[1]["cos"] if not math.isnan(kv[1]["cos"]) else 1.0)
+
+    def cos_key(kv):
+        # a tensor with a non-finite value is the worst one; a cosine that is undefined because the gradient is zero in
+        # both runs (finite sums, no direction, nothing to compare) is never the pick, not even on a tie with cosines of
+        # exactly 1.0 that come later in the dict; a gradient one run lost has the cosine 0.0 (``vec_metrics``) and is
+        # picked like any other low cosine
+        if not all(is_finite(x) for x in per[kv[0]]):
+            return float("-inf")
+        if per[kv[0]][1] == 0 and per[kv[0]][2] == 0:
+            return float("inf")
+        return kv[1]["cos"] if not math.isnan(kv[1]["cos"]) else 1.0
+
+    worst = min(tensors.items(), key=cos_key)
+    widest = max(((k, tensor_rel(v)) for k, v in per.items()), key=lambda kv: rel_rank(kv[1]))
     return {
         "global": vec_metrics(total),
         "groups": {k: vec_metrics(v) for k, v in sorted(groups.items())},
         "tensors": tensors,
         "min_tensor_cos": [worst[0], worst[1]["cos"]],
+        "max_tensor_rel": [widest[0], widest[1]],
     }
 
 
@@ -910,7 +964,11 @@ def m2_ratio(draws: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
 
 
 def evaluate(draws: Sequence[Dict[str, Any]], accumulate: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-    """M1 (worst case over all draws) and M2t (confirmatory draws), with the numbers that decide them."""
+    """M1 (worst case over all draws) and M2t (confirmatory draws), with the numbers that decide them.
+
+    The per-tensor M1 check uses the cosine and does not see a scaled gradient (one half the size has the cosine 1.0);
+    the worst per-tensor relative error and its tensor come back as ``M1["worst_tensor_rel"]`` and are printed for the
+    reader, and a pass rule on it with a calibrated threshold is a later step."""
     m1_fail, worst = [], {
         "loss_rel": 0.0,
         "out_cos": 1.0,
@@ -918,13 +976,26 @@ def evaluate(draws: Sequence[Dict[str, Any]], accumulate: Optional[Dict[str, Any
         "tensor_cos": 1.0,
         "global_rel": 0.0,
     }
-    for d in draws:
+    widest: Optional[Dict[str, Any]] = None  # information only: no rule reads it
+    for i, d in enumerate(draws):
         m = d["m1"]
-        worst["loss_rel"] = max(worst["loss_rel"], m["loss_rel"])
-        worst["out_cos"] = min(worst["out_cos"], m["out_cos"])
-        worst["block_rel"] = max(worst["block_rel"], max(m["block_rel"]))
-        worst["tensor_cos"] = min(worst["tensor_cos"], m["grads"]["min_tensor_cos"][1])
-        worst["global_rel"] = max(worst["global_rel"], m["grads"]["global"]["rel"])
+        seen = m["grads"].get("max_tensor_rel")  # a draw of an older census file has none
+        if seen is not None and (widest is None or rel_rank(seen[1]) > rel_rank(widest["rel"])):
+            widest = {"rel": seen[1], "tensor": seen[0], "draw": d.get("label", i)}
+        metrics = {
+            "loss_rel": m["loss_rel"],
+            "out_cos": m["out_cos"],
+            "block_rel": m["block_rel"],
+            "tensor_cos": m["grads"]["min_tensor_cos"][1],
+            "global_rel": m["grads"]["global"]["rel"],
+        }
+        # a metric that is not finite fails M1, and stays in the worst case below (max / min would drop a nan)
+        m1_fail += [f"draw {d.get('label', i)}: {k} is not finite" for k in nonfinite(metrics)]
+        worst["loss_rel"] = worst_max(worst["loss_rel"], metrics["loss_rel"])
+        worst["out_cos"] = worst_min(worst["out_cos"], metrics["out_cos"])
+        worst["block_rel"] = worst_max(worst["block_rel"], *metrics["block_rel"])
+        worst["tensor_cos"] = worst_min(worst["tensor_cos"], metrics["tensor_cos"])
+        worst["global_rel"] = worst_max(worst["global_rel"], metrics["global_rel"])
     for k in ("loss_rel", "block_rel", "global_rel"):
         if not worst[k] <= M1[k]:
             m1_fail.append(f"{k} {worst[k]:.3e} > {M1[k]:.0e}")
@@ -932,7 +1003,13 @@ def evaluate(draws: Sequence[Dict[str, Any]], accumulate: Optional[Dict[str, Any
         if not worst[k] >= M1[k]:
             m1_fail.append(f"{k} {worst[k]:.8f} < {M1[k]}")
     res: Dict[str, Any] = {
-        "M1": {"pass": not m1_fail, "worst": worst, "failures": m1_fail, "n_draws": len(draws)}
+        "M1": {
+            "pass": not m1_fail,
+            "worst": worst,
+            "failures": m1_fail,
+            "n_draws": len(draws),
+            "worst_tensor_rel": widest,
+        }
     }
     if not all("m2" in d for d in draws):
         return res
@@ -1146,6 +1223,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             f"[census] M1: {'PASS' if v['M1']['pass'] else 'FAIL'} {v['M1']['worst']} {v['M1']['failures'][:6]}",
             flush=True,
         )
+        print(f"[census] M1: {describe_worst_tensor_rel(v['M1'].get('worst_tensor_rel'))}", flush=True)
     if "M2t" in v:
         pr = v["M2t"]["primary"]
         print(f"[census] M2t: {pr['verdict']} ({pr['label']}) n={pr['n']} m={pr['mean']:+.4f} s={pr['sd']:.4f} "

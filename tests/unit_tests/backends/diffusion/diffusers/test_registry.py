@@ -88,6 +88,63 @@ def test_capability_validation(isolated_registry):
         v(Base(), {"warp": True})
 
 
+def test_mx_formats_is_an_allow_list_and_none_means_every_format():
+    every = interface.MX_FORMATS
+    assert interface.declared_mx_formats(Capabilities()) == ()
+    assert (
+        interface.declared_mx_formats(Capabilities(mx=True)) == every
+    )  # declared before the allow-list: unchanged
+    assert interface.declared_mx_formats(Capabilities(mx=True, mx_formats=("mxfp8",))) == ("mxfp8",)
+    assert interface.declared_mx_formats(Capabilities(mx=True, mx_formats=("mxfp4", "mxfp8"))) == (
+        "mxfp8",
+        "mxfp4",
+    )
+    eight_only = Capabilities(mx=True, mx_formats=("mxfp8",))
+    assert [interface.has_capability(eight_only, k) for k in ("mx", "mxfp8", "mxfp6", "mxfp4")] == [
+        True,
+        True,
+        False,
+        False,
+    ]
+    assert [interface.has_capability(Capabilities(mx=True), k) for k in every] == [True] * len(every)
+    assert not any(interface.has_capability(Capabilities(), k) for k in ("mx", *every))
+    assert interface.has_capability(Capabilities(fp8=True), "fp8")
+
+
+def test_mx_formats_must_name_known_formats_and_need_mx():
+    with pytest.raises(ValueError, match="needs mx=True"):
+        Capabilities(mx_formats=("mxfp8",))
+    with pytest.raises(ValueError, match="names must come from"):
+        Capabilities(mx=True, mx_formats=("mxfp8", "fp8"))
+    with pytest.raises(ValueError, match="at least one"):
+        Capabilities(mx=True, mx_formats=())
+
+
+def test_a_model_that_declares_mxfp8_only_is_refused_for_the_other_mx_formats(isolated_registry):
+    register_model(Base, name="mx8")(_model(Base, Capabilities(mx=True, mx_formats=("mxfp8",))))
+    v = isolated_registry.validate_requests
+    v(Base(), {"mx": True, "mxfp8": True, "mxfp4": False, "mxfp6": None})  # what an MXFP8 recipe requests
+    with pytest.raises(RegistryError, match=r"for: mxfp4 \(mx_formats: mxfp8\)(?!,)"):
+        v(Base(), {"mx": True, "mxfp8": True, "mxfp4": True})
+    with pytest.raises(
+        RegistryError, match=r"for: mxfp6 \(mx_formats: mxfp8\), mxfp4 \(mx_formats: mxfp8\)(?!,)"
+    ):
+        v(Base(), {"mx": True, "mxfp6": "true", "mxfp4": True})
+    with pytest.raises(ValueError, match="true or false"):
+        v(Base(), {"mxfp4": "maybe"})
+
+
+def test_a_model_that_declares_mx_alone_keeps_every_mx_format_and_one_without_mx_is_told_only_mx(
+    isolated_registry,
+):
+    register_model(Base, name="mx-all")(_model(Base, Capabilities(mx=True)))
+    register_model(Derived, name="mx-none")(_model(Derived, Capabilities(fp8=True)))
+    v = isolated_registry.validate_requests
+    v(Base(), {"mx": True, "mxfp8": True, "mxfp6": True, "mxfp4": True})
+    with pytest.raises(RegistryError, match=r"for: mx(?!fp|,)"):  # not "mx, mxfp4": the formats add nothing
+        v(Derived(), {"mx": True, "mxfp4": True})
+
+
 def test_hook_defaults():
     m = _model(Base)()
     with pytest.raises(NotImplementedError):

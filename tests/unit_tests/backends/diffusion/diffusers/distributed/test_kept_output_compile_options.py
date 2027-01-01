@@ -9,6 +9,8 @@
 option logic, which needs no compiler: when the options are added, that a caller's value wins, which cases leave the arguments
 alone, the refusal of a compile mode, and that the compile hook and the trainer's setup call it."""
 
+import logging
+import re
 import types
 
 import pytest
@@ -189,3 +191,65 @@ def test_a_user_compile_option_survives_next_to_the_kept_output_options(fresh_op
     assert len(calls) == 2 and all(
         call["options"] == expected and call["fullgraph"] is False for call in calls
     )
+
+
+def kept_output_warnings(caplog):
+    return [
+        r.getMessage() for r in caplog.records if r.levelno == logging.WARNING and "kept" in r.getMessage()
+    ]
+
+
+@pytest.mark.parametrize("keep", KEEP_KEYS)
+@pytest.mark.parametrize("option", sorted(FIXED))
+def test_a_user_value_that_brings_the_overwrite_back_is_warned_about(fresh_options, caplog, keep, option):
+    """``allow_buffer_reuse: true`` or ``inplace_buffers: true`` next to a keep key and LoRA wins (the caller's value is kept)
+    and brings the wrong gradients back: the helper says so when asked to warn."""
+    load(keep)
+    base = {**kwargs(), "options": {option: True}}
+    with caplog.at_level(logging.WARNING):
+        got = selective_ac.kept_output_compile_kwargs(base, warn=True)
+    assert got["options"][option] is True  # the caller's value still wins
+    (message,) = kept_output_warnings(caplog)
+    assert f"{option}: True" in message and keep in message and "wrong gradients" in message
+    assert all(other not in message for other in FIXED if other != option)
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["set to false", "unrelated option", "not asked to warn", "no keep key", "no lora", "other backend"],
+)
+def test_no_warning_unless_the_users_value_brings_the_overwrite_back(fresh_options, caplog, case):
+    keep = None if case == "no keep key" else KEEP_KEYS[0]
+    load(keep, lora=0 if case == "no lora" else 4)
+    user = {"set to false": {"allow_buffer_reuse": False}, "unrelated option": {"combo_kernels": True}}.get(
+        case, {"allow_buffer_reuse": True, "inplace_buffers": True}
+    )
+    base = {**kwargs(backend="eager" if case == "other backend" else "inductor"), "options": user}
+    with caplog.at_level(logging.WARNING):
+        selective_ac.kept_output_compile_kwargs(base, warn=case != "not asked to warn")
+    assert kept_output_warnings(caplog) == []
+
+
+def test_the_compile_hook_warns_once_about_a_user_value_that_brings_the_overwrite_back(fresh_options, caplog):
+    load(KEEP_KEYS[0], compile_cfg={"options": {"inplace_buffers": True}})
+    with caplog.at_level(logging.WARNING):
+        calls = compiled_with(Toy(n=3))
+    assert len(calls) == 3 and all(call["options"]["inplace_buffers"] is True for call in calls)
+    assert len(kept_output_warnings(caplog)) == 1  # one line for the model, not one per block
+    caplog.clear()
+    load(KEEP_KEYS[0], compile_cfg={"options": {"inplace_buffers": False}})
+    with caplog.at_level(logging.WARNING):
+        compiled_with(Toy())
+    assert kept_output_warnings(caplog) == []
+
+
+def test_the_keep_set_is_the_keys_selective_ac_registers():
+    """A key that keeps an output of a checkpointed block has to be in ``KEPT_OUTPUT_KEYS``, or a keep key with LoRA and
+    compile leaves the Inductor options unset for it. The constants ``KEEP_*_KEY`` of ``selective_ac`` and the ``keep_*``
+    keys declared for ``primus_diffusion_parallel`` must both be exactly that tuple."""
+    import primus.backends.diffusion.diffusers.distributed.fsdp  # noqa: F401 - declares the parallel keys
+
+    constants = {v for n, v in vars(selective_ac).items() if re.fullmatch(r"KEEP_\w+_KEY", n)}
+    declared = {f"{SEC}.{k}" for k in options.snapshot_declarations()[SEC] if k.startswith("keep_")}
+    assert set(selective_ac.KEPT_OUTPUT_KEYS) == constants == declared
+    assert len(set(selective_ac.KEPT_OUTPUT_KEYS)) == len(selective_ac.KEPT_OUTPUT_KEYS)

@@ -443,13 +443,14 @@ class PrimusWanTransformer(PrimusDiffusionModel, WanTransformer3DModel):
         # in high precision (the numerics recipe of the native backend and the Wan reference).
         return QuantFilters(include=("blocks.*",), exclude=("*norm*",))
 
-    def _flops_rules(self, latents, conditioning):
-        """``(rules, default_tokens, ctx_img)``: how many positions each linear/conv layer of one sample runs on."""
+    def _flops_rules(self, latents, conditioning, txt=None):
+        """``(rules, default_tokens, txt, ctx_img)``: how many positions each linear/conv layer of one sample runs on;
+        ``txt`` is the text length to count (default: the conditioning's padded width)."""
         c = self.config
         _, _, f, h, w = latents.shape
         pf, ph, pw = c.patch_size
         img = (f // pf) * (h // ph) * (w // pw)
-        txt = conditioning["encoder_hidden_states"].shape[1]
+        txt = conditioning["encoder_hidden_states"].shape[1] if txt is None else txt
         image_ctx = conditioning.get("encoder_hidden_states_image")
         ctx_img = 0 if image_ctx is None else image_ctx.shape[1]
         rules = [  # first match wins; unlisted layers see the image tokens
@@ -477,9 +478,11 @@ class PrimusWanTransformer(PrimusDiffusionModel, WanTransformer3DModel):
         * Attention matmuls (QK^T and PV, ``4*q*kv*heads*head_dim`` per call): self-attention over the image
           tokens and cross-attention from image to context tokens, in every block, 3x for training. Full attention
           is counted (no causal halving) and the context at its padded length (``text_len`` 512 from the adapter),
-          since that is what runs. With packed text (``primus_diffusion_varlen``) the cross-attention reads only each
-          sample's real text keys, so its matmuls are then counted at more rows than run; the projections still run on
-          every padded row. Softmax, norms, RoPE and other elementwise work are ignored.
+          since that is what runs. With packed text (``primus_diffusion_varlen``) every text position (the text
+          embedder, the cross-attention ``to_k/to_v`` and the cross-attention matmuls) is counted at each sample's
+          real length (the ``text_packing`` of the conditioning), the mean over the batch: what the samples cost run
+          alone, so the padded rows, which the projections and the sdpa backend still compute, are not model work.
+          Softmax, norms, RoPE and other elementwise work are ignored.
         * I2V checkpoints add image-context tokens (``encoder_hidden_states_image``): their embedder, the blocks'
           ``add_k_proj/add_v_proj`` and the extra attention are counted. (Stock diffusers splits the concatenated
           context at ``shape[1] - 512``, so the text context must be 512 tokens for this to describe the forward.)
@@ -489,7 +492,14 @@ class PrimusWanTransformer(PrimusDiffusionModel, WanTransformer3DModel):
           ``seq`` positions instead of one, about 1-2% more than reported; the hook never sees the timestep, so it
           cannot count that.
         """
-        rules, img, txt, ctx_img = self._flops_rules(latents, conditioning)
+        padded = conditioning["encoder_hidden_states"].shape[1]
+        return flops_lib.per_sample_over_text_rows(
+            lambda txt: self._flops_at(latents, conditioning, txt), conditioning, padded
+        )
+
+    def _flops_at(self, latents, conditioning, txt):
+        """:meth:`flops_per_sample` of one sample whose text has ``txt`` positions."""
+        rules, img, txt, ctx_img = self._flops_rules(latents, conditioning, txt)
         c = self.config
         layers = flops_lib.matmul_flops(self, rules, default_tokens=img, training=True)
         heads, dim = c.num_attention_heads, c.attention_head_dim

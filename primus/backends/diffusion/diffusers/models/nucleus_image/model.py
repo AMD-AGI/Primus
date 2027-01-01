@@ -217,14 +217,19 @@ class NucleusConditioningAdapter(QwenImageConditioningAdapter):
 
 
 def _active_experts_per_token(layer) -> float:
-    """Routed experts one token runs through: the capacity factor of an expert-choice layer (the average number of experts
-    that pick a token), ``top_k`` of a token-choice layer."""
-    for name in ("capacity_factor", "top_k"):
-        value = getattr(layer, name, None)
+    """Routed experts one token runs through: ``top_k`` of a layer that carries a token-choice router config (``cfg``
+    on the layer or on its gate), else the capacity factor of an expert-choice layer (the average number of experts
+    that pick a token). The router config comes first: a layer swapped to token choice keeps the stock layer's
+    ``capacity_factor`` attribute, which says nothing about how it routes."""
+    cfg = getattr(layer, "cfg", None) or getattr(getattr(layer, "gate", None), "cfg", None)
+    for value in (
+        getattr(cfg, "top_k", None),
+        getattr(layer, "top_k", None),
+        getattr(layer, "capacity_factor", None),
+    ):
         if value:
             return float(value)
-    cfg = getattr(layer, "cfg", None) or getattr(getattr(layer, "gate", None), "cfg", None)
-    return float(getattr(cfg, "top_k", 1) or 1)
+    return 1.0
 
 
 #: the rotary tables of a ``pos_embed`` module, per (image shapes, text length, device), oldest first: ``(tables, ready event,
@@ -432,6 +437,10 @@ class PrimusNucleusMoEImageTransformer(PrimusDiffusionModel, NucleusMoEImageTran
     capabilities = Capabilities(
         cp=True, ep=True, pp=True, pp_cp=True, ep_routers=("expert_choice", "token_choice")
     )
+    # No ``primus_diffusion_validation.decode`` family: the packed latents are Qwen-Image's (the ``flux`` and ``wan`` decodes
+    # read another VAE and layout), and this path wires no decode for them. A ``decode`` request is refused at the start of
+    # the run (``ValidationSampler._check_decode``), not at the first sample.
+    validation_decode_families = ()
     #: the packed expert weights are drawn from ``N(0, expert_init_std)`` per global expert (``meta_build.init_experts``)
     expert_init_std = EXPERT_INIT_STD
     expert_weight_names = EXPERT_WEIGHTS
@@ -678,6 +687,14 @@ class PrimusNucleusMoEImageTransformer(PrimusDiffusionModel, NucleusMoEImageTran
         plan = self.pp_plan()
         return PpCosts(tuple(flops), part(plan.prologue), part(plan.epilogue), tuple(a2a))
 
+    def grad_free_prefixes(self):
+        """Modules no gradient reaches: the attention of every block builds a ``norm_added_q`` (a text-query norm) that the stock
+        processor never applies (the text stream is keys and values only, ``norm_added_k`` is applied), so its ``.grad`` stays ``None``.
+        The trainer reads this declaration (``ddp`` and ``zero1`` set ``find_unused_parameters``; without it they stop at step 2 with "Expected
+        to have finished reduction"). Only a norm: no linear or convolution is in it, so a FLOPs count that reads it as forward-only is
+        unchanged."""
+        return tuple(f"transformer_blocks.{i}.attn.norm_added_q" for i in range(self.config.num_layers))
+
     def ep_plan(self):
         """The MoE layers (``img_mlp`` of every block the dense/MoE strategy made a MoE block), found by type so an
         activation-checkpoint wrapper around a block does not hide them. A layer swapped to token choice
@@ -689,16 +706,21 @@ class PrimusNucleusMoEImageTransformer(PrimusDiffusionModel, NucleusMoEImageTran
         ``token_choice.py``: the DeepSeek-V3-style preset, ``top_k`` and ``shared_expert`` from the YAML; ``None`` = the preset, a shared
         expert kept). ``top_k`` is the same for every layer. On a model that is already swapped (a token-choice checkpoint) a given
         ``top_k`` replaces the layers' and a ``shared_expert`` that disagrees with the layers is refused."""
+        from primus.backends.diffusion.diffusers.models.nucleus_image.moe_dtype import (
+            output_dtype_is_compute,
+        )
         from primus.backends.diffusion.diffusers.models.nucleus_image.token_choice import (
             retarget_layer,
             swap_layer,
         )
 
+        # ``primus_diffusion_moe.output_dtype: compute`` rounds the layers' output to the autocast dtype (``moe_dtype.py``)
+        cast_output = output_dtype_is_compute()
         for layer in self.ep_plan():
             if isinstance(layer, NucleusMoELayer):
-                swap_layer(layer, top_k, True if shared_expert is None else shared_expert)
+                swap_layer(layer, top_k, True if shared_expert is None else shared_expert, cast_output)
             else:
-                retarget_layer(layer, top_k, shared_expert)
+                retarget_layer(layer, top_k, shared_expert, cast_output)
         layers = [m for m in self.modules() if isinstance(m, TokenChoiceMoE)]
         if layers:
             # the effective settings live on the root: a pipeline stage that is trimmed to dense blocks later still knows them (the export
@@ -811,15 +833,18 @@ class PrimusNucleusMoEImageTransformer(PrimusDiffusionModel, NucleusMoEImageTran
 
     @classmethod
     def load(cls, config, torch_dtype=None, ep_slice=None, meta=False) -> "PrimusNucleusMoEImageTransformer":
-        """``_load`` (below), then the stock expert-choice layers swapped to ``NucleusExpertChoiceMoE``: their output keeps the dtype a dense
-        FFN returns under autocast (``moe_dtype.py``). One place for every build path (random init, checkpoint, local slice, meta build).
+        """``_load`` (below), then, with ``primus_diffusion_moe.output_dtype: compute``, the stock expert-choice layers swapped to
+        ``NucleusExpertChoiceMoE``: their output keeps the dtype a dense FFN returns under autocast (``moe_dtype.py``). With the default
+        (``stock``) the layers stay the stock ones. One place for every build path (random init, checkpoint, local slice, meta build).
         """
         from primus.backends.diffusion.diffusers.models.nucleus_image.moe_dtype import (
+            output_dtype_is_compute,
             swap_expert_choice_layers,
         )
 
         model = cls._load(config, torch_dtype, ep_slice, meta)
-        swap_expert_choice_layers(model)
+        if output_dtype_is_compute():
+            swap_expert_choice_layers(model)
         return model
 
     @classmethod

@@ -493,7 +493,10 @@ def test_the_pp_x_ep_example_pair_differs_only_in_the_pipeline_and_resolves_to_t
     ref = overrides("nucleus_moe_reduced_diffusers-ref_ep2_dp2_m2.yaml")
     assert pp["parallelism"] == {"sp_size": 1, "pp_size": 2, "ep_size": 2}
     assert ref["parallelism"] == {"sp_size": 1, "ep_size": 2}
-    assert pp["primus_diffusion_pp"] == {"schedule": "1f1b"}
+    # the same build: the pipeline build seeds every module by name, the default build without a pipeline does not (the
+    # weights of the two runs would differ outside the experts), so the reference asks for the meta build too
+    assert pp["primus_diffusion_pp"] == {"schedule": "1f1b", "build": "meta"}
+    assert ref["primus_diffusion_pp"] == {"build": "meta"}
     strip = lambda o: {  # noqa: E731
         k: v
         for k, v in o.items()
@@ -518,6 +521,9 @@ def test_the_pp_x_ep_examples_pass_the_ep_and_pp_refusals_at_setup(fresh_options
 
     from primus.backends.diffusion.diffusers import components, options
     from primus.backends.diffusion.diffusers.args import DiffusersArgBuilder
+    from primus.backends.diffusion.diffusers.models.nucleus_image.model import (
+        PrimusNucleusMoEImageTransformer,
+    )
     from primus.backends.diffusion.diffusers.trainer.trainer import DiffusersTrainer
 
     root = Path(__file__).resolve().parents[6]
@@ -532,6 +538,7 @@ def test_the_pp_x_ep_examples_pass_the_ep_and_pp_refusals_at_setup(fresh_options
             return {k: res(v) for k, v in o.items()}
         return o
 
+    builds = {}
     for name, world, pp in [("pp2_ep2_dp2_m2", 4, 2), ("ref_ep2_dp2_m2", 2, 1)]:
         path = root / f"examples/diffusion/configs/MI355X/nucleus_moe_reduced_diffusers-{name}.yaml"
         ov = res(yaml.safe_load(path.read_text())["modules"]["pre_trainer"]["overrides"])
@@ -545,7 +552,15 @@ def test_the_pp_x_ep_examples_pass_the_ep_and_pp_refusals_at_setup(fresh_options
         monkeypatch.setenv("WORLD_SIZE", str(world))
         trainer = DiffusersTrainer.__new__(DiffusersTrainer)
         trainer._validate_ep(args)
-        if pp > 1:
-            trainer._validate_pp(args)
+        trainer._validate_pp(
+            args
+        )  # at pp_size 1 this is where ``build: meta`` is checked against the rest of the config
         DiffusersTrainer._validate_run_options(args)
         assert args.sections["parallelism"].get("pp_size", 1) == pp
+        trainer.pmesh = SimpleNamespace(dims=SimpleNamespace(pp=pp))
+        trainer.registration = SimpleNamespace(primus_cls=PrimusNucleusMoEImageTransformer)
+        builds[name] = trainer._meta_build_mode()
+    assert builds == {
+        "pp2_ep2_dp2_m2": "meta",
+        "ref_ep2_dp2_m2": "meta",
+    }  # both runs start from the same weights

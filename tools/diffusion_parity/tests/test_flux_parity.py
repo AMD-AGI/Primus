@@ -176,6 +176,24 @@ def test_p2_fp32_backward_input_and_parameter_grads(eps):
     assert rep.input_rel < 1e-4 and rep.param_max_rel < 1e-4, rep
 
 
+@pytest.mark.parametrize("which", [0, -1], ids=["first_parameter", "last_parameter"])
+def test_p2_a_parameter_gradient_that_is_nan_is_the_worst_one(which):
+    """``if r > worst`` is false for a nan, so the worst parameter gradient skipped it; a hook on one parameter makes
+    only that gradient nan and leaves the input gradient and every other parameter as they are."""
+    m, native = _pair()
+    latents, t, cond, g = _inputs(torch.float32)
+    clean = parity.compare_grads(m, native, latents, t, cond, g)
+    assert clean.param_max_rel < 1e-4
+    name, param = list(m.named_parameters())[which]
+    handle = param.register_hook(lambda grad: grad * float("nan"))
+    try:
+        rep = parity.compare_grads(m, native, latents, t, cond, g)
+    finally:
+        handle.remove()
+    assert rep.input_rel < 1e-4  # the forward and the input gradient are untouched
+    assert rep.worst_param == name and rep.param_max_rel != rep.param_max_rel  # nan
+
+
 def test_p2_eps_matters_and_is_what_the_option_switches():
     """Same weights, eps 1e-6 vs None (fp32 compute eps 1.2e-7): the outputs differ measurably, and each matches the
     native model built with the same eps."""

@@ -299,14 +299,20 @@ def _slice(spec, cfg, pm, reshard, group, recording, data):
     )
 
 
+def _declared_grad_free(spec):
+    """The prefixes of the parameters the model of ``spec`` declares without a gradient (none for a model that declares nothing)."""
+    cls, config = sw._cls_config(spec)
+    model = cls.load(dict(config), torch.float32, meta=True)
+    return tuple(getattr(model, "grad_free_prefixes", lambda: ())())
+
+
 def _compare(label, ref, sl, spec, cfg, derived, problems):
     """The criteria of the module docstring; appends to ``problems``."""
     # a hole the real run and the slice share passes the name-set comparison below: every parameter of the rank must have a gradient,
-    # except the ones diffusers builds and no forward uses (the Nucleus attention's norm_added_q)
+    # except the ones the model declares without one (``grad_free_prefixes``: the Nucleus attention's norm_added_q)
+    declared = _declared_grad_free(spec)
     for who, side in (("real", ref), ("slice", sl)):
-        lacking = [
-            n for n in side["params"] if n not in side["grads"] and not n.endswith(".norm_added_q.weight")
-        ]
+        lacking = [n for n in side["params"] if n not in side["grads"] and not n.startswith(declared)]
         if lacking:
             problems.append(
                 f"{label}: {who}: {len(lacking)} of {len(side['params'])} parameters have no gradient, e.g. {lacking[:3]}"

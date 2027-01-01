@@ -72,6 +72,10 @@ class PrimusQwenImageTransformer(PrimusDiffusionModel, QwenImageTransformer2DMod
     )
     # TP: no setup refusal. Fixed-length (all-ones mask) text reaches attention with ``attn_mask=None`` and runs the
     # head-sharded Turbo kernel; a real prompt mask runs torch SDPA on every peer, as without TP.
+    # No ``primus_diffusion_validation.decode`` family: ``flux`` decodes FLUX.1's 16-channel VAE latents and ``wan`` the Wan
+    # pipeline; Qwen-Image's packed latents need its own pipeline's decode, which this path does not wire. A ``decode``
+    # request is refused at the start of the run (``ValidationSampler._check_decode``), not at the first sample.
+    validation_decode_families = ()
 
     def predict(self, latents, timestep, conditioning, guidance=None):
         """``latents`` packed ``[B, N, 4*C]``; ``timestep`` ``[B]`` in [0, 1]; ``conditioning`` from the adapter.
@@ -203,9 +207,9 @@ class PrimusQwenImageTransformer(PrimusDiffusionModel, QwenImageTransformer2DMod
         last = f"transformer_blocks.{self.config.num_layers - 1}"
         return (f"{last}.attn.add_q_proj", f"{last}.attn.norm_added_q")
 
-    def _flops_rules(self, latents, conditioning):
+    def _flops_rules(self, latents, conditioning, txt=None):
         img = latents.shape[1]
-        txt = conditioning["encoder_hidden_states"].shape[1]
+        txt = conditioning["encoder_hidden_states"].shape[1] if txt is None else txt
         rules = [  # first match wins; unlisted linears see the image tokens
             ("time_text_embed", 1),
             ("txt_in", txt),
@@ -227,13 +231,23 @@ class PrimusQwenImageTransformer(PrimusDiffusionModel, QwenImageTransformer2DMod
           ``attn.add_*``, ``to_add_out``), 1 for the timestep embedder and the modulation linears. LoRA adapters
           follow the layer they wrap.
         * Attention matmuls: one joint attention per block over ``N + L`` tokens (``4*(N+L)^2*heads*head_dim``), 3x for
-          training. Full attention, text at its padded length (the mask does not shrink the work), no softmax/RoPE.
+          training. Full attention, no softmax/RoPE. The text is at its padded length (the mask does not shrink the
+          work), except with packed text (``primus_diffusion_varlen``): then every text position (``L`` above and
+          in the joint attention) is each sample's real length (the ``text_packing`` of the conditioning), the mean
+          over the batch: what the samples cost run alone, not the padded rows.
         * The last block's ``attn.to_add_out`` and ``txt_mlp`` run forward but their output is dropped by stock
           diffusers (see the module docstring): no backward reaches them, so they are counted at 1x.
         * Not counted: activation-checkpoint recompute. The activation gradient of the first layers (``img_in``,
           ``txt_in``, timestep embedder: their inputs are data) is counted as if it ran (see ``matmul_flops``).
         """
-        rules, img, txt = self._flops_rules(latents, conditioning)
+        padded = conditioning["encoder_hidden_states"].shape[1]
+        return flops_lib.per_sample_over_text_rows(
+            lambda txt: self._flops_at(latents, conditioning, txt), conditioning, padded
+        )
+
+    def _flops_at(self, latents, conditioning, txt):
+        """:meth:`flops_per_sample` of one sample whose text has ``txt`` positions."""
+        rules, img, txt = self._flops_rules(latents, conditioning, txt)
         c = self.config
         layers = flops_lib.matmul_flops(
             self, rules, default_tokens=img, training=True, forward_only=self.grad_free_prefixes()

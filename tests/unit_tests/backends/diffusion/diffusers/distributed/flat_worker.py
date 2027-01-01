@@ -70,6 +70,7 @@ def run(rank, world, port, case, result_dir, arg=None):
                 "grads": _grads,
                 "accumulation": _accumulation,
                 "resume": _resume,
+                "overwrite": _overwrite,
                 "compile": _compile,
                 "export": _export,
                 "initsync": _initsync,
@@ -388,6 +389,34 @@ def _resume(rank, world, pm, result_dir, arg):
         raise AssertionError("a different bucket layout must be refused")
     except ValueError as exc:
         assert "different zero1_flat layout" in str(exc), exc
+    dist.barrier()
+
+
+# ------------------------------------------------------------------------------------------------- overwrite
+def _overwrite(rank, world, pm, result_dir, arg):
+    """Every DCP save of a zero1_flat checkpoint hands ``overwrite`` to the writer, whatever torch's default is: the
+    synchronous and the async save, into a fresh directory and into one that holds a checkpoint."""
+    from torch.distributed.checkpoint import FileSystemWriter
+
+    seen, init = [], FileSystemWriter.__init__
+
+    def record(self, *args, **kwargs):
+        seen.append(kwargs.get("overwrite"))
+        return init(self, *args, **kwargs)
+
+    FileSystemWriter.__init__ = record
+    try:
+        engine = _engine(pm)
+        _train_step(engine, rank, world, 0)
+        path = os.path.join(result_dir, "ckpt")
+        for async_save in (False, True, False):  # the last two write into a directory that holds a checkpoint
+            engine.save_checkpoint(path, global_step=1, async_save=async_save)
+            if async_save:
+                engine.wait_for_checkpoint()
+    finally:
+        FileSystemWriter.__init__ = init
+    assert len(seen) >= 3 and all(flag is True for flag in seen), seen
+    say(rank, f"overwrite world={world}: {len(seen)} writers, all with overwrite=True")
     dist.barrier()
 
 

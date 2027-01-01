@@ -79,8 +79,9 @@ modules:
         policy: performance
         sync_free: true
 
-      # The two Inductor settings are the environment variables TORCHINDUCTOR_COORDINATE_DESCENT_TUNING=1 and
-      # TORCHINDUCTOR_MAX_AUTOTUNE_POINTWISE=1 as compile options.
+      # `coordinate_descent_tuning` and `max_autotune_pointwise` are the environment variables
+      # TORCHINDUCTOR_COORDINATE_DESCENT_TUNING=1 and TORCHINDUCTOR_MAX_AUTOTUNE_POINTWISE=1 as compile options.
+      # `combo_kernels` is a third Inductor option, with no counterpart in the native recipe.
       primus_diffusion_compile:
         enable: true
         options:

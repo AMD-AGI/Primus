@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import logging
 import time
+from collections import OrderedDict
 from typing import Any, Callable, Dict, Optional, Tuple
 
 import torch
@@ -64,7 +65,7 @@ class ThroughputCallback(BaseStepCallback):
         self.peak_tflops: Optional[float] = peak_tflops
         self._log = log or _LOG.info
         self._t0 = 0.0
-        self._cache: Dict[Any, Optional[float]] = {}
+        self._cache: "OrderedDict[Any, Optional[float]]" = OrderedDict()
         self._warned: set = set()
 
     @classmethod
@@ -117,6 +118,11 @@ class ThroughputCallback(BaseStepCallback):
     #: both (2 x F/2 = F): 3F, so the hook's per-sample count times the batch size undercounts by this factor.
     DPO_PAIR_FACTOR = 3.0
 
+    #: Most shapes whose FLOPs count the callback keeps (the least recently used one goes first). Batches of packed
+    #: text carry the lengths of the packed prompts in their conditioning, so a run can see a new key every step and an
+    #: unbounded cache would grow with the run. A dropped count is computed again the next time its shape comes.
+    CACHE_ENTRIES = 256
+
     def _batch_flops(self, trainer: Any, batch: Any) -> Optional[float]:
         """Training FLOPs per sample of this batch's shapes (cached); None when unknown or the hook fails. A
         preference batch (``rejected_latents``) counts :attr:`DPO_PAIR_FACTOR` x the hook's per-sample FLOPs
@@ -124,7 +130,9 @@ class ThroughputCallback(BaseStepCallback):
         if not isinstance(batch, dict) or "latents" not in batch:
             return None
         key = (_shape_key(batch["latents"]), _shape_key(batch.get("conditioning")))
-        if key not in self._cache:
+        if key in self._cache:
+            self._cache.move_to_end(key)
+        else:
             value = None
             try:
                 hook = getattr(trainer.engine._base_model(), "flops_per_sample", None)
@@ -132,6 +140,8 @@ class ThroughputCallback(BaseStepCallback):
             except Exception as exc:  # noqa: BLE001 - metrics must never stop a run
                 self._warn_once("hook", f"flops_per_sample failed ({exc!r}): no TFLOPs/MFU will be reported")
             self._cache[key] = value
+            while len(self._cache) > self.CACHE_ENTRIES:
+                self._cache.popitem(last=False)
         value = self._cache[key]
         if value is not None and "rejected_latents" in batch:
             value = value * self.DPO_PAIR_FACTOR

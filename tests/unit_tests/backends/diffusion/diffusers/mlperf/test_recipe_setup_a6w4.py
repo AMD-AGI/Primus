@@ -33,9 +33,10 @@ NODE_CONFIG = re.compile(r"config_[A-Za-z0-9]+_(\d+)x(\d+)x(\d+)_diffusers_a6w4\
 CONFIGS = sorted(p for p in FLUX1.glob("config_*_diffusers_a6w4.sh") if NODE_CONFIG.search(p.name))
 
 
-def _exports(script):
-    """The variables ``script`` exports, as a launch sees them: bash sources it with nothing but ``PATH`` set."""
-    env = {"PATH": os.environ["PATH"]}
+def _exports(script, **given):
+    """The variables ``script`` exports, as a launch sees them: bash sources it with nothing but ``PATH`` set (and the
+    variables the caller passes, as a launcher's environment would)."""
+    env = {"PATH": os.environ["PATH"], **given}
     cmd = f'set -a; . "{script}" >/dev/null 2>&1 || exit 7; env -0'
     run = subprocess.run(["bash", "-c", cmd], env=env, capture_output=True, check=True)
     pairs = (item.split("=", 1) for item in run.stdout.decode().split("\0") if "=" in item)
@@ -44,6 +45,22 @@ def _exports(script):
 
 def test_the_a6w4_node_configs_are_found():
     assert {NODE_CONFIG.search(p.name).group(1) for p in CONFIGS} == {"1", "4", "8"}
+
+
+def test_the_one_node_config_takes_the_batch_values_of_the_environment():
+    """As the native 1-node config does: ``LOCAL_BATCH_SIZE`` and ``GRADIENT_ACCUMULATION_STEPS`` keep the value the launcher
+    gives and default to the submission's; the global batch it exports follows them."""
+    script = next(p for p in CONFIGS if NODE_CONFIG.search(p.name).group(1) == "1")
+    default = _exports(script)
+    assert (
+        default["LOCAL_BATCH_SIZE"],
+        default["GRADIENT_ACCUMULATION_STEPS"],
+        default["GLOBAL_BATCH_SIZE"],
+    ) == ("32", "2", "512")
+    given = _exports(script, LOCAL_BATCH_SIZE="16", GRADIENT_ACCUMULATION_STEPS="4")
+    assert (given["LOCAL_BATCH_SIZE"], given["GRADIENT_ACCUMULATION_STEPS"]) == ("16", "4")
+    assert given["EVAL_BATCH_SIZE"] == "16"
+    assert int(given["GLOBAL_BATCH_SIZE"]) == 16 * 4 * int(given["NNODES"]) * int(given["GPUS_PER_NODE"])
 
 
 def _load_recipe(script, monkeypatch, tmp_path):

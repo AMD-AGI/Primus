@@ -49,6 +49,11 @@ if TYPE_CHECKING:  # pragma: no cover
 #: Bumped on any breaking change to the hooks below. Registered models must match it.
 INTERFACE_VERSION = 1
 
+#: The MX linear formats a model can declare in ``Capabilities.mx_formats``. Each name is also a capability request key:
+#: a recipe requests the format of every MX GEMM it runs (``Precision.capability_requests``). A format that a tree has no
+#: linear for is never requested there, so naming it here changes nothing in that tree.
+MX_FORMATS = ("mxfp8", "mxfp6", "mxfp4")
+
 #: Model-specific conditioning tensors (text embeddings, masks, image latents, ...), keyed
 #: by the names the model's ``predict`` reads. Built by the model's conditioning adapter.
 Conditioning = Mapping[str, Any]
@@ -81,16 +86,48 @@ class Capabilities:
     pp_cp: bool = False
     fp8: bool = False  #: FP8 linears / attention
     mx: bool = False  #: MXFP8 / MXFP4 linears
+    #: The MX formats ``mx`` covers: names from ``MX_FORMATS``, or ``None`` (default) for every MX format. A model
+    #: checked for one format declares ``mx=True`` with ``mx_formats=("mxfp8",)``, and a recipe that runs another MX
+    #: format is refused.
+    mx_formats: Optional[Tuple[str, ...]] = None
     lora: bool = False  #: PEFT LoRA on the diffusers modules
     varlen: bool = False  #: packed variable-length batches
     reference_objective_profiles: bool = (
         False  #: ``primus_diffusion_objective.profile: wan_reference`` (Wan 2.1 T2V only)
     )
 
+    def __post_init__(self) -> None:
+        if self.mx_formats is None:
+            return
+        if not self.mx:
+            raise ValueError(f"mx_formats={self.mx_formats!r} needs mx=True")
+        unknown = [f for f in self.mx_formats if f not in MX_FORMATS]
+        if unknown or not self.mx_formats:
+            raise ValueError(
+                f"mx_formats={self.mx_formats!r}: names must come from {MX_FORMATS} and at least one is needed "
+                "(leave it None for every MX format)"
+            )
 
-#: Capability request keys: parallel degrees (``> 1`` means requested) and boolean flags.
+
+def declared_mx_formats(caps: Capabilities) -> Tuple[str, ...]:
+    """The MX formats ``caps`` declares: none without ``mx``, every format in ``MX_FORMATS`` when ``mx_formats`` is None."""
+    if not caps.mx:
+        return ()
+    return MX_FORMATS if caps.mx_formats is None else tuple(f for f in MX_FORMATS if f in caps.mx_formats)
+
+
+def has_capability(caps: Capabilities, name: str) -> bool:
+    """Whether ``caps`` declares the request key ``name``. An MX format (a name in ``MX_FORMATS``) is declared when ``mx``
+    is set and ``mx_formats`` is None or names it."""
+    if name in MX_FORMATS:
+        return name in declared_mx_formats(caps)
+    return bool(getattr(caps, name))
+
+
+#: Capability request keys: parallel degrees (``> 1`` means requested) and boolean flags. The MX format keys are flags:
+#: the set of MX formats a run uses is the set of those flags that are true.
 DEGREE_REQUESTS = ("cp", "tp", "ep", "pp")
-FLAG_REQUESTS = ("fp8", "mx", "lora", "varlen")
+FLAG_REQUESTS = ("fp8", "mx", *MX_FORMATS, "lora", "varlen")
 _TRUE_TEXT = frozenset({"1", "true", "yes", "on"})
 _FALSE_TEXT = frozenset({"0", "false", "no", "off", "none", "null", ""})
 
@@ -325,10 +362,11 @@ class PrimusDiffusionModel:
     def check_backward_outside_autocast(
         self, ulysses_degree: int, ring_degree: int = 1, autocast_dtype: Optional["torch.dtype"] = None
     ) -> None:
-        """Called by ``DiffusersEngine.compute_log_probs`` when it hands a graph with gradients to a caller whose
-        backward runs outside the engine's autocast (context parallelism is on, ``autocast_dtype`` is set, and autocast
-        was off at the call); raise ``ValueError`` when this model's attention backward cannot run there. The engine's
-        own backward is inside autocast and never gets here. Default: nothing to refuse."""
+        """Called from a hook that ``DiffusersEngine.compute_log_probs`` puts on its result (context parallelism is on,
+        ``autocast_dtype`` is set, and the result has a graph): it runs when the backward starts outside the engine's
+        autocast; raise ``ValueError`` when this model's attention backward cannot run there. The autocast state at the
+        call does not matter, only the one at the backward. The engine's own backward is inside autocast and never gets
+        here. Default: nothing to refuse."""
 
     #: True when the attention keys are a different length from its queries under context parallelism (Nucleus-Image: the image queries
     #: meet image + text keys). diffusers' Ulysses backward only handles equal lengths; ``enable_context_parallel`` patches it on the tested
