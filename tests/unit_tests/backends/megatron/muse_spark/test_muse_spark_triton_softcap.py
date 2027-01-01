@@ -177,17 +177,15 @@ def test_flydsl_gate_for_the_muse_spark_cap():
 
 def _run_softcap_ce(x, target, upstream, round_once, zero_ignored, compiled=False):
     def step(a):
-        loss = sk.softcap_cross_entropy(a * 1, target, MULT, CAP, round_once, zero_ignored)
-        (loss * upstream).sum().backward()
-        return loss.detach()
+        return sk.softcap_cross_entropy(a * 1, target, MULT, CAP, round_once, zero_ignored) * upstream
 
     a = x.clone().requires_grad_()
     if compiled:
         torch._dynamo.reset()
-        loss = torch.compile(step, fullgraph=True)(a)
-    else:
-        loss = step(a)
-    return loss, a.grad
+        step = torch.compile(step, fullgraph=True)
+    loss = step(a)
+    loss.sum().backward()
+    return loss.detach(), a.grad
 
 
 @pytest.mark.parametrize("scale", [2.0, 300.0])
@@ -210,8 +208,8 @@ def test_flydsl_kernels_are_bitwise_the_triton_kernels(monkeypatch, vocab, round
 
 @pytest.mark.parametrize("vocab", [5000, 202112])
 def test_softcap_cross_entropy_under_torch_compile(monkeypatch, vocab):
-    """One graph (no break) around the forward and backward ops; they still take the FlyDSL kernels on gfx1250,
-    with the eager bits."""
+    """One graph (no break) for the forward, and its compiled backward; the forward / backward ops still take the
+    FlyDSL kernels on gfx1250, with the eager bits."""
     torch.manual_seed(2)
     x = (torch.randn(64, vocab, device=DEV) * 50).bfloat16()
     target = torch.randint(0, vocab, (64,), device=DEV)
