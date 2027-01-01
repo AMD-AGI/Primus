@@ -142,6 +142,17 @@ turbo_deepep_use_comm_stream: false
 # fused router every stage turns on). Bit-identical; needs use_turbo_grouped_gemm.
 turbo_deepep_worst_case_recv: false
 
+# ===== ZeroEP (gfx1250, gfx950; one node) =====
+# MoE dispatch / combine over the SDMA copy engines (Primus-Turbo ZeroEPTokenDispatcher): no permute;
+# EP only (TP 1), bf16, pipeline parallel size 1, one node. Exclusive with use_turbo_deepep.
+use_turbo_zero_ep: false
+# SDMA queues; 0: Primus-Turbo's default for the architecture (gfx1250: 16 per rank, gfx950: 1 per peer link)
+turbo_zero_ep_num_queues: 0
+# rows of a staging buffer per rank (the pool keeps two); 0: the worst case (EP * tokens * min(topk, experts per
+# rank)), which cannot overflow. A smaller value saves memory, and a dispatch that does not fit raises an error
+# (one host sync per dispatch to check)
+turbo_zero_ep_recv_rows: 0
+
 # ===== Sync-Free MoE =====
 turbo_sync_free_moe_stage: 0
 

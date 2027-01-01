@@ -14,9 +14,9 @@ With replication on, replicas of hot experts compute some of their rows on other
   ``MoELayer`` build their own experts or forward and are rejected unless they set ``supports_moe_replica``
   (their tokens reach the dispatcher's ``dispatch_preprocess`` and their experts are the Turbo grouped linears);
   ``attach`` also rejects a layer whose dispatcher has no replica scheduler (replication would silently not run).
-- ``megatron.moe.replica_alltoall``: with ``moe_token_dispatcher_type: alltoall``, MoE layers are built with
-  ``PrimusReplicaAlltoAllTokenDispatcher`` (``replica/alltoall.py``); the Turbo DeepEP dispatcher replicates on its
-  own.
+- ``megatron.moe.replica_alltoall``: with ``moe_token_dispatcher_type: alltoall`` (and not ``use_turbo_zero_ep``),
+  MoE layers are built with ``PrimusReplicaAlltoAllTokenDispatcher`` (``replica/alltoall.py``); the Turbo DeepEP and
+  ZeroEP dispatchers replicate on their own.
 - ``megatron.moe.replica_check``: once ``setup_model_and_optimizer`` has built the model, every module with a token
   dispatcher must have its replica scheduler attached, and the model at least one
   (``replica.scheduler.check_attached``): a MoE module that is not a ``MoELayer`` (DeepSeek-V4's) gets no ``attach``

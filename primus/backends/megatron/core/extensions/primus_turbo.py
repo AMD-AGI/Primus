@@ -3361,6 +3361,155 @@ class PrimusTurboDeepEPTokenDispatcher(MoETokenDispatcher):
         return hidden_states.view(self.hidden_shape)
 
 
+class PrimusTurboZeroEPTokenDispatcher(MoETokenDispatcher):
+    """
+    PrimusTurbo token dispatcher over the SDMA copy engines (gfx1250, gfx950; one node).
+
+    Tokens land expert-major in a staging buffer, so there is no permute; the dispatched input is
+    [sum(tokens_per_expert), hidden]. Pipeline parallelism is not verified with
+    it and is rejected.
+
+    With --moe-shared-expert-overlap the shared expert runs on the current stream while the copy
+    engines move the rows: fc1 and the activation during the dispatch, fc2 during the combine (and
+    their backward during the gradient combine and the replay of the output gradient).
+    """
+
+    def __init__(
+        self,
+        num_local_experts: int,
+        local_expert_indices: List[int],
+        config: TransformerConfig,
+        pg_collection: Optional[ProcessGroupCollection] = None,
+    ):
+        super().__init__(config=config, pg_collection=pg_collection)
+        args = get_args()
+
+        if self.ep_size <= 1:
+            raise ValueError("ZeroEP token dispatcher requires EP > 1")
+        assert self.tp_size == 1, "ZeroEP token dispatcher supports tensor parallel size 1 only"
+        assert (
+            args.pipeline_model_parallel_size == 1
+        ), "ZeroEP token dispatcher keeps one micro-batch in flight: pipeline parallel size must be 1"
+        assert (
+            self.config.moe_pad_expert_input_to_capacity is False
+        ), "ZeroEP token dispatcher does not support --moe-pad-expert-input-to-capacity"
+        assert (
+            not args.moe_router_padding_for_quantization
+        ), "ZeroEP token dispatcher does not pad expert inputs for quantization"
+
+        max_tokens = args.seq_length // args.context_parallel_size * args.micro_batch_size
+        # dynamic expert replication, as for the DeepEP dispatcher: ZeroEP sees R * (L + B) physical experts, rank r
+        # owning a contiguous block of L + B, so the rows arrive in the L + B groups of ReplicaSlots.weight_segments
+        self.router = ReplicaRouter.from_args(args, config.num_moe_experts, self.ep_group, self.tp_size)
+        self.replica = self.router.scheduler if self.router is not None else None
+        num_experts = self.router.num_physical if self.router is not None else config.num_moe_experts
+        # a dispatch that does not fit the staging buffer delivers nothing: 0 sizes it for the worst case, so
+        # nothing can overflow; a smaller recv_rows raises at the dispatch that overflowed (one host sync each)
+        recv_rows = args.turbo_zero_ep_recv_rows
+        if not recv_rows:
+            recv_rows = primus_turbo_torch.ops.ZeroEPPool.worst_case_rows(
+                self.ep_size, num_experts, config.moe_router_topk, max_tokens
+            )
+            overflow_check_interval = 0
+        else:
+            overflow_check_interval = 1
+        self.zero_ep_dispatcher = primus_turbo_torch.modules.ZeroEPTokenDispatcher(
+            num_experts=num_experts,
+            router_topk=config.moe_router_topk,
+            ep_group=self.ep_group,
+            hidden_size=config.hidden_size,
+            max_tokens=max_tokens,
+            num_queues=args.turbo_zero_ep_num_queues or None,
+            recv_rows=recv_rows,
+            overflow_check_interval=overflow_check_interval,
+        )
+        # Placeholder: may get referenced in some Megatron code paths.
+        self._comm_manager = self.zero_ep_dispatcher
+
+        self.moe_router_force_load_balancing = args.moe_router_force_load_balancing
+        self.moe_router_force_load_balancing_type = getattr(
+            args, "moe_router_force_load_balancing_type", "uniform"
+        )
+
+    def dispatch_preprocess(
+        self,
+        hidden_states: torch.Tensor,
+        routing_map: torch.Tensor,
+        probs: torch.Tensor,
+        padding_mask: Optional[torch.Tensor] = None,
+    ):
+        """Flattens the tokens and picks each token's top-k experts and probabilities.
+
+        ``padding_mask`` is ignored, as by the DeepEP dispatcher.
+        """
+        self.hidden_shape = hidden_states.shape
+        hidden_states = hidden_states.view(-1, hidden_states.shape[-1])
+        num_tokens = hidden_states.shape[0]
+
+        token_indices = None
+        if self.moe_router_force_load_balancing and self.moe_router_force_load_balancing_type == "even":
+            token_indices = (
+                torch.arange(num_tokens * self.config.moe_router_topk, device=hidden_states.device).view(
+                    num_tokens, self.config.moe_router_topk
+                )
+                % self.config.num_moe_experts
+            )
+        if self.router is not None:
+            hidden_states, routing_map, probs, token_indices = self.router.routes(
+                hidden_states, routing_map, probs, token_indices, self.config.moe_router_topk
+            )
+
+        return self.zero_ep_dispatcher._pre_dispatch(hidden_states, probs, routing_map, token_indices)
+
+    def token_dispatch(
+        self,
+        hidden_states: torch.Tensor,
+        probs: torch.Tensor = None,
+        async_finish: bool = True,
+        allocate_on_comm_stream: bool = True,
+    ):
+        """Sends each token to its experts' ranks; returns the received rows and their probabilities."""
+        self.zero_ep_dispatcher._exec_dispatch_post(hidden_states, probs)
+        if self.shared_experts is not None:
+            # The copies need no CUs, so the shared expert stays on the current stream: a side
+            # stream would only let the combine's spinning workgroups crowd out its GEMMs.
+            self.shared_experts.stream = torch.cuda.current_stream()
+            self.shared_experts.pre_forward_comm(hidden_states, wait_current_stream=False)
+            self.shared_experts.linear_fc1_forward_and_act()
+        return self.zero_ep_dispatcher._exec_dispatch_wait()
+
+    def dispatch_postprocess(self, hidden_states: torch.Tensor, probs: torch.Tensor):
+        """Returns the received rows, the device per-expert row counts, and the permuted probabilities."""
+        permuted_input, tokens_per_expert, permuted_probs = self.zero_ep_dispatcher._post_dispatch(
+            hidden_states, probs
+        )
+        if self.config.moe_router_dtype == "fp64":
+            permuted_probs = permuted_probs.to(torch.float64)
+        return permuted_input, tokens_per_expert, permuted_probs
+
+    def combine_preprocess(self, hidden_states: torch.Tensor):
+        return self.zero_ep_dispatcher._pre_combine(hidden_states)
+
+    def token_combine(
+        self,
+        hidden_states: torch.Tensor,
+        async_finish: bool = True,
+        allocate_on_comm_stream: bool = True,
+    ):
+        """Sums each token's expert outputs back on its source rank."""
+        self.zero_ep_dispatcher._exec_combine_post(hidden_states)
+        if self.shared_experts is not None:
+            self.shared_experts.linear_fc2_forward()
+            self.shared_experts.post_forward_comm()
+        return self.zero_ep_dispatcher._exec_combine_final()
+
+    def combine_postprocess(self, hidden_states: torch.Tensor):
+        hidden_states = self.zero_ep_dispatcher._post_combine(hidden_states)
+        if self.shared_experts is not None:
+            hidden_states = hidden_states + self.shared_experts.get_output().view_as(hidden_states)
+        return hidden_states.view(self.hidden_shape)
+
+
 class PrimusTurboRMSNorm(te.pytorch.RMSNorm):
     def __init__(
         self,

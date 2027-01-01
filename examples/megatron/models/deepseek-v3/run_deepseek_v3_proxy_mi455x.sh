@@ -41,6 +41,13 @@ export PRIMUS_RECOMPUTE_LAYER_IDS=${PRIMUS_RECOMPUTE_LAYER_IDS:-}
 export USE_TURBO_ATTENTION=${USE_TURBO_ATTENTION:-True}
 export USE_TURBO_GROUPED_GEMM=${USE_TURBO_GROUPED_GEMM:-True}
 export USE_TURBO_DEEPEP=${USE_TURBO_DEEPEP:-False}
+# MoE dispatch / combine over the SDMA copy engines (--use_turbo_zero_ep); exclusive with DeepEP and MegaMoE
+export USE_TURBO_ZERO_EP=${USE_TURBO_ZERO_EP:-False}
+# ROCr's SDMA copies share the engines with ZeroEP's queues, and a copy waiting on its stream (the
+# non-blocking batch upload) stalls the queue on its engine: ROCr copies with kernels instead.
+if [[ "${USE_TURBO_ZERO_EP}" == True ]]; then
+    export HSA_ENABLE_SDMA=${HSA_ENABLE_SDMA:-0}
+fi
 # MegaMoE (--use_turbo_mega_moe): True, False, or auto, on when the Primus-Turbo in use has its gfx1250 kernels
 export USE_TURBO_MEGA_MOE=${USE_TURBO_MEGA_MOE:-auto}
 # Primus-Turbo backends. Attention: flydsl or triton; grouped GEMM: bf16:flydsl or default
@@ -80,7 +87,10 @@ mi455x_launch deepseek-v3-mi455x "${MI455X_FORWARD[@]}" TURBO_GROUPED_GEMM_BACKE
 # Triton's gfx1250 expert scheduling off in the container's Triton, unless PATCH_TRITON_EXPERT_SCHEDULING=0
 mi455x_patch_triton
 
-# auto: MegaMoE when the Primus-Turbo in use has the gfx1250 MegaMoE kernels
+# auto: MegaMoE when the Primus-Turbo in use has the gfx1250 MegaMoE kernels (not with ZeroEP)
+if [[ "${USE_TURBO_MEGA_MOE}" == auto && "${USE_TURBO_ZERO_EP}" == True ]]; then
+    USE_TURBO_MEGA_MOE=False
+fi
 if [[ "${USE_TURBO_MEGA_MOE}" == auto ]]; then
     USE_TURBO_MEGA_MOE=$(mi455x_turbo_has mega_moe.bf16)
     echo "USE_TURBO_MEGA_MOE=auto: ${USE_TURBO_MEGA_MOE} (Primus-Turbo at $(mi455x_turbo_has --where))"
@@ -118,6 +128,7 @@ mi455x_log_dir
     --use_turbo_grouped_gemm "${USE_TURBO_GROUPED_GEMM}" \
     --turbo_grouped_gemm_backend "${TURBO_GROUPED_GEMM_BACKEND}" \
     --use_turbo_deepep "${USE_TURBO_DEEPEP}" \
+    --use_turbo_zero_ep "${USE_TURBO_ZERO_EP}" \
     --use_turbo_mega_moe "${USE_TURBO_MEGA_MOE}" \
     --mock_data "${MOCK_DATA}" \
     --profile "${PROFILE}" \

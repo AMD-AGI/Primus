@@ -4,9 +4,9 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""A Megatron MoE layer with replicas on 2 GPUs (EP 2), through the real Primus-Turbo DeepEP dispatcher or Megatron's
-alltoall one (``PrimusReplicaAlltoAllTokenDispatcher``, with and without the fused permute) and the Primus-Turbo
-grouped linears, against the same layer without replicas.
+"""A Megatron MoE layer with replicas on 2 GPUs (EP 2), through the real Primus-Turbo DeepEP dispatcher, the Primus-Turbo
+ZeroEP one (gfx950 / gfx1250 builds with ZeroEP) or Megatron's alltoall one (``PrimusReplicaAlltoAllTokenDispatcher``,
+with and without the fused permute) and the Primus-Turbo grouped linears, against the same layer without replicas.
 
 Two micro-batches of one step with per-micro-batch planning: the hot experts move from rank 0 to rank 1 between
 them, so slots are reassigned and emptied mid-step. Outputs, input gradients and the experts' weight gradients right
@@ -80,6 +80,13 @@ GLOBAL_ARGS = dict(
     moe_replica_replan_above=0.0,
     moe_replica_async_comm=False,
     moe_replica_log_interval=0,
+    # the ZeroEP dispatcher: max_tokens = seq_length / context_parallel_size * micro_batch_size = TOKENS
+    pipeline_model_parallel_size=1,
+    seq_length=TOKENS,
+    context_parallel_size=1,
+    micro_batch_size=1,
+    turbo_zero_ep_num_queues=0,
+    turbo_zero_ep_recv_rows=0,
     accumulate_allreduce_grads_in_fp32=True,
     params_dtype=torch.bfloat16,
 )
@@ -103,6 +110,7 @@ CASES = {
 # name -> (moe_token_dispatcher_type, moe_permute_fusion)
 DISPATCHERS = {
     "deepep": ("flex", False),
+    "zero_ep": ("flex", False),
     "alltoall": ("alltoall", False),
     "alltoall_fused": ("alltoall", True),
 }
@@ -120,6 +128,7 @@ def _moe_layer(planner, ep=WORLD, dispatcher="deepep", **args):
     )
     from primus.backends.megatron.core.extensions.primus_turbo import (
         PrimusTurboDeepEPTokenDispatcher,
+        PrimusTurboZeroEPTokenDispatcher,
     )
     from primus.backends.megatron.core.transformer.moe.replica.alltoall import (
         PrimusReplicaAlltoAllTokenDispatcher,
@@ -129,8 +138,10 @@ def _moe_layer(planner, ep=WORLD, dispatcher="deepep", **args):
     )
 
     set_args(SimpleNamespace(**{**GLOBAL_ARGS, **args}, moe_replica_planner=planner))
-    # what the Primus-Turbo DeepEP and megatron.moe.replica_alltoall patches do
-    moe_layer.MoEFlexTokenDispatcher = PrimusTurboDeepEPTokenDispatcher
+    # what the Primus-Turbo DeepEP (or ZeroEP) and megatron.moe.replica_alltoall patches do
+    moe_layer.MoEFlexTokenDispatcher = (
+        PrimusTurboZeroEPTokenDispatcher if dispatcher == "zero_ep" else PrimusTurboDeepEPTokenDispatcher
+    )
     moe_layer.MoEAlltoAllTokenDispatcher = PrimusReplicaAlltoAllTokenDispatcher
     # as in training with the Turbo grouped GEMM: tokens_per_expert stays on the GPU
     patch_moe_alltoall_dtoh(None)
@@ -310,6 +321,24 @@ def test_replica_segments_need_bf16(monkeypatch):
 @pytest.mark.parametrize("case", list(CASES))
 def test_moe_layer_with_replicas_matches_without(tmp_path, case, dispatcher):
     mp.spawn(_worker, args=(str(tmp_path / "pg_init"), case, dispatcher), nprocs=WORLD, join=True)
+
+
+def _zero_ep_skip_reason():
+    if _skip_reason() is not None:
+        return _skip_reason()
+    try:
+        from primus_turbo.pytorch.kernels.moe.zero_ep_impl import zero_ep_available
+    except ImportError:
+        return "needs a Primus-Turbo with ZeroEP"
+    return None if zero_ep_available() else "needs a Primus-Turbo build with ZeroEP for this GPU"
+
+
+@pytest.mark.skipif(_zero_ep_skip_reason() is not None, reason=str(_zero_ep_skip_reason()))
+@pytest.mark.parametrize("case", list(CASES))
+def test_zero_ep_moe_layer_with_replicas_matches_without(tmp_path, monkeypatch, case):
+    # ROCr's own SDMA copies would share the engines with ZeroEP's queues (see ZeroEPPool)
+    monkeypatch.setenv("HSA_ENABLE_SDMA", "0")
+    mp.spawn(_worker, args=(str(tmp_path / "pg_init"), case, "zero_ep"), nprocs=WORLD, join=True)
 
 
 @pytest.mark.parametrize("case", ["replicas", "pipelined_recompute"])
