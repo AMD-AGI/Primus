@@ -805,6 +805,30 @@ def test_the_online_section_is_checked_at_setup(opts):
     validate_for_run({"source": "latents"})
 
 
+def test_the_online_source_refuses_a_prompt_dropout_it_would_ignore(opts):
+    """Only ``flux_online`` reads ``prompt_dropout``. Once the Flux data module has declared the key, the generic
+    ``online`` source accepted it and dropped no sample: it is refused at setup and at build, naming ``flux_online``.
+    A rate of 0 sets nothing, and ``flux_online`` keeps the key."""
+    from primus.backends.diffusion.diffusers.data.encoders import validate_for_run
+    from primus.backends.diffusion.diffusers.data.register import build_online
+
+    spec = "tests.unit_tests.backends.diffusion.diffusers.data.test_online_encoders:fake_vae"
+    for section in (
+        {"online": {"route": "wan"}, "normalize_latents": True},
+        {"reader": spec, "vae": spec, "text_encoder": spec},  # callables in every role: the route is not read
+    ):
+        opts(prompt_dropout=0.25, **section)
+        with pytest.raises(ValueError, match="flux_online"):
+            validate_for_run({"source": "online"})
+        with pytest.raises(ValueError, match="flux_online"):
+            build_online(config={})
+        opts(prompt_dropout=0.0, **section)
+        validate_for_run({"source": "online"})
+    opts(prompt_dropout=0.25, online={"route": "flux"})
+    validate_for_run({"source": "flux_online"})
+    validate_for_run({"source": "latents"})  # a source that does not read the section does not check it
+
+
 def test_the_trainer_checks_the_online_section_before_the_model_is_built(fresh_options):
     from primus.backends.diffusion.diffusers import components
     from primus.backends.diffusion.diffusers.args import DiffusersArgBuilder
