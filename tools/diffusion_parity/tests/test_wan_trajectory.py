@@ -503,14 +503,22 @@ def test_m1_fails_a_draw_with_a_non_finite_metric(metric, bad, draw):
     assert wc.evaluate([_m1_draw(f"d{i}") for i in range(3)])["M1"]["pass"] is True  # control
 
 
-def test_the_worst_tensor_is_one_with_a_non_finite_gradient_and_a_zero_gradient_is_not():
+@pytest.mark.parametrize(
+    "order", [("zero", "a", "b", "c"), ("a", "b", "c", "zero")], ids=["zero_first", "zero_last"]
+)
+def test_the_worst_tensor_is_one_with_a_non_finite_gradient_and_a_zero_gradient_is_not(order):
+    """The zero tensor's key must not tie with the tensors of cosine 1.0 in either position: ``min`` takes the first of
+    the ties, and a zero tensor in front reported a nan cosine as the worst of a clean comparison."""
     from diffusion_parity import wan_census as wc
 
     ones = torch.ones(8)
-    ref = {"a": ones.clone(), "b": ones.clone(), "c": ones.clone(), "zero": torch.zeros(4)}
-    cand = {"a": ones.clone(), "b": ones.clone(), "c": ones.clone(), "zero": torch.zeros(4)}
+    ref = {k: (torch.zeros(4) if k == "zero" else ones.clone()) for k in order}
+    cand = {k: v.clone() for k, v in ref.items()}
     clean = wc.compare_grads(cand, ref)
     assert clean["min_tensor_cos"][1] == pytest.approx(1.0) and clean["min_tensor_cos"][0] != "zero"
+    assert (
+        wc.evaluate([dict(_m1_draw("d0"), m1={**_m1_draw("d0")["m1"], "grads": clean})])["M1"]["pass"] is True
+    )
     cand["b"][3] = float(
         "nan"
     )  # its cosine is nan: it used to be treated as 1.0 and lost to "a" (the first of the ties)

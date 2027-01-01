@@ -121,10 +121,13 @@ def compare_grads(g: Mapping[str, torch.Tensor], ref: Mapping[str, torch.Tensor]
     tensors = {k: vec_metrics(v) for k, v in per.items()}
 
     def cos_key(kv):
-        # a tensor with a non-finite value is the worst one; only a cosine that is undefined because a norm is zero
-        # (finite sums, no direction) is left out of the pick
+        # a tensor with a non-finite value is the worst one; a cosine that is undefined because the gradient is zero in
+        # both runs (finite sums, no direction, nothing to compare) is never the pick, not even on a tie with cosines of
+        # exactly 1.0 that come later in the dict; one zero norm only (a run that lost its gradient) keeps the old key
         if not all(is_finite(x) for x in per[kv[0]]):
             return float("-inf")
+        if per[kv[0]][1] == 0 and per[kv[0]][2] == 0:
+            return float("inf")
         return kv[1]["cos"] if not math.isnan(kv[1]["cos"]) else 1.0
 
     worst = min(tensors.items(), key=cos_key)
