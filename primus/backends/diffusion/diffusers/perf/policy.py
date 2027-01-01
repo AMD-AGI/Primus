@@ -21,7 +21,8 @@ knob                                   ``performance``
 ``optimizer.impl``                     ``auto``: ``local_shard`` under FSDP2, else ``fused``
 ``perf.fold_grad_clip``                ``true``: the clip coefficient is the fused step's ``grad_scale``
 ``compile.enable``                     ``true`` for CP = 1 and FSDP (``COMPILE_DEFAULT_ON``); pinned off
-                                       under ``parallel.sharding`` ``ddp`` / ``zero1`` (an explicit ``true`` is refused),
+                                       under ``parallel.sharding`` ``ddp`` / ``zero1`` (an explicit ``true`` is refused), with
+                                       ``primus_diffusion_varlen.enable`` (an explicit ``true`` is refused),
                                        or when a quantized linear / fp8 attention is active unless every active mode has compile evidence (``COMPILE_EVIDENCE_MODES``: ``mxfp6`` only;
                                        explicit ``true`` still honoured)
 ``perf.sync_free``                     ``true`` (``SYNC_FREE_DEFAULT_ON``): the loop keeps the
@@ -96,6 +97,8 @@ K_IMPL = "optimizer.impl"
 K_FOLD = f"{SECTION}.fold_grad_clip"
 K_COMPILE = "primus_diffusion_compile.enable"
 K_SYNC = f"{SECTION}.sync_free"
+K_RESHARD = "primus_diffusion_parallel.reshard_after_forward"  # a pipeline run only (see ``resolve``)
+EP_SECTION = "primus_diffusion_moe"  # declared by ``distributed/ep.py``
 
 #: What the code did before this section existed: the value of every knob under ``conservative``.
 LEGACY = {
@@ -134,6 +137,21 @@ class Facts:
     sharding: str = (
         "zero3"  #: ``primus_diffusion_parallel.sharding`` on a multi-rank run (zero3 | zero2 | zero1 | ddp)
     )
+    varlen: bool = False  #: ``primus_diffusion_varlen.enable``: packed variable-length batches
+    tp: int = 1  #: ``parallelism.tp_size``
+    pp: int = 1  #: ``parallelism.pp_size``
+    ep: int = 1  #: ``parallelism.ep_size``
+    moe_router: bool = (
+        False  #: the model declares an ``ep_plan()``: the fp32 router applies at any ``ep_size``
+    )
+    token_choice: bool = (
+        False  #: ``primus_diffusion_moe.router: token_choice`` (any ``ep_size``): data-dependent dispatch, router replay under AC
+    )
+
+    @property
+    def moe_dispatch(self) -> bool:
+        """The expert all-to-all / token-choice dispatch is in play (what ``ep > 1`` meant before token-choice at ``ep_size`` 1)."""
+        return self.ep > 1 or self.token_choice
 
     @property
     def compile_evidence(self) -> bool:
@@ -241,6 +259,9 @@ def _explicit(path: str, public: Optional[Dict[str, Any]] = None) -> Any:
 def resolve(facts: Facts, public_sections: Optional[Dict[str, Any]] = None) -> ResolvedPerf:
     """The effective value of every knob for the loaded options and ``facts``. Pure: nothing is injected here
     (:func:`apply` does that), so tests can compare the tables."""
+    from primus.backends.diffusion.diffusers.distributed import (  # noqa: F401  (declares primus_diffusion_moe)
+        ep as _ep,
+    )
     from primus.backends.diffusion.diffusers.distributed.fsdp import (
         bf16_gather_mode,
         no_reshard_units_from_options,
@@ -275,7 +296,13 @@ def resolve(facts: Facts, public_sections: Optional[Dict[str, Any]] = None) -> R
             "a quantized linear / fp8 attention backend reads the parameters directly: the bf16 gather is not "
             "validated with it"
             if facts.quantized
-            else None
+            else (
+                f"the model's MoE router runs in fp32 ({EP_SECTION}.router_dtype float32): the router weight must be "
+                "gathered in fp32 (a bf16 gather would round it)"
+                if facts.moe_router
+                and options.string(f"{EP_SECTION}.router_dtype", "float32").lower() == "float32"
+                else None
+            )
         ),
     )
     knob(K_ROOT, False, LEGACY[K_ROOT], lambda v: options.flag(K_ROOT))
@@ -303,6 +330,16 @@ def resolve(facts: Facts, public_sections: Optional[Dict[str, Any]] = None) -> R
     impl = items[K_IMPL].value
     if _explicit(K_FOLD) is not None:
         want = options.flag(K_FOLD)
+        if want and facts.pp > 1:
+            raise ValueError(
+                f"{K_FOLD}: true is refused with parallelism.pp_size > 1: a pipeline run clips with the global norm "
+                "(all-reduced over the stages) explicitly"
+            )
+        if want and facts.moe_dispatch:
+            raise ValueError(
+                f"{K_FOLD}: true is refused with parallelism.ep_size > 1 or router: token_choice: the folded clip is not validated with the "
+                "expert parameters on a second mesh (the clip runs explicitly with the global norm)"
+            )
         if want and impl == "torch":
             raise ValueError(
                 f"{K_FOLD}: true needs optimizer.impl auto, local_shard or fused: the foreach AdamW (impl: torch) "
@@ -315,9 +352,17 @@ def resolve(facts: Facts, public_sections: Optional[Dict[str, Any]] = None) -> R
             True,
             False,
             pin_reason=(
-                "optimizer.impl is torch (foreach AdamW), which does not honour grad_scale"
-                if impl == "torch"
-                else None
+                f"parallelism.pp_size {facts.pp} > 1: a pipeline run clips with the global norm explicitly"
+                if facts.pp > 1
+                else (
+                    f"parallelism.ep_size {facts.ep} > 1 or router: token_choice: the folded clip is not validated with expert parameters on a second mesh"
+                    if facts.moe_dispatch
+                    else (
+                        "optimizer.impl is torch (foreach AdamW), which does not honour grad_scale"
+                        if impl == "torch"
+                        else None
+                    )
+                )
             ),
         )
 
@@ -333,6 +378,26 @@ def resolve(facts: Facts, public_sections: Optional[Dict[str, Any]] = None) -> R
         reason = None
         if facts.cp > 1:
             reason = f"parallelism.sp_size {facts.cp} > 1: compile is refused with context parallelism"
+        elif facts.pp > 1:
+            reason = (
+                f"parallelism.pp_size {facts.pp} > 1: pp: per-block compile was gated on the stock forward only (an "
+                "explicit primus_diffusion_compile.enable: true is refused at setup)"
+            )
+        elif facts.varlen:
+            reason = (
+                "primus_diffusion_varlen.enable: the per-forward varlen state and the host-built cu_seqlens are not "
+                "traceable (an explicit primus_diffusion_compile.enable: true is refused at setup)"
+            )
+        elif facts.tp > 1:
+            reason = (
+                f"parallelism.tp_size {facts.tp} > 1: tp: not validated (per-block compile of DTensor parameters has "
+                "no evidence; an explicit primus_diffusion_compile.enable: true is refused at setup)"
+            )
+        elif facts.moe_dispatch:
+            reason = (
+                f"parallelism.ep_size {facts.ep} > 1 / router: token_choice: ep: the expert all-to-all and DTensor expert weights are not "
+                "validated under compile (an explicit primus_diffusion_compile.enable: true is refused at setup)"
+            )
         elif facts.sharding in ("ddp", "zero1"):
             reason = (
                 f"sharding {facts.sharding}: compile is not validated with DDP (no compile evidence; "
@@ -356,6 +421,17 @@ def resolve(facts: Facts, public_sections: Optional[Dict[str, Any]] = None) -> R
         knob(K_COMPILE, True, False, pin_reason=reason)
 
     items[K_SYNC] = _resolve_sync_free(facts, items[K_IMPL].value, perf, bool(items[K_COMPILE].value))
+    if (
+        facts.pp > 1
+    ):  # a pipeline stage's weights stay gathered across the M micro-batches of a step, under either policy
+        if _explicit(K_RESHARD) is not None:
+            items[K_RESHARD] = Item(options.flag(K_RESHARD, True), "explicit")
+        else:
+            items[K_RESHARD] = Item(
+                False,
+                "policy",
+                "pipeline parallelism: resharding after every micro-batch forward would all-gather the stage again M times",
+            )
     return res
 
 
@@ -365,6 +441,15 @@ def _resolve_sync_free(facts: Facts, impl: str, perf: bool, compile_on: bool = F
     is off (else pinned off: the default does not combine sync-free with compile; an explicit ``true`` does).
     """
     blockers = []
+    if facts.pp > 1:
+        blockers.append(
+            "parallelism.pp_size > 1: the loss lives on the last pipeline stage and the schedule owns the step"
+        )
+    if facts.moe_dispatch:
+        blockers.append(
+            "parallelism.ep_size > 1 or primus_diffusion_moe.router: token_choice: the device-side gate is not validated with expert "
+            "parameters on a second mesh, and the token-choice dispatch reads the expert counts on the host"
+        )
     if impl == "torch":
         blockers.append(
             "optimizer.impl is torch (foreach AdamW), which does not honour the fused kernel's found_inf: a non-finite "
@@ -408,7 +493,11 @@ def _resolve_sync_free(facts: Facts, impl: str, perf: bool, compile_on: bool = F
 
 def apply(res: ResolvedPerf) -> None:
     """Make the resolved defaults visible to the code that reads ``options`` (explicit values are left alone).
-    ``conservative`` injects nothing. ``optimizer.impl`` and the fold are read by the trainer from ``res``."""
+    ``conservative`` injects nothing (a pipeline run's ``reshard_after_forward: false`` default excepted, which holds under
+    either policy). ``optimizer.impl`` and the fold are read by the trainer from ``res``."""
+    reshard = res.items.get(K_RESHARD)
+    if reshard is not None and reshard.source == "policy":
+        options.inject(K_RESHARD, reshard.value)
     if res.policy != "performance":
         return
     for key in (K_BF16, K_ROOT, K_UNITS, K_COMPILE):

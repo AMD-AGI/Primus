@@ -20,9 +20,15 @@ def _names(keys) -> str:
     return shown + (f", and {len(keys) - _SHOWN} more" if len(keys) > _SHOWN else "")
 
 
-def load_pretrained_strict(model_cls, path, *, subfolder=None, **kwargs):
+def load_pretrained_strict(
+    model_cls, path, *, subfolder=None, tolerate_missing=None, tolerate_unexpected=None, **kwargs
+):
     """``model_cls.from_pretrained(path, subfolder=subfolder, **kwargs)`` that raises ``ValueError`` when the
     checkpoint and the model do not have the same keys.
+
+    ``tolerate_missing`` / ``tolerate_unexpected``: a predicate on a key name. A missing or unexpected key it accepts is
+    not an error, because the caller restores that part of the model another way (a token-choice Nucleus-Image export:
+    its router bias and, without a shared expert, the shared-expert keys). Every other key still has to match.
 
     Stock diffusers only warns. A key the checkpoint lacks leaves that parameter on the meta device (the run then
     fails at the first device move with "Cannot copy out of meta tensor"), and a key the model does not have is
@@ -40,6 +46,11 @@ def load_pretrained_strict(model_cls, path, *, subfolder=None, **kwargs):
     model, info = model_cls.from_pretrained(path, subfolder=subfolder, output_loading_info=True, **kwargs)
     missing = set(info.get("missing_keys") or ())
     unexpected = set(info.get("unexpected_keys") or ())
+    tolerated_missing = {k for k in missing if tolerate_missing is not None and tolerate_missing(k)}
+    tolerated_unexpected = {
+        k for k in unexpected if tolerate_unexpected is not None and tolerate_unexpected(k)
+    }
+    missing, unexpected = missing - tolerated_missing, unexpected - tolerated_unexpected
     mismatched = {entry[0]: entry[1:] for entry in info.get("mismatched_keys") or ()}
     where = f"{path}" + (f" (subfolder {subfolder!r})" if subfolder else "")
     if missing or unexpected or mismatched:
@@ -61,7 +72,11 @@ def load_pretrained_strict(model_cls, path, *, subfolder=None, **kwargs):
             "(load_from_pretrained_path; model_path for the generate CLI) and subfolder (a transformer "
             "checkpoint of this model, saved by diffusers or by Primus)."
         )
-    on_meta = [name for name, tensor in model.state_dict().items() if tensor.is_meta]
+    on_meta = [
+        name
+        for name, tensor in model.state_dict().items()
+        if tensor.is_meta and name not in tolerated_missing
+    ]
     if on_meta:
         raise ValueError(
             f"the checkpoint at {where} does not match {model_cls.__name__}: {len(on_meta)} tensor(s) left on the "
@@ -69,8 +84,13 @@ def load_pretrained_strict(model_cls, path, *, subfolder=None, **kwargs):
             f"a tensor that its shard lacks): {_names(on_meta)}. The model would run with uninitialised weights. "
             "Check that every shard file named in the index is complete."
         )
+    left_over = (
+        f" ({len(tolerated_missing)} missing and {len(tolerated_unexpected)} unexpected key(s) the caller restores)"
+        if tolerated_missing or tolerated_unexpected
+        else ""
+    )
     log_rank_0(
         f"[diffusers] loaded {len(model.state_dict())} tensors into {model_cls.__name__} from {where}: "
-        "0 missing, 0 unexpected"
+        f"0 missing, 0 unexpected{left_over}"
     )
     return model

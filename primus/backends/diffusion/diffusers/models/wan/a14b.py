@@ -109,9 +109,12 @@ class PrimusWan22A14BTransformer(PrimusWanTransformer):
     # (1000-step grid, shift 5, BSMNTW weights) and has no expert window.
     capabilities = Capabilities(
         cp=True,
+        tp=True,
+        pp=True,
         fp8=True,
         mx=True,
         lora=True,
+        varlen=True,
         reference_objective_profiles=False,
     )
     stage: Optional[str] = None

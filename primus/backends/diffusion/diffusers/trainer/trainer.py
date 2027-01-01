@@ -19,8 +19,28 @@ from primus.backends.diffusion.diffusers.args import (
     normalize_backend_args,
     validate_public_keys,
 )
+from primus.backends.diffusion.diffusers.attention import varlen
 from primus.backends.diffusion.diffusers.data import (  # noqa: F401  (declares its options)
     config as _data_config,
+)
+from primus.backends.diffusion.diffusers.distributed.ep import EpConfig, ep_degree
+from primus.backends.diffusion.diffusers.distributed.ep import (
+    validate_ep as ep_validate,
+)
+from primus.backends.diffusion.diffusers.distributed.ep import (
+    validate_expert_backend as ep_validate_expert_backend,
+)
+from primus.backends.diffusion.diffusers.distributed.ep import (
+    validate_router as ep_validate_router,
+)
+from primus.backends.diffusion.diffusers.distributed.pp import pp_degree
+from primus.backends.diffusion.diffusers.distributed.pp import (
+    validate_pp as pp_validate,
+)
+from primus.backends.diffusion.diffusers.distributed.slice_engine import slice_config
+from primus.backends.diffusion.diffusers.distributed.tp import tp_degree
+from primus.backends.diffusion.diffusers.distributed.tp import (
+    validate_tp as tp_validate,
 )
 from primus.backends.diffusion.diffusers.interface import (
     FLAG_REQUESTS,
@@ -313,6 +333,9 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
         EngineConfig.from_sections(args.sections)
         self._validate_sharding(args)
         self._validate_context_parallel(args)
+        self._validate_tp(args)
+        self._validate_pp(args)
+        self._validate_ep(args)
         extension_points.validate_setup(self)  # callbacks refuse their bad options here (MLPerf mode)
         self.registration = registry.get_by_name(args.model["name"])
         self.profile = self._resolve_profile()
@@ -326,6 +349,10 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
         requests = {
             "cp": int(args.sections["parallelism"].get("sp_size", 1) or 1),
             "lora": (options.integer("primus_diffusion_lora.rank", 0) or 0) > 0,
+            "tp": tp_degree(args.sections["parallelism"]),
+            "pp": self._pipeline_degree(args),
+            "ep": ep_degree(args.sections["parallelism"]),
+            "ep_router": EpConfig.from_options().router,
         }
         # what the registered hooks need (precision -> fp8/mx, attention backend fp8 -> fp8); a bad value fails here
         for key, value in extension_points.capability_requests(None).items():
@@ -334,6 +361,8 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
             else:
                 requests[key] = max(as_degree(requests.get(key, 0)), as_degree(value))
         registry.validate_requests(self.registration.primus_cls, requests)
+        # packed variable-length batches need Capabilities.varlen
+        varlen.validate_model(self.registration.primus_cls)
         self.pmesh = self._build_parallel_mesh()
 
     def _resolve_perf_policy(self, args):
@@ -355,6 +384,11 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
             fsdp=self._world_size() > 1 and sharding in FSDP_SHARDINGS,
             sharding=sharding if self._world_size() > 1 else "zero3",
             cp=int(args.sections["parallelism"].get("sp_size", 1) or 1),
+            tp=tp_degree(args.sections["parallelism"]),
+            pp=self._pipeline_degree(args),
+            ep=ep_degree(args.sections["parallelism"]),
+            moe_router=bool(registry.capabilities_of(registration.primus_cls).ep),
+            token_choice=EpConfig.from_options().router == "token_choice",
             quantized=precision != "bf16" or fp8_attention,
             quant_modes=perf_policy.quant_modes_from_options(),
             fp8_attention=fp8_attention,
@@ -364,6 +398,7 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
             spike_skip=(lambda c: c.spike_factor > 0 and c.spike_action == "skip")(
                 resilience_config.ResilienceConfig.from_options()
             ),
+            varlen=varlen.enabled(),
         )
         res = perf_policy.resolve(facts, args.sections)
         perf_policy.apply(res)
@@ -373,6 +408,13 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
             for key, why in res.pinned().items():
                 _LOG.warning("perf policy: %s pinned to its conservative value: %s", key, why)
         return res
+
+    @staticmethod
+    def _pipeline_degree(args) -> int:
+        """The pipeline degree the model and the perf policy are resolved for: ``parallelism.pp_size``, or the emulated pipeline's
+        ``pp`` for a slice run (``primus_diffusion_pp.virtual``: the run is one rank of that pipeline)."""
+        slice_cfg = slice_config()
+        return slice_cfg.pp if slice_cfg is not None else pp_degree(args.sections["parallelism"])
 
     def _world_size(self) -> int:
         return int(getattr(self, "module_world_size", 0) or 0) or int(os.environ.get("WORLD_SIZE", "1"))
@@ -513,6 +555,86 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
             resilience_config.ResilienceConfig.from_options().async_checkpoint,
         )
 
+    def _validate_tp(self, args) -> None:
+        """``parallelism.tp_size`` against sharding, CP, quantization, LoRA, compile and selective AC."""
+        from primus.backends.diffusion.diffusers.attention import (
+            turbo as attention_turbo,
+        )
+        from primus.backends.diffusion.diffusers.distributed import ddp
+
+        parallelism = args.sections["parallelism"]
+        precision = options.string("primus_diffusion_precision.linear", "bf16").lower()
+        tp_validate(
+            tp_degree(parallelism),
+            ddp.sharding_from_options(),
+            int(parallelism.get("sp_size", 1) or 1),
+            lora=(options.integer("primus_diffusion_lora.rank", 0) or 0) > 0,
+            quantized=precision != "bf16" or attention_turbo.installed_backend() == "fp8",
+            sampling=(options.integer("primus_diffusion_validation.every_n_steps", 0) or 0) > 0,
+        )
+
+    def _validate_pp(self, args) -> None:
+        """``parallelism.pp_size`` against sharding, CP, TP, quantization, LoRA, compile, the objective and the
+        gradient-accumulation micro-batches."""
+        from primus.backends.diffusion.diffusers.attention import (
+            turbo as attention_turbo,
+        )
+        from primus.backends.diffusion.diffusers.distributed import ddp
+
+        parallelism = args.sections["parallelism"]
+        precision = options.string("primus_diffusion_precision.linear", "bf16").lower()
+        pp_validate(
+            pp_degree(parallelism),
+            ddp.sharding_from_options(),
+            int(parallelism.get("sp_size", 1) or 1),
+            tp_degree(parallelism),
+            lora=(options.integer("primus_diffusion_lora.rank", 0) or 0) > 0,
+            quantized=precision != "bf16" or attention_turbo.installed_backend() == "fp8",
+            grad_accum=int(args.sections["training"].get("gradient_accumulation_steps", 1) or 1),
+            objective=getattr(self, "objective_name", "flow_matching"),
+            data_source=str(args.sections.get("data", {}).get("source", "unset")),
+            dp_replicate=int(parallelism.get("dp_replicate", 1) or 1),
+            ep=ep_degree(parallelism),
+            checkpoints=bool(int(args.sections["training"].get("save_steps", 0) or 0))
+            or (
+                bool(args.sections["training"].get("output_dir"))
+                and self._final_save(args.sections.get("checkpoint"))
+            ),
+        )
+
+    def _validate_ep(self, args) -> None:
+        """``parallelism.ep_size`` against sharding, CP, HSDP, quantization, LoRA, compile, the objective, the optimizer
+        and the data shape contract (EP v1)."""
+        from primus.backends.diffusion.diffusers.attention import (
+            turbo as attention_turbo,
+        )
+        from primus.backends.diffusion.diffusers.distributed import ddp
+
+        parallelism = args.sections["parallelism"]
+        precision = options.string("primus_diffusion_precision.linear", "bf16").lower()
+        model = getattr(args, "model", None)
+        ep_validate_expert_backend()
+        if model:  # the fp32 router applies to every model with an ep_plan(), at any ep_size
+            ep_validate_router(
+                bool(registry.capabilities_of(registry.get_by_name(model["name"]).primus_cls).ep)
+            )
+        tp, pp = tp_degree(parallelism), pp_degree(parallelism)
+        world = self._world_size()
+        ep_validate(
+            ep_degree(parallelism),
+            ddp.sharding_from_options(),
+            int(parallelism.get("dp_replicate", 1) or 1),
+            int(parallelism.get("sp_size", 1) or 1),
+            lora=(options.integer("primus_diffusion_lora.rank", 0) or 0) > 0,
+            quantized=precision != "bf16" or attention_turbo.configured_backend() == "fp8",
+            objective=getattr(self, "objective_name", "flow_matching"),
+            optimizer_impl=str(args.sections.get("optimizer", {}).get("impl") or "").strip().lower(),
+            # the fold: the dp x cp ranks of one stage and TP coordinate (the experts' world)
+            world_size=world // (pp * tp) if world % (pp * tp) == 0 else None,
+            tp=tp,
+            pp=pp,
+        )
+
     @staticmethod
     def _validate_context_parallel(args) -> None:
         """``parallelism.sp_size > 1`` needs the ``context_parallel`` build hook, which splits the sequence. Without
@@ -559,10 +681,19 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
             turbo as attention_turbo,
         )
 
-        if int(ring) > 1 and attention_turbo.installed_backend() == "fp8":
+        attention_backend = attention_turbo.installed_backend() if int(ring) > 1 else None
+        if attention_backend == "fp8":
             raise ValueError(
                 "parallelism.ring_degree > 1 is not supported with primus_diffusion_attention.backend: fp8 "
                 "(ring attention has no FP8 kernel); use Ulysses only (ring_degree: 1) or backend flash"
+            )
+        if attention_backend == "sdpa":
+            raise ValueError(
+                "parallelism.ring_degree > 1 needs primus_diffusion_attention.backend: flash, but the attention "
+                "backend is sdpa (set explicitly, or chosen because Primus-Turbo cannot be used here); "
+                "diffusers' native SDPA backend cannot run a ring attention call (no return_lse), so the first "
+                "forward would fail. Use Ulysses only (ring_degree: 1), or install Primus-Turbo and set "
+                "backend: flash"
             )
         from primus.backends.diffusion.diffusers.compile.config import (
             CompileConfig,
@@ -605,6 +736,8 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
             from primus.backends.diffusion.diffusers.models.flux import fused_linear1
 
             fused_linear1.check_options()  # the keys it needs, the recipe it is wired for
+        # packed variable-length batches: the v1 refusals (CP, PP/EP, compile, fp8, sources without a text mask)
+        varlen.validate_options(args.sections)
         from primus.backends.diffusion.diffusers.data.synthetic import validate_for_run
 
         validate_for_run(args.sections["data"])  # the synthetic_latents shape, or a stray synthetic mapping
@@ -658,7 +791,8 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
         return "cuda" if torch.cuda.is_available() else "cpu"
 
     def _build_parallel_mesh(self):
-        """``(dp_replicate, dp_shard, cp)`` from ``parallelism.{dp_replicate, sp_size}`` over the launched world."""
+        """``([pp,] dp_replicate, dp_shard, ring, ulysses, tp)`` (``cp`` = ring x ulysses is a flattened name) from
+        ``parallelism.{pp_size, dp_replicate, sp_size, ring_degree, tp_size}`` over the launched world."""
         import torch
         import torch.distributed as dist
 
@@ -677,6 +811,9 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
             dp_replicate=int(parallelism.get("dp_replicate", 1) or 1),
             cp=int(parallelism.get("sp_size", 1) or 1),
             cp_ring=int(parallelism.get("ring_degree", 1)),
+            tp=tp_degree(parallelism),
+            pp=pp_degree(parallelism),
+            ep=ep_degree(parallelism),
         )
         self.device_type = self._select_device_type()
         if world > 1 and not dist.is_initialized():
@@ -692,6 +829,38 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
         pmesh = build_mesh(dims, self.device_type)
         set_parallel_mesh(pmesh)
         return pmesh
+
+    def _meta_build_mode(self):
+        """``"auto"`` / ``"meta"`` when the model is to be built on the meta device (``pp_size > 1`` and a model whose ``load``
+        takes ``meta``; ``primus_diffusion_pp.build``: ``full`` keeps the whole-model build; at ``pp_size == 1`` only an explicit ``build: meta``
+        opts in), else ``False``.
+        """
+        import inspect
+
+        from primus.backends.diffusion.diffusers import options as _options
+        from primus.backends.diffusion.diffusers.distributed.pp import build_mode
+
+        if self.pmesh.dims.pp <= 1 and slice_config() is None:
+            # without PP (and without a slice run, which builds like a pipeline stage) the default build is unchanged; ``build: meta`` is an opt-in (seeded per-module init, the same weights as any
+            # pipeline layout, for pp=1 vs pp=N parity runs)
+            if not (_options.explicit("primus_diffusion_pp.build") and build_mode() == "meta"):
+                return False
+            if "meta" not in inspect.signature(self.registration.primus_cls.load).parameters:
+                raise ValueError(
+                    f"primus_diffusion_pp.build: meta is not supported by {self.registration.primus_cls.__name__}.load"
+                )
+            return "meta"
+        mode = build_mode()
+        if mode == "full":
+            return False
+        if "meta" not in inspect.signature(self.registration.primus_cls.load).parameters:
+            if mode == "meta":
+                raise ValueError(
+                    f"primus_diffusion_pp.build: meta is not supported by {self.registration.primus_cls.__name__}.load "
+                    "(use build: auto or full)"
+                )
+            return False
+        return mode
 
     def init(self):
         import torch
@@ -711,6 +880,14 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
         device = self.device_type  # chosen with the mesh in setup()
         if device == "cuda":
             device = f"cuda:{torch.cuda.current_device()}"
+        # the device, for a model whose load takes one (see _load_kwargs)
+        load_kwargs = _load_kwargs(self.registration.primus_cls, device)
+        if self.pmesh.ep_mesh is not None and self.registration.primus_cls.capabilities.ep:
+            ep_axis = self.pmesh.ep_mesh["ep"]  # this rank builds only its experts
+            load_kwargs["ep_slice"] = (ep_axis.get_local_rank(), ep_axis.size())
+        meta = self._meta_build_mode()
+        if meta:
+            load_kwargs["meta"] = meta
         # ``load`` may draw the random init from the global generators. A process starts with generators seeded at random,
         # per process and per rank: seed first, with the same seed on every rank, so the init is the same on every rank and
         # in every process
@@ -718,7 +895,7 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
         model = self.registration.primus_cls.load(
             args.model["config"],
             torch_dtype=torch.float32,  # fp32 masters
-            **_load_kwargs(self.registration.primus_cls, device),
+            **load_kwargs,
         )
         self._apply_profile_to_model(model)
         self._apply_sigma_window(model)
@@ -731,7 +908,20 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
         torch.manual_seed(
             int(training.get("seed", 0))
         )  # same on every rank: LoRA init agrees across replicas
-        self.engine = DiffusersEngine(model, cfg)
+        if slice_config() is not None:
+            from primus.backends.diffusion.diffusers.distributed.slice_engine import (
+                SliceEngine,
+            )
+
+            self.engine = SliceEngine(model, cfg)
+        elif self.pmesh.dims.pp > 1:
+            from primus.backends.diffusion.diffusers.distributed.pp import (
+                PipelineEngine,
+            )
+
+            self.engine = PipelineEngine(model, cfg)
+        else:
+            self.engine = DiffusersEngine(model, cfg)
         self.engine.initialize()
         self._seed_forward_randomness(int(training.get("seed", 0)))
         self._decide_sync_free()
@@ -760,6 +950,18 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
                 "device": device,  # where the engine runs: a source that places tensors follows it
             },
         )
+        if self.pmesh.dims.pp > 1 or slice_config() is not None:
+            from primus.backends.diffusion.diffusers.distributed.pp import (
+                check_single_shape,
+            )
+
+            check_single_shape(data)  # every rank reads the same index: all refuse alike, at setup
+        if self.pmesh.dims.ep > 1:
+            from primus.backends.diffusion.diffusers.distributed.ep import (
+                check_single_shape as ep_check_single_shape,
+            )
+
+            ep_check_single_shape(data)  # the equal-split all-to-all: every EP rank runs the same local shape
         ckpt = sections.get("checkpoint") or {}
         retention = resilience_config.ResilienceConfig.from_options()
         self.loop = TrainerLoop(
@@ -781,6 +983,16 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
             sync_free=self.engine.config.sync_free,
             metrics_interval=options.integer("primus_diffusion_metrics.log_interval", 1) or 1,
         )
+        if (
+            self.pmesh.dims.pp > 1 or slice_config() is not None
+        ):  # the pipeline engine replays noise and loss on the last stage: it needs both
+            if slice_config() is not None and not self.engine.owns_last_stage:
+                if extension_points.guards_need_loss():
+                    raise ValueError(
+                        "a step guard reads the loss (primus_diffusion_resilience spike guard), and this slice does not own the last "
+                        "stage, so it has no loss to give it: not supported yet"
+                    )
+            self.engine.bind_pipeline(objective, self.loop.generator, self.loop.grad_accum)
         self.loop.run_config = {"model": dict(args.model or {}), "stage": args.stage, **sections}
         self._resume = bool(ckpt.get("resume", True))
 

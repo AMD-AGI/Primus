@@ -58,7 +58,7 @@ def events(monkeypatch):
 def _save(tmp_path, with_provider_file, eng=None):
     eng = eng or build_engine()
     if with_provider_file:  # one data-parallel rank of a mesh writes its provider state
-        mesh = SimpleNamespace(rank=0, dims=ParallelDims(1, 1, 1), dp_rank=0, dp_size=1)
+        mesh = SimpleNamespace(rank=0, dims=ParallelDims(1, 1, 1), dp_rank=0, pp_rank=0, dp_size=1)
         eng._pmesh = lambda: mesh
     path = tmp_path / "step_1"
     eng.save_checkpoint(
@@ -135,7 +135,13 @@ def one_rank_group(tmp_path):
 
 def _zero1_engine(group, seed):
     mesh = SimpleNamespace(
-        rank=0, dims=ParallelDims(1, 1, 1), dp_rank=0, dp_size=1, dp_group=group, dp_replicate_group=None
+        rank=0,
+        dims=ParallelDims(1, 1, 1),
+        dp_rank=0,
+        pp_rank=0,
+        dp_size=1,
+        dp_group=group,
+        dp_replicate_group=None,
     )
     net = apply_ddp(tm.tiny_wan(seed), mesh)
     eng = DiffusersEngine(net, EngineConfig(lr=3e-3), extension_points=ExtensionPoints())

@@ -64,6 +64,7 @@ def test_hook_orders_and_discovery(fresh_options):
     from primus.backends.diffusion.diffusers.distributed.mx6_prequant_gather import (
         PREQUANT_HOOK_ORDER,
     )
+    from primus.backends.diffusion.diffusers.distributed.tp import TP_HOOK_ORDER
     from primus.backends.diffusion.diffusers.engine.engine import LORA_ORDER
     from primus.backends.diffusion.diffusers.quantization.hook import (
         QUANTIZATION_HOOK_ORDER,
@@ -75,6 +76,7 @@ def test_hook_orders_and_discovery(fresh_options):
         QUANTIZATION_HOOK_ORDER,
         LORA_ORDER,  # applied by the engine between the <= 249 and >= 251 halves
         CP_HOOK_ORDER,
+        TP_HOOK_ORDER,  # after CP, before the AC wrapper and FSDP: FSDP2 shards parameters that are already TP DTensors
         COMPILE_PREPARE_HOOK_ORDER,
         AC_HOOK_ORDER,
         PREQUANT_HOOK_ORDER,  # the pre-quantized FSDP2 all-gather wraps the weights FSDP is about to shard
@@ -82,7 +84,7 @@ def test_hook_orders_and_discovery(fresh_options):
     ]
 
     chain.append(COMPILE_HOOK_ORDER)  # compile runs after FSDP wrapping
-    assert chain == [100, 150, 200, 250, 260, 290, 300, 350, 400, 500] and chain == sorted(chain)
+    assert chain == [100, 150, 200, 250, 260, 270, 290, 300, 350, 400, 500] and chain == sorted(chain)
     # the registered hooks, strictly, in a fresh interpreter (other tests in this process swap the registry's contents)
     code = (
         "from primus.backends.diffusion.diffusers import components\n"
@@ -93,14 +95,31 @@ def test_hook_orders_and_discovery(fresh_options):
     out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True, cwd=ROOT)
     assert ast.literal_eval(out.stdout.strip().splitlines()[-1]) == [
         ("attention", 100),
+        ("varlen", 110),
         ("projection_fusion", 150),
         ("quantization", 200),
         ("context_parallel", 260),
+        ("tensor_parallel", 270),
+        (
+            "token_choice_layer_swap",
+            271,
+        ),  # first of the MoE hooks: the swapped layers are what 272-275 act on
+        ("expert_choice_bmm_ep1", 272),
+        ("token_choice_expert_backend", 273),
+        ("moe_router_fp32", 274),
+        ("expert_parallel", 275),
         ("compile_prepare", 290),
         ("activation_checkpointing", 300),
+        ("pipeline_parallel", 350),
+        ("pipeline_slice", 350),
         ("mxfp6_prequant_gather", 350),
+        ("expert_parallel_fsdp", 390),
         ("fsdp", 400),
+        ("pipeline_slice_fsdp", 400),  # registered between the FSDP and DDP hooks (distributed/register.py)
         ("ddp", 400),
+        # a meta-built stage is allocated and filled last: after the pipeline trim and the FSDP / DDP wrapping (4xx) that run on the meta
+        # model, before compile (500), which wants real parameters
+        ("meta_materialize", 450),
         ("compile", 500),
     ]
 
@@ -238,8 +257,9 @@ def test_precision_section_validates_and_requests_reach_the_capability_check(fre
 
     for linear in ("fp8", "mxfp8", "mxfp4"):  # Flux declares fp8 and mx
         registry.validate_requests(PrimusFluxTransformer, requests(linear))
+    registry.validate_requests(PrimusFluxTransformer, {"cp": 2, **requests("fp8")})  # and cp
     with pytest.raises(registry.RegistryError):  # but not what it has not tested
-        registry.validate_requests(PrimusFluxTransformer, {"cp": 2, **requests("fp8")})
+        registry.validate_requests(PrimusFluxTransformer, {"ep": 2, **requests("fp8")})
     registry.validate_requests(PrimusWanTransformer, {"cp": 2, "lora": True, **requests("mxfp4")})
     registry.validate_requests(PrimusWanTransformer, requests("fp8"))
     registry.validate_requests(PrimusQwenImageTransformer, requests("fp8"))

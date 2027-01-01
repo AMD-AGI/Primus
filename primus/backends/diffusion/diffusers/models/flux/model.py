@@ -97,16 +97,70 @@ class PrimusFluxTransformer(PrimusDiffusionModel, FluxTransformer2DModel):
     INTERFACE_VERSION = 1
     #: the projection-fusion build hook (``distributed/projection_fusion.py``) fuses this model on this key
     projection_fusion_key = fused_qkv.KEY
-    # Declare only what is tested. Context parallelism splits image and text tokens evenly (256 + 256 at 256px) and
-    # is added with the PR that tests it. ``fp8`` / ``mx``: the 418 unfused block linears swap to the Turbo FP8 /
-    # MXFP8 / MXFP4 linears (CPU-tested with a fake Turbo; the GPU numerics check is open). ``lora``: PEFT on the
+    # Declare only what is tested. ``cp``: diffusers' stock ``_cp_plan`` splits the image tokens and the text tokens
+    # (and their ids) evenly over the context-parallel ranks and gathers the output of ``proj_out``; Ulysses and ring,
+    # CPU-tested against one process (``tests/.../flux/test_cp_flux.py``), not yet checked against one GPU. ``fp8`` / ``mx``: the
+    # 418 unfused block linears swap to the Turbo FP8 / MXFP8 / MXFP4 linears (CPU-tested with a fake Turbo; the GPU
+    # numerics check is open). ``lora``: PEFT on the
     # unfused diffusers linears (CPU-tested: adapter-only training, diffusers-format adapter export loaded by a stock
     # ``FluxTransformer2DModel``, FSDP2, adapter-off reference; ``tests/.../flux/test_flux_lora.py``).
     capabilities = Capabilities(
+        cp=True,
+        tp=True,
         fp8=True,
         mx=True,
         lora=True,
+        varlen=False,  # processor level only: no data source carries a T5 mask (see varlen.md)
     )
+
+    def tp_plan(self):
+        """the diffusers 0.43.0 ``_tp_plan`` read as data (``read_diffusers_tp_plan``): double blocks' attention
+        and both FFNs, single blocks' ``to_q/k/v`` and ``proj_mlp`` column-parallel. The single-block ``proj_out`` (packed
+        ``[attention | mlp]`` input) is handled by :meth:`tp_head_plan` (``TpPackedRowLinear``)."""
+        from primus.backends.diffusion.diffusers.distributed.tp_packed import (
+            read_diffusers_tp_plan,
+        )
+
+        return read_diffusers_tp_plan(self)[0]
+
+    def tp_head_plan(self):
+        """Head-sharded attention of every double and single block; per-head QK norms with partial weight gradients (see
+        ``PrimusQwenImageTransformer.tp_head_plan``); ``attn.heads`` unchanged (the processor reads ``attn.head_dim``).
+        """
+        from primus.backends.diffusion.diffusers.distributed.tp_packed import (
+            read_diffusers_tp_plan,
+        )
+        from primus.backends.diffusion.diffusers.interface import TpHeadPlan
+
+        double = [f"transformer_blocks.{i}.attn" for i in range(len(self.transformer_blocks))]
+        single = [f"single_transformer_blocks.{i}.attn" for i in range(len(self.single_transformer_blocks))]
+        norms = [
+            f"{a}.{leaf}" for a in double for leaf in ("norm_q", "norm_k", "norm_added_q", "norm_added_k")
+        ]
+        norms += [f"{a}.{leaf}" for a in single for leaf in ("norm_q", "norm_k")]
+        return TpHeadPlan(
+            heads=self.config.num_attention_heads,
+            attention=double + single,
+            rewrite_heads=False,
+            partial_grad_norms=norms,
+            packed_rowwise=read_diffusers_tp_plan(self)[1],
+        )
+
+    def cp_plan(self):
+        """The stock diffusers plan, unfused layout only: ``fuse_qkv_projections`` is refused under context parallelism.
+        This is a conservative plan default (the stock plan is written for the unfused layout), not a known breakage: a fused
+        QKV projection is per-token, so CP would probably work. The refusal only fires when fusion happens before the CP hook.
+        """
+        from primus.backends.diffusion.diffusers.attention.cp import (
+            ContextParallelUnsupported,
+        )
+
+        if any(getattr(m, "fused_projections", False) for m in self.modules()):
+            raise ContextParallelUnsupported(
+                "Flux context parallelism is supported on the unfused attention layout only; "
+                "the attention projections were fused (fuse_qkv_projections)"
+            )
+        return super().cp_plan()
 
     # ---- forward ---------------------------------------------------------------------------------
     def predict(self, latents, timestep, conditioning, guidance=None):
@@ -115,6 +169,9 @@ class PrimusFluxTransformer(PrimusDiffusionModel, FluxTransformer2DModel):
             raise ValueError("this Flux variant has a guidance embedder: pass `guidance`")
         txt = conditioning["encoder_hidden_states"]
         img_ids, txt_ids = self._ids(latents, conditioning, txt.shape[1])
+        from primus.backends.diffusion.diffusers.attention.cp import require_even_split
+
+        require_even_split(self, image_tokens=latents.shape[1], text_tokens=txt.shape[1])
         out = self(
             hidden_states=latents,
             timestep=timestep,
@@ -257,10 +314,18 @@ class PrimusFluxTransformer(PrimusDiffusionModel, FluxTransformer2DModel):
         return quant.PRECISION_GROUPS
 
     def flops_per_sample(self, latents, conditioning):
-        """Training FLOPs of one sample: linears (3x forward) + 3x the joint attention of every block."""
+        """Training FLOPs of one sample: linears (3x forward) + 3x the joint attention of every block. The text is at
+        its padded width, except with packed text (``primus_diffusion_varlen``): then each sample's real length (the
+        ``text_packing`` of the conditioning), the mean over the batch."""
+        padded = conditioning["encoder_hidden_states"].shape[1]
+        return flops_lib.per_sample_over_text_rows(
+            lambda txt: self._flops_at(latents, txt), conditioning, padded
+        )
+
+    def _flops_at(self, latents, txt):
+        """:meth:`flops_per_sample` of one sample whose text has ``txt`` positions."""
         c = self.config
         img = latents.shape[1]
-        txt = conditioning["encoder_hidden_states"].shape[1]
         rules = [  # first match wins; unlisted linears see the image tokens
             ("time_text_embed.*", 1),  # one position per sample
             ("transformer_blocks.*.norm1.*", 1),  # modulation: one position per sample
