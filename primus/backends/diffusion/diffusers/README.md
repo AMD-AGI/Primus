@@ -480,10 +480,11 @@ agree. After the engine is built, the trainer seeds the process-wide generators 
 between data-parallel ranks and is shared by the ranks of a model-parallel group (the ranks that share a data-parallel
 position: the context-parallel ranks, and any tensor- or pipeline-parallel ranks where those exist). The `rng` state of
 a checkpoint holds that stream (CPU, and CUDA once it is initialised) next to the noise generator, in the file of one
-rank of each model-parallel group, so a resume continues the stream of the rank that wrote it (the other ranks of the
-group load that rank's state); a checkpoint from before that holds the noise generator only and loads as it did,
-leaving the process-wide generators as they were seeded. A rollback reseeds the process-wide generators together with
-the noise generator, so the replay does not draw the dropout masks of the window it replaces.
+rank of each model-parallel group, so after a resume every rank of the group continues from the writing rank's stream
+(the other ranks of the group load that rank's state). A pipeline stage that drew a different amount than the writing
+rank therefore does not continue its own stream bitwise. A checkpoint from before that holds the noise generator only
+and loads as it did, leaving the process-wide generators as they were seeded. A rollback reseeds the process-wide
+generators together with the noise generator, so the replay does not draw the dropout masks of the window it replaces.
 
 **End of data.** With `epochs > 0` the source ends; the loop treats that as a clean end of run (an incomplete gradient
 accumulation is dropped, then the final save and export run). A rollback whose skipped window reaches the end ends the
