@@ -28,11 +28,12 @@ from primus.backends.diffusion.diffusers.protocols import ExtensionPoints
 
 class _RngState:
     """The loop's noise generator and the process-wide generators. The latter feed what the forward pass draws (LoRA
-    dropout, any module with dropout), so a resume continues that stream instead of starting it over. That holds for
-    the rank that wrote the file (one rank of each model-parallel group writes ``providers_dp*.pt``): the other ranks
-    of its group load the writer's state, so one that draws a different amount does not resume its own stream
-    bitwise. A checkpoint from before the global state was saved has only ``generator``; loading it leaves the
-    global state as it is.
+    dropout, any module with dropout), so a resume continues that stream instead of starting it over. One rank of
+    each model-parallel group writes ``providers_dp*.pt`` and the other ranks of the group load that file, so after a
+    resume every rank of the group continues from the writing rank's stream: a rank that drew a different amount than
+    the writer (a pipeline stage, where the layout has stages) does not continue its own stream bitwise. A
+    checkpoint from before the global state was saved has only ``generator``; loading it leaves the global state as
+    it is.
     """
 
     name = "rng"
