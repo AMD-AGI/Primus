@@ -261,7 +261,10 @@ def test_every_record_names_the_logger_line_that_wrote_it(monkeypatch, log_path)
     for record in records:
         metadata = record["metadata"]
         assert Path(metadata["file"]).resolve() == logger_file, record
-        assert source[metadata["lineno"] - 1].strip().startswith("self._"), record
+        # the logger method's own call (self._event / _start / _end), not the helper's line it goes through
+        assert (
+            source[metadata["lineno"] - 1].strip().startswith(("self._event(", "self._start(", "self._end("))
+        ), record
 
 
 def test_a_post_convergence_evaluation_cannot_pollute_the_log(monkeypatch, log_path):
