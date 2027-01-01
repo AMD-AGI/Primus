@@ -326,4 +326,35 @@ def load_stock_pipeline(family: str, path: str, dtype: str, device: str, vae_onl
         from diffusers import WanPipeline as Pipe
 
         drop = dict(text_encoder=None) if vae_only else {}
-    return Pipe.from_pretrained(path, transformer=None, torch_dtype=getattr(torch, dtype), **drop).to(device)
+    pipe = Pipe.from_pretrained(path, transformer=None, torch_dtype=getattr(torch, dtype), **drop)
+    _refuse_meta_tensors(pipe, path)
+    return pipe.to(device)
+
+
+#: how many tensor names the error of :func:`_refuse_meta_tensors` lists before it says "and N more"
+_SHOWN_META = 8
+
+
+def _refuse_meta_tensors(pipe: Any, path: str) -> None:
+    """Refuse a pipeline component with a tensor left on the meta device, naming the component and the tensors.
+
+    Diffusers takes the key lists of a sharded checkpoint from its index, so a tensor that the index lists and its shard
+    lacks shows in no list: the parameter stays on the meta device and the move to the device fails with "Cannot copy
+    out of meta tensor", which names nothing. (``load_pretrained_strict`` does the same for the transformer.)
+    """
+    left = sorted(
+        f"{name}.{key}"
+        for name, component in pipe.components.items()
+        if isinstance(component, torch.nn.Module)
+        for key, tensor in component.state_dict().items()
+        if tensor.is_meta
+    )
+    if left:
+        more = f", and {len(left) - _SHOWN_META} more" if len(left) > _SHOWN_META else ""
+        raise ValueError(
+            f"the pipeline at {path} has {len(left)} tensor(s) left on the meta device after loading, which no "
+            f"checkpoint file supplied (a sharded checkpoint whose index lists a tensor that its shard lacks): "
+            + ", ".join(repr(k) for k in left[:_SHOWN_META])
+            + more
+            + ". Check that every shard file named in the index is complete."
+        )
