@@ -85,8 +85,8 @@ def test_registered_and_capabilities():
 
 
 def test_fp8_is_declared_and_mx_is_not():
-    """``fp8`` (linear and attention backend) is declared; the fp8 swap runs on the model's own capabilities, and an
-    MX linear request still names the missing capability."""
+    """``fp8`` (the linears) is declared; the fp8 swap runs on the model's own capabilities, and an MX linear request
+    still names the missing capability. The attention backend ``fp8`` is refused separately (below)."""
     registry.validate_requests(PrimusFlux2Transformer, {"fp8": True})
     swapped, _ = bc.fp8_swap(tiny(), declare_fp8=False)  # no capability patched in: the declaration is enough
     assert swapped
@@ -94,6 +94,43 @@ def test_fp8_is_declared_and_mx_is_not():
         registry.RegistryError, match=r"does not declare support for: mx \(declares: cp, fp8, lora\)"
     ):
         registry.validate_requests(PrimusFlux2Transformer, {"mx": True})
+
+
+def test_the_fp8_attention_backend_is_refused_while_the_fp8_linears_stay_declared(fresh_options, monkeypatch):
+    """The capability check passes for ``attention.backend: fp8`` (it asks for ``fp8``, which is declared); the model
+    itself refuses it, at load (before any weights are read) and in ``set_attention_backend`` (what the attention build
+    hook calls), because no gate has run FP8 attention on FLUX.2."""
+
+    _cp_options(fresh_options, "fp8")
+    registry.validate_requests(PrimusFlux2Transformer, {"fp8": True})  # the linears: declared
+    for refusing in (
+        lambda: PrimusFlux2Transformer.load({"arch": DEV}),
+        lambda: tiny().set_attention_backend("flash"),  # the diffusers name the hook passes for Turbo
+    ):
+        with pytest.raises(
+            ValueError, match=r"FLUX.2 does not support primus_diffusion_attention.backend: fp8"
+        ) as err:
+            refusing()
+        assert "backend: flash or sdpa" in str(err.value)
+
+
+@pytest.mark.parametrize("backend", ["flash", "sdpa", None])
+def test_the_other_attention_backends_reach_diffusers_and_load_is_not_refused(
+    fresh_options, monkeypatch, backend
+):
+    from diffusers import Flux2Transformer2DModel
+
+    seen = []
+    monkeypatch.setattr(
+        Flux2Transformer2DModel, "set_attention_backend", lambda self, name: seen.append(name)
+    )
+    if backend is None:
+        fresh_options.load({})
+    else:
+        _cp_options(fresh_options, backend)
+    assert isinstance(PrimusFlux2Transformer.load({"arch": DEV}), PrimusFlux2Transformer)
+    tiny().set_attention_backend("flash")
+    assert seen == ["flash"]
 
 
 def test_wrap_units_cover_every_block():

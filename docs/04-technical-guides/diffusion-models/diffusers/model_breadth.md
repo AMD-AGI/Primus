@@ -6,7 +6,7 @@ checkpoints that load in stock diffusers.
 
 | Model name | Stock class | Declared capabilities | Not declared |
 |---|---|---|---|
-| `flux2` (FLUX.2 dev and Klein) | `Flux2Transformer2DModel` | `cp`, `fp8`, `lora` (`cp`, `lora` CPU-tested on tiny configs; `fp8` see below) | `mx`, `tp`, `ep`, `pp`, `varlen` |
+| `flux2` (FLUX.2 dev and Klein) | `Flux2Transformer2DModel` | `cp`, `fp8` (linears only), `lora` (`cp`, `lora` CPU-tested on tiny configs; `fp8` see below) | `mx`, `tp`, `ep`, `pp`, `varlen` |
 | `mochi` (Mochi-1) | `MochiTransformer3DModel` | `lora` (CPU-tested on tiny configs) | `fp8`, `cp` (no stock `_cp_plan`), `mx`, `tp`, `ep`, `pp`, `varlen` |
 
 Asking for an undeclared capability fails at config validation with the capability named.
@@ -24,8 +24,10 @@ performance claim.
 **`fp8` is declared for FLUX.2 and not for Mochi-1.** Both models select the block linears for the FP8 swap
 (`quant_filters`), and that selection is CPU-tested with a fake backend. A gradient and loss check against the real
 Primus-Turbo FP8 linear on MI355X GPUs (tiny models, tensorwise and MXFP8) passed for FLUX.2 Klein, so FLUX.2 declares
-`fp8`: `linear: fp8` and `attention.backend: fp8` pass config validation for it. The attention backend was not part of that
-check, and `mx` stays undeclared, so `linear: mxfp8` and `linear: mxfp4` are still refused. For Mochi-1 the gradient
+`fp8`: `linear: fp8` passes config validation for it. The attention backend was not part of that check, so
+`attention.backend: fp8` is refused for FLUX.2 at setup (the model refuses it, before any weights are read) until a gate
+covers FP8 attention; `attention.backend: flash` and `sdpa` are accepted, and the linears can stay FP8. `mx` stays
+undeclared, so `linear: mxfp8` and `linear: mxfp4` are still refused. For Mochi-1 the gradient
 cosines passed and the loss check failed: the BF16 reference itself diverges on the tiny Mochi-1 at the check's learning
 rate, so that check cannot be read for it at that rate. At a lower learning rate, where the reference is stable, the
 tensorwise FP8 loss gap was above the check's tolerance (the BF16 run was not repeated, so no noise floor was measured),
@@ -138,4 +140,4 @@ Preset: `primus/configs/models/diffusion/mochi_diffusers.yaml` (`model.name: moc
 ## Not validated
 
 Ring CP; Ulysses 4 and full-size context parallelism of FLUX.2 on GPUs; convergence and fit on real data; an FP8
-capability for Mochi-1, and FP8 attention for FLUX.2; the sync-free limit and any performance.
+capability for Mochi-1, and FP8 attention for FLUX.2 (refused at setup); the sync-free limit and any performance.

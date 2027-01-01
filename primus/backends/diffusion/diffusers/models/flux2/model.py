@@ -60,8 +60,10 @@ class PrimusFlux2Transformer(PrimusDiffusionModel, Flux2Transformer2DModel):
     # (only the backward of ``compute_log_probs`` that starts outside autocast is refused, ``check_backward_outside_autocast``); ring,
     # Ulysses 4 on GPUs and full-size runs are not validated. ``lora``: PEFT on the diffusers linears (CPU-tested).
     # ``fp8``: the block-linear swap (``quant_filters``) is CPU-tested with a fake backend, and the gradient and loss
-    # check against the real Primus-Turbo FP8 linear passed on a tiny Klein-config model on GPUs. ``mx``, ``tp``,
-    # ``pp``, ``varlen``: not declared.
+    # check against the real Primus-Turbo FP8 linear passed on a tiny Klein-config model on GPUs. That check did not
+    # run FP8 attention, so ``primus_diffusion_attention.backend: fp8`` is refused for this model
+    # (:meth:`_refuse_fp8_attention`) although the ``fp8`` flag is declared. ``mx``, ``tp``, ``pp``, ``varlen``: not
+    # declared.
     capabilities = Capabilities(
         cp=True,
         fp8=True,
@@ -70,6 +72,28 @@ class PrimusFlux2Transformer(PrimusDiffusionModel, Flux2Transformer2DModel):
     # No ``primus_diffusion_validation.decode`` family: ``flux`` is the FLUX.1 pipeline's decode (a 16-channel VAE on
     # unpacked latents), while FLUX.2's latents are patchified 4x wider with the batch-norm statistics kept in the VAE.
     validation_decode_families = ()
+
+    @staticmethod
+    def _refuse_fp8_attention() -> None:
+        """Refuse ``primus_diffusion_attention.backend: fp8``: the ``fp8`` capability covers the FP8 linears, and no
+        gradient or loss check has run FP8 attention on FLUX.2 (the check that declared the capability ran the linears
+        only). Until one does, the request fails at setup instead of training on an unchecked kernel."""
+        from primus.backends.diffusion.diffusers.attention import (
+            turbo as attention_turbo,
+        )
+
+        if attention_turbo.configured_backend() == "fp8":
+            raise ValueError(
+                "FLUX.2 does not support primus_diffusion_attention.backend: fp8: the FP8 linears (linear: fp8) are "
+                "checked for this model, FP8 attention is not, and no gradient or loss check covers it yet. Use "
+                "primus_diffusion_attention.backend: flash or sdpa (the linears can stay FP8)."
+            )
+
+    def set_attention_backend(self, backend, *args, **kwargs):
+        """Refuse the FP8 attention backend (the attention build hook selects it through ``set_attention_backend``, with
+        the diffusers name of the Turbo entry), then let diffusers select the backend."""
+        self._refuse_fp8_attention()
+        return super().set_attention_backend(backend, *args, **kwargs)
 
     def check_backward_outside_autocast(self, ulysses_degree, ring_degree=1, autocast_dtype=None):
         """Refuse a backward outside autocast for context parallelism with fp32 block parameters, bf16 autocast and the
@@ -228,6 +252,7 @@ class PrimusFlux2Transformer(PrimusDiffusionModel, Flux2Transformer2DModel):
           random-init model, with an optional ``seed`` for the draw. Klein shapes are not preset here: read them from
           the released ``transformer/config.json`` and pass them as ``arch``.
         """
+        cls._refuse_fp8_attention()  # before any weights are read
         path = config.get("load_from_pretrained_path")
         if path:
             given = [k for k in ("arch", "seed") if k in config]
