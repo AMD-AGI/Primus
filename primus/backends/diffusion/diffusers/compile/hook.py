@@ -126,7 +126,8 @@ def apply_compile(model: Any, cfg: CompileConfig, lora: bool = False) -> Any:
     """``lora``: the model has LoRA that the options do not say (an engine built directly with ``EngineConfig(lora=...)``)."""
     from primus.backends.diffusion.diffusers.distributed import selective_ac
 
-    # a keep key with LoRA needs Inductor options that keep a kept output intact (the logged kwargs show them)
+    # a keep key with LoRA needs Inductor options that keep a kept output intact (the logged kwargs show them); the user's
+    # ``options`` (``cfg.compile_kwargs()``) are the caller's: the helper only fills in what the caller left unset
     kwargs = selective_ac.kept_output_compile_kwargs(cfg.compile_kwargs(), lora=lora)
     layers = moe_layers(model)
     if layers:

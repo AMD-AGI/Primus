@@ -283,3 +283,23 @@ def test_trainer_setup_refuses_a_compile_mode_with_a_keep_key_and_lora(fresh_opt
         DiffusersTrainer._validate_run_options(args)
     load(KEEP_KEYS[0])
     DiffusersTrainer._validate_run_options(args)  # without a mode it passes
+
+
+def test_a_user_compile_option_survives_next_to_the_kept_output_options(fresh_options):
+    """``primus_diffusion_compile.options`` reaches ``apply_compile`` as ``cfg.compile_kwargs()["options"]``: the kept-output options fill in what
+    the user left unset, and a value the user set (here ``allow_buffer_reuse: true``) wins, also for a MoE model whose blocks get ``fullgraph=False``.
+    """
+    user = {"allow_buffer_reuse": True, "combo_kernels": True}
+    load(KEEP_KEYS[0], compile_cfg={"options": user})
+    expected = {"allow_buffer_reuse": True, "combo_kernels": True, "inplace_buffers": False}
+    calls = compiled_with(Toy())
+    assert len(calls) == 2 and all(call["options"] == expected for call in calls)
+
+    class MoeToy(Toy):
+        def ep_plan(self):
+            return [self.blocks[0]]
+
+    calls = compiled_with(MoeToy())
+    assert len(calls) == 2 and all(
+        call["options"] == expected and call["fullgraph"] is False for call in calls
+    )
