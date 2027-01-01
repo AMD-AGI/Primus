@@ -678,9 +678,11 @@ python -m primus.backends.diffusion.diffusers.resilience.restart --output-dir <t
     --max-restarts 5 [--backoff-s 30] -- torchrun --nproc_per_node=8 ... <your usual command>
 ```
 
-Before each launch it renames any `step_N` without a complete checkpoint (`COMPLETE`, `.metadata`,
-`trainer_state.pt`) to `step_N.partial` and relaunches; the trainer resumes from the newest complete step by itself
-(`checkpoint.resume`, default true; `step_N.resave` and `step_N.deleting`, which the end-of-run save after a rollback leaves only if it is interrupted, are not touched by the wrapper: the trainer settles them at its start). `{latest}` and `{step}` in the command are replaced for launchers that take a
+Before each launch it first finishes or discards what an interrupted end-of-run save after a rollback left (`step_N.resave`
+and `step_N.deleting`: a complete `step_N.resave` whose `step_N` is gone is put in place, any other one is removed, as the
+trainer does at its start), so a run killed between the two renames of that swap counts as having its checkpoint; then it
+renames any `step_N` without a complete checkpoint (`COMPLETE`, `.metadata`, `trainer_state.pt`) to `step_N.partial` and
+relaunches; the trainer resumes from the newest complete step by itself (`checkpoint.resume`, default true). `{latest}` and `{step}` in the command are replaced for launchers that take a
 resume path. It stops on exit 0, or after `--max-restarts` *consecutive* relaunches that did not reach a newer
 checkpoint (a relaunch that does resets the count); `--target-step` ends the chain once the run has finished at that
 step: a complete checkpoint at it and a `run_summary.json` that records at least that many steps (the summary is
