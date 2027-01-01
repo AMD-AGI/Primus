@@ -743,7 +743,7 @@ and logs one warning at setup, naming it, so a recipe that does not do what its 
 step callback (`quantization/schedule.py`): a pure function of the step, so it survives resume; steps `0 .. N-1` run
 MXFP4. Only today's Turbo ops are used, so the reference recipe (MXFP6/8 forward, MXFP4 backward) waits for a Turbo op with per-pass precision.
 
-Opting a model in: set `capabilities.fp8` (fp8) and/or `capabilities.mx` (mxfp8, mxfp4) **and override
+Opting a model in: set `capabilities.fp8` (fp8) and/or `capabilities.mx` (mxfp8, mxfp4; `mx_formats=("mxfp8",)` with `mx=True` declares mxfp8 only, and the default `None` every MX format) **and override
 `quant_filters()`** (the hook refuses a model that inherits the default, which would swap every linear). Exclude
 the timestep, text and condition embedders, modulation/AdaLN linears (`*norm*`, `*_mod*`), `proj_out`/`norm_out`
 and anything whose input is one vector per sample. Linears whose in/out features are not aligned (16 for fp8, 32
@@ -760,7 +760,7 @@ rowwise|blockwise` fails in `setup()` (`Precision.from_options`) with a "not sup
 attention 100, quantization 200, LoRA 250, context parallelism 260, activation checkpointing 300, FSDP 400.
 What the options ask for is checked at `setup()` against the model's declared capabilities: every registered
 build hook may implement `capability_requests(config)` (quantization: `fp8` needs `capabilities.fp8`, `mxfp8` and `mxfp4`
-need `capabilities.mx`, an MXFP4 band in `tw_fp8` also `fp8`; attention: backend `fp8` needs `capabilities.fp8`) and the trainer
+need `capabilities.mx` and the format in `capabilities.mx_formats`, an MXFP4 band in `tw_fp8` also `fp8`; attention: backend `fp8` needs `capabilities.fp8`) and the trainer
 merges them, so a model that declares nothing refuses every low-precision mode before any weight is loaded.
 No hook may use order 250: it is the engine's LoRA slot. The swapped linears keep their
 `state_dict` keys, so a checkpoint holds only the trainable tensors (the adapter and the optimizer state under LoRA)

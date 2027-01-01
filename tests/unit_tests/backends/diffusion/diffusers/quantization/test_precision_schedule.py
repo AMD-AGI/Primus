@@ -224,13 +224,28 @@ def test_combinations_that_need_per_pass_precision_or_are_malformed_are_refused(
 def test_allowed_switch_pairs_and_capability_requests():
     load(**SWITCH)
     p = prec.Precision.from_options()
-    assert p.capability_requests() == {"fp8": True, "mx": True}  # the switched forward runs FP8 kernels
+    assert p.capability_requests() == {
+        "fp8": True,
+        "mx": True,
+        "mxfp8": False,
+        "mxfp4": True,
+    }  # the switched forward runs FP8 kernels
     load(linear="mxfp4", mxfp4_backward="bf16", fprop_switch_step=3, fprop_after_switch="bf16")
-    assert prec.Precision.from_options().capability_requests() == {"fp8": False, "mx": True}
+    assert prec.Precision.from_options().capability_requests() == {
+        "fp8": False,
+        "mx": True,
+        "mxfp8": False,
+        "mxfp4": True,
+    }
     load(linear="mxfp8", groups={"text": "mxfp4"}, mxfp4_backward="fp8", fprop_switch_step=3)
     assert prec.Precision.from_options().modes_in_use() == ("mxfp8", "mxfp4")
     load(linear="fp8", groups={"single": "bf16"})
-    assert prec.Precision.from_options().capability_requests() == {"fp8": True, "mx": False}
+    assert prec.Precision.from_options().capability_requests() == {
+        "fp8": True,
+        "mx": False,
+        "mxfp8": False,
+        "mxfp4": False,
+    }
 
 
 def test_new_keys_are_declared_so_a_typo_still_fails(fresh_options):

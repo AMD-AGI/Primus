@@ -10,20 +10,21 @@ they are never ignored.
 
 Model interface version 1. Rows: `model.name` in a config; the diffusers class is the stock class each Primus class extends.
 
-| `model.name` | Primus class | diffusers class | `cp` | `tp` | `ep` | `pp` | `fp8` | `mx` | `lora` | `varlen` | `reference_objective_profiles` |
-|---|---|---|---|---|---|---|---|---|---|---|---|
-| `flux` | `PrimusFluxTransformer` | `FluxTransformer2DModel` | - | - | - | - | yes | yes | yes | - | - |
-| `qwen_image` | `PrimusQwenImageTransformer` | `QwenImageTransformer2DModel` | - | - | - | - | yes | - | yes | - | - |
-| `wan` | `PrimusWanTransformer` | `WanTransformer3DModel` | yes | - | - | - | yes | yes | yes | - | yes |
-| `wan2_2_a14b` | `PrimusWan22A14BTransformer` | `WanTransformer3DModel` | yes | - | - | - | yes | yes | yes | - | - |
+| `model.name` | Primus class | diffusers class | `cp` | `tp` | `ep` | `pp` | `fp8` | `mx` | `mx_formats` | `lora` | `varlen` | `reference_objective_profiles` |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `flux` | `PrimusFluxTransformer` | `FluxTransformer2DModel` | - | - | - | - | yes | yes | all | yes | - | - |
+| `qwen_image` | `PrimusQwenImageTransformer` | `QwenImageTransformer2DModel` | - | - | - | - | yes | - | - | yes | - | - |
+| `wan` | `PrimusWanTransformer` | `WanTransformer3DModel` | yes | - | - | - | yes | yes | all | yes | - | yes |
+| `wan2_2_a14b` | `PrimusWan22A14BTransformer` | `WanTransformer3DModel` | yes | - | - | - | yes | yes | all | yes | - | - |
 
 <!-- END GENERATED: capabilities -->
 
 Column meaning (`primus/backends/diffusion/diffusers/interface.py`, `Capabilities`): `cp` context parallelism (Ulysses /
 ring, `parallelism.sp_size`), `tp` tensor parallelism, `ep` expert parallelism, `pp` pipeline parallelism, `fp8` FP8
-linears / attention, `mx` MXFP8 / MXFP4 linears, `lora` PEFT LoRA, `varlen` packed variable-length batches,
-`reference_objective_profiles` the `wan_reference` objective profile (Wan 2.1 T2V only). A column with no `yes` row is a
-declared slot nobody fills yet.
+linears / attention, `mx` MXFP8 / MXFP4 linears, `mx_formats` the MX formats `mx` covers (`all` unless the model lists
+them: `mx` with `mx_formats=("mxfp8",)` is MXFP8 only), `lora` PEFT LoRA, `varlen` packed variable-length batches,
+`reference_objective_profiles` the `wan_reference` objective profile (Wan 2.1 T2V only). A column that is `-` in every row
+is a declared slot nobody fills yet.
 
 ## Features every model has (not capability-gated)
 

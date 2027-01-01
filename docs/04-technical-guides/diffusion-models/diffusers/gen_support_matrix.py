@@ -11,7 +11,8 @@
 
 The block sits between the BEGIN / END markers in ``support_matrix.md``; text outside it is hand-written. One row per
 registered model name, one column per ``Capabilities`` field (a field added to the dataclass appears as a new column).
-A cell is ``yes`` when the model declares it and ``-`` when it does not: a declaration is a promise that the config
+A cell is ``yes`` when the model declares it and ``-`` when it does not (the ``mx_formats`` cell lists the MX formats the
+model declares, ``all`` when ``mx`` carries no allow-list): a declaration is a promise that the config
 validator accepts the request, not a performance or convergence claim (see the evidence section of the page).
 Run it from the repository root, with the diffusers pins importable.
 """
@@ -34,11 +35,22 @@ def render() -> str:
     from primus.backends.diffusion.diffusers.interface import (
         INTERFACE_VERSION,
         Capabilities,
+        declared_mx_formats,
     )
 
     components.load_all(strict=True)
     models.load_all(strict=True)
     fields = [f.name for f in dataclasses.fields(Capabilities)]
+
+    def cell(caps, name: str) -> str:
+        if name == "mx_formats":
+            return (
+                "-"
+                if not caps.mx
+                else "all" if caps.mx_formats is None else ", ".join(declared_mx_formats(caps))
+            )
+        return "yes" if getattr(caps, name) else "-"
+
     lines = [
         BEGIN,
         "",
@@ -51,7 +63,7 @@ def render() -> str:
     for name in registry.registered_names():
         reg = registry.get_by_name(name)
         caps = reg.primus_cls.capabilities
-        cells = " | ".join("yes" if getattr(caps, n) else "-" for n in fields)
+        cells = " | ".join(cell(caps, n) for n in fields)
         lines.append(f"| `{name}` | `{reg.primus_cls.__name__}` | `{reg.diffusers_cls.__name__}` | {cells} |")
     lines += ["", END]
     return "\n".join(lines)
