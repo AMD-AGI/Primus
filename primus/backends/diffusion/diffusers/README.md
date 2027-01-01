@@ -497,9 +497,12 @@ saves that checkpoint step again before it exports, with the data position past 
 generators reseeded as the rollback left them, so a resume does not replay the window that caused the rollback. The new
 state is written beside the old directory, into `step_N.resave`, and swapped in when complete: `step_N` is renamed to
 `step_N.deleting`, `step_N.resave` to `step_N`, the directory is flushed, the old copy removed. The old checkpoint stays
-the newest complete one until then, so a crash in the write or in the swap leaves one complete checkpoint to resume, and
-the next start (before it picks the newest checkpoint) puts a complete `step_N.resave` whose `step_N` is gone in place and
-removes every other `.resave` and `.deleting`; no loader, retention pass or restart wrapper matches those names.
+the newest complete one until then, so a crash in the write or in the swap leaves one complete checkpoint to resume. The
+next start that resumes (`checkpoint.resume` on, as it is by default, or under the restart wrapper, which settles before
+every launch) puts a complete `step_N.resave` whose `step_N` is gone in place and removes every other `.resave` and
+`.deleting`, before it picks the newest checkpoint; a start with `checkpoint.resume: false` outside the wrapper leaves
+them. No loader, retention pass or restart wrapper takes one of these directories for a checkpoint: the retention pass
+sweeps a leftover `.deleting`, and the wrapper settles both names.
 `checkpoint.final_save: false` skips this save along with the rest of the end-of-run work: the run then ends with the old
 directory, and a resume replays the dropped window.
 
