@@ -42,6 +42,19 @@ CLAIMS = dict(
 )
 
 
+@pytest.fixture(autouse=True)
+def _no_launcher_variables(monkeypatch):
+    """The code falls back to these variables; a shell that exports them must not change a test."""
+    for name in (
+        "MLLOG_OUTPUT_FILE",
+        "MLLOG_SUBMISSION_ORG",
+        "MLLOG_SUBMISSION_DIVISION",
+        "MLLOG_SUBMISSION_PLATFORM",
+        "RANK",
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+
 @pytest.fixture
 def mllog(monkeypatch):
     recorder = install_recording_mllog(monkeypatch)

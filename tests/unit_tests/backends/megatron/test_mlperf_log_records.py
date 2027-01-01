@@ -112,6 +112,17 @@ class TestBlockAcrossEvaluations:
         assert keys[-1] == "block_start" and keys.count("block_start") == 2
         assert mllog.metadata("block_start")[-1] == {"samples_count": 512 * 512}
 
+    def test_the_block_reopens_after_an_accuracy_evaluation_that_ends_nothing(self, mllog, monkeypatch):
+        mt, megatron_args = _run_logger(monkeypatch, loss=0.9, mlperf_target_accuracy=0.9)
+        megatron_args._eval_accuracy = 0.5  # below the target: the run carries on
+        _start_the_run(mt)
+
+        _evaluate_at(mt, 512)
+
+        keys = mllog.keys()
+        assert keys[-1] == "block_start" and keys.count("block_start") == 2
+        assert mllog.metadata("block_start")[-1] == {"samples_count": 512 * 512}
+
     def test_the_block_reopens_when_the_loss_could_not_be_read(self, mllog, monkeypatch):
         """Training carries on, so it must not run outside any block."""
         mt, _ = _run_logger(monkeypatch)  # the evaluation reports nothing to extract a loss from
@@ -150,12 +161,12 @@ class TestTerminalRunStop:
     def test_the_step_is_not_read_from_the_index_of_the_step_about_to_run(self, mllog, monkeypatch):
         mt, megatron_args = _run_logger(monkeypatch)
         _start_the_run(mt)
-        megatron_args.curr_iteration = 0  # what Megatron holds while the first step runs
-        megatron_args.consumed_train_samples = 0
+        megatron_args.curr_iteration = 2  # the index of the last step to start; three have run
+        megatron_args.consumed_train_samples = 3 * 512
 
         patches.patch_mlperf_terminal_run_stop(_make_ctx(mlperf_mode=True))
 
-        assert mllog.metadata("run_stop")[0]["step"] == 0
+        assert mllog.metadata("run_stop")[0]["step"] == 3
 
     def test_the_loggers_own_count_stands_in_when_the_consumed_samples_cannot_be_read(
         self, mllog, monkeypatch
