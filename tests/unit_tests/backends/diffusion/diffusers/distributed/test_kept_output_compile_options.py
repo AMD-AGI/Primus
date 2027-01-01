@@ -73,6 +73,7 @@ def test_other_cases_leave_the_arguments_alone(fresh_options, case):
 
 
 def test_ffn_down_fused_keeps_the_block_output_and_adds_nothing(fresh_options):
+    """Setup refuses ``ffn_down_fused`` with LoRA (its FFN-down weight is frozen): this checks the option logic only."""
     options.load(
         {
             SEC: {"activation_checkpointing": True},

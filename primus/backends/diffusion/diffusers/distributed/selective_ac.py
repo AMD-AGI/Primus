@@ -87,7 +87,9 @@ def _warn(message: str) -> None:
 
 
 #: The keys that keep an output the block computes in the middle of its compiled graph. ``ffn_down_fused`` is not one of
-#: them: the output it keeps is the block's own output, which the compiled graph returns and never reuses.
+#: them: the output it keeps is the block's own output, which the compiled graph returns and never reuses. Setup refuses
+#: ``ffn_down_fused`` with LoRA, so the two never meet in a run; with that refusal bypassed on a GPU, no kept output was
+#: overwritten in the compiled block either.
 KEPT_OUTPUT_KEYS = (KEEP_ATTENTION_KEY, KEEP_FFN_UP_KEY)
 LORA_RANK_KEY = "primus_diffusion_lora.rank"
 #: Inductor settings that stop it from writing over a kept output, see :func:`kept_output_compile_kwargs`
