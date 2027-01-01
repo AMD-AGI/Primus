@@ -243,7 +243,8 @@ class TrainerLoop:
 
         ``resave``: ``step_N`` exists and is complete, and stays so while the new state is written beside it, into
         ``step_N.resave`` (a name no loader, retention pass or wrapper matches). The caller waits for the save and then
-        calls :meth:`finish_resave`, which puts the new directory in place of the old one.
+        calls :meth:`finish_resave`, which puts the new directory in place of the old one and then fires
+        ``on_checkpoint`` (a re-save fires it once, when ``step_N`` holds the new state, not here).
 
         Retention keeps ``keep_last_n`` complete checkpoints. A synchronous save is complete when it returns, so the
         policy is applied right after it and the directory holds ``keep_last_n`` checkpoints. An async save is still
@@ -269,7 +270,8 @@ class TrainerLoop:
             in_flight = getattr(self.engine, "_pending_checkpoint", None) is not None
             if not in_flight:  # a synchronous save is COMPLETE already
                 self.prune_checkpoints()
-        self.ext.fire("on_checkpoint", self, self.step, path)
+        if not resave:  # a re-save fires it from finish_resave, when the path holds the new state
+            self.ext.fire("on_checkpoint", self, self.step, path)
         return path
 
     def _census_mark(self) -> None:
@@ -349,9 +351,14 @@ class TrainerLoop:
     def finish_resave(self) -> None:
         """Put the complete ``step_N.resave`` (see ``save(resave=True)``, after :meth:`wait_for_saves`) in the place of
         ``step_N``: the old directory is renamed aside, the new one renamed into place, the directory flushed, the old
-        one removed. A crash at any point leaves one complete checkpoint; the next start finishes the swap."""
+        one removed. A crash at any point leaves one complete checkpoint; the next start finishes the swap. Fires
+        ``on_checkpoint`` with ``step_N`` once the new directory is in place (the hook :meth:`save` holds back for a
+        re-save)."""
         if self.output_dir:
             self._rank0_then_barrier(lambda: swap_resave(self.output_dir, self.step))
+            self.ext.fire(
+                "on_checkpoint", self, self.step, os.path.join(self.output_dir, f"step_{self.step}")
+            )
 
     def _agreed_latest(self) -> Optional[str]:
         """The newest complete checkpoint as rank 0 sees it, broadcast so every rank loads the same one. Rank 0 first

@@ -25,7 +25,10 @@ from primus.backends.diffusion.diffusers.engine import DiffusersEngine  # noqa: 
 from primus.backends.diffusion.diffusers.objectives.flow_matching import (  # noqa: E402
     FlowMatchingObjective,
 )
-from primus.backends.diffusion.diffusers.protocols import ExtensionPoints  # noqa: E402
+from primus.backends.diffusion.diffusers.protocols import (  # noqa: E402
+    BaseStepCallback,
+    ExtensionPoints,
+)
 from primus.backends.diffusion.diffusers.resilience import retention  # noqa: E402
 from primus.backends.diffusion.diffusers.trainer import (  # noqa: E402
     CallableSource,
@@ -258,6 +261,22 @@ def test_a_re_save_with_async_saves_is_swapped_in_once_it_is_complete(tmp_path, 
     assert targets[-1] == "step_4.resave"  # the async writer ran for the re-save
     assert _listing(tmp_path) == ["step_4"] and (tmp_path / "step_4" / "COMPLETE").exists()
     assert _resumed_position(tmp_path, keep=1) == (4, 5)
+
+
+def test_the_checkpoint_hook_of_a_re_save_fires_once_when_the_new_state_is_in_place(tmp_path):
+    """``on_checkpoint`` gets ``step_4`` after the swap, not while ``step_4`` still holds the old state."""
+    calls = []
+
+    class Hook(BaseStepCallback):
+        def on_checkpoint(self, trainer, step, path):
+            calls.append((step, os.path.basename(path), _listing(tmp_path)))
+
+    ext = ExtensionPoints()
+    ext.add_step_callback(Hook())
+    ext.add_step_guard(RollbackThen("stop"))
+    _loop(tmp_path, ext, SkippingSource(make_batch), keep=1).run(resume=False)
+    assert [c[:2] for c in calls] == [(2, "step_2"), (4, "step_4"), (4, "step_4")]
+    assert calls[-1][2] == ["step_4"]  # the re-save's call: no side directory left, the new state in place
 
 
 def test_a_re_save_that_finishes_leaves_one_directory_and_the_new_state(tmp_path):
