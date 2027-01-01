@@ -266,6 +266,23 @@ def test_setup_refuses_fp32_with_a_custom_attention_backend_before_the_model_loa
         _trainer(args).setup()
 
 
+def test_setup_refuses_fp32_autocast_with_bf16_parameter_storage_before_the_model_loads(
+    tmp_path, fresh_options, tiny_source
+):
+    args = _args(
+        tmp_path,
+        **{
+            SECTION: {"autocast_dtype": "fp32"},
+            **SDPA,
+            "primus_diffusion_parallel": {"param_dtype": "bfloat16"},
+        },
+    )
+    with pytest.raises(
+        ValueError, match=r"autocast_dtype=fp32 with primus_diffusion_parallel\.param_dtype=bfloat16"
+    ):
+        _trainer(args).setup()
+
+
 # ------------------------------------------------------------------ the perf policy and fp32
 @pytest.fixture
 def declared(fresh_options):
