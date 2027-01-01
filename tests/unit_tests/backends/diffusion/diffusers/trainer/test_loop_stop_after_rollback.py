@@ -239,6 +239,27 @@ def _resumed_position_after_run(out, keep):
     return _resumed_position(out, keep)
 
 
+def test_a_re_save_with_async_saves_is_swapped_in_once_it_is_complete(tmp_path, monkeypatch):
+    """The write is staged and finishes in the background: ``step_4`` is replaced only after ``wait_for_saves``."""
+    import torch.distributed.checkpoint as dcp
+
+    targets, real = [], dcp.async_save
+
+    def async_save(state, *, checkpoint_id=None, **kwargs):
+        targets.append(os.path.basename(checkpoint_id))
+        return real(state, checkpoint_id=checkpoint_id, **kwargs)
+
+    monkeypatch.setattr(dcp, "async_save", async_save)
+    ext = ExtensionPoints()
+    ext.add_step_guard(RollbackThen("stop"))
+    loop = _loop(tmp_path, ext, SkippingSource(make_batch), keep=1)
+    loop.engine.async_checkpoint = True
+    loop.run(resume=False)
+    assert targets[-1] == "step_4.resave"  # the async writer ran for the re-save
+    assert _listing(tmp_path) == ["step_4"] and (tmp_path / "step_4" / "COMPLETE").exists()
+    assert _resumed_position(tmp_path, keep=1) == (4, 5)
+
+
 def test_a_re_save_that_finishes_leaves_one_directory_and_the_new_state(tmp_path):
     _run_to_the_stop(tmp_path, keep=1)
     assert _listing(tmp_path) == ["step_4"] and (tmp_path / "step_4" / "COMPLETE").exists()
