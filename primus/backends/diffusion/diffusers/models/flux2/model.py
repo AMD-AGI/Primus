@@ -62,11 +62,15 @@ class PrimusFlux2Transformer(PrimusDiffusionModel, Flux2Transformer2DModel):
     # ``fp8``: the block-linear swap (``quant_filters``) is CPU-tested with a fake backend, and the gradient and loss
     # check against the real Primus-Turbo FP8 linear passed on a tiny Klein-config model on GPUs. That check did not
     # run FP8 attention, so ``primus_diffusion_attention.backend: fp8`` is refused for this model
-    # (:meth:`_refuse_fp8_attention`) although the ``fp8`` flag is declared. ``mx``, ``tp``, ``pp``, ``varlen``: not
-    # declared.
+    # (:meth:`_refuse_fp8_attention`) although the ``fp8`` flag is declared. ``mx`` with ``mx_formats=("mxfp8",)``: MXFP8
+    # linears only. The same check through the real MXFP8 linear passed on that model; no check has run MXFP6 or MXFP4 on
+    # it, so a recipe that runs a GEMM in either is refused (``linear: mxfp4``, ``linear: mxfp6``, the MXFP4 backward of an
+    # MXFP6 linear, a group). ``tp``, ``pp``, ``varlen``: not declared.
     capabilities = Capabilities(
         cp=True,
         fp8=True,
+        mx=True,
+        mx_formats=("mxfp8",),
         lora=True,
     )
     # No ``primus_diffusion_validation.decode`` family: ``flux`` is the FLUX.1 pipeline's decode (a 16-channel VAE on

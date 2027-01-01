@@ -75,25 +75,53 @@ def test_registered_and_capabilities():
     assert registry.lookup(Flux2Transformer2DModel).name == "flux2"
     m = tiny()
     caps = PrimusFlux2Transformer.capabilities
-    assert caps.cp and caps.fp8 and caps.lora
-    registry.validate_requests(m, {"cp": 2, "fp8": True, "lora": True})
-    for unsupported in ({"mx": True}, {"tp": 2}, {"ep": 2}):
+    assert caps.cp and caps.fp8 and caps.lora and caps.mx and caps.mx_formats == ("mxfp8",)
+    registry.validate_requests(m, {"cp": 2, "fp8": True, "mx": True, "mxfp8": True, "lora": True})
+    for unsupported in ({"mxfp4": True}, {"mxfp6": True}, {"tp": 2}, {"ep": 2}):
         with pytest.raises(registry.RegistryError):
             registry.validate_requests(m, unsupported)
-    assert not (caps.mx or caps.tp or caps.ep or caps.pp or caps.varlen)
+    assert not (caps.tp or caps.ep or caps.pp or caps.varlen)
     assert not caps.reference_objective_profiles
 
 
-def test_fp8_is_declared_and_mx_is_not():
-    """``fp8`` (the linears) is declared; the fp8 swap runs on the model's own capabilities, and an MX linear request
-    still names the missing capability. The attention backend ``fp8`` is refused separately (below)."""
+def test_fp8_and_mxfp8_are_declared_and_the_other_mx_formats_are_not():
+    """``fp8`` (the linears) and ``mx`` with ``mx_formats=("mxfp8",)`` (MXFP8 linears only) are declared; the swaps run on
+    the model's own capabilities, and a request for MXFP4 or MXFP6 names the format and what the model declares. The
+    attention backend ``fp8`` is refused separately (below)."""
     registry.validate_requests(PrimusFlux2Transformer, {"fp8": True})
+    registry.validate_requests(
+        PrimusFlux2Transformer, {"mx": True, "mxfp8": True}
+    )  # what an MXFP8 recipe asks for
     swapped, _ = bc.fp8_swap(tiny(), declare_fp8=False)  # no capability patched in: the declaration is enough
     assert swapped
-    with pytest.raises(
-        registry.RegistryError, match=r"does not declare support for: mx \(declares: cp, fp8, lora\)"
-    ):
-        registry.validate_requests(PrimusFlux2Transformer, {"mx": True})
+    for fmt in ("mxfp4", "mxfp6"):
+        with pytest.raises(
+            registry.RegistryError,
+            match=rf"does not declare support for: {fmt} \(mx_formats: mxfp8\) \(declares: cp, fp8, mx, mx_formats, lora\)",
+        ):
+            registry.validate_requests(PrimusFlux2Transformer, {"mx": True, "mxfp8": True, fmt: True})
+
+
+def test_an_mxfp8_recipe_is_accepted_and_an_mxfp4_recipe_is_refused_by_the_precision_hook():
+    """Through ``apply_precision``, with the fake backend: an MXFP8 recipe swaps the block linears, and an MXFP4 recipe (as
+    ``linear`` or as a group) is refused, naming the format it runs and the one FLUX.2 declares."""
+    from primus.backends.diffusion.diffusers import options
+
+    refusal = (
+        r"runs MX GEMMs in mxfp4, and capabilities\.mx_formats of PrimusFlux2Transformer declares mxfp8 only"
+    )
+    try:
+        options.load({"primus_diffusion_precision": {"linear": "mxfp8"}})
+        report = bc.apply_precision(tiny(), bc.prec.Precision.from_options(), bc.FakeBackend())
+        assert report.total > 0
+        options.load({"primus_diffusion_precision": {"linear": "mxfp4"}})
+        with pytest.raises(ValueError, match=refusal):
+            bc.apply_precision(tiny(), bc.prec.Precision.from_options(), bc.FakeBackend())
+        options.load({"primus_diffusion_precision": {"linear": "mxfp8", "groups": {"*blocks.0*": "mxfp4"}}})
+        with pytest.raises(ValueError, match=refusal):
+            bc.apply_precision(tiny(), bc.prec.Precision.from_options(), bc.FakeBackend())
+    finally:
+        options.reset_for_tests()
 
 
 def test_the_fp8_attention_backend_is_refused_while_the_fp8_linears_stay_declared(fresh_options, monkeypatch):
