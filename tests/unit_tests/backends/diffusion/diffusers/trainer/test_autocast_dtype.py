@@ -162,6 +162,25 @@ def test_the_flux_mlperf_objective_is_in_the_table_and_refused_at_setup(fresh_op
     Precision.from_options().validate_autocast_compat()  # another objective is not refused
 
 
+def test_bf16_parameter_storage_is_in_the_table_and_refused_with_fp32_autocast(fresh_options):
+    # ``param_dtype: bfloat16`` stores the parameters in bf16 and runs no autocast: ``autocast_dtype: fp32`` would be
+    # ignored silently, so the pair is refused. The key belongs to another component; where it is not declared the row is inert.
+    assert ("primus_diffusion_parallel.param_dtype", "bfloat16") in {row[:2] for row in BF16_AUTOCAST_ONLY}
+    parallel = "primus_diffusion_parallel"
+    fresh_options.load({SECTION: {"autocast_dtype": "fp32"}, **SDPA, parallel: {"param_dtype": "bfloat16"}})
+    with pytest.raises(
+        ValueError,
+        match=r"autocast_dtype=fp32 with primus_diffusion_parallel\.param_dtype=bfloat16.*param_dtype: float32",
+    ):
+        Precision.from_options().validate_autocast_compat()
+    # fp32 compute over fp32 storage, and bf16 storage with bf16 autocast (no autocast runs), are not refused
+    for autocast, storage in (("fp32", "float32"), ("bf16", "bfloat16")):
+        fresh_options.load(
+            {SECTION: {"autocast_dtype": autocast}, **SDPA, parallel: {"param_dtype": storage}}
+        )
+        Precision.from_options().validate_autocast_compat()
+
+
 def test_a_listed_option_that_is_off_does_not_refuse(fresh_options):
     fresh_options.load(
         {

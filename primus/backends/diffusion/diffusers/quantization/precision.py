@@ -37,8 +37,8 @@ Torch-free, so the choices are validated (and a typo fails) before Primus-Turbo 
 ``eval_precision``    ``same`` (default) | ``bf16``: forward precision of the quantized linears in ``eval()`` mode
 ``autocast_dtype``    ``bf16`` (default) | ``fp32``: the compute dtype over the fp32 master weights; ``fp32`` turns
                       autocast off (fp32 compute). Refused with a low-precision linear (they quantize bf16
-                      activations) and, at setup, with the options that need bf16 autocast
-                      (:meth:`Precision.validate_autocast_compat`)
+                      activations) and, at setup, with the options that need bf16 autocast and with bf16 parameter
+                      storage, which runs no autocast (:meth:`Precision.validate_autocast_compat`)
 
 Capabilities a mode needs: ``fp8`` -> ``fp8``; ``mxfp8`` and ``mxfp4`` -> ``mx`` and the format itself in the model's
 ``mx_formats`` (a model that declares ``mx`` alone covers every MX format). An ``mxfp4`` linear whose backward runs in
@@ -119,6 +119,12 @@ BF16_AUTOCAST_ONLY = (
     ("primus_diffusion_flux.fused_gelu", True, _FLUX_FUSED_WHY),
     ("primus_diffusion_flux.fused_adaln", True, _FLUX_FUSED_WHY),
     ("primus_diffusion_flux.fused_adaln_dual", True, _FLUX_FUSED_WHY),
+    (
+        "primus_diffusion_parallel.param_dtype",
+        "bfloat16",
+        "bf16 parameter storage computes in bf16 and runs no autocast, so fp32 compute cannot happen "
+        "(fp32 compute needs param_dtype: float32)",
+    ),
 )
 
 #: Every Turbo FP8 GEMM works on multiples of 16 (the MFMA tile); MXFP8 scales blocks of 32 along K.
