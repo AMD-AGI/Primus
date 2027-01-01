@@ -160,7 +160,7 @@ def test_the_micro_batches_are_the_accumulation_steps():
         (
             {},
             {"primus_diffusion_parallel": {"keep_ffn_up_outputs": True, "activation_checkpointing": True}},
-            "keep_self_attention_outputs",
+            "keep_ffn_up_outputs",
         ),
     ],
 )
