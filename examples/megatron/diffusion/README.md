@@ -144,7 +144,8 @@ primus-cli direct -- data diffusion-ingest \
 
 # Step 2: Train (configs already set vae_latent_mode: resample, vae_scale: 0.3611, vae_shift: 0.1159)
 # `primus-cli container` forwards only variables with the prefixes PRIMUS_, NCCL_, RCCL_, GLOO_, IONIC_ and
-# HIPBLASLT_, so with it pass the MLLOG_* and MLPERF_* variables below with --env.
+# HIPBLASLT_, and those named with --env or in the container config's options.env, so with it pass the
+# MLLOG_* and MLPERF_* variables below that way.
 export MLLOG_SUBMISSION_ORG=<organization> MLLOG_SUBMISSION_DIVISION=closed \
        MLLOG_SUBMISSION_PLATFORM=<system> MLLOG_CONFIG_FILENAME=<configuration file name> \
        MLPERF_CACHE_CLEARED=false MLLOG_OUTPUT_FILE=<result file>
