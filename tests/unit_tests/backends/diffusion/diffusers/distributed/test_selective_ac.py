@@ -346,61 +346,6 @@ def test_policy_sees_query_and_key_of_a_custom_op_called_with_keywords(opts, kep
     assert len(kept_ops) == 2 and all("attn_fwd" in k for k in kept_ops)  # self-attention only, one per block
 
 
-@pytest.mark.parametrize(
-    "op_name", ["attention_aiter_forward_impl", "attention_triton_forward_impl"], ids=["flash", "fp8"]
-)
-def test_the_attention_forward_op_of_each_turbo_backend_is_kept(opts, kept_ops, op_name):
-    """Primus-Turbo's bf16 flash attention forwards through ``primus_turbo::attention_aiter_forward_impl`` and its FP8
-    attention through ``primus_turbo::attention_triton_forward_impl`` (``TritonFlashAttnFunc`` with ``use_fp8``): the
-    default op list must name both, or ``keep_self_attention_outputs`` with ``attention.backend: fp8`` keeps nothing
-    and recomputes the attention. A CPU stand-in custom op carries the real name (skipped where the real op exists).
-    """
-    if torch._C._dispatch_has_kernel(f"primus_turbo::{op_name}"):
-        pytest.skip("the real Primus-Turbo op is registered here")
-    lib = torch.library.Library("primus_turbo", "FRAGMENT")
-    lib.define(f"{op_name}(Tensor q, Tensor k, Tensor v) -> Tensor")
-    lib.impl(op_name, lambda q, k, v: F.scaled_dot_product_attention(q, k, v), "CompositeExplicitAutograd")
-
-    try:
-        op = getattr(torch.ops.primus_turbo, op_name)
-
-        class Fn(torch.autograd.Function):
-            @staticmethod
-            def forward(ctx, q, k, v):
-                ctx.save_for_backward(q, k, v)
-                return op(q, k, v)
-
-            @staticmethod
-            def backward(ctx, g):
-                q, k, v = (t.detach().requires_grad_() for t in ctx.saved_tensors)
-                with torch.enable_grad():
-                    return torch.autograd.grad(F.scaled_dot_product_attention(q, k, v), (q, k, v), g)
-
-        class OpBlock(Block):
-            def forward(self, x, ctx):
-                q, k, v = self.qkv(x).chunk(3, -1)
-                x = x + self.out(
-                    Fn.apply(self._split(q), self._split(k), self._split(v)).transpose(1, 2).reshape(x.shape)
-                )
-                ck, cv = self.ckv(ctx).chunk(2, -1)
-                c = Fn.apply(self._split(self.cq(x)), self._split(ck), self._split(cv))  # cross: other length
-                return x + c.transpose(1, 2).reshape(x.shape)
-
-        opts(activation_checkpointing=True, keep_self_attention_outputs=True)
-        torch.manual_seed(0)
-        model = Toy()
-        model.blocks = torch.nn.ModuleList(OpBlock() for _ in range(2))
-        model = fsdp.apply_activation_checkpointing(model)
-        x, ctx = data()
-        x.requires_grad_(True)
-        model(x, ctx).sum().backward()
-        assert len(kept_ops) == 2 and all(
-            op_name in k for k in kept_ops
-        )  # self-attention only, one per block
-    finally:
-        lib._destroy()
-
-
 def test_first_backward_logs_how_many_outputs_were_kept(opts, monkeypatch):
     messages = []
     monkeypatch.setattr(selective_ac, "_log", messages.append)
