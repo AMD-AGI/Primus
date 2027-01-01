@@ -317,16 +317,29 @@ def load_pipeline(cfg: GenerateConfig):
 
 def load_stock_pipeline(family: str, path: str, dtype: str, device: str, vae_only: bool = False):
     """``FluxPipeline`` / ``WanPipeline`` from ``path`` without the transformer; ``vae_only`` also drops the text
-    encoders (a decode-only user such as validation sampling)."""
+    encoders (a decode-only user such as validation sampling). The text encoders are loaded with
+    :func:`load_pretrained_strict`: stock ``from_pretrained`` initialises a key that the checkpoint lacks at random
+    (and only logs it), so the prompts would be encoded by weights other than the ones that were asked for."""
+    from transformers import CLIPTextModel, T5EncoderModel, UMT5EncoderModel
+
+    from primus.backends.diffusion.diffusers.models._loading import (
+        load_pretrained_strict,
+    )
+
     if family == "flux":
         from diffusers import FluxPipeline as Pipe
 
-        drop = dict(text_encoder=None, text_encoder_2=None) if vae_only else {}
+        encoders = {"text_encoder": CLIPTextModel, "text_encoder_2": T5EncoderModel}
     else:
         from diffusers import WanPipeline as Pipe
 
-        drop = dict(text_encoder=None) if vae_only else {}
-    pipe = Pipe.from_pretrained(path, transformer=None, torch_dtype=getattr(torch, dtype), **drop)
+        encoders = {"text_encoder": UMT5EncoderModel}
+    torch_dtype = getattr(torch, dtype)
+    loaded = {
+        name: None if vae_only else load_pretrained_strict(cls, path, subfolder=name, torch_dtype=torch_dtype)
+        for name, cls in encoders.items()
+    }
+    pipe = Pipe.from_pretrained(path, transformer=None, torch_dtype=torch_dtype, **loaded)
     _refuse_meta_tensors(pipe, path)
     return pipe.to(device)
 
