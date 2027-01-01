@@ -279,6 +279,21 @@ class TestLossIsReadWhereItIsLogged:
 
         assert loss.reads == 0 and mllog.records == []
 
+    @pytest.mark.parametrize("rank, prints", [("7", True), ("3", False)])
+    def test_with_pipeline_parallelism_the_last_rank_prints_the_progress_line(
+        self, mllog, monkeypatch, capsys, rank, prints
+    ):
+        monkeypatch.setenv("RANK", rank)
+        monkeypatch.setenv("WORLD_SIZE", "8")
+        mt, _ = _run_logger(monkeypatch, log_interval=10, pipeline_model_parallel_size=2)
+        loss = self._Loss(0.25)
+
+        for iteration in range(1, 21):
+            _training_log(mt, iteration, loss)
+
+        assert loss.reads == (2 if prints else 0) and mllog.records == []
+        assert ("step 10 | loss: 0.2500" in capsys.readouterr().out) is prints
+
     def test_the_throughput_clock_still_counts_every_rank_s_samples(self, mllog, monkeypatch):
         monkeypatch.setenv("RANK", "2")
         mt, _ = _run_logger(monkeypatch, log_interval=10)

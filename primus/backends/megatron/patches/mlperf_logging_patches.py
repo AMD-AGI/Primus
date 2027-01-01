@@ -605,6 +605,10 @@ def patch_mlperf_logging(ctx: PatchContext):
     target_accuracy = getattr(args, "mlperf_target_accuracy", None)
     target_accuracy = None if target_accuracy is None else float(target_accuracy)
     benchmark = mlperf_benchmark_name(args)
+    # The loss is on rank 0, except that pipeline parallelism keeps it on the last stage: the progress
+    # line is printed where the loss is, by the last rank in that case.
+    pipeline_size = int(getattr(args, "pipeline_model_parallel_size", 1) or 1)
+    progress_rank = 0 if pipeline_size == 1 else int(os.environ.get("WORLD_SIZE", "1")) - 1
 
     # On every rank, before anything is logged: a run that cannot state its claims must not start
     # training on the ranks that happen not to log. The patch runner only logs a patch's exception, so
@@ -661,15 +665,16 @@ def patch_mlperf_logging(ctx: PatchContext):
 
             if loss_dict:
                 loss_val = next(iter(loss_dict.values()))
-                # The loss is read only where it is logged (tracked_stats and the progress line: rank 0,
-                # every log_interval steps); reading it on every step and rank would stall the host on
-                # a device sync each time.
-                log_step = iteration % log_interval == 0 and _is_rank_zero()
+                # The loss is read only where it is logged (tracked_stats on rank 0, the progress line on
+                # rank 0 or the last rank, every log_interval steps); reading it on every step and rank
+                # would stall the host on a device sync each time.
+                rank = int(os.environ.get("RANK", "0"))
+                log_step = iteration % log_interval == 0 and rank in (0, progress_rank)
                 if log_step and hasattr(loss_val, "item"):
                     loss_val = loss_val.item()
                 mlperf_logger.on_train_batch_end(iteration, loss_val, learning_rate)
 
-                if log_step:
+                if log_step and rank == progress_rank:
                     lr_str = f"{learning_rate:.2e}" if learning_rate else "N/A"
                     sys.stdout.write(
                         f"step {iteration} | loss: {loss_val:.4f} | lr: {lr_str}"
