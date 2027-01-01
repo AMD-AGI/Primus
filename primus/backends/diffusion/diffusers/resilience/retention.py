@@ -22,11 +22,12 @@ Safety rules, in the order they matter:
   crash in the middle of the removal can never leave a half-deleted directory that still looks like a checkpoint.
   Leftover ``*.deleting`` directories are swept on the next call.
 * A checkpoint written again at the step of an existing one (a run that ends after a rollback, at the step the rollback
-  returned to) is written into ``step_N.resave``, which no loader, retention pass or wrapper matches, so the old
-  ``step_N`` stays complete until the new one is. The swap is ``step_N`` to ``step_N.deleting``, ``step_N.resave`` to
+  returned to) is written into ``step_N.resave``, so the old ``step_N`` stays complete until the new one is. No loader,
+  retention pass or wrapper takes ``.resave`` or ``.deleting`` for a checkpoint: the retention pass sweeps a leftover
+  ``.deleting``, and the wrapper settles both names. The swap is ``step_N`` to ``step_N.deleting``, ``step_N.resave`` to
   ``step_N``, a flush of the directory, then the removal of ``.deleting`` (:func:`swap_resave`); a crash anywhere in it
   leaves either the old or the new checkpoint, and :func:`settle_resaves` finishes or discards what is left at the next
-  start, before the newest checkpoint is chosen.
+  start that resumes (``checkpoint.resume`` on, or under the wrapper), before the newest checkpoint is chosen.
 
 Import-light (no torch): the loop calls :func:`prune` on rank 0 and synchronizes the ranks itself.
 """
