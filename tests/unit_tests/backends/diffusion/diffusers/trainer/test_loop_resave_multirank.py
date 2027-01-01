@@ -6,9 +6,10 @@
 
 """The steps of a re-save that only rank 0 performs, with two ranks (gloo, CPU, spawned workers): the swap of
 ``step_N.resave`` into ``step_N``, the removal of a left-over ``.resave``, and the settle of an interrupted swap at the
-start. ``TrainerLoop._rank0_then_barrier`` makes every rank wait for rank 0, so a rank that reads the directory when
-the call returns sees the new state; rank 0's part is slowed in the workers, so without the wait the other rank reads
-the old one. See ``multirank_resave_worker.py``. The single-process tests of the protocol are in
+start. ``TrainerLoop._rank0_then_barrier`` makes every rank wait for rank 0 after the swap and the removal, so a rank
+that reads the directory when the call returns sees the new state; the settle runs in ``_agreed_latest``, where rank 0
+settles and then broadcasts the path it chose. Rank 0's part is slowed in the workers, so without the wait the other
+rank reads the old state. See ``multirank_resave_worker.py``. The single-process tests of the protocol are in
 ``test_loop_stop_after_rollback.py``."""
 
 import os
