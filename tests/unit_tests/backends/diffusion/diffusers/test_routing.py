@@ -170,6 +170,9 @@ def test_every_native_example_stays_native(path, tmp_path, monkeypatch):
 def test_diffusers_examples_resolve_to_the_diffusers_builder(path, tmp_path, monkeypatch):
     """Every *_diffusers* example selects the new path and passes the argument builder."""
     pytest.importorskip("yaml")
+    # the model registry fills only where diffusers imports; the module itself stays collected (it also holds the tests
+    # that must run without diffusers), so the tests that need it skip here, as the setup test below does
+    pytest.importorskip("diffusers")
     from primus.core.config.primus_config import get_module_config, load_primus_config
 
     monkeypatch.setenv("PRIMUS_WORKSPACE", str(tmp_path))
