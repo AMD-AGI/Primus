@@ -49,9 +49,7 @@ UNDERSTOOD_KEYS = {
     "primus_diffusion_parallel": {
         "activation_checkpointing", "reshard_after_forward", "bf16_all_gather",
         "reshard_root_after_forward", "no_reshard_units",
-        "ddp_bucket_cap_mb",  # precision-neutral, but a no-op here: MLPerf mode refuses ``sharding`` (ddp / zero1), so only FSDP runs
-        # NOTE: when ``sharding`` joins this set, derive ``comm`` per sharding (ddp has no parameter all-gather) and
-        # from ``reduce_dtype`` (the bf16 hook means bfloat16)
+        "ddp_bucket_cap_mb",  # the DDP bucket size: precision-neutral
         # transport of the same parameter bytes (RCCL copy-engine all-gather): no value is rounded differently
         "all_gather_backend", "sdma_modules",
         # which tensors are replicated or partitioned, not their dtype: the gather and reduce dtypes are derived below
