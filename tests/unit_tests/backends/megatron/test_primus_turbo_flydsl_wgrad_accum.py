@@ -7,8 +7,10 @@
 """Which ``main_grad`` the FlyDSL BF16 grouped wgrad can add into, by Primus-Turbo build.
 
 A pinned backend that cannot accumulate raises in Turbo rather than fall back, so Primus turns the expert
-wgrad fusion off for it. FlyDSL adds into a ``main_grad`` of whole 256 x 256 tiles that Turbo's accumulate
-gate admits: an fp32 one, and another dtype from the build whose gate takes ``out_dtype``.
+wgrad fusion off for it. Where the build has ``grouped_gemm.flydsl.bf16.wgrad_accum`` for the architecture,
+FlyDSL adds into, on gfx950, a contiguous, aligned ``[experts, rows, cols]`` fp32 or bf16 ``main_grad`` on the
+GPU of any size; on gfx1250, a ``main_grad`` of whole 256 x 256 tiles that Turbo's accumulate gate admits: an
+fp32 one, and another dtype from the build whose gate takes ``out_dtype``.
 """
 
 import importlib
@@ -55,7 +57,7 @@ def kernel_module(monkeypatch):
 
 @pytest.fixture
 def on_gfx1250(monkeypatch):
-    monkeypatch.setattr(ext, "is_gfx950", lambda: False)
+    monkeypatch.setattr(ext, "_is_gfx950", lambda: False)
     monkeypatch.setattr(ext, "_is_gfx1250", lambda: True)
 
 
@@ -127,21 +129,28 @@ def test_follows_the_turbo_gate(on_gfx1250, monkeypatch, kernel_module, dtype, a
     assert calls == [(SHAPE[-2], SHAPE[-1], dtype)]
 
 
-def test_bf16_main_grad_fused_wgrad_matches_the_separate_add(flydsl_pinned):
-    """With the FlyDSL backend pinned and a bf16 ``main_grad`` the gate admits, the grouped GEMM's beta=1 wgrad
-    over two micro-batches on top of an existing gradient matches the wgrad plus the framework's add."""
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("n, k", [(512, 512), (320, 448)])
+def test_fused_wgrad_matches_the_separate_add(flydsl_pinned, dtype, n, k):
+    """With the FlyDSL backend pinned and a ``main_grad`` the gate admits, the grouped GEMM's beta=1 wgrad over two
+    micro-batches on top of an existing gradient matches the wgrad plus the framework's add; on gfx950 also for
+    partial 256 x 256 tiles."""
     turbo = pytest.importorskip("primus_turbo.pytorch")
-    if not torch.cuda.is_available() or not (ext.is_gfx950() or ext._is_gfx1250()):
+    if not torch.cuda.is_available() or not (ext._is_gfx950() or ext._is_gfx1250()):
         pytest.skip("needs gfx950 or gfx1250")
-    G, rows, n, k = 4, 256, 512, 512
-    gate = getattr(_installed_kernel_module(), GATE, None)
-    if ext.is_gfx950():
-        takes_bf16 = ext._flydsl_gfx950_wgrad_accumulates()
+    G, rows = 4, 256
+    if ext._is_gfx950():
+        admitted = ext.turbo_has("grouped_gemm.flydsl.bf16.wgrad_accum", "gfx950")
+    elif n % 256 or k % 256:
+        pytest.skip("gfx1250's FlyDSL wgrad adds into whole 256 x 256 tiles only")
     else:
-        takes_bf16 = gate is not None and "out_dtype" in inspect.signature(gate).parameters
-    if not takes_bf16:
-        pytest.skip("this Primus-Turbo's FlyDSL wgrad does not add into a bf16 main_grad")
-    assert ext._bf16_grouped_wgrad_can_accumulate(torch.zeros(G, n, k, dtype=torch.bfloat16, device="cuda"))
+        gate = getattr(_installed_kernel_module(), GATE, None)
+        admitted = gate is not None and (
+            dtype == torch.float32 or "out_dtype" in inspect.signature(gate).parameters
+        )
+    if not admitted:
+        pytest.skip(f"this Primus-Turbo's FlyDSL wgrad does not add into a {dtype} main_grad")
+    assert ext._bf16_grouped_wgrad_can_accumulate(torch.zeros(G, n, k, dtype=dtype, device="cuda"))
     gen = torch.Generator(device="cuda").manual_seed(0)
     weight_data = torch.randn(G, n, k, device="cuda", dtype=torch.bfloat16, generator=gen) / 16
     inputs = [
@@ -150,7 +159,7 @@ def test_bf16_main_grad_fused_wgrad_matches_the_separate_add(flydsl_pinned):
     grad_outputs = [
         torch.randn(G * rows, n, device="cuda", dtype=torch.bfloat16, generator=gen) / 16 for _ in range(2)
     ]
-    initial = torch.randn(G, n, k, device="cuda", dtype=torch.bfloat16, generator=gen) / 16
+    initial = (torch.randn(G, n, k, device="cuda", dtype=torch.bfloat16, generator=gen) / 16).to(dtype)
     group_lens = torch.full((G,), rows, dtype=torch.int64, device="cuda")
 
     results = {}
@@ -168,21 +177,45 @@ def test_bf16_main_grad_fused_wgrad_matches_the_separate_add(flydsl_pinned):
             )
             out.backward(dy)
             if not fused:
-                weight.main_grad.add_(weight.grad)
+                weight.main_grad.add_(weight.grad.to(dtype))
                 weight.grad = None
         results[fused] = weight.main_grad
     assert not torch.equal(results[True], initial)
     torch.testing.assert_close(results[True], results[False], rtol=1e-2, atol=5e-3)
 
 
-@pytest.mark.parametrize("accumulates", [True, False])
-def test_gfx950_follows_the_kernel_not_the_gfx1250_gate(monkeypatch, accumulates):
-    monkeypatch.setattr(ext, "is_gfx950", lambda: True)
-    monkeypatch.setattr(ext, "_flydsl_gfx950_wgrad_accumulates", lambda: accumulates)
+class _OnGPU(torch.Tensor):
+    """A host tensor that says it is on the GPU, for the gate's device check without one."""
+
+    @property
+    def is_cuda(self):
+        return True
+
+
+@pytest.mark.parametrize("has_it", [True, False])
+def test_gfx950_asks_turbo_for_the_feature_and_mirrors_its_backend(monkeypatch, has_it):
+    """On gfx950 the gate is ``grouped_gemm.flydsl.bf16.wgrad_accum`` in primus_turbo.capabilities for gfx950,
+    and the buffer Turbo's backend admits (any size: no whole-tile rule); gfx1250's gate is not consulted."""
+    queries = []
+    monkeypatch.setattr(ext, "_is_gfx950", lambda: True)
+    monkeypatch.setattr(ext, "_is_gfx1250", lambda: pytest.fail("gfx1250's gate asked on gfx950"))
+    monkeypatch.setattr(ext, "turbo_has", lambda feature, arch: queries.append((feature, arch)) or has_it)
     for dtype in (torch.float32, torch.bfloat16):
-        assert ext._flydsl_bf16_wgrad_can_accumulate(torch.zeros(2, 256, 320, dtype=dtype)) is accumulates
-    assert not ext._flydsl_bf16_wgrad_can_accumulate(torch.zeros(2, 256, 320, dtype=torch.float16))
-    assert not ext._flydsl_bf16_wgrad_can_accumulate(None)
+        main_grad = torch.zeros(2, 256, 320, dtype=dtype).as_subclass(_OnGPU)
+        assert ext._flydsl_bf16_wgrad_can_accumulate(main_grad) is has_it
+    assert set(queries) == {("grouped_gemm.flydsl.bf16.wgrad_accum", "gfx950")}
+
+    monkeypatch.setattr(ext, "turbo_has", lambda feature, arch: True)
+    misaligned = torch.zeros(2 * 256 * 320 + 1)[1:].view(2, 256, 320)
+    for declined in (
+        torch.zeros(2, 256, 320, dtype=torch.float16).as_subclass(_OnGPU),  # neither fp32 nor bf16
+        torch.zeros(2, 320, 256).transpose(1, 2).as_subclass(_OnGPU),  # not contiguous
+        torch.zeros(256, 320).as_subclass(_OnGPU),  # not [experts, rows, cols]
+        misaligned.as_subclass(_OnGPU),  # not 16-byte aligned
+        torch.zeros(2, 256, 320),  # on the host
+        None,
+    ):
+        assert not ext._flydsl_bf16_wgrad_can_accumulate(declined)
 
 
 def test_declines_partial_tiles_and_other_archs(on_gfx1250, monkeypatch):

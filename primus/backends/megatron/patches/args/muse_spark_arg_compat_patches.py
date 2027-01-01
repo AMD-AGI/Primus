@@ -56,6 +56,11 @@ that has the key (``MergedArgs`` writes), so ``backend_args`` and ``params`` agr
   ``MoELayer.forward``, which is what the Mega MoE replaces: the run would silently use the
   token dispatcher and grouped GEMM experts instead. The overlap is turned off, so that one config
   can select either MoE path.
+* on gfx950, Primus-Turbo's FlyDSL expert GEMMs (``turbo_grouped_gemm_backend`` on ``flydsl`` for
+  BF16) or Turbo attention (``use_turbo_attention`` with the default or FlyDSL backend) with a
+  Primus-Turbo that lacks the gfx950 Muse Spark kernels (AMD-AGI/Primus-Turbo#983, asked through
+  ``primus_turbo.capabilities``, see :func:`gfx950_turbo_fallbacks`): rewritten to Turbo's default
+  grouped GEMM backend and to TE's attention, with a warning.
 """
 
 import os
@@ -74,9 +79,11 @@ from primus.backends.megatron.core.models.muse_spark.number_utils import (
     require_positive_int,
 )
 from primus.core.patches import PatchContext, register_patch
+from primus.core.utils import gpu_arch, turbo_capability
 from primus.core.utils.module_utils import log_rank_0, warning_rank_0
 
 # the patch ids (registration, fail_fast label and log prefix)
+GFX950_TURBO_KERNELS_PATCH = "megatron.args.muse_spark_gfx950_turbo_kernels"
 COVERING_WINDOW_PATCH = "megatron.args.muse_spark_covering_window"
 CP_COMM_PATCH = "megatron.args.muse_spark_cp_comm"
 DEEPEP_GROUP_SIZE_PATCH = "megatron.args.muse_spark_deepep_group_size"
@@ -405,4 +412,89 @@ def patch_muse_spark_mega_moe_no_a2a_overlap(ctx: PatchContext):
         log_rank_0(
             "[Patch:muse_spark_mega_moe_no_a2a_overlap] muse_spark_mega_moe: overlap_moe_expert_parallel_comm "
             "turned off (its schedule plan runs the MoE layer's stages, not the forward the Mega MoE replaces)"
+        )
+
+
+# The BF16 grouped GEMM precisions of a turbo_grouped_gemm_backend value (rocm_arg_validation._bf16_grouped_gemm_backend)
+_BF16_GROUPED_GEMM_KEYS = ("bf16", "fp16", "fp32", "other")
+
+
+def _without_flydsl_bf16(value) -> str:
+    """``turbo_grouped_gemm_backend`` without its FlyDSL BF16 entry: ``flydsl`` -> ``default``,
+    ``bf16:flydsl,fp8:ck`` -> ``fp8:ck``, ``bf16:flydsl`` -> ``default``."""
+    value = str(value or "default").strip()
+    if ":" not in value:
+        return "default"
+    keep = []
+    for pair in (p.strip() for p in value.split(",")):
+        key, _, backend = pair.partition(":")
+        if pair and not (
+            key.strip().lower() in _BF16_GROUPED_GEMM_KEYS and backend.strip().lower() == "flydsl"
+        ):
+            keep.append(pair)
+    return ",".join(keep) or "default"
+
+
+def gfx950_turbo_fallbacks(args) -> list:
+    """``(key, old, new, reason)`` for each Muse Spark setting that a gfx950 run with this Primus-Turbo
+    cannot keep: one that lacks the gfx950 Muse Spark kernels (AMD-AGI/Primus-Turbo#983), asked
+    through ``primus_turbo.capabilities`` (:func:`turbo_capability.turbo_has` for gfx950, which an older
+    build answers False for every feature). Empty elsewhere and with Primus-Turbo off.
+
+    * ``turbo_grouped_gemm_backend`` on ``flydsl`` for BF16 without ``grouped_gemm.flydsl.bf16``: an
+      older build compiles its NT / NN expert kernels for almost every routed row count, i.e. at
+      almost every layer of every step. Turbo's default grouped GEMM backend runs instead.
+    * ``use_turbo_attention`` (``turbo_attention_backend`` default or flydsl) without
+      ``attention.flydsl.mha``: TE's attention runs, as in the recipe before Turbo attention was
+      measured on that build.
+    """
+    from primus.backends.megatron.patches.args.rocm_arg_validation import (
+        _bf16_grouped_gemm_backend,
+    )
+
+    if not (config_flag(args, "enable_primus_turbo", False) and gpu_arch.is_gfx950()):
+        return []
+    found = []
+    backend = getattr(args, "turbo_grouped_gemm_backend", "default")
+    if (
+        config_flag(args, "use_turbo_grouped_gemm", False)
+        and _bf16_grouped_gemm_backend(backend) == "flydsl"
+        and not turbo_capability.turbo_has("grouped_gemm.flydsl.bf16", "gfx950")
+    ):
+        found.append(
+            (
+                "turbo_grouped_gemm_backend",
+                backend,
+                _without_flydsl_bf16(backend),
+                "its gfx950 FlyDSL grouped GEMM compiles the expert kernels for almost every routed row count",
+            )
+        )
+    attention_backend = str(getattr(args, "turbo_attention_backend", None) or "default").strip().lower()
+    if (
+        config_flag(args, "use_turbo_attention", False)
+        and attention_backend in ("default", "flydsl")
+        and not turbo_capability.turbo_has("attention.flydsl.mha", "gfx950")
+    ):
+        found.append(("use_turbo_attention", True, False, "TE's attention runs instead"))
+    return found
+
+
+@register_patch(
+    GFX950_TURBO_KERNELS_PATCH,
+    backend="megatron",
+    phase="build_args",
+    condition=is_muse_spark_model_type,
+    description=(
+        "Muse Spark on gfx950: FlyDSL expert GEMMs and Turbo attention need a Primus-Turbo with the gfx950 "
+        "Muse Spark kernels (AMD-AGI/Primus-Turbo#983); else Turbo's default grouped GEMM and TE's attention"
+    ),
+)
+@fail_fast(GFX950_TURBO_KERNELS_PATCH)
+def patch_muse_spark_gfx950_turbo_kernels(ctx: PatchContext):
+    args = merged_args_of(ctx)
+    for key, old, new, reason in gfx950_turbo_fallbacks(args):
+        setattr(args, key, new)
+        warning_rank_0(
+            f"[Patch:{GFX950_TURBO_KERNELS_PATCH}] {key} {old!r} -> {new!r}: this Primus-Turbo has no gfx950 "
+            f"Muse Spark kernels (AMD-AGI/Primus-Turbo#983); {reason}"
         )

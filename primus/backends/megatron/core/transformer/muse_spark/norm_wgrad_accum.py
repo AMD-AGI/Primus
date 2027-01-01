@@ -48,6 +48,9 @@ from primus.backends.megatron.core.transformer.muse_spark.compiled_norms import 
     gated_residual_bwd_accum_math,
     gated_residual_math,
 )
+from primus.backends.megatron.core.transformer.muse_spark.turbo_kernels import (
+    flydsl_kernels,
+)
 
 __all__ = ["accum_target", "hand_over", "centered_norm_accum", "gated_residual_accum"]
 
@@ -74,19 +77,9 @@ def _flydsl_bwd(x):
     """Primus-Turbo's FlyDSL backward kernels of these regions when they take ``x`` (gfx950 or gfx1250, a supported
     shape), else None (the compiled backward runs)."""
     if not _FLYDSL_BWD:
-        kernels = None
-        try:
-            from primus.core.utils.gpu_arch import is_gfx950, is_gfx1250
-
-            if is_gfx950() or is_gfx1250():
-                from primus_turbo.flydsl.normalization import (
-                    muse_norm_bwd_kernel as kernels,
-                )
-            if is_gfx950() and not hasattr(kernels, "is_gfx950"):
-                kernels = None  # a Primus-Turbo whose kernels are gfx1250's only
-        except ImportError:
-            kernels = None
-        _FLYDSL_BWD.append(kernels)
+        _FLYDSL_BWD.append(
+            flydsl_kernels("normalization.muse_norm_bwd_kernel", "normalization.flydsl.muse_norm_bwd")
+        )
     kernels = _FLYDSL_BWD[0]
     return kernels if kernels is not None and kernels.muse_norm_bwd_supported(x) else None
 

@@ -52,9 +52,10 @@ all-gather are identities and are skipped (`ddp_skip_single_rank_grad_reduce`). 
 their first collective (`nccl_lazy_init`): the single-rank groups never create one, which frees the device memory
 the micro-batch merges and the MXFP8 recipe need.
 
-On gfx1250 the backward of the centered RMSNorm, the gated residual and the experts' SwiGLU run as Primus-Turbo FlyDSL
-kernels (`primus_turbo.flydsl.normalization.muse_norm_bwd_kernel`, `primus_turbo.flydsl.activation.muse_swiglu_bwd_kernel`)
-when the installed Primus-Turbo has them, else the compiled backward runs. The compiled norms use Inductor's
+On gfx1250 and gfx950 the backward of the centered RMSNorm, the gated residual and the experts' SwiGLU run as Primus-Turbo
+FlyDSL kernels (`primus_turbo.flydsl.normalization.muse_norm_bwd_kernel`, `primus_turbo.flydsl.activation.muse_swiglu_bwd_kernel`)
+when the installed Primus-Turbo has them (on gfx950: `normalization.flydsl.muse_norm_bwd` / `activation.flydsl.muse_swiglu_bwd`
+in `primus_turbo.capabilities`, AMD-AGI/Primus-Turbo#983), else the compiled backward runs (on gfx950 with a warning). The compiled norms use Inductor's
 coordinate-descent tuning.
 
 With `deepep`, DeepEP's receive buffers are sized for every token of the 4 ranks (`turbo_deepep_worst_case_recv`,
