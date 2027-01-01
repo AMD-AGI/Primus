@@ -234,13 +234,9 @@ def resolve_submission_claims(args, benchmark: str):
         else:
             missing.append("mlperf_cache_cleared")
 
-    # The result file is the artifact the checker reads. MLLOG_OUTPUT_FILE is the variable the native
-    # Flux launcher (examples/mlperf/flux1) uses for it.
-    output_file = _text(getattr(args, "mlperf_output_file", None)) or _text(
-        os.environ.get("MLLOG_OUTPUT_FILE")
-    )
-    if not output_file:
-        missing.append("mlperf_output_file (or the MLLOG_OUTPUT_FILE environment variable)")
+    # The result file is the artifact the checker reads. The recipes map MLLOG_OUTPUT_FILE, the variable
+    # the native Flux launcher (examples/mlperf/flux1) uses for it, onto this key.
+    output_file = required("mlperf_output_file")
 
     precisions = {}
     for mllog_key, config_key in _PRECISION_KEYS.items():

@@ -44,8 +44,7 @@ modules:
       # docs/03-configuration-reference/megatron-parameters.md). The recipe states the precision it runs at;
       # the rest has no default, and the run refuses to start while one is empty. They are read from the
       # variable names the native Flux launcher (examples/mlperf/flux1) uses, which does not start this
-      # recipe and sets no division or status: export all of them before the run. The result file comes from
-      # MLLOG_OUTPUT_FILE or mlperf_output_file.
+      # recipe and sets no division or status: export all of them before the run.
       mlperf_lowest_numerical_precision_in_linear: fp8 # fp8: hybrid
       mlperf_lowest_numerical_precision_in_attn: bfloat16 # fp8_dot_product_attention: false
       mlperf_lowest_numerical_precision_in_comm: bfloat16 # grad_reduce_in_bf16: true
@@ -55,6 +54,7 @@ modules:
       mlperf_submission_status: ${MLLOG_SUBMISSION_STATUS:}
       mlperf_config_filename: ${MLLOG_CONFIG_FILENAME:}
       mlperf_cache_cleared: ${MLPERF_CACHE_CLEARED:}
+      mlperf_output_file: ${MLLOG_OUTPUT_FILE:}
 
       # ==========================================
       # MLPerf Training v5.1 Alignment

@@ -65,7 +65,7 @@ COMM = "mlperf_lowest_numerical_precision_in_comm"
 
 @pytest.fixture(autouse=True)
 def _no_launcher_variables(monkeypatch):
-    """The code falls back to these variables; a shell that exports them must not change a test."""
+    """Other benchmarks' logger reads these variables; a shell that exports them must not change a test."""
     for name in (
         "MLLOG_OUTPUT_FILE",
         "MLLOG_SUBMISSION_ORG",
@@ -237,19 +237,19 @@ class TestResolveSubmissionClaims:
         with pytest.raises(RuntimeError, match="missing: mlperf_submission_status"):
             patches.resolve_submission_claims(args, "flux1")
 
-    def test_the_output_file_falls_back_to_the_variable_the_launchers_export(self, monkeypatch):
-        monkeypatch.setenv("MLLOG_OUTPUT_FILE", "/results/mlperf_logging.out")
-
-        claims = patches.resolve_submission_claims(_args(mlperf_output_file=None), "flux1")
-
-        assert claims.output_file == "/results/mlperf_logging.out"
-
-    def test_the_key_wins_over_the_variable(self, monkeypatch):
+    def test_the_output_file_is_the_key(self, monkeypatch):
         monkeypatch.setenv("MLLOG_OUTPUT_FILE", "/results/from_env.out")
 
         claims = patches.resolve_submission_claims(_args(mlperf_output_file="/results/from_key.out"), "flux1")
 
         assert claims.output_file == "/results/from_key.out"
+
+    def test_the_code_does_not_fill_the_output_file_from_the_variable(self, monkeypatch):
+        """The recipes map MLLOG_OUTPUT_FILE onto the key; the code reads the key only."""
+        monkeypatch.setenv("MLLOG_OUTPUT_FILE", "/results/mlperf_logging.out")
+
+        with pytest.raises(RuntimeError, match="missing: .*mlperf_output_file"):
+            patches.resolve_submission_claims(_args(mlperf_output_file=None), "flux1")
 
     @pytest.mark.parametrize(
         "key, unset", [("eval_interval", None), ("eval_interval", 0), ("clip_grad", None)]
@@ -590,6 +590,7 @@ class TestShippedRecipes:
             "a_recipe.yaml",
         )
         assert claims.cache_cleared is False
+        assert claims.output_file == "/results/mlperf_logging.out"
         assert claims.precisions == {
             "lowest_numerical_precision_in_linear": "fp8",
             "lowest_numerical_precision_in_attn": "bfloat16",
