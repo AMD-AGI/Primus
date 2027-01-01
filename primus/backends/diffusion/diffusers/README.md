@@ -490,7 +490,9 @@ rollback draws a new stream; an older checkpoint starts the count from 0.
 
 **End of data.** With `epochs > 0` the source ends; the loop treats that as a clean end of run (an incomplete gradient
 accumulation is dropped, then the final save and export run). A rollback whose skipped window reaches the end ends the
-run cleanly at the checkpoint step.
+run cleanly at the checkpoint step. A run that ends right after a rollback, by this end of the data or by a guard's stop,
+saves that checkpoint step again before it exports, with the data position and the noise generators past the dropped
+window, so a resume does not replay the window that caused the rollback.
 
 **Shared filesystems.** Only transient errors are retried (`OSError`/`EOFError`, truncated or half-written zips) up to
 `read_retries` with doubling backoff capped at `retry_backoff_max_s`, then `DataReadError`; deterministic failures
