@@ -143,6 +143,39 @@ class TestBlockAcrossEvaluations:
         assert mllog.keys().count("block_start") == 1
 
 
+class TestTheLastStepEndsTheRun:
+    """pretrain evaluates once more after the loop, so the last step is an evaluation step."""
+
+    def test_an_evaluation_at_the_last_step_ends_the_run_without_a_new_block(self, mllog, monkeypatch):
+        mt, _ = _run_logger(monkeypatch, loss=0.9)
+        _start_the_run(mt)
+
+        _evaluate_at(mt, 5000)
+
+        assert mllog.values("eval_accuracy") == [0.9]
+        assert mllog.keys()[-1] == "run_stop" and mllog.values("run_stop") == ["aborted"]
+        assert mllog.keys().count("block_start") == 1
+
+    def test_the_last_step_is_evaluated_once(self, mllog, monkeypatch):
+        mt, _ = _run_logger(monkeypatch, loss=0.9)
+        _start_the_run(mt)
+
+        _evaluate_at(mt, 5000)  # in the loop: train_iters is a multiple of eval_interval
+        _evaluate_at(mt, 5000)  # pretrain's evaluation after the loop
+
+        assert mllog.values("eval_accuracy") == [0.9]
+        assert mllog.values("run_stop") == ["aborted"]
+
+    def test_an_unreadable_loss_at_the_last_step_ends_the_run(self, mllog, monkeypatch):
+        mt, _ = _run_logger(monkeypatch)  # the evaluation reports nothing to extract a loss from
+        _start_the_run(mt)
+
+        _evaluate_at(mt, 5000)
+
+        assert mllog.keys()[-1] == "run_stop" and mllog.values("run_stop") == ["aborted"]
+        assert mllog.keys().count("block_start") == 1
+
+
 class TestTerminalRunStop:
     def test_a_run_that_never_converged_ends_with_run_stop_aborted(self, mllog, monkeypatch):
         mt, megatron_args = _run_logger(monkeypatch, loss=0.9)

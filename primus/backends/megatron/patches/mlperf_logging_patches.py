@@ -815,18 +815,21 @@ def patch_mlperf_logging(ctx: PatchContext):
                     megatron_args.do_valid = False
                 except Exception:
                     logger.warning("Could not set args.train_iters/do_valid for early stop")
-            elif tf_loss is not None and iteration >= int(_margs().train_iters):
-                # the image-QA loss metric's last step without the target: the run ends here, as in
-                # the accuracy branch (Megatron's own validation loss, Flux's, keeps its behaviour)
+            elif iteration >= int(_margs().train_iters):
+                # the last step without the target: the run ends here, as in the accuracy branch, so
+                # the log does not end on a block that is still open
                 log_rank_0(f"[MLPerf] train_iters reached without the target (val_loss={val_loss:.6f})")
                 mlperf_logger.log_run_stop(success=False, global_step=iteration)
             else:
                 mlperf_logger.log_block_start(iteration)
         else:
             logger.warning("Could not extract validation loss from evaluate result")
-            # Training carries on, so the block on_validation_start closed has to be reopened on this
-            # path too, or the steps that follow run outside any block.
-            mlperf_logger.log_block_start(iteration)
+            if iteration >= int(_margs().train_iters):
+                mlperf_logger.log_run_stop(success=False, global_step=iteration)
+            else:
+                # Training carries on, so the block on_validation_start closed has to be reopened on
+                # this path too, or the steps that follow run outside any block.
+                mlperf_logger.log_block_start(iteration)
 
         return result
 
@@ -852,12 +855,12 @@ def patch_mlperf_logging(ctx: PatchContext):
 def patch_mlperf_terminal_run_stop(ctx: PatchContext):
     """Emit run_stop for a run that exhausted its step budget.
 
-    Only convergence (and, for the accuracy and image-QA loss targets, the last evaluation) emitted
-    run_stop, so a Flux run that never hit the target produced a log with run_start and no run_stop.
-    The ruleset requires exactly one, and a run that missed the target is still evidence: it belongs
-    in the comparison as a run that did not make it, not as an unparseable file. ``log_run_stop`` is
-    once-only, so a run that already stopped falls through here. A run that raised never reaches this
-    phase and so logs no run_stop.
+    Convergence and the evaluation at the last step emit run_stop, so a run whose last step is not
+    evaluated (validation off) would leave a log with run_start and no run_stop. The ruleset requires
+    exactly one, and a run that missed the target is still evidence: it belongs in the comparison as a
+    run that did not make it, not as an unparseable file. ``log_run_stop`` is once-only, so a run that
+    already stopped falls through here. A run that raised never reaches this phase and so logs no
+    run_stop.
     """
     import megatron.training.training as megatron_training
 
