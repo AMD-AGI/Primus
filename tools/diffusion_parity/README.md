@@ -77,5 +77,12 @@ run evaluated the same way, `--census` a census directory, `--perturb BASELINE P
 | M3 | census noise floors: the relative differences between repeated and perturbed runs of the same model, the scale against which M1 and M2 are read |
 | PERTURB | `--perturb`: the evaluation-loss change of H must lie within the cloud of N~ variants (two-sided t, `WITHIN FLOOR` or `H-SPECIFIC`; `INVALID` when a precondition fails; `--perturb-fallback` uses two new seeds (cloud n = 4)) |
 
+The census rules for a value that is not finite and for a gradient that is zero:
+- **M1 fails on a non-finite metric.** If any of its five metrics (loss, output cosine, per-block error, per-tensor gradient cosine, global gradient error) is `nan` or infinite in any draw, M1 fails and lists `draw <label>: <metric> is not finite`; the worst case keeps the non-finite value, it does not drop it.
+- **M1 fails on a gradient that is zero in one run.** A tensor whose gradient is exactly zero in one run and not in the other gets the cosine 0 and fails the cosine rule; it is the per-tensor pick unless another tensor is not finite or has a lower cosine.
+- **A gradient absent from one run stops the comparison.** A parameter whose `.grad` is `None` in one run and set in the other is left out of the first run's gradients, and the comparison raises `gradient name sets differ` instead of computing a cosine.
+- **A gradient that is zero in both runs is left out of the pick.** It has no direction to compare (its cosine is undefined), so it never stands for the worst tensor.
+- **M2t does not fail on a non-finite draw.** It counts the draw as a guard hit and leaves it out of the t test, so the verdict can be `PASS with tail flag`: read the guard hits next to the verdict.
+
 Verdict words of the lockstep analysis: `PASS` / `PASS-STRICT` (P and S rules hold), `PASS-BASE only` (P rules hold),
 `FAIL-DRIFT`, `INCONCLUSIVE (floor >= 0.5%)`, `STOP`, `FAIL-EARLY`, `FAIL-D0`.
