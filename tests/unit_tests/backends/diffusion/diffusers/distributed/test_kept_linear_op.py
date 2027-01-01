@@ -88,11 +88,35 @@ def test_the_op_is_the_linear_forward_and_backward(bias):
         torch.testing.assert_close(b.grad, ref_b.grad)
 
 
+class _Ctx:
+    """The autograd context of the op, as ``_setup_context`` and ``_backward`` use it."""
+
+    def save_for_backward(self, *tensors):
+        self.saved_tensors = tensors
+
+
+def _backward_grads(x, w, bias, grad):
+    ctx = _Ctx()
+    kept_linear._setup_context(ctx, (x, w, bias), None)
+    ctx.needs_input_grad = (True, True, True)  # the op itself must not make a bias gradient nobody asked for
+    return kept_linear._backward(ctx, grad)
+
+
 def test_the_bias_gradient_is_only_made_when_the_bias_asks_for_one():
-    x = torch.randn(4, 5, requires_grad=True)
-    w = torch.randn(3, 5, requires_grad=True)
-    torch.ops.primus_diffusion.kept_linear(x, w, torch.randn(3).requires_grad_(False)).sum().backward()
-    assert x.grad is not None and w.grad is not None
+    torch.manual_seed(0)
+    x, w, grad = torch.randn(4, 5), torch.randn(3, 5), torch.randn(4, 3)
+    # a bias that does not ask for a gradient: the op returns none for it (and the gradients of x and w as usual)
+    grad_x, grad_w, grad_b = _backward_grads(x, w, torch.randn(3), grad)
+    assert grad_b is None and grad_x is not None and grad_w is not None
+    assert _backward_grads(x, w, None, grad)[2] is None
+    # a bias that does ask: the column sum of the output gradient
+    torch.testing.assert_close(
+        _backward_grads(x, w, torch.randn(3).requires_grad_(True), grad)[2], grad.sum(0)
+    )
+    # through autograd: x and w get their gradients next to a bias that does not require one
+    xg, wg = x.clone().requires_grad_(True), w.clone().requires_grad_(True)
+    torch.ops.primus_diffusion.kept_linear(xg, wg, torch.randn(3)).sum().backward()
+    assert xg.grad is not None and wg.grad is not None
 
 
 def test_the_fake_has_the_linears_output_shape():
