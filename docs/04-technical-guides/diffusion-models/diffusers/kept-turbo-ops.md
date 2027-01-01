@@ -118,7 +118,7 @@ comparison exists.
 
 * Ran on GPU: `ffn_down_fused` on 8-GPU FSDP2 with compile (12 outputs kept) and Primus-Turbo v0.8.0's own GPU tests
   of the op. The FFN-up keep first ran on GPU through an earlier routing (a Turbo-local op, not part of v0.8.0); the
-  `kept_linear` routing has run since (below).
+  `kept_linear` routing has run since, with the AutoModel backend's op before it was copied (below).
 * CPU tests: the `ffn_down_fused` tests run against an in-repo `torch.library` fake of
   `primus_turbo::ffn_down_gated_residual` when the installed Turbo does not register it (the real op is used when it
   does), so they run without Turbo installed. The fake enforces the public v0.8.0 entry checks (bf16 `a` / `weight` /
@@ -134,7 +134,7 @@ comparison exists.
   the key. `ffn_down_fused` was also compared with the unfused FFN down at the 14B shape with a fixed seed: loss and
   gradient norm agreed within 1e-4 relative. With `fused_qkv` the stock processor takes `to_qkv(h).chunk(3)`, so `v`
   reaches the Turbo flash attention as a strided view (its last dimension stays contiguous); `keep_qkv_outputs` adds
-  `kept_linear` under compile.
+  `kept_linear` under compile. The `kept_linear` runs used the AutoModel backend's op before it was copied.
 * Not run: a long convergence run with the fused block, a real tensor-parallel run.
 
 ## Interaction with other parallel modes
@@ -165,6 +165,7 @@ with a CPU parity test of the key under that axis:
 * `keep_ffn_up_outputs` no longer pins `primus_diffusion_compile` off and no longer refuses an explicit
   `compile.enable: true`: compile is on by default under the performance policy, and the FFN up-projections go through
   the `kept_linear` custom op instead of the eager marks. `kept_linear` under compile has run on MI355X GPUs on this
-  backend (kept counts, and loss and gradient norm within twice the run-to-run spread of compiled runs without the key).
+  backend, with the AutoModel backend's op before it was copied (kept counts, and loss and gradient norm within twice
+  the run-to-run spread of compiled runs without the key).
 * `keep_self_attention_outputs` now resolves the Turbo attention op at the first checkpointed region (it never raises
   there). An earlier same-image GPU run showed no time effect (n=1).
