@@ -33,6 +33,7 @@ Cases (``run(case=...)``); rank 0 prints ``RES`` lines with the measured numbers
 """
 
 import os
+import time
 
 import torch
 import torch.distributed as dist
@@ -458,6 +459,10 @@ def _stager(rank, world, pm, result_dir, arg):
         _train_step(engine, rank, world, 0)
         engine.save_checkpoint(os.path.join(result_dir, "ckpt"), global_step=1, async_save=True)
         engine.wait_for_checkpoint()
+        # the close is a done callback of the save's future, which ``Future`` runs after it has woken the waiters
+        deadline = time.monotonic() + 10
+        while not closed and time.monotonic() < deadline:
+            time.sleep(0.01)
     finally:
         DefaultStager.__init__, BlockingAsyncStager.stage, DefaultStager.close = init, stage, close
     assert built == [StagingOptions(False, False, False, False)], built
