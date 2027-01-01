@@ -228,6 +228,7 @@ def test_allowed_switch_pairs_and_capability_requests():
         "fp8": True,
         "mx": True,
         "mxfp8": False,
+        "mxfp6": False,
         "mxfp4": True,
     }  # the switched forward runs FP8 kernels
     load(linear="mxfp4", mxfp4_backward="bf16", fprop_switch_step=3, fprop_after_switch="bf16")
@@ -235,6 +236,7 @@ def test_allowed_switch_pairs_and_capability_requests():
         "fp8": False,
         "mx": True,
         "mxfp8": False,
+        "mxfp6": False,
         "mxfp4": True,
     }
     load(linear="mxfp8", groups={"text": "mxfp4"}, mxfp4_backward="fp8", fprop_switch_step=3)
@@ -244,6 +246,7 @@ def test_allowed_switch_pairs_and_capability_requests():
         "fp8": True,
         "mx": False,
         "mxfp8": False,
+        "mxfp6": False,
         "mxfp4": False,
     }
 

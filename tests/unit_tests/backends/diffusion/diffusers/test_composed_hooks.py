@@ -134,11 +134,29 @@ def test_capability_requests_are_merged_from_every_hook(fresh_options):
     for hook in (AttentionBuildHook(), QuantizationBuildHook(), Plain()):
         ext.add_model_build_hook(hook)
     components.load_all()
-    assert ext.capability_requests(None) == {"fp8": False, "mx": False, "mxfp8": False, "mxfp4": False}
+    assert ext.capability_requests(None) == {
+        "fp8": False,
+        "mx": False,
+        "mxfp8": False,
+        "mxfp6": False,
+        "mxfp4": False,
+    }
     fresh_options.load({"primus_diffusion_attention": {"backend": "fp8"}})
-    assert ext.capability_requests(None) == {"fp8": True, "mx": False, "mxfp8": False, "mxfp4": False}
+    assert ext.capability_requests(None) == {
+        "fp8": True,
+        "mx": False,
+        "mxfp8": False,
+        "mxfp6": False,
+        "mxfp4": False,
+    }
     fresh_options.load({"primus_diffusion_precision": {"linear": "mxfp8"}})
-    assert ext.capability_requests(None) == {"fp8": False, "mx": True, "mxfp8": True, "mxfp4": False}
+    assert ext.capability_requests(None) == {
+        "fp8": False,
+        "mx": True,
+        "mxfp8": True,
+        "mxfp6": False,
+        "mxfp4": False,
+    }
     fresh_options.load(
         {
             "primus_diffusion_attention": {"backend": "fp8"},
@@ -149,13 +167,20 @@ def test_capability_requests_are_merged_from_every_hook(fresh_options):
         "fp8": True,
         "mx": True,
         "mxfp8": False,
+        "mxfp6": False,
         "mxfp4": True,
     }  # band in tw_fp8 runs FP8 kernels
     fresh_options.load(
         {"primus_diffusion_precision": {"linear": "mxfp4", "mxfp4_sensitive_layers": True,
                                         "mxfp4_sensitive_precision": "bf16"}}
     )  # fmt: skip
-    assert ext.capability_requests(None) == {"fp8": False, "mx": True, "mxfp8": False, "mxfp4": True}
+    assert ext.capability_requests(None) == {
+        "fp8": False,
+        "mx": True,
+        "mxfp8": False,
+        "mxfp6": False,
+        "mxfp4": True,
+    }
 
 
 def test_precision_state_is_recorded_and_a_changed_mode_warns_on_resume(fresh_options, caplog):
@@ -189,10 +214,10 @@ def test_precision_section_validates_and_requests_reach_the_capability_check(fre
         fresh_options.load({"primus_diffusion_precision": {"linear": linear}})
         return Precision.from_options().capability_requests()
 
-    assert requests("bf16") == {"fp8": False, "mx": False, "mxfp8": False, "mxfp4": False}
-    assert requests("fp8") == {"fp8": True, "mx": False, "mxfp8": False, "mxfp4": False}
-    assert requests("mxfp8") == {"fp8": False, "mx": True, "mxfp8": True, "mxfp4": False}
-    assert requests("mxfp4") == {"fp8": False, "mx": True, "mxfp8": False, "mxfp4": True}
+    assert requests("bf16") == {"fp8": False, "mx": False, "mxfp8": False, "mxfp6": False, "mxfp4": False}
+    assert requests("fp8") == {"fp8": True, "mx": False, "mxfp8": False, "mxfp6": False, "mxfp4": False}
+    assert requests("mxfp8") == {"fp8": False, "mx": True, "mxfp8": True, "mxfp6": False, "mxfp4": False}
+    assert requests("mxfp4") == {"fp8": False, "mx": True, "mxfp8": False, "mxfp6": False, "mxfp4": True}
 
     from primus.backends.diffusion.diffusers.models.flux.model import (
         PrimusFluxTransformer,

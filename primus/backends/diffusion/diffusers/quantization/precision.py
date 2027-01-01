@@ -43,8 +43,9 @@ Torch-free, so the choices are validated (and a typo fails) before Primus-Turbo 
                       precision in tensorwise fp8 or bf16 (Turbo's per-pass ops, such as gemm_fp6, cover MX forwards only) and is refused
 ``eval_precision``    ``same`` (default) | ``bf16``: forward precision of the quantized linears in ``eval()`` mode
 
-Capabilities a mode needs: ``fp8`` -> ``fp8``; ``mxfp8``, ``mxfp6`` and ``mxfp4`` -> ``mx`` and the format itself in the model's
-``mx_formats`` (a model that declares ``mx`` alone covers every MX format). An ``mxfp4`` linear whose backward runs in
+Capabilities a mode needs: ``fp8`` -> ``fp8``; ``mxfp8``, ``mxfp6`` and ``mxfp4`` -> ``mx`` and the format itself in the
+model's ``mx_formats`` (a model that declares ``mx`` alone covers every MX format). An ``mxfp6`` linear with
+``mxfp6_backward: mxfp4`` also runs MXFP4 GEMMs, so it needs ``mxfp4`` as well. An ``mxfp4`` linear whose backward runs in
 FP8 (``mxfp4_backward: fp8``, or the tw_fp8 sensitive band) needs ``fp8`` as well.
 
 A key that no linear of the recipe reads is accepted and has no effect: the ``mxfp4_*`` keys without an MXFP4 linear, the
@@ -351,18 +352,21 @@ class Precision:
         """``registry.validate_requests`` entries for this mode: every capability it needs is requested.
 
         ``mxfp4`` with a tw_fp8 sensitive band also runs FP8 kernels (the band), and so does ``mxfp4`` with
-        ``mxfp4_backward: fp8`` (tensorwise FP8 backward GEMMs), so both need ``fp8`` too. The MX formats of the GEMMs
-        the run uses (``mxfp8``, ``mxfp4``) are requested one by one, so a model that declares ``mx_formats`` refuses a
-        recipe that runs a format it did not declare."""
+        ``mxfp4_backward: fp8`` (tensorwise FP8 backward GEMMs), so both need ``fp8`` too. The MX formats
+        of the GEMMs the run uses (``mxfp8``, ``mxfp6``, ``mxfp4``) are requested one by one, so a model that declares
+        ``mx_formats`` refuses a recipe that runs a format it did not declare: an ``mxfp6`` linear whose backward is
+        ``mxfp4`` runs MXFP4 GEMMs, so it requests ``mxfp4`` as well as ``mxfp6``."""
         modes = self.modes_in_use()
         band_fp8 = "mxfp4" in modes and self.band and self.band_precision == "tw_fp8"
         backward_fp8 = "mxfp4" in modes and self.mxfp4_backward == "fp8"
         switch_fp8 = self.fprop_switch_step > 0 and self.fprop_after_switch == "fp8"
+        fp4_in_fp6 = "mxfp6" in modes and self.mxfp6_backward == "mxfp4"
         return {
             "fp8": "fp8" in modes or band_fp8 or backward_fp8 or switch_fp8,
             "mx": "mxfp8" in modes or "mxfp6" in modes or "mxfp4" in modes,
             "mxfp8": "mxfp8" in modes,
-            "mxfp4": "mxfp4" in modes,
+            "mxfp6": "mxfp6" in modes,
+            "mxfp4": "mxfp4" in modes or fp4_in_fp6,
         }
 
     def feature_multiple(self) -> int:
