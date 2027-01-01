@@ -72,11 +72,12 @@ class TestSamplesCountMetadata:
 
         _evaluate_at(mt, 512)
 
-        for key in ("block_start", "block_stop", "eval_start"):
+        for key in ("block_start", "block_stop", "eval_start", "eval_stop"):
             assert all("samples_count" in metadata for metadata in mllog.metadata(key)), key
         assert [m["samples_count"] for m in mllog.metadata("block_start")] == [0, 512 * 512]
         assert [m["samples_count"] for m in mllog.metadata("block_stop")] == [512 * 512]
         assert [m["samples_count"] for m in mllog.metadata("eval_start")] == [512 * 512]
+        assert [m["samples_count"] for m in mllog.metadata("eval_stop")] == [512 * 512]
         # the key the v6.1 ruleset rejects a block record for
         assert not any("first_epoch_num" in (record[3] or {}) for record in mllog.records)
 

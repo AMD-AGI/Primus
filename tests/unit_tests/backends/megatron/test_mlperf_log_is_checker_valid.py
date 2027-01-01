@@ -247,6 +247,23 @@ def test_the_claims_in_the_file_are_the_ones_the_config_stated(monkeypatch, log_
     assert _values(log_path, "submission_org") == ["AMD"]
 
 
+def test_every_record_names_the_logger_line_that_wrote_it(monkeypatch, log_path):
+    """mllog adds the file and line of the call it is given: the logger method's own, not its helper's."""
+    from primus.backends.megatron.patches import mlperf_logging_patches
+
+    mt, _ = _install_run(monkeypatch)
+    _drive_a_run(mt, log_path, eval_losses=[0.9, 0.5])
+
+    logger_file = Path(mlperf_logging_patches.__file__).resolve()
+    source = logger_file.read_text().splitlines()
+    records = [json.loads(line[line.index("{") :]) for line in log_path.read_text().splitlines()]
+    assert len(records) > 30
+    for record in records:
+        metadata = record["metadata"]
+        assert Path(metadata["file"]).resolve() == logger_file, record
+        assert source[metadata["lineno"] - 1].strip().startswith("self._"), record
+
+
 def test_a_post_convergence_evaluation_cannot_pollute_the_log(monkeypatch, log_path):
     """The reported symptom, end to end, against the real checker.
 

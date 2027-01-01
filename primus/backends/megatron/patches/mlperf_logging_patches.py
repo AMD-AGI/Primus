@@ -79,7 +79,7 @@ _SUBMISSION_STATUSES = ("onprem", "cloud", "research")
 
 # Frames from mllogger.event() back to the FluxMLPerfLogger method that called it, so every record
 # reports the method that logged it and not the _event helper they all pass through.
-_MLLOG_STACK_OFFSET = 3
+_MLLOG_STACK_OFFSET = 2
 
 
 def _is_rank_zero() -> bool:
@@ -500,7 +500,7 @@ class FluxMLPerfLogger:
                     "step": global_step,
                 },
             )
-            self._end(key=self._constants.EVAL_STOP, metadata={"epoch_num": 0})
+            self._end(key=self._constants.EVAL_STOP, metadata={"samples_count": global_step * self.gbs})
             combined_throughput = self.timer.compute_combined_throughput()
             self._event(
                 key="combined_throughput",
