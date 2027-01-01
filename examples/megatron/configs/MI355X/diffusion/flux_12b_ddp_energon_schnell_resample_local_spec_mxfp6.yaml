@@ -23,8 +23,11 @@
 #
 # Convergence with this MXFP6 recipe is not validated yet.
 
-# 4 HIP hardware queues (the runner exports 2, and this value wins over an exported one): with 2, the
-# parameter all-gathers the forward waits on can share a queue with compute and wait behind it.
+# 4 HIP hardware queues (the runner exports 2, and this value wins over an exported one). A mitigation for a
+# slower mode, in which only the GPU forward is longer, seen with 2 queues in earlier local runs of other
+# configurations of this model. The likely cause is that the parameter all-gathers the forward waits on share a
+# queue with compute and wait behind it; the stream-to-queue mapping was not traced. Not measured against a
+# 2-queue baseline on this recipe.
 env:
   GPU_MAX_HW_QUEUES: "4"
 
