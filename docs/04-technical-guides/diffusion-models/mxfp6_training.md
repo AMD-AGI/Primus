@@ -82,8 +82,8 @@ building a layer with one of them set raises. A GEMM whose shape Turbo does not 
 reported once per direction and shape by a warning (from an eager forward; not while torch.compile traces).
 
 No shipped recipe sets these keys, or the forward healing keys below. Their numerics are checked only at unit level
-(each MXFP4 GEMM equals a composition of Turbo's packers and GEMMs on the same packs); training quality with them is
-not validated.
+(the MXFP4 linear equals a composition of Turbo's packers and GEMMs on the same packs bit for bit; the fused MLP's
+MXFP4 GEMMs are checked for their plan and against BF16); training quality with them is not validated.
 
 | key | default | what it does |
 |---|---|---|

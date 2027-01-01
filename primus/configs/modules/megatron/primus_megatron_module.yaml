@@ -270,7 +270,7 @@ weight_deosc_direct_qdq: false
 weight_deosc_state_slabs: true
 
 # ===== MXFP6 local spec: forward healing (Flux) =====
-# After this many completed steps (the step logged as N+1 is the first one healed), the forwards that
+# After N (this value) completed steps, the first healed step is the one logged as N+1: the forwards that
 # mxfp6_fwd_fp4_joint_mlp / mxfp6_fwd_fp4_joint_txt_proj run in MXFP4 go back to MXFP6
 # (patches/mxfp6_fwd_fp4_heal_patches.py). 0 = never.
 mxfp6_fwd_fp4_heal_iter: 0

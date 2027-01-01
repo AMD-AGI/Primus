@@ -90,8 +90,9 @@ until ``mxfp6_fwd_fp4_heal_iter`` steps have completed and ``mxfp6_fwd_fp4_heal_
 A linear carries its forward choice on the module (``_mxfp6_fwd_fp4``, ``_mxfp6_fwd_fp4_healed``),
 read in the forward, so a compiled block guards it; the backward's formats are fixed by the
 forward that packed for it. The MXFP4 operands are rounded to nearest. No shipped recipe sets
-these keys: the MXFP4 GEMMs are checked only at unit level (equal bit for bit to a composition of
-Turbo's packers and A4W4 GEMMs on the same packs), and training quality with them is not validated.
+these keys: their numerics are checked only at unit level (the MXFP4 linear equals a composition of
+Turbo's packers and A4W4 GEMMs on the same packs bit for bit; the fused MLP's MXFP4 GEMMs are checked
+for their plan and against BF16), and training quality with them is not validated.
 
 Shape contract: M, N and K of every linear must be multiples of 256 (each is an output
 dimension of one of the three GEMMs). N and K are checked when the layer is built, M by
