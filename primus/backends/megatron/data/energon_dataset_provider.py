@@ -36,6 +36,9 @@ from primus.backends.megatron.data.dataloader import (
     restore_dataloader_state_from_checkpoint,
 )
 from primus.backends.megatron.data.dataset_provider import DatasetProvider
+from primus.backends.megatron.data.diffusion.validation_split import (
+    assert_validation_split_carries_timesteps,
+)
 from primus.backends.megatron.training.eval_batch import (
     get_eval_global_batch_size,
     get_eval_micro_batch_size,
@@ -294,19 +297,22 @@ class EnergonDatasetProvider(DatasetProvider):
     def _check_evaluation_config(args: Any) -> None:
         """Refuse an evaluation shape that would not read what it reports.
 
-        The checks are pure functions of the arguments, and all run before
-        anything is built and outside the block in ``create_dataloaders`` that
-        turns validation construction errors into "evaluation disabled". The
-        worker and timestep checks are skipped when evaluation is off, as no
-        loader is built.
+        The checks all run before anything is built and outside the block in
+        ``create_dataloaders`` that turns validation construction errors into
+        "evaluation disabled". All but the last are pure functions of the
+        arguments; the last reads one sample of the first validation shard.
+        The worker and timestep checks are skipped when evaluation is off, as
+        no loader is built.
 
         Reading every sample is not enough if they are read at timesteps the
-        split never paired them with, hence the timestep check.
+        split never paired them with, hence the timestep checks: one on the
+        configured source, one on the split itself.
         """
         assert_eval_budget_samples_applied(args)
         if args.eval_iters > 0:
             assert_val_worker_divisibility(args)
             assert_mlperf_timestep_source(args)
+            assert_validation_split_carries_timesteps(args)
 
     @staticmethod
     def _require_dataloader_restore(args: Any) -> bool:

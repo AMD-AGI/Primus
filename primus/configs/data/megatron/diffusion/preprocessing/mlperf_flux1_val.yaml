@@ -20,9 +20,17 @@
 # The resulting directory is a self-contained Energon dataset with an empty
 # train split, so it can be used directly as `data_path` for an
 # evaluation-only run. To replace the val split of a combined train+val dataset,
-# ingest here into a fresh directory first, then move its `val/` into place and
-# re-run `energon prepare` over the combined directory so the shared index
-# covers the new shards.
+# ingest here into a fresh directory first. Then move the old `val/` out of the
+# combined directory (`energon prepare` indexes every .tar under it, and the old
+# shards repeat the new keys), move the new `val/` in, and re-index:
+#
+#   energon prepare /your/path/mlperf_flux1 \
+#     --split-parts 'train:train/.*' --split-parts 'val:val/.*' \
+#     --force-overwrite --skip-dataset-yaml
+#
+# These are the split and the dataset.yaml that ingest writes. A plain
+# `energon prepare` asks for a train/val/test ratio and offers to rewrite
+# dataset.yaml without its `encoding` subflavor.
 #
 # ============================================================================
 # Datasets
