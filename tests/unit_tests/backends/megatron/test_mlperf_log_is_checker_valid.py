@@ -339,6 +339,9 @@ def test_a_run_without_a_terminal_record_is_rejected(monkeypatch, caplog, log_pa
         "opt_gradient_clip_norm",
         "micro_batch_size",
         "tensor_parallelism",
+        "pipeline_parallelism",
+        "context_parallelism",
+        "expert_parallelism",
     ],
 )
 def test_dropping_a_disclosure_makes_the_checker_reject_the_log(monkeypatch, caplog, log_path, key):
