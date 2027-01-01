@@ -979,3 +979,6 @@ def test_a_t5_checkpoint_that_names_its_embedding_either_way_loads(
     cls = getattr(importlib.import_module("transformers"), cls_name)
     model = encoders._load_strict(cls, OnlineEncoderConfig(route=kind, model=str(dst)), role, role)
     assert torch.equal(model.shared.weight, embedding) and not model.shared.weight.is_meta
+    # the forward reads ``encoder.embed_tokens``, which holds the stored embedding only through the tie
+    assert torch.equal(model.encoder.embed_tokens.weight, embedding)
+    assert not model.encoder.embed_tokens.weight.is_meta
