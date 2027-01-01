@@ -18,6 +18,8 @@ for both Q and K.  Unsupported calls continue through the original Megatron path
 
 from __future__ import annotations
 
+import os
+
 from primus.backends.megatron.patches.turbo.utils import is_primus_turbo_can_patch
 from primus.core.patches import PatchContext, get_args, register_patch
 from primus.core.utils.module_utils import log_rank_0
@@ -68,6 +70,22 @@ def _run_forward_pre_hooks(module, hooks) -> None:
             raise RuntimeError("DDP parameter-gather pre-hook unexpectedly modified its inputs")
 
 
+def _select_qk_fusion_backend(
+    flydsl_why: str | None, triton_requested: bool, triton_why: str | None
+) -> tuple[bool, str | None]:
+    """Choose Triton vs FlyDSL vs unfused from the two support checks.
+
+    When Triton is requested and accepts the shape, prefer it even if FlyDSL
+    rejected for gfx950-only or FlyDSL row-tile rules (e.g. Qwen NG=4, B=1 →
+    ``B*NG=4`` is not a multiple of ``rows_per_wave=8``). Triton's own
+    ``qk_norm_rope_bshd_supported`` is the gate for that path. If Triton
+    rejects, keep the FlyDSL reason so a FlyDSL-OK shape still uses FlyDSL.
+    """
+    if triton_requested and triton_why is None:
+        return True, None
+    return False, flydsl_why
+
+
 def _enabled(ctx: PatchContext) -> bool:
     args = get_args(ctx)
     use_fused = bool(getattr(args, "use_turbo_fused_qk_rmsnorm_rope", False))
@@ -98,7 +116,7 @@ def patch_qk_rmsnorm_rope(_ctx: PatchContext):
             QK_RMSNORM_ROPE_HEAD_DIMS,
         )
     except ImportError:
-        QK_RMSNORM_ROPE_HEAD_DIMS = (64,)
+        QK_RMSNORM_ROPE_HEAD_DIMS = (64, 128)
 
     if getattr(attention_module, "_primus_qk_rmsnorm_rope_installed", False):
         return
@@ -221,6 +239,18 @@ def patch_qk_rmsnorm_rope(_ctx: PatchContext):
             freqs,
             split_sizes,
         )
+        # Prefer Primus Triton when requested and shape-supported; see
+        # ``_select_qk_fusion_backend`` (FlyDSL row-tile / gfx950 must not
+        # block a Triton-OK shape such as Qwen B=1, NG=4).
+        triton_requested = os.environ.get("PRIMUS_QK_NORM_ROPE_TRITON", "0") == "1"
+        triton_why = None
+        if triton_requested:
+            from primus.backends.megatron.core.fusions.qk_norm_rope_bshd import (
+                qk_norm_rope_bshd_supported,
+            )
+
+            triton_why = qk_norm_rope_bshd_supported(mixed_qkv, freqs, split_sizes)
+        use_triton, why = _select_qk_fusion_backend(why, triton_requested, triton_why)
         if why is not None:
             if attention_module.SplitAlongDim is not None:
                 query, key, value = attention_module.SplitAlongDim(mixed_qkv, 3, split_sizes)
@@ -250,7 +280,13 @@ def patch_qk_rmsnorm_rope(_ctx: PatchContext):
                 "[Patch:megatron.turbo.qk_rmsnorm_rope] Replayed DDP parameter-gather "
                 f"hooks for fused dispatch: q={len(q_pre_hooks)} k={len(k_pre_hooks)}"
             )
-        query, key, value = fused_qkv_rmsnorm_rope(
+        if use_triton:
+            from primus.backends.megatron.core.fusions.qk_norm_rope_bshd import (
+                qk_norm_rope_bshd as _fused,
+            )
+        else:
+            _fused = fused_qkv_rmsnorm_rope
+        query, key, value = _fused(
             mixed_qkv,
             self.q_layernorm.weight,
             self.k_layernorm.weight,
@@ -267,8 +303,9 @@ def patch_qk_rmsnorm_rope(_ctx: PatchContext):
         key._primus_qk_rmsnorm_rope_applied = True
         if not getattr(self, "_primus_qk_rmsnorm_rope_seen", False):
             self._primus_qk_rmsnorm_rope_seen = True
+            _backend = "Triton" if use_triton else "FlyDSL"
             log_rank_0(
-                "[Patch:megatron.turbo.qk_rmsnorm_rope] First fused packed-QKV dispatch: "
+                f"[Patch:megatron.turbo.qk_rmsnorm_rope] First fused packed-QKV dispatch ({_backend}): "
                 f"shape={tuple(mixed_qkv.shape)} splits={list(split_sizes)}"
             )
         return query, key, value
@@ -283,6 +320,12 @@ def patch_qk_rmsnorm_rope(_ctx: PatchContext):
     attention_cls.get_query_key_value_tensors = _get_query_key_value_tensors
     attention_module.apply_rotary_pos_emb = _apply_rotary_pos_emb
     attention_module._primus_qk_rmsnorm_rope_installed = True
+    _pref = (
+        "Triton (PRIMUS_QK_NORM_ROPE_TRITON=1)"
+        if os.environ.get("PRIMUS_QK_NORM_ROPE_TRITON", "0") == "1"
+        else "FlyDSL"
+    )
     log_rank_0(
-        "[Patch:megatron.turbo.qk_rmsnorm_rope] Installed FlyDSL packed QKV + Q/K RMSNorm + RoPE fusion"
+        f"[Patch:megatron.turbo.qk_rmsnorm_rope] Installed packed QKV + Q/K RMSNorm + RoPE fusion "
+        f"(prefer {_pref})"
     )

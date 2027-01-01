@@ -64,6 +64,10 @@ from primus_turbo.pytorch.ops.moe.fused_mega_moe_fp8 import (
     fused_mega_moe_fp8_stage2,
 )
 
+from primus.backends.megatron.patches.turbo.mega_moe_host_sync_patches import (
+    MEGA_MOE_TOPK_ATTR,
+    _skip_re_topk_enabled,
+)
 from primus.core.utils.gpu_arch import is_gfx1250
 from primus.core.utils.module_utils import log_rank_0, warning_rank_0
 
@@ -706,11 +710,31 @@ class PrimusTurboMegaMoELayer(MegatronModule):
             if value is not None
         }
         # dense probs [T, E], aux-loss grad baked in
-        probs, _ = self.router(hidden_states, padding_mask, **router_kwargs)
+        probs, routing_map = self.router(hidden_states, padding_mask, **router_kwargs)
         probs = probs.reshape(-1, self.config.num_moe_experts)
 
-        # dense -> sparse top-k
-        topk_weights, topk_idx = probs.topk(self.router.topk, dim=-1)
+        # Prefer fused-router indices (PRIMUS_MEGA_MOE_SKIP_RE_TOPK=1) to avoid a second
+        # bitonicSortKVInPlace on the dense map. Falls back to probs.topk when the map
+        # has no stamp. Prefer MegaMoE's own stamp; also accept MuseSpark's 3-tuple.
+        fused = None
+        if routing_map is not None:
+            fused = getattr(routing_map, MEGA_MOE_TOPK_ATTR, None)
+            if fused is None:
+                fused = getattr(routing_map, "_primus_dispatch_topk", None)
+        if fused is not None and _skip_re_topk_enabled():
+            if len(fused) == 3:
+                # MuseSpark stamp: (ascending, topk_order, weights)
+                _, topk_idx, topk_weights = fused
+            elif len(fused) == 1:
+                (topk_idx,) = fused
+                if topk_idx.dim() != 2 or topk_idx.shape[-1] != self.router.topk:
+                    topk_weights, topk_idx = probs.topk(self.router.topk, dim=-1)
+                else:
+                    topk_weights = probs.gather(1, topk_idx.long()).to(probs.dtype)
+            else:
+                topk_weights, topk_idx = probs.topk(self.router.topk, dim=-1)
+        else:
+            topk_weights, topk_idx = probs.topk(self.router.topk, dim=-1)
 
         x = hidden_states.reshape(-1, self.hidden_size)
         if self.config.moe_latent_size:

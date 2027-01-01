@@ -87,6 +87,12 @@ def _mxfp4_qkv_enabled() -> bool:
     return v in ("1", "true", "yes", "on")
 
 
+def _g90_enabled() -> bool:
+    """PRIMUS_FUSED_RESIDUAL_NORM_G90=1: residual RMSNorm on the g90 kernels instead of Turbo's."""
+    v = os.environ.get("PRIMUS_FUSED_RESIDUAL_NORM_G90", "0").strip().lower()
+    return v in ("1", "true", "yes", "on")
+
+
 def _run_rmsnorm_residual(x, residual, gamma, eps, skip_y_store=True):
     """V1/V2 residual RMSNorm; R3 also returns MXFP4 dual of y.
 
@@ -99,6 +105,14 @@ def _run_rmsnorm_residual(x, residual, gamma, eps, skip_y_store=True):
 
         y, xpr, row, rs, col, cs = rmsnorm_residual_mxfp4(x, residual, gamma, eps, skip_y_store=skip_y_store)
         return y, xpr, (row.detach(), rs.detach(), col.detach(), cs.detach())
+    if _g90_enabled() and not skip_y_store:
+        # g90 always materialises y; callers that asked to skip stay on Turbo.
+        from primus.backends.megatron.core.transformer.v4_attention_kernels._triton_common.rmsnorm_residual_g90 import (
+            rmsnorm_residual_g90,
+        )
+
+        y, xpr = rmsnorm_residual_g90(x, residual, gamma, eps)
+        return y, xpr, None
     from primus_turbo.pytorch.ops.normalization import (
         rmsnorm_residual as triton_rmsnorm_residual,
     )
@@ -315,6 +329,19 @@ def install() -> bool:
             _log("patched TransformerLayer.forward (V1 in-layer ADD#1+norm fusion active)")
         if _r3_enabled():
             _log("R3 RMSNorm→MXFP4 enabled (PRIMUS_FUSED_RMSNORM_MXFP4)")
+        if _g90_enabled() and not _r3_enabled():
+            try:
+                from primus.backends.megatron.core.transformer.v4_attention_kernels._triton_common.rmsnorm_residual_g90 import (  # noqa: F401
+                    rmsnorm_residual_g90,
+                )
+            except ImportError as exc:
+                _log(
+                    f"PRIMUS_FUSED_RESIDUAL_NORM_G90 set but g90 import failed: {exc}; "
+                    "falling back to Turbo residual RMSNorm"
+                )
+                os.environ["PRIMUS_FUSED_RESIDUAL_NORM_G90"] = "0"
+            else:
+                _log("residual RMSNorm on the g90 kernels (PRIMUS_FUSED_RESIDUAL_NORM_G90)")
 
     _INSTALLED = True
     return True
