@@ -411,7 +411,8 @@ class TestImageOnlyBlockGPU:
 
     @staticmethod
     def _build_single(hidden, heads):
-        """A Flux single block on the MXFP6 linears with the recipe's backward in MXFP4 and its opt-in backend."""
+        """A Flux single block on the MXFP6 linears with the backward in MXFP4 (both per-direction keys) and the
+        opt-in FLYDSL_HYBRID backend."""
         from megatron.core.transformer.spec_utils import build_module
 
         from primus.backends.megatron.core.models.diffusion.flux.config import (
