@@ -15,6 +15,7 @@ resume (the tests inject the crash with ``keep_last_n: 1``, where the old ``step
 
 import os
 import shutil
+import time
 
 import pytest
 
@@ -291,7 +292,8 @@ def test_a_save_into_a_directory_that_holds_one_passes_overwrite_to_the_writer(
     tmp_path, monkeypatch, async_checkpoint
 ):
     """torch plans to make ``overwrite`` default to False: the engine passes it, so the plan changes nothing here. The
-    async save gets the writer too: a writer that torch builds for it, in place of this one, has no ``overwrite``.
+    async save gets the writer too: without one, torch builds a writer from the path alone, without the ``overwrite``
+    argument, so it would take torch's default (True today).
     """
     from torch.distributed.checkpoint import FileSystemWriter
 
@@ -345,6 +347,10 @@ def test_an_async_save_stages_with_the_stager_torch_builds_for_a_save_without_a_
     loop.run(resume=False)
     loop.save()
     loop.engine.wait_for_checkpoint()
+    # the close is a done callback of the save's future, which ``Future`` runs after it has woken the waiters
+    deadline = time.monotonic() + 10
+    while len(closed) < 2 and time.monotonic() < deadline:
+        time.sleep(0.01)
     assert len(built) == 2 and all(c == StagingOptions(False, False, False, False) for c in built), built
     assert staged_by_writer == []  # the writer stages nothing: the stager that was passed does
     assert len(closed) == 2  # one per save, each closed when its write ended
