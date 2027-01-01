@@ -162,8 +162,14 @@ def registered_names() -> List[str]:
 
 
 def declared_capabilities(caps: Capabilities) -> List[str]:
-    """Names of the capabilities ``caps`` sets (every ``Capabilities`` field, so new fields show up here)."""
-    return [f.name for f in dataclasses.fields(caps) if getattr(caps, f.name)]
+    """Names of the capabilities ``caps`` sets (every ``Capabilities`` field, so new fields show up here).
+
+    ``mx_formats`` is not a capability of its own: it narrows ``mx``, so the list shows ``mx (mxfp8 only)`` instead of
+    ``mx`` and ``mx_formats``.
+    """
+    formats = getattr(caps, "mx_formats", None)
+    names = [f.name for f in dataclasses.fields(caps) if getattr(caps, f.name) and f.name != "mx_formats"]
+    return [f"mx ({'/'.join(formats)} only)" if name == "mx" and formats else name for name in names]
 
 
 def _require_declared(primus_cls: type) -> None:

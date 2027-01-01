@@ -6,9 +6,11 @@
 
 """Entry-point discovery of out-of-tree models (``registry.load_plugins``) and capability declarations."""
 
+import dataclasses
 import importlib
 import sys
 import textwrap
+from typing import Optional, Tuple
 
 import pytest
 
@@ -402,12 +404,38 @@ def test_refusal_lists_what_the_model_declares(isolated_registry):
 
 
 def test_declared_capabilities_covers_every_field():
+    fields = list(Capabilities.__dataclass_fields__)
     # every field is a flag, except mx_formats (a tuple that narrows mx), which gets one value
-    every = Capabilities(
-        **{f: ("mxfp8",) if f == "mx_formats" else True for f in Capabilities.__dataclass_fields__}
-    )
-    assert registry.declared_capabilities(every) == list(Capabilities.__dataclass_fields__)
+    every = Capabilities(**{f: ("mxfp8",) if f == "mx_formats" else True for f in fields})
+    # mx_formats is shown on mx, not as a capability of its own
+    expected = [
+        ("mx (mxfp8 only)" if f == "mx" and "mx_formats" in fields else f)
+        for f in fields
+        if f != "mx_formats"
+    ]
+    assert registry.declared_capabilities(every) == expected
     assert registry.declared_capabilities(Capabilities()) == []
+
+
+def test_mx_formats_is_shown_on_mx_and_is_not_listed_as_a_capability():
+    @dataclasses.dataclass(frozen=True)
+    class Caps:  # the fields the listing reads; it works on any dataclass of flags
+        cp: bool = False
+        mx: bool = False
+        mx_formats: Optional[Tuple[str, ...]] = None
+
+    assert registry.declared_capabilities(Caps(cp=True, mx=True, mx_formats=("mxfp8",))) == [
+        "cp",
+        "mx (mxfp8 only)",
+    ]
+    assert registry.declared_capabilities(Caps(mx=True, mx_formats=("mxfp8", "mxfp4"))) == [
+        "mx (mxfp8/mxfp4 only)"
+    ]
+    assert registry.declared_capabilities(Caps(cp=True, mx=True)) == [
+        "cp",
+        "mx",
+    ]  # no allow-list: every MX format
+    assert registry.declared_capabilities(Caps(cp=True)) == ["cp"]
 
 
 def test_load_all_loads_plugins_and_passes_strict(tmp_path, monkeypatch):

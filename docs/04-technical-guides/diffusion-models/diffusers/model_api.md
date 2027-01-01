@@ -61,11 +61,11 @@ PrimusFooTransformer does not declare support for: fp8, tp (declares: cp, lora)
 ```
 
 The listing is generated from the dataclass fields, so a field added later appears in it without a change here.
-`registry.declared_capabilities(caps)` returns the same list, so a model that sets `mx_formats` shows it there by
-name. The request keys `validate_requests` understands are `interface.DEGREE_REQUESTS` (parallel degrees) and
+`registry.declared_capabilities(caps)` returns the same list; a model that sets `mx_formats` shows it on `mx`, for
+example `mx (mxfp8 only)`. The request keys `validate_requests` understands are `interface.DEGREE_REQUESTS` (parallel degrees) and
 `interface.FLAG_REQUESTS` (booleans, including one per MX format: `mxfp8`, `mxfp6`, `mxfp4`). A refused format is
 followed by the formats the model declares:
 
 ```
-PrimusFooTransformer does not declare support for: mxfp4 (mx_formats: mxfp8) (declares: cp, mx, mx_formats)
+PrimusFooTransformer does not declare support for: mxfp4 (mx_formats: mxfp8) (declares: cp, mx (mxfp8 only))
 ```
