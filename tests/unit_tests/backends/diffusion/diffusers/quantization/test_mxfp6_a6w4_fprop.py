@@ -369,6 +369,26 @@ def test_a_linear_a6w6_takes_but_a6w4_cannot_is_refused_not_left_in_a6w6(fresh_o
     assert len(report.converted["mxfp6"]) == 4
 
 
+def test_a_model_that_lists_its_mx_formats_is_refused_for_the_a6w4_forward(fresh_options, monkeypatch):
+    """The A6W4 forward (an MXFP6 activation by an MXFP4 weight) is refused without the MXFP4 backward, so the recipe always
+    runs MXFP4 GEMMs: it requests ``mxfp4`` along with ``mxfp6``, and a stand-in model that lists MXFP8 (and MXFP6) only is
+    refused before any linear is swapped."""
+    _install(monkeypatch)
+    requests = mx.precision(**A6W4).capability_requests()
+    assert (requests["mxfp6"], requests["mxfp4"], requests["mxfp8"]) == (True, True, False)
+    for declared, runs in ((("mxfp8", "mxfp6"), "mxfp4"), (("mxfp8",), "mxfp6, mxfp4")):
+        model = _Model([(1024, 512)])
+        model.capabilities = Capabilities(mx=True, mx_formats=declared)
+        with pytest.raises(
+            ValueError, match=rf"runs MX GEMMs in {runs}, and capabilities\.mx_formats of _Model declares"
+        ):
+            apply_precision(model, mx.precision(**A6W4), turbo.TurboBackend())
+        assert type(model.text.l0) is nn.Linear
+    model = _Model([(1024, 512)])
+    model.capabilities = Capabilities(mx=True, mx_formats=("mxfp6", "mxfp4"))
+    assert len(apply_precision(model, mx.precision(**A6W4), turbo.TurboBackend()).converted["mxfp6"]) == 2
+
+
 def _flux_names(fused_qkv: bool):
     """``(name, in_features, out_features)`` of the Flux.1 block linears (19 double, 38 single) and their adaLN modulation."""
     h, f = 3072, 12288
