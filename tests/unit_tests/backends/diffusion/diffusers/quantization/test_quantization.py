@@ -337,6 +337,21 @@ def test_missing_capability_fails_clearly():
     run(model, {"linear": "mxfp4"})
 
 
+def test_a_model_that_declares_mxfp8_only_is_refused_for_mxfp4():
+    """``mx`` with ``mx_formats=("mxfp8",)``: the MXFP8 recipe is accepted, an MXFP4 recipe names the format and what the
+    model declares, and a recipe that mixes the two (``groups``) is refused as well."""
+    model = tm.tiny_wan()
+    model.capabilities = Capabilities(fp8=True, mx=True, mx_formats=("mxfp8",))
+    run(model, {"linear": "mxfp8"})
+    refusal = r"runs MX GEMMs in mxfp4, and capabilities\.mx_formats of \w+ declares mxfp8 only"
+    with pytest.raises(ValueError, match=refusal):
+        run(model, {"linear": "mxfp4"})
+    with pytest.raises(ValueError, match=refusal):
+        run(model, {"linear": "mxfp8", "groups": {"*blocks.0*": "mxfp4"}})
+    model.capabilities = Capabilities(fp8=True, mx=True)  # declared without an allow-list: every MX format
+    run(model, {"linear": "mxfp4"})
+
+
 def test_backend_check_runs_before_the_walk():
     class Refusing(FakeBackend):
         def check(self, p):

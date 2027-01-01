@@ -36,7 +36,8 @@ Torch-free, so the choices are validated (and a typo fails) before Primus-Turbo 
                       precision (not in Primus-Turbo yet) and is refused
 ``eval_precision``    ``same`` (default) | ``bf16``: forward precision of the quantized linears in ``eval()`` mode
 
-Capabilities a mode needs: ``fp8`` -> ``fp8``; ``mxfp8`` and ``mxfp4`` -> ``mx``.
+Capabilities a mode needs: ``fp8`` -> ``fp8``; ``mxfp8`` and ``mxfp4`` -> ``mx`` and the format itself in the model's
+``mx_formats`` (a model that declares ``mx`` alone covers every MX format).
 
 A key that no linear of the recipe reads is accepted and has no effect: the ``mxfp4_*`` keys without an MXFP4 linear, the
 band keys with ``mxfp4_sensitive_layers`` off, ``mxfp4_gradient_sr`` unless ``mxfp4_backward`` is ``mxfp4``, and
@@ -288,13 +289,17 @@ class Precision:
     def capability_requests(self) -> Dict[str, bool]:
         """``registry.validate_requests`` entries for this mode: every capability it needs is requested.
 
-        ``mxfp4`` with a tw_fp8 sensitive band also runs FP8 kernels (the band), so it needs ``fp8`` too."""
+        ``mxfp4`` with a tw_fp8 sensitive band also runs FP8 kernels (the band), so it needs ``fp8`` too. The MX
+        formats of the GEMMs the run uses (``mxfp8``, ``mxfp4``) are requested one by one, so a model that declares
+        ``mx_formats`` refuses a recipe that runs a format it did not declare."""
         modes = self.modes_in_use()
         band_fp8 = "mxfp4" in modes and self.band and self.band_precision == "tw_fp8"
         switch_fp8 = self.fprop_switch_step > 0 and self.fprop_after_switch == "fp8"
         return {
             "fp8": "fp8" in modes or band_fp8 or switch_fp8,
             "mx": "mxfp8" in modes or "mxfp4" in modes,
+            "mxfp8": "mxfp8" in modes,
+            "mxfp4": "mxfp4" in modes,
         }
 
     def feature_multiple(self) -> int:
