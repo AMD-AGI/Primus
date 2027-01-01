@@ -192,11 +192,10 @@ def _precision_contradictions(args, precisions: dict) -> list:
 def resolve_submission_claims(args, benchmark: str):
     """The claims the log of ``benchmark`` makes, or None for a benchmark without a compliance ruleset.
 
-    None of the required keys has a default: a claim the config does not state is a claim the log must
-    not make, because a default is how a wrong one gets submitted without anyone noticing.
-    ``mlperf_submission_status`` is not required; the module config defaults it to ``onprem``, and an
-    empty value is read as ``onprem`` here. Every missing or invalid key is reported at once, and every
-    rank calls this, so no rank starts training while another is about to refuse.
+    None of the keys has a default: a claim the config does not state is a claim the log must not make,
+    because a default is how a wrong one gets submitted without anyone noticing. Every missing or invalid
+    key is reported at once, and every rank calls this, so no rank starts training while another is about
+    to refuse.
     """
     if benchmark not in _COMPLIANCE_BENCHMARKS:
         return None
@@ -220,10 +219,10 @@ def resolve_submission_claims(args, benchmark: str):
             "averaged_validation_loss, which this logger does not write)"
         )
 
-    # "onprem" is how the submission is hosted, not a measurement of this run; the other two values
-    # are for cloud and research submissions.
-    status = _text(getattr(args, "mlperf_submission_status", None)) or "onprem"
-    if status not in _SUBMISSION_STATUSES:
+    # How the submission is hosted, not a measurement of this run, and no ruleset check reads it: a run on
+    # rented nodes that did not state it would log "onprem", so it is required like the division.
+    status = required("mlperf_submission_status")
+    if status and status not in _SUBMISSION_STATUSES:
         invalid.append(f"mlperf_submission_status={status!r} (one of: {', '.join(_SUBMISSION_STATUSES)})")
 
     cache_cleared = getattr(args, "mlperf_cache_cleared", None)

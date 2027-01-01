@@ -459,8 +459,9 @@ primus-cli direct -- data diffusion-ingest \
 
 # Step 3: Train (MLPerf benchmark reproduction)
 # The log states who submitted the run, so the recipe refuses to start until MLLOG_SUBMISSION_ORG,
-# MLLOG_SUBMISSION_DIVISION, MLLOG_SUBMISSION_PLATFORM, MLLOG_CONFIG_FILENAME and MLPERF_CACHE_CLEARED
-# (and MLLOG_OUTPUT_FILE, the result file) are set; see examples/megatron/diffusion/README.md.
+# MLLOG_SUBMISSION_DIVISION, MLLOG_SUBMISSION_PLATFORM, MLLOG_SUBMISSION_STATUS, MLLOG_CONFIG_FILENAME
+# and MLPERF_CACHE_CLEARED (and MLLOG_OUTPUT_FILE, the result file) are set; see
+# examples/megatron/diffusion/README.md.
 ./primus-cli direct -- train pretrain \
   --config examples/megatron/configs/MI355X/diffusion/flux_12b_ddp_energon_schnell_resample_local_spec_fp8_mlperf.yaml
 ```

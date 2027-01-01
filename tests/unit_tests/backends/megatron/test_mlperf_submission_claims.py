@@ -121,6 +121,7 @@ REQUIRED_KEYS = [
     "mlperf_submission_org",
     "mlperf_submission_division",
     "mlperf_submission_platform",
+    "mlperf_submission_status",
     "mlperf_cache_cleared",
     "mlperf_config_filename",
     "mlperf_lowest_numerical_precision_in_linear",
@@ -128,6 +129,11 @@ REQUIRED_KEYS = [
     "mlperf_lowest_numerical_precision_in_comm",
     "mlperf_output_file",
 ]
+
+
+MODULE_CONFIG = (
+    Path(__file__).resolve().parents[4] / "primus/configs/modules/megatron/primus_megatron_module.yaml"
+)
 
 
 class TestResolveSubmissionClaims:
@@ -208,15 +214,28 @@ class TestResolveSubmissionClaims:
             is expected
         )
 
-    def test_the_status_defaults_to_onprem_and_can_say_cloud(self):
-        assert (
-            patches.resolve_submission_claims(_args(mlperf_submission_status=None), "flux1").status
-            == "onprem"
-        )
-        assert (
-            patches.resolve_submission_claims(_args(mlperf_submission_status="cloud"), "flux1").status
-            == "cloud"
-        )
+    def test_no_claim_key_has_a_default_in_the_module_config(self):
+        """A recipe that leaves a claim out gets null from the module config, and null is refused."""
+        import yaml
+
+        defaults = yaml.safe_load(MODULE_CONFIG.read_text())
+
+        for key in REQUIRED_KEYS:
+            assert key in defaults and defaults[key] is None, key
+
+    @pytest.mark.parametrize("status", ["onprem", "cloud", "research"])
+    def test_the_status_is_logged_as_stated(self, status):
+        claims = patches.resolve_submission_claims(_args(mlperf_submission_status=status), "flux1")
+
+        assert claims.status == status
+
+    def test_the_status_has_no_default(self):
+        """It used to be onprem when the config left it out; no ruleset check reads it, so nothing caught it."""
+        args = _args()
+        del args.mlperf_submission_status
+
+        with pytest.raises(RuntimeError, match="missing: mlperf_submission_status"):
+            patches.resolve_submission_claims(args, "flux1")
 
     def test_the_output_file_falls_back_to_the_variable_the_launchers_export(self, monkeypatch):
         monkeypatch.setenv("MLLOG_OUTPUT_FILE", "/results/mlperf_logging.out")
@@ -507,6 +526,7 @@ LAUNCH = {
     "MLLOG_SUBMISSION_ORG": ("AMD", "mlperf_submission_org"),
     "MLLOG_SUBMISSION_DIVISION": ("closed", "mlperf_submission_division"),
     "MLLOG_SUBMISSION_PLATFORM": ("MI355X", "mlperf_submission_platform"),
+    "MLLOG_SUBMISSION_STATUS": ("onprem", "mlperf_submission_status"),
     "MLLOG_CONFIG_FILENAME": ("a_recipe.yaml", "mlperf_config_filename"),
     "MLPERF_CACHE_CLEARED": ("false", "mlperf_cache_cleared"),
     "MLLOG_OUTPUT_FILE": ("/results/mlperf_logging.out", "mlperf_output_file"),
@@ -562,10 +582,11 @@ class TestShippedRecipes:
 
         claims = _resolve(_load(recipe))
 
-        assert (claims.org, claims.division, claims.platform, claims.config_filename) == (
+        assert (claims.org, claims.division, claims.platform, claims.status, claims.config_filename) == (
             "AMD",
             "closed",
             "MI355X",
+            "onprem",
             "a_recipe.yaml",
         )
         assert claims.cache_cleared is False

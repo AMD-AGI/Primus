@@ -98,6 +98,7 @@ _FLUX_CLAIMS = dict(
     mlperf_submission_org="AMD",
     mlperf_submission_division="closed",
     mlperf_submission_platform="MI355X",
+    mlperf_submission_status="onprem",
     mlperf_cache_cleared=True,
     mlperf_config_filename="config_test.sh",
     mlperf_lowest_numerical_precision_in_linear="fp8",

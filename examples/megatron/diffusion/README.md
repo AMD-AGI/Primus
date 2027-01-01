@@ -147,8 +147,9 @@ primus-cli direct -- data diffusion-ingest \
 # HIPBLASLT_, and those named with --env or in the container config's options.env, so with it pass the
 # MLLOG_* and MLPERF_* variables below that way.
 export MLLOG_SUBMISSION_ORG=<organization> MLLOG_SUBMISSION_DIVISION=closed \
-       MLLOG_SUBMISSION_PLATFORM=<system> MLLOG_CONFIG_FILENAME=<configuration file name> \
-       MLPERF_CACHE_CLEARED=false MLLOG_OUTPUT_FILE=<result file>
+       MLLOG_SUBMISSION_PLATFORM=<system> MLLOG_SUBMISSION_STATUS=<onprem|cloud|research> \
+       MLLOG_CONFIG_FILENAME=<configuration file name> MLPERF_CACHE_CLEARED=false \
+       MLLOG_OUTPUT_FILE=<result file>
 GPUS_PER_NODE=8 \
 ./primus-cli direct -- train pretrain \
   --config examples/megatron/configs/MI355X/diffusion/flux_12b_ddp_energon_schnell_resample_local_spec_fp8_mlperf.yaml
@@ -157,9 +158,9 @@ GPUS_PER_NODE=8 \
 The MLPerf log states who submitted the run, at what precision it ran and how it was started, and
 the compliance checker judges those statements, so the recipes do not invent them: a run whose
 `mlperf_submission_org`, `mlperf_submission_division`, `mlperf_submission_platform`,
-`mlperf_cache_cleared`, `mlperf_config_filename` or result file is missing is refused at startup,
-naming the keys. The recipes read the first five from the variables above; set the keys in the YAML
-instead if you prefer. Nothing on this path drops the page cache, so the example says
+`mlperf_submission_status`, `mlperf_cache_cleared`, `mlperf_config_filename` or result file is missing
+is refused at startup, naming the keys. The recipes read the first six from the variables above; set the
+keys in the YAML instead if you prefer. Nothing on this path drops the page cache, so the example says
 `MLPERF_CACHE_CLEARED=false`; set `true` only when the page cache was dropped on every node before the
 run, as the native launcher (`examples/mlperf/flux1`) does. The lowest numerical precision in linear
 layers, attention and communication is set in the recipe next to the settings it follows. See "MLPerf

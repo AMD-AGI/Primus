@@ -37,6 +37,7 @@ CLAIM_KEYS = [
     "mlperf_submission_org",
     "mlperf_submission_division",
     "mlperf_submission_platform",
+    "mlperf_submission_status",
     "mlperf_cache_cleared",
     "mlperf_config_filename",
     "mlperf_lowest_numerical_precision_in_linear",
