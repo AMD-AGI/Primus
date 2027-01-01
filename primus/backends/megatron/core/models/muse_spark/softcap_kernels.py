@@ -27,8 +27,9 @@ probes the installed torch once per device and the kernels follow it).
   soft-cap followed by the deferred cross entropy: the reductions keep TE's geometry, and the forward reads z
   from a 65536-entry table built once per ``(m, cap)`` with the eager ops (indexed by the logit's bit pattern).
   The backward reads t3 and z by the same index from a table of the kernels' own formulas (``softcap_tz_table``),
-  each row's columns split over several programs. On gfx1250 both passes run as Primus-Turbo's persistent FlyDSL
-  kernels that hold their table in LDS (``muse_softcap_ce_impl``), with the same bits. Both passes are custom ops
+  each row's columns split over several programs. On gfx1250 both passes run as persistent kernels that hold
+  their table in LDS, with the same bits: Primus-Turbo's FlyDSL ones (``muse_softcap_ce_impl``) where the installed
+  Primus-Turbo has them, else the Gluon ones (``softcap_gluon``). Both passes are custom ops
   (``primus::muse_softcap_ce_fwd`` / ``_bwd``), so torch.compile keeps them in its graph and they pick their
   kernels when they run.
 """
@@ -278,6 +279,7 @@ def _softcap_ce_grad_kernel(
 
 _T3_HALF = {}
 _TURBO = []
+_GLUON = []
 
 
 def _turbo():
@@ -310,6 +312,18 @@ def _t3_half(tz: torch.Tensor):
     return _T3_HALF[key]
 
 
+def _gluon_kernels(x, cap, tz):
+    """``softcap_gluon`` where its kernels take ``x`` (gfx1250, a Triton with Gluon), else None."""
+    if not _GLUON:
+        try:
+            from primus.backends.megatron.core.models.muse_spark import softcap_gluon
+        except ImportError:
+            softcap_gluon = None
+        _GLUON.append(softcap_gluon)
+    mod = _GLUON[0]
+    return mod if mod is not None and mod.usable(x, cap, tz) else None
+
+
 def _lds_kernels(x, m, cap):
     """Primus-Turbo's FlyDSL launchers where they take ``x`` (gfx1250, rows of >= 32768 columns in 16-byte
     multiples, cap <= 32, t3 odd), else None."""
@@ -327,10 +341,14 @@ def _softcap_ce_fwd_eager(
     table = softcap_table(m, cap, x.device)
     stats = torch.empty((rows, 2), dtype=torch.float32, device=x.device)
     loss = torch.empty(target.shape, dtype=torch.float32, device=x.device)
+    block = min(MAX_BLOCK, triton.next_power_of_2(vocab))
     lds = _lds_kernels(x, m, cap)
+    gluon = None if lds is not None else _gluon_kernels(x, cap, softcap_tz_table(m, cap, x.device))
     with torch.cuda.device(x.device):
         if lds is not None:
             lds.muse_softcap_ce_stats(x, table, target, stats, loss, IGNORE_INDEX)
+        elif gluon is not None:
+            gluon.stats(x, table, target, stats, loss, IGNORE_INDEX, block, NUM_WARPS)
         else:
             _softcap_ce_stats_kernel[(rows,)](
                 x.view(torch.int16),
@@ -340,7 +358,7 @@ def _softcap_ce_fwd_eager(
                 loss,
                 vocab,
                 IGNORE_INDEX,
-                min(MAX_BLOCK, triton.next_power_of_2(vocab)),
+                block,
                 num_warps=NUM_WARPS,
             )
     return loss, stats
@@ -359,10 +377,16 @@ def _softcap_ce_bwd_eager(
     vocab = x.shape[-1]
     tz = softcap_tz_table(m, cap, x.device)
     lds = _lds_kernels(x, m, cap)
+    gluon = None if lds is not None else _gluon_kernels(x, cap, tz)
     with torch.cuda.device(x.device):
         if lds is not None:
             lds.muse_softcap_ce_grad(
                 x, _t3_half(tz), target, stats, grad_output, m, cap, IGNORE_INDEX, round_once, zero_ignored,
+                tanh_backward_rounds(x.device),
+            )  # fmt: skip
+        elif gluon is not None:
+            gluon.grad(
+                x, tz, target, stats, grad_output, m, cap, IGNORE_INDEX, round_once, zero_ignored,
                 tanh_backward_rounds(x.device),
             )  # fmt: skip
         else:
