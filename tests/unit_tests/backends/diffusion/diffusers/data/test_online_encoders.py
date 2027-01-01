@@ -742,12 +742,27 @@ def test_route_is_not_checked_when_callables_replace_every_role(opts, pipelines,
     build_parts(DataConfig(reader=spec, vae=spec, text_encoder=spec), {}, "cpu", route="wan")
 
 
-def test_flux_online_refuses_prompt_dropout(pipelines, clips, opts):
+def test_flux_online_takes_prompt_dropout_through_the_route(pipelines, clips, opts, tmp_path):
+    """``prompt_dropout`` on the real tiny encoders: it needs ``empty_encodings_path`` (the same options as
+    ``flux_precomputed``), and a dropped sample's T5 and CLIP encodings are the empty-prompt ones."""
+    import numpy as np
+
     from primus.backends.diffusion.diffusers.models.flux.online import build_flux_online
 
     opts(prompt_dropout=0.1, online=route("flux", pipelines["flux"], clips, size=16))
-    with pytest.raises(ValueError, match="prompt_dropout"):
+    with pytest.raises(ValueError, match="needs primus_diffusion_data.empty_encodings_path"):
         build_flux_online(config={})
+    np.save(tmp_path / "t5_empty.npy", np.full((1, 12, 16), -7.0, dtype=np.float16))
+    np.save(tmp_path / "clip_empty.npy", np.full((1, 8), -3.0, dtype=np.float16))
+    opts(
+        batch_size=2, prefetch=0, shuffle=False, bucketing="none", sync_shapes=False,
+        prompt_dropout=0.999, empty_encodings_path=str(tmp_path),
+        online=route("flux", pipelines["flux"], clips, size=16),
+    )  # fmt: skip
+    b = next(iter(build_flux_online(config={"training_seed": 1})))
+    assert (b["conditioning"]["encoder_hidden_states"] == -7).all()  # every sample of this batch was dropped
+    assert (b["conditioning"]["pooled_projections"] == -3).all()
+    assert b["mean"].shape == (2, 4, 8, 8)  # the image side is untouched
 
 
 def test_the_online_section_is_checked_at_setup(opts):

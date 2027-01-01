@@ -358,6 +358,15 @@ def load_empty_encodings(directory: str) -> Tuple[torch.Tensor, torch.Tensor]:
 
 
 # ------------------------------------------------------------------------------------------------ plans
+def dropout_mask(seed: int, dp_rank: int, epoch: int, step: int, n: int, rate: float) -> torch.Tensor:
+    """Which of the ``n`` samples of a batch lose their prompt (bool ``[n]``, CPU): drawn from a generator seeded by
+    ``(seed, dp_rank, epoch, step)``, so a resumed or restarted run drops the same samples. Shared by
+    ``flux_precomputed`` and ``flux_online``."""
+    words = np.random.SeedSequence([seed & _MASK, dp_rank, epoch, step]).generate_state(1, dtype=np.uint64)
+    gen = torch.Generator().manual_seed(int(words[0] % (1 << 63)))
+    return torch.rand(n, generator=gen) < rate
+
+
 class _Rows(list):
     """Sample indices of one batch, tagged with the ``(epoch, step)`` it is built for (seeds the dropout draws)."""
 
@@ -564,11 +573,7 @@ class FluxPrecomputedSource(BatchSource):
 
     # ---- batches --------------------------------------------------------------------------------
     def _dropout_mask(self, rows: _Rows) -> torch.Tensor:
-        words = np.random.SeedSequence(
-            [self.dropout_seed & _MASK, self.dp_rank, rows.epoch, rows.step]
-        ).generate_state(1, dtype=np.uint64)
-        gen = torch.Generator().manual_seed(int(words[0] % (1 << 63)))
-        return torch.rand(len(rows), generator=gen) < self.dropout
+        return dropout_mask(self.dropout_seed, self.dp_rank, rows.epoch, rows.step, len(rows), self.dropout)
 
     def _read_batch(self, indices: List[int]) -> Mapping[str, torch.Tensor]:
         """The batch's rows decoded straight into stacked (pinned) tensors. The rows come from one arrow slice (or
