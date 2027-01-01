@@ -28,6 +28,9 @@ from primus.backends.diffusion.diffusers.engine import (  # noqa: E402
     DiffusersEngine,
     EngineConfig,
 )
+from primus.backends.diffusion.diffusers.mlperf import (  # noqa: E402
+    evaluation as mlperf_eval,
+)
 from primus.backends.diffusion.diffusers.models.flux import (  # noqa: E402
     objective as flux_obj,
 )
@@ -526,6 +529,71 @@ def test_the_real_loop_resumes_a_key_on_checkpoint_bitwise_like_the_key_off_run(
     assert [h["loss"] for h in second.history] == [h["loss"] for h in base.history[2:]]
     assert _same_params(_params(second), _params(base))
     assert torch.equal(second.generator.get_state(), base.generator.get_state())
+
+
+def _warmup(loop, train_steps=2):
+    """The MLPerf warm-up on the loop's own engine and objective, at the shapes of ``mk_batch``."""
+    mlperf_eval.warmup(
+        loop.engine,
+        loop.objective,
+        train_batch_size=B,
+        eval_batch_size=B,
+        train_steps=train_steps,
+        val_steps=1,
+        eval_tail=1,
+        text_len=6,
+        latent_size=H,
+    )
+
+
+def test_reset_noise_ahead_forgets_the_early_draw_and_the_counters():
+    obj = FluxMLPerfObjective(torch.bfloat16, noise_ahead=True)
+    run(obj, [mk_batch(i) for i in range(3)], gen())
+    assert obj._ahead is not None and obj.early_drawn == 3
+    obj.reset_noise_ahead()
+    assert obj._ahead is None
+    assert obj.noise_ahead_record() == {"early_drawn": 0, "early_taken": 0, "early_dropped": 0}
+
+
+def test_the_warmup_leaves_no_early_draw_and_no_count_behind():
+    loop = _loop(True, steps=2, ga=1)
+    _warmup(loop)
+    assert loop.objective._ahead is None
+    assert loop.objective.noise_ahead_record() == {"early_drawn": 0, "early_taken": 0, "early_dropped": 0}
+
+
+def test_after_a_warmup_a_working_key_has_taken_every_draw_but_the_last_and_dropped_none():
+    """The warm-up draws from a generator of its own, so its last early draw was dropped at the first real step: a
+    working key ended with ``early_dropped`` 1 and ``early_taken`` two below ``early_drawn``."""
+    loop = _loop(True, steps=4, ga=1)
+    _warmup(loop)
+    loop.run(resume=False)
+    record = loop.objective.noise_ahead_record()
+    assert record == {"early_drawn": 4, "early_taken": 3, "early_dropped": 0}
+    assert record["early_taken"] == record["early_drawn"] - 1 and record["early_dropped"] == 0
+
+
+def _warmed_run(noise_ahead, steps=4, ga=2):
+    loop = _loop(noise_ahead, steps=steps, ga=ga)
+    _warmup(loop)
+    loop.run(resume=False)
+    return loop
+
+
+def test_clearing_the_warmup_draw_changes_no_training_value(monkeypatch):
+    """The cleared draw was never taken: the run's generator is at another state. Losses, gradient norms, weights and the
+    generator state after the run are bit for bit those of the run that keeps it, and those of the key-off run.
+    """
+    cleared = _warmed_run(True)
+    monkeypatch.setattr(FluxMLPerfObjective, "reset_noise_ahead", lambda self: None)
+    kept = _warmed_run(True)
+    assert kept.objective.noise_ahead_record()["early_dropped"] == 1  # what the reset removes from the record
+    off = _warmed_run(False)
+    for other in (kept, off):
+        assert [h["loss"] for h in cleared.history] == [h["loss"] for h in other.history]
+        assert [h["grad_norm"] for h in cleared.history] == [h["grad_norm"] for h in other.history]
+        assert _same_params(_params(cleared), _params(other))
+        assert torch.equal(cleared.generator.get_state(), other.generator.get_state())
 
 
 def test_the_real_loop_issues_the_copies_before_the_optimizer_step_with_the_key_on(monkeypatch):

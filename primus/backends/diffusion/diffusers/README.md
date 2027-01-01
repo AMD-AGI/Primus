@@ -586,7 +586,7 @@ weights, both directions), `init.py` (TorchTitan init: the native rules, drawn i
     `primus_diffusion_data.prefetch_to_device: true`); otherwise the engine issues the batch's own pinned copies at the start of
     the forward, after the optimizer step, and they queue behind the same gathers. `run_summary.json` carries
     `noise_ahead` (`early_drawn`, `early_taken`, `early_dropped` of rank 0; `null` with the key off): with the key working
-    `early_taken` is `early_drawn - 1` and `early_dropped` is 0, and a run whose draws are all dropped is a key-off run.
+    `early_taken` is `early_drawn - 1` and `early_dropped` is 0 (the MLPerf warm-up's own early draw is cleared when the warm-up ends, so it is not counted), and a run whose draws are all dropped is a key-off run.
   * *Data*: `data.source: flux_precomputed` with `sharding: contiguous`; MLPerf mode forces the sample counts
     (`primus_diffusion_mlperf.train_samples` / `eval_total_samples`, default 1,099,776 / 29,696) and refuses
     `mlperf_counts: false`. Validation reads `primus_diffusion_data.eval_path` through a private source that is rewound
