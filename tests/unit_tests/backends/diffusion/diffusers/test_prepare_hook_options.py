@@ -49,10 +49,12 @@ def test_the_shipped_example_configs_are_found():
 
 
 @pytest.mark.parametrize("config", EXAMPLES, ids=lambda p: p.name)
-def test_every_shipped_diffusers_example_config_passes_the_check(prepare, config):
+def test_every_shipped_diffusers_example_config_passes_the_check(prepare, config, tmp_path, monkeypatch):
     """The sections of each shipped recipe, objective and perf included, are all declared when the hook's fresh
     process has run its imports (these two are declared by the trainer module, not by ``components.load_all()``).
+    Loading a config creates its experiment directory, which is put under ``tmp_path``, not in the working directory.
     """
+    monkeypatch.setenv("PRIMUS_WORKSPACE", str(tmp_path))
     cfg = load_primus_config(config)
     module = prepare._select_module_name(cfg, None)
     params = get_module_config(cfg, module).params
