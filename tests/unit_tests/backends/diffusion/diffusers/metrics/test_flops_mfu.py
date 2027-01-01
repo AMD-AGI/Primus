@@ -469,6 +469,38 @@ def test_the_flops_cache_stays_bounded_when_every_batch_has_a_new_packing():
     assert Hook.calls == len(lengths) + 1
 
 
+def test_a_flops_cache_hit_refreshes_the_entry_so_the_least_recently_used_one_is_dropped():
+    """The cache drops the least recently used shape, not the oldest one inserted: a shape that is read again stays."""
+
+    class Hook:
+        calls = 0
+
+        def flops_per_sample(self, latents, conditioning):
+            Hook.calls += 1
+            return float(sum(conditioning["text_packing"]))
+
+    class Loop:
+        engine = _Engine(Hook())
+
+    def count(n):
+        return ThroughputCallback._batch_flops(
+            cb, Loop, {"latents": torch.zeros(1, 4), "conditioning": {"text_packing": (n, 1)}}
+        )
+
+    cb = ThroughputCallback()
+    limit = ThroughputCallback.CACHE_ENTRIES
+    for n in range(limit):  # the cache is full, entry 0 is the oldest
+        count(n)
+    assert Hook.calls == limit
+    count(0)  # a hit: entry 0 is now the most recently used, entry 1 the least
+    count(limit)  # a new shape: one entry has to go
+    assert Hook.calls == limit + 1
+    count(0)  # still cached
+    assert Hook.calls == limit + 1
+    assert count(1) == 2.0  # dropped, so the hook runs again, with the same value
+    assert Hook.calls == limit + 2
+
+
 def test_throughput_divides_by_world_size_with_data_parallel():
     cb = ThroughputCallback(peak_tflops=1.0)
     cb.world_and_dp = staticmethod(lambda trainer: (4, 2))  # 4 GPUs: dp 2 x cp 2
