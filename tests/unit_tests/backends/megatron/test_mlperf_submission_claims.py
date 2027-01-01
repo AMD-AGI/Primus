@@ -169,6 +169,14 @@ class TestResolveSubmissionClaims:
         with pytest.raises(RuntimeError, match=f"invalid: .*{key}={value!r}"):
             patches.resolve_submission_claims(_args(**{key: value}), "flux1")
 
+    def test_the_open_division_is_refused_and_says_why(self):
+        """The open Flux ruleset needs a record the logger does not write, so the log could not pass."""
+        with pytest.raises(
+            RuntimeError,
+            match=r"invalid: .*mlperf_submission_division='open' \(closed only: .*averaged_validation_loss",
+        ):
+            patches.resolve_submission_claims(_args(mlperf_submission_division="open"), "flux1")
+
     @pytest.mark.parametrize(
         "value, expected", [(True, True), (False, False), ("true", True), ("False", False)]
     )

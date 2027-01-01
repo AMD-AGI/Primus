@@ -383,6 +383,41 @@ def test_dropping_a_disclosure_makes_the_checker_reject_the_log(monkeypatch, cap
     assert any(f"'{key}'" in message for message in _warnings(caplog)), _warnings(caplog)
 
 
+def test_the_open_division_is_refused_for_the_record_the_checker_demands(monkeypatch, caplog, log_path):
+    """Why only the closed division is accepted: the open ruleset requires a record nothing writes.
+
+    A closed log turned into an open one by hand is rejected for ``averaged_validation_loss``, and the run
+    that would write an open log is refused at startup, naming that record.
+    """
+    mt, _ = _install_run(monkeypatch)
+    _drive_a_run(mt, log_path, eval_losses=[0.9, 0.5])
+    assert _check(log_path)
+
+    open_division = log_path.with_name("open_division.txt")
+    open_division.write_text(
+        "".join(
+            (
+                line.replace('"value": "closed"', '"value": "open"')
+                if '"key": "submission_division"' in line
+                else line
+            )
+            for line in log_path.read_text().splitlines(keepends=True)
+        )
+    )
+    assert _values(open_division, "submission_division") == ["open"]
+
+    with caplog.at_level("WARNING"):
+        assert not _check(open_division)
+
+    assert any("averaged_validation_loss" in message for message in _warnings(caplog)), _warnings(caplog)
+
+    refused_log = log_path.with_name("refused.txt")
+    mt, _ = _install_run(monkeypatch)
+    with pytest.raises(RuntimeError, match="mlperf_submission_division='open'.*averaged_validation_loss"):
+        _drive_a_run(mt, refused_log, eval_losses=[0.5], mlperf_submission_division="open")
+    assert not refused_log.exists()
+
+
 def test_a_log_whose_blocks_carry_the_old_epoch_key_is_rejected(monkeypatch, caplog, log_path):
     """A block_start needs samples_count or epoch_count: first_epoch_num, which the logger wrote, fails."""
     mt, _ = _install_run(monkeypatch)

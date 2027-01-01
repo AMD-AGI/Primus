@@ -476,7 +476,7 @@ The Flux log states who submitted the run, at what precision it ran and how it w
 | Parameter | Default | Description |
 |-----------|---------|-------------|
 | `mlperf_submission_org` | `null` (required) | Submitting organization, logged as `submission_org`. |
-| `mlperf_submission_division` | `null` (required) | `closed` or `open`, logged as `submission_division`. |
+| `mlperf_submission_division` | `null` (required) | `closed`, logged as `submission_division`. `open` is refused at startup: the 6.1 open Flux ruleset requires an `averaged_validation_loss` record that this logger does not write. |
 | `mlperf_submission_platform` | `null` (required) | The system the run was measured on, logged as `submission_platform`. |
 | `mlperf_submission_status` | `onprem` | `onprem`, `cloud` or `research`, logged as `submission_status`. |
 | `mlperf_cache_cleared` | `null` (required) | `true` or `false`: whether the launcher dropped the page cache before this run. Logged as `cache_clear`, ahead of `init_start`. A run whose caches were not cleared must say so. |

@@ -74,7 +74,9 @@ _PRECISION_KEYS = {
     "lowest_numerical_precision_in_attn": "mlperf_lowest_numerical_precision_in_attn",
     "lowest_numerical_precision_in_comm": "mlperf_lowest_numerical_precision_in_comm",
 }
-_SUBMISSION_DIVISIONS = ("closed", "open")
+# Only the closed division: the 6.1 open Flux ruleset requires an averaged_validation_loss record, which
+# this logger does not write, so an open-division log would be rejected by the checker after the run.
+_SUBMISSION_DIVISIONS = ("closed",)
 _SUBMISSION_STATUSES = ("onprem", "cloud", "research")
 
 # Frames from mllogger.event() back to the FluxMLPerfLogger method that called it, so every record
@@ -137,7 +139,8 @@ def resolve_submission_claims(args, benchmark: str):
     division = required("mlperf_submission_division")
     if division and division not in _SUBMISSION_DIVISIONS:
         invalid.append(
-            f"mlperf_submission_division={division!r} (one of: {', '.join(_SUBMISSION_DIVISIONS)})"
+            f"mlperf_submission_division={division!r} (closed only: the 6.1 open Flux ruleset requires "
+            "averaged_validation_loss, which this logger does not write)"
         )
 
     # "onprem" is how the submission is hosted, not a measurement of this run; the other two values

@@ -188,7 +188,7 @@ energon_seed_offset: 0
 # keys. mlperf_submission_status is the exception: it defaults to onprem below. Other benchmark names (the
 # image-QA recipe) log the identity they always did and ignore these keys.
 mlperf_submission_org: null          # submitting organization
-mlperf_submission_division: null     # closed or open
+mlperf_submission_division: null     # closed (the only division the Flux log can pass)
 mlperf_submission_platform: null     # the system the run was measured on
 mlperf_submission_status: onprem     # onprem, cloud or research
 mlperf_cache_cleared: null           # true or false: whether the launcher dropped the page cache before this run
