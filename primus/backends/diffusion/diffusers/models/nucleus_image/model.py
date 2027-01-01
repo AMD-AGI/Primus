@@ -341,6 +341,10 @@ class PrimusNucleusMoEImageTransformer(PrimusDiffusionModel, NucleusMoEImageTran
     capabilities = Capabilities(
         cp=True, ep=True, pp=True, pp_cp=True, ep_routers=("expert_choice", "token_choice")
     )
+    # No ``primus_diffusion_validation.decode`` family: the packed latents are Qwen-Image's (the ``flux`` and ``wan`` decodes
+    # read another VAE and layout), and this path wires no decode for them. A ``decode`` request is refused at the start of
+    # the run (``ValidationSampler._check_decode``), not at the first sample.
+    validation_decode_families = ()
     #: the packed expert weights are drawn from ``N(0, expert_init_std)`` per global expert (``meta_build.init_experts``)
     expert_init_std = EXPERT_INIT_STD
     expert_weight_names = EXPERT_WEIGHTS
