@@ -61,12 +61,17 @@ def connect_across_nodes(group) -> bool:
     ops = []
     for p, buf in recv.items():
         peer = dist.get_global_rank(group, p)
-        ops += [dist.P2POp(dist.isend, send, peer, group=group), dist.P2POp(dist.irecv, buf, peer, group=group)]
+        ops += [
+            dist.P2POp(dist.isend, send, peer, group=group),
+            dist.P2POp(dist.irecv, buf, peer, group=group),
+        ]
     for req in dist.batch_isend_irecv(ops):
         req.wait()
     bad = [p for p, buf in recv.items() if not bool((buf == 1).all())]
     if bad:
-        raise RuntimeError(f"moe replica: connecting the EP group across nodes, rank {me} got wrong data from {bad}")
+        raise RuntimeError(
+            f"moe replica: connecting the EP group across nodes, rank {me} got wrong data from {bad}"
+        )
     _connected_groups.add(ranks)
     return True
 

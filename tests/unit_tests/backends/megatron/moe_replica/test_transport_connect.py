@@ -35,7 +35,10 @@ def _worker(rank: int, init_file: str, nodes: int, out, local=None):
 def _run(tmp_path, nodes, local=None):
     ctx = mp.get_context("spawn")
     out = ctx.Queue()
-    procs = [ctx.Process(target=_worker, args=(r, str(tmp_path / "pg_init"), nodes, out, local)) for r in range(WORLD)]
+    procs = [
+        ctx.Process(target=_worker, args=(r, str(tmp_path / "pg_init"), nodes, out, local))
+        for r in range(WORLD)
+    ]
     for p in procs:
         p.start()
     try:
