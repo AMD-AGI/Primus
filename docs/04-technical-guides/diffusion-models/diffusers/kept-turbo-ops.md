@@ -37,9 +37,10 @@ output with LoRA on `ffn.net.2` is enough to hit it.
 With a keep key, LoRA and compile all on, the compile hook passes `inplace_buffers: false` and `allow_buffer_reuse: false` to
 `torch.compile(options=...)` for every block (the first `[compile]` log line shows them). The blocks then reuse less memory
 inside their graphs. An option the caller already set is kept (`primus_diffusion_compile.options`, where the backend has the
-key); a caller's `allow_buffer_reuse: true` or `inplace_buffers: true` brings the overwrite back, so the compile hook logs a
-warning for it and the run goes on with the caller's value. `torch.compile` takes a mode or options, never both, so setup refuses a compile `mode` with this combination: leave it
-unset. Other backends than `inductor` are left alone. `ffn_down_fused` gets no options: the output it keeps is the block's
+key); a caller's `allow_buffer_reuse: true` or `inplace_buffers: true` brings the overwrite back, so the compile hook
+logs a warning for it and the run goes on with the caller's value. `torch.compile` takes a mode or options, never both,
+so setup refuses a compile `mode` with this combination: leave it unset. Other backends than `inductor` are left alone.
+`ffn_down_fused` gets no options: the output it keeps is the block's
 own output, which the compiled graph returns. Nor does full training without LoRA: every first layer of a block has a weight
 that needs a gradient, so its output is saved for the backward anyway.
 
