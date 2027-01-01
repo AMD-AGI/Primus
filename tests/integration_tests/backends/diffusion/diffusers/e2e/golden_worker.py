@@ -31,7 +31,10 @@ def run_case(case_id: str, workdir: Path) -> dict:
     )
 
     case = golden.CASES[case_id]
-    metrics = sm.run_smoke_metrics(case.kind, workdir, golden.STEPS, resume=False)
+    if case.kind == "config":
+        metrics = sm.run_params(sm.config_params(sm.ROOT / case.config, workdir, golden.STEPS))
+    else:
+        metrics = sm.run_smoke_metrics(case.kind, workdir, golden.STEPS, resume=False)
     return golden.trace_from_metrics(metrics, golden.STEPS)
 
 

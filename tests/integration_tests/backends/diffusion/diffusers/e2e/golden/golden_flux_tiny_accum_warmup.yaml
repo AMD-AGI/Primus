@@ -1,0 +1,82 @@
+# Golden case g6_flux_tiny_accum_warmup (tests/integration_tests/backends/diffusion/diffusers/e2e/test_golden_gpu.py): the
+# model and objective of the G1 smoke (tiny random-init Flux, torch SDPA), 1 GPU, 20 optimizer steps, with the three
+# optimizer-side settings the other cases leave at their defaults: gradient_accumulation_steps 2 (two micro-batches per
+# step, each a different draw: per_step true), a 5-step linear learning-rate warm-up, and weight decay 0.1.
+# Not a launch recipe: the golden worker runs these overrides through DiffusersTrainer (golden_worker.py).
+# grad_norm is part of the golden (the default loop reports it on every step).
+work_group: ${PRIMUS_TEAM:local}
+user_name: ${PRIMUS_USER:local}
+exp_name: ${PRIMUS_EXP_NAME:golden_flux_tiny_accum_warmup}
+workspace: ${PRIMUS_WORKSPACE:./output}
+
+platform:
+  config: platform_local.yaml
+
+modules:
+  pre_trainer:
+    framework: diffusion
+    config: pre_trainer.yaml
+
+    model: flux.1_schnell_diffusers.yaml
+    overrides:
+      model:
+        name: flux
+        impl: diffusers
+        config:
+          variant: schnell
+          init: torchtitan
+          qk_norm_eps: null
+          load_from_pretrained_path: null
+          arch:
+            in_channels: 16
+            num_layers: 1
+            num_single_layers: 1
+            attention_head_dim: 16
+            num_attention_heads: 2
+            joint_attention_dim: 32
+            pooled_projection_dim: 16
+            axes_dims_rope: [4, 6, 6]
+            guidance_embeds: false
+
+      training:
+        steps: ${MAX_STEPS:20}
+        gradient_accumulation_steps: 2
+        output_dir: ${OUTPUT_DIR:./output/golden/flux_tiny_accum_warmup-run}
+        save_steps: 0
+        seed: 10007
+
+      checkpoint:
+        resume: false
+        final_save: false
+
+      data:
+        source: synthetic_latents
+
+      primus_diffusion_data:
+        batch_size: 2
+        seed: 0
+        synthetic:
+          latent_c: 4
+          latent_h: 8
+          latent_w: 8
+          text_len: 6
+          text_dim: 32
+          pooled_dim: 16
+          per_step: true
+
+      optimizer:
+        lr: 1.0e-3
+        weight_decay: 0.1
+
+      lr_scheduler:
+        type: linear_warmup
+        warmup_steps: 5
+
+      parallelism:
+        sp_size: 1
+
+      primus_diffusion_attention:
+        backend: sdpa
+
+      primus_diffusion_objective:
+        name: flux_mlperf

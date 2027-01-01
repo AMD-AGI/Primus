@@ -6,9 +6,11 @@
 
 # requires-diffusers
 """The golden cases' configs build and validate on CPU (the argument builder and the key checks of the trainer's
-``setup()``), so a misspelled or removed key fails here and not on the GPU node. The cases run the smoke configs."""
+``setup()``), so a misspelled or removed key fails here and not on the GPU node. The accumulation and warm-up case is a
+config of its own; the other cases are the smoke configs."""
 
 import contextlib
+import copy
 import importlib
 
 import pytest
@@ -61,6 +63,48 @@ def test_every_golden_config_pins_the_attention_backend_the_options_select(case,
         assert pinned == "sdpa"
     with _built(case, tmp_path):
         assert turbo.configured_backend() == pinned
+
+
+def _without(params, *dotted):
+    """A copy of ``params`` with the dotted keys removed."""
+    out = copy.deepcopy(params)
+    for path in dotted:
+        *parents, leaf = path.split(".")
+        node = out
+        for key in parents:
+            node = node.get(key, {})
+        node.pop(leaf, None)
+    return out
+
+
+def test_g6_is_the_g1_model_with_accumulation_a_warmup_and_weight_decay(tmp_path):
+    """G6 differs from G1 in the optimizer-side keys only (same model, objective, attention and data shape), and those
+    keys are what the case is for: two different micro-batches per step, a warm-up that ends inside the run, weight
+    decay on. The engine reads them the way the YAML says."""
+    from primus.backends.diffusion.diffusers.engine.engine import EngineConfig
+
+    g1, g6 = g.CASES["g1_flux_tiny"], g.CASES["g6_flux_tiny_accum_warmup"]
+    p1 = sm.config_params(sm.ROOT / g1.config, tmp_path, g.STEPS)
+    p6 = sm.config_params(sm.ROOT / g6.config, tmp_path, g.STEPS)
+    keys = (
+        "training.gradient_accumulation_steps",
+        "training.save_steps",
+        "checkpoint.resume",
+        "primus_diffusion_data.synthetic.per_step",
+        "optimizer.weight_decay",
+        "lr_scheduler",
+    )
+    assert _without(p6, *keys) == _without(p1, *keys)
+
+    assert p6["training"]["gradient_accumulation_steps"] == 2
+    assert p6["primus_diffusion_data"]["synthetic"]["per_step"] is True  # different draws per micro-batch
+    assert p6["checkpoint"]["resume"] is False  # a "config" case does not get the smoke runner's resume=False
+    with _built(g6, tmp_path) as (args, _):
+        engine = EngineConfig.from_sections(args.sections)
+        assert (engine.lr_scheduler, engine.warmup_steps) == ("linear_warmup", 5)
+        assert 0 < engine.warmup_steps < g.STEPS  # the schedule reaches its constant part inside the run
+        assert engine.weight_decay == 0.1
+        assert args.sections["training"]["gradient_accumulation_steps"] == 2
 
 
 def test_the_smoke_configs_have_no_env_block():
