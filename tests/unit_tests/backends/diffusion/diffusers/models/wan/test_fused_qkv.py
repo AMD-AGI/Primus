@@ -21,16 +21,14 @@ pytest.importorskip("diffusers")
 
 from diffusers import WanTransformer3DModel  # noqa: E402
 
-from primus.backends.automodel.models.wan import (  # noqa: E402,F401  (registers the op)
-    kept_linear,
-)
 from primus.backends.diffusion.diffusers import options  # noqa: E402
 from primus.backends.diffusion.diffusers.compile import hook as chook  # noqa: E402
 from primus.backends.diffusion.diffusers.compile.config import (  # noqa: E402
     CompileConfig,
 )
-from primus.backends.diffusion.diffusers.distributed import (  # noqa: E402
+from primus.backends.diffusion.diffusers.distributed import (  # noqa: E402,F401  (registers the op); noqa: E402
     fsdp,
+    kept_linear,
     selective_ac,
 )
 from primus.backends.diffusion.diffusers.distributed.projection_fusion import (  # noqa: E402
@@ -460,7 +458,7 @@ def test_k3_keeps_one_qkv_output_per_block_and_gradients_equal_full_ac(load, spy
     assert len(routed) == n and all(name.endswith("attn1.to_qkv") for name in routed)
     _step(model)
     assert (
-        spy == [("primus_automodel.kept_linear.default", (3 * DIM, DIM))] * n
+        spy == [("primus_diffusion.kept_linear.default", (3 * DIM, DIM))] * n
     )  # one per block, nothing else
     grads = [p.grad.clone() for p in model.parameters()]
     _step(model)  # the second forward reports the first one
