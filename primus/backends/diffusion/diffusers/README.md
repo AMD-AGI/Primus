@@ -485,6 +485,8 @@ rank of each model-parallel group, so after a resume every rank of the group con
 rank therefore does not continue its own stream bitwise. A checkpoint from before that holds the noise generator only
 and loads as it did, leaving the process-wide generators as they were seeded. A rollback reseeds the process-wide
 generators together with the noise generator, so the replay does not draw the dropout masks of the window it replaces.
+The count of rollbacks that picks the new stream is saved in the checkpoint, so a resumed run continues it and its next
+rollback draws a new stream; an older checkpoint starts the count from 0.
 
 **End of data.** With `epochs > 0` the source ends; the loop treats that as a clean end of run (an incomplete gradient
 accumulation is dropped, then the final save and export run). A rollback whose skipped window reaches the end ends the
