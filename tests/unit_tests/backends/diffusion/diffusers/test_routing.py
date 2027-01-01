@@ -108,11 +108,42 @@ def _native_example_configs():
     return [f for f in files if "_diffusers" not in f.name]
 
 
-def _diffusers_example_configs():
+def _diffusers_example_configs(configs=None):
+    """Every ``*_diffusers*.yaml`` under ``examples/diffusion/configs``, at any depth: later branches add their
+    examples in subdirectories of a platform directory."""
     from pathlib import Path
 
     root = Path(__file__).resolve().parents[5]
-    return sorted((root / "examples/diffusion/configs").glob("*/*_diffusers*.yaml"))
+    return sorted((configs or root / "examples/diffusion/configs").rglob("*_diffusers*.yaml"))
+
+
+def test_the_diffusers_example_list_reaches_every_directory_depth(tmp_path):
+    for depth in ("a", "a/b", "a/b/c"):
+        (tmp_path / depth).mkdir(parents=True, exist_ok=True)
+        (tmp_path / depth / "x_diffusers-run.yaml").write_text("{}\n")
+    (tmp_path / "a" / "x-native.yaml").write_text("{}\n")  # not a diffusers example
+    assert [p.relative_to(tmp_path).as_posix() for p in _diffusers_example_configs(tmp_path)] == [
+        "a/b/c/x_diffusers-run.yaml",
+        "a/b/x_diffusers-run.yaml",
+        "a/x_diffusers-run.yaml",
+    ]
+
+
+def test_every_shipped_diffusers_example_is_in_the_list_the_setup_test_runs():
+    """A count from a second walk of the tree (``os.walk``, not ``rglob``): a config the list misses is a config whose
+    values ``setup()`` never sees in CI."""
+    import fnmatch
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[5] / "examples/diffusion/configs"
+    walked = sorted(
+        Path(dirpath, name)
+        for dirpath, _, names in os.walk(root)
+        for name in names
+        if fnmatch.fnmatch(name, "*_diffusers*.yaml")
+    )
+    assert walked, "no diffusers example config found"
+    assert walked == _diffusers_example_configs()
 
 
 @pytest.mark.parametrize("path", _native_example_configs(), ids=lambda p: f"{p.parent.name}/{p.name}")
