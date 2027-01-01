@@ -392,3 +392,20 @@ def test_the_side_names_are_not_step_directories(tmp_path):
     assert retention.complete_checkpoints(str(tmp_path)) == []
     assert retention.prune(str(tmp_path), keep_last_n=1) == []
     assert "step_4.resave" in os.listdir(tmp_path)  # a retention pass sweeps .deleting only
+
+
+def test_a_resumed_run_continues_the_count_of_rollbacks_and_its_noise_seeds(tmp_path):
+    """After a relaunch the next rollback draws the noise stream of rollback 2, as the run would have without the stop;
+    the count started at 0 in every process, so it drew the stream of rollback 1 again."""
+    # rollback 1 at step 5, then a stop: step_4 is saved again, with the count
+    _run_to_the_stop(tmp_path, keep=1)
+    loop = _loop(tmp_path, ExtensionPoints(), SkippingSource(make_batch), keep=1)
+    assert loop.resume()
+    assert loop.rollbacks == 1
+    assert loop._rollback(bad_step=6) is not None
+    assert loop.rollbacks == 2
+    expected = torch.Generator()
+    expected.manual_seed(7 + 1_000_003 * 2)
+    assert torch.equal(loop.generator.get_state(), expected.get_state())
+    assert loop._rollback(bad_step=6) is not None  # a rollback's own reload does not lower the count
+    assert loop.rollbacks == 3

@@ -263,7 +263,9 @@ class TrainerLoop:
             if resave:  # the write starts in an empty directory, so a left-over one cannot mix into it
                 self._rank0_then_barrier(lambda: discard_resave(self.output_dir, self.step))
             self.engine.save_checkpoint(
-                target, global_step=self.step, extra_state={"providers": self.ext.collect_state()}
+                target,
+                global_step=self.step,
+                extra_state={"providers": self.ext.collect_state(), "rollbacks": self.rollbacks},
             )
             self.last_checkpoint = path
             self._dropped_at_checkpoint = self._dropped_batches
@@ -384,6 +386,9 @@ class TrainerLoop:
             meta = self.engine.load_checkpoint(path)
             self.ext.restore_state(meta["extra"].get("providers", {}))
         self.step = int(meta["global_step"])
+        # the count of rollbacks the run made: a later rollback draws a new noise stream (seed + 1_000_003 * count), so a
+        # resumed process continues the count instead of starting it over; a rollback's own reload must not lower it
+        self.rollbacks = max(self.rollbacks, int(meta["extra"].get("rollbacks", 0)))
         if path != self.last_checkpoint:  # one this process did not save: no drop of this process is in it
             self._dropped_at_checkpoint = self._dropped_batches
         self.last_checkpoint = path
