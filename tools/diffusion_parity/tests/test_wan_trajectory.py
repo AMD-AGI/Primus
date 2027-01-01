@@ -308,6 +308,69 @@ def test_group_of_and_grad_vector_metrics():
     assert wc.vec_metrics(wc.tensor_vec(ref, ref))["cos"] == pytest.approx(1.0)
 
 
+def _lost_gradient_case(order, lost, candidate_is_zero=True):
+    """Gradients of ``order``: ones, except ``lost``, whose gradient is tiny (a bias: its share of the squared norm is
+    far below what ``global_rel`` can see) and zero in one of the runs."""
+    ref = {k: torch.ones(1000) for k in order}
+    ref[lost] = torch.full((4,), 1e-5)
+    cand = {k: v.clone() for k, v in ref.items()}
+    if candidate_is_zero:
+        cand[lost] = torch.zeros(4)
+    else:
+        ref[lost] = torch.zeros(4)
+    return cand, ref
+
+
+def _m1_of(grads):
+    from diffusion_parity import wan_census as wc
+
+    draw = dict(_m1_draw("d0"), m1={**_m1_draw("d0")["m1"], "grads": grads})
+    return wc.evaluate([draw])["M1"]
+
+
+@pytest.mark.parametrize("position", [0, 2, 4], ids=["first", "middle", "last"])
+@pytest.mark.parametrize("candidate_is_zero", [True, False], ids=["candidate_lost_it", "reference_has_none"])
+def test_a_gradient_that_one_run_lost_is_the_worst_tensor_and_fails_m1(position, candidate_is_zero):
+    """A tensor that is zero in one run and not in the other has no cosine of 1.0 to tie with: it is the worst tensor with
+    the cosine 0.0, wherever it sits in the dict, and M1 fails on it even though its share of the norm is far below
+    ``global_rel``'s threshold (it used to pass unless the tensor happened to come first among the exact-1.0 ties).
+    """
+    from diffusion_parity import wan_census as wc
+
+    order = ["a", "b", "c", "d", "e"]
+    lost = order[position]
+    cand, ref = _lost_gradient_case(order, lost, candidate_is_zero)
+    grads = wc.compare_grads(cand, ref)
+    assert grads["min_tensor_cos"] == [lost, 0.0]
+    assert grads["tensors"][lost]["cos"] == 0.0
+    assert grads["global"]["rel"] < 1e-6  # the global metric does not see it
+    m1 = _m1_of(grads)
+    assert m1["pass"] is False and any(f.startswith("tensor_cos 0.00000000 <") for f in m1["failures"])
+
+
+def test_a_gradient_that_is_zero_in_both_runs_has_no_cosine_and_is_not_picked():
+    from diffusion_parity import wan_census as wc
+
+    cand, ref = _lost_gradient_case(["a", "b", "c"], "zero")
+    cand["zero"], ref["zero"] = torch.zeros(4), torch.zeros(4)
+    grads = wc.compare_grads(cand, ref)
+    assert math.isnan(grads["tensors"]["zero"]["cos"])
+    assert grads["min_tensor_cos"][0] != "zero" and grads["min_tensor_cos"][1] == pytest.approx(1.0)
+    assert _m1_of(grads)["pass"] is True
+
+
+def test_the_cosine_of_a_non_finite_gradient_is_still_not_a_number():
+    from diffusion_parity import wan_census as wc
+
+    ref = torch.ones(8)
+    bad = ref.clone()
+    bad[2] = float("nan")
+    assert math.isnan(wc.vec_metrics(wc.tensor_vec(bad, ref))["cos"])
+    assert math.isnan(
+        wc.vec_metrics(wc.tensor_vec(torch.zeros(8), bad))["cos"]
+    )  # a non-finite reference as well
+
+
 def test_perturbed_variant_floor_and_single_evaluator_eval_loss(tiny, tmp_path, fresh_options):
     meta = wt.run(_args(tiny, tmp_path, variants="hf,native_sdpa,native_perturbed"), enforce_h3=False)
     assert meta["status"] == "ok", meta.get("traceback")

@@ -99,8 +99,17 @@ def tensor_vec(g: torch.Tensor, ref: torch.Tensor) -> torch.Tensor:
 
 def vec_metrics(v: torch.Tensor) -> Dict[str, float]:
     dot, a2, r2, d2, dsn, dsd, ag, n = (float(x) for x in v)
+    nan = float("nan")
+    if not (math.isfinite(a2) and math.isfinite(r2)):
+        cos = nan
+    elif a2 > 0 and r2 > 0:
+        cos = dot / math.sqrt(a2 * r2)
+    elif a2 == 0 and r2 == 0:
+        cos = nan  # no direction in either run: nothing to compare (``cos_key`` leaves it out of the pick)
+    else:
+        cos = 0.0  # one run has a gradient and the other none (a lost one): no alignment, as ``tensor_parity`` says
     return {
-        "cos": dot / math.sqrt(a2 * r2) if a2 > 0 and r2 > 0 else float("nan"),
+        "cos": cos,
         "rel": math.sqrt(d2 / r2) if r2 > 0 else float("nan"),
         "ds": dsn / dsd if dsd > 0 else float("nan"),
         "sign_agree": ag / n if n else float("nan"),
@@ -123,7 +132,8 @@ def compare_grads(g: Mapping[str, torch.Tensor], ref: Mapping[str, torch.Tensor]
     def cos_key(kv):
         # a tensor with a non-finite value is the worst one; a cosine that is undefined because the gradient is zero in
         # both runs (finite sums, no direction, nothing to compare) is never the pick, not even on a tie with cosines of
-        # exactly 1.0 that come later in the dict; one zero norm only (a run that lost its gradient) keeps the old key
+        # exactly 1.0 that come later in the dict; a gradient one run lost has the cosine 0.0 (``vec_metrics``) and is
+        # picked like any other low cosine
         if not all(is_finite(x) for x in per[kv[0]]):
             return float("-inf")
         if per[kv[0]][1] == 0 and per[kv[0]][2] == 0:
