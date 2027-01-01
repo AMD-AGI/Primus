@@ -352,6 +352,22 @@ def test_a_model_that_declares_mxfp8_only_is_refused_for_mxfp4():
     run(model, {"linear": "mxfp4"})
 
 
+def test_an_mxfp4_recipe_with_an_fp8_backward_needs_the_fp8_capability():
+    """``mxfp4_backward: fp8`` runs tensorwise FP8 backward GEMMs, so a model that declares ``mx`` without ``fp8`` is
+    refused for it, as for the FP8 band and the FP8 switch; the default MXFP4 backward needs only ``mx``."""
+    model = tm.tiny_wan()
+    model.capabilities = Capabilities(mx=True)
+    run(model, {"linear": "mxfp4"})  # MXFP4 backward: mx is enough
+    refusal = r"needs capabilities\.fp8=True, which \w+ does not declare"
+    with pytest.raises(ValueError, match=refusal):
+        run(model, {"linear": "mxfp4", "mxfp4_backward": "fp8"})
+    with pytest.raises(ValueError, match=refusal):
+        run(model, {"linear": "mxfp8", "groups": {"*blocks.0*": "mxfp4"}, "mxfp4_backward": "fp8"})
+    run(model, {"linear": "mxfp8", "mxfp4_backward": "fp8"})  # no MXFP4 linear: the key is not read
+    model.capabilities = Capabilities(fp8=True, mx=True)
+    run(model, {"linear": "mxfp4", "mxfp4_backward": "fp8"})
+
+
 def test_backend_check_runs_before_the_walk():
     class Refusing(FakeBackend):
         def check(self, p):
