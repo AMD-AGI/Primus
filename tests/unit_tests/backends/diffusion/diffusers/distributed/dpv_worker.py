@@ -557,21 +557,13 @@ def _coverage(eng, stage):
     return out
 
 
-def _unused_parameters(spec, pm):
-    """Names of the parameters no forward of the model reaches: ``.grad`` is ``None`` after a plain, unpipelined forward and backward
-    of the same model on the first micro-batch (the diffusers Nucleus attention builds a ``norm_added_q`` that its processor never
-    applies). No engine can give such a parameter a gradient; every other parameter must have one."""
-    from primus.backends.diffusion.diffusers.objectives.flow_matching import (
-        FlowMatchingObjective,
-    )
-
+def _unused_parameters(spec):
+    """Names of the parameters the model declares without a gradient (``grad_free_prefixes``: the diffusers Nucleus attention builds a
+    ``norm_added_q`` that its processor never applies). No engine can give such a parameter a gradient; every other parameter must have
+    one, so a parameter without a gradient that the model does not declare is a finding."""
     module = vw._module(spec)
-    batch = vw._batch(spec, pw._index(0, 0, 0, spec["M"], pm.dp_size))
-    result = FlowMatchingObjective().compute_loss(
-        module, batch, generator=torch.Generator().manual_seed(SEED)
-    )
-    result.loss.backward()
-    return {vw._name(n) for n, p in module.named_parameters() if p.grad is None}
+    declared = tuple(getattr(module, "grad_free_prefixes", lambda: ())())
+    return {vw._name(n) for n, _ in module.named_parameters() if n.startswith(declared)}
 
 
 def _coverage_findings(label, recs, unused):
@@ -1129,7 +1121,7 @@ def _case(rank, world, spec, case, result_dir):
             recs[mode] = _all(_arm(spec, pm, mode, instrument, autocast=bool(spec.get("defer"))), world)
     found, stats = [], {}
     # 0. every parameter of every chunk got a gradient, in every variant (also the one-chunk reference)
-    unused = _unused_parameters(spec, pm)
+    unused = _unused_parameters(spec)
     for mode in ("v1", "zbv", "seq", "thr", "thrz"):
         found += [(f"{mode}:{x[0]}", x[1], x[2]) for x in _coverage_findings(mode, recs[mode], unused)]
     stats["grad_coverage"] = {
@@ -1251,7 +1243,7 @@ def _zbv_case(rank, world, spec, case, pm, tc, result_dir):
         with instrument if instrument is not None else contextlib.nullcontext():
             recs[mode] = _all(_arm(spec, pm, mode, instrument), world)
     found, stats = [], {}
-    unused = _unused_parameters(spec, pm)
+    unused = _unused_parameters(spec)
     for mode in recs:
         found += [(f"{mode}:{x[0]}", x[1], x[2]) for x in _coverage_findings(mode, recs[mode], unused)]
     stats["grad_coverage"] = {mode: _coverage_stats(recs[mode]) for mode in recs}
@@ -1295,7 +1287,7 @@ def _refused_case(rank, world, spec, case, pm, tc, result_dir):
     with _refusal_off():
         for mode in ("v1", "zbv", "seq"):
             recs[mode] = _all(_arm(spec, pm, mode, None), world)
-    unused = _unused_parameters(spec, pm)
+    unused = _unused_parameters(spec)
     out, ga = {}, _merge_steps(recs["v1"], "grads")[0]
     found = []
     for mode in ("zbv", "seq"):
@@ -1361,7 +1353,7 @@ def _force_case(rank, world, spec, case, pm, tc, result_dir):
         base = _all(_arm(spec, pm, "thr", ins, autocast=True), world)
     f, _ = _compare(seq, base, tc, noclip, strict=True)
     found += [("thr0_vs_seq:" + x[0], x[1], x[2]) for x in f]
-    unused = _unused_parameters(spec, pm)
+    unused = _unused_parameters(spec)
     found += [("seq:" + x[0], x[1], x[2]) for x in _coverage_findings("seq", seq, unused)]
     found += [("thr0:" + x[0], x[1], x[2]) for x in _coverage_findings("thr0", base, unused)]
     stats["grad_coverage"] = {"seq": _coverage_stats(seq), "thr0": _coverage_stats(base)}
