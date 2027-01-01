@@ -209,6 +209,13 @@ class StateHolder:
     def __init__(self):
         self.state: Optional[VarlenState] = None
 
+    def __deepcopy__(self, memo):
+        """A copy of the model (``copy.deepcopy``, as ``engine.add_frozen_role`` makes) has run no ``predict`` of its
+        own: it gets an empty holder, not the original's last state (whose tensors a copy would also duplicate).
+        ``deepcopy`` memoizes the result, so the copy's processors and the copy itself share the one new holder.
+        """
+        return StateHolder()
+
 
 def _in_backward() -> bool:
     import torch
