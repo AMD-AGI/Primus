@@ -60,9 +60,10 @@ def test_the_slice_all_reduces_what_hsdp_replicate_all_reduces(case, result_dir)
             assert entry["resharding_refused"] is (True if spec["schedule"] == "zbv" else None), entry
             if spec.get("vs_real"):
                 # all of the gradients the real rank has were compared, and the only trainable parameters without one (in the real rank
-                # too: the name sets are equal) are the case's unused ones: no stage lost its gradients
+                # too: the name sets are equal) are the ones the model declares without a gradient: no stage lost its gradients
                 assert entry["compared_with_real"] == entry["with_grad"] > 0, entry
-                assert all(n.endswith(tuple(spec.get("unused", ()))) for n in entry["without_grad"]), entry
+                declared = srw.sfw._declared_grad_free(srw.sfw._spec(spec))
+                assert all(n.startswith(declared) for n in entry["without_grad"]), entry
             else:
                 assert entry["compared_with_real"] is None
             for r in (r for r in real if r["k"] == k):
