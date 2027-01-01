@@ -285,7 +285,7 @@ class TestLossIsReadWhereItIsLogged:
         self, mllog, monkeypatch, capsys, rank, prints
     ):
         monkeypatch.setenv("RANK", rank)
-        monkeypatch.setenv("WORLD_SIZE", "8")
+        monkeypatch.setattr("torch.distributed.get_world_size", lambda *a, **k: 8)
         mt, _ = _run_logger(monkeypatch, log_interval=10, pipeline_model_parallel_size=2)
         loss = self._Loss(0.25)
 

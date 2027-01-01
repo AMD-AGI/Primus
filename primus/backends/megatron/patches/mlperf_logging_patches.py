@@ -86,6 +86,12 @@ def _is_rank_zero() -> bool:
     return int(os.environ.get("RANK", "0")) == 0
 
 
+def _last_rank() -> int:
+    import torch.distributed as dist
+
+    return dist.get_world_size() - 1
+
+
 @dataclass(frozen=True)
 class SubmissionClaims:
     """What a compliance-benchmark log states about the submission and how the run was set up."""
@@ -609,7 +615,6 @@ def patch_mlperf_logging(ctx: PatchContext):
     # The loss is on rank 0, except that pipeline parallelism keeps it on the last stage: the progress
     # line is printed where the loss is, by the last rank in that case.
     pipeline_size = int(getattr(args, "pipeline_model_parallel_size", 1) or 1)
-    progress_rank = 0 if pipeline_size == 1 else int(os.environ.get("WORLD_SIZE", "1")) - 1
 
     # On every rank, before anything is logged: a run that cannot state its claims must not start
     # training on the ranks that happen not to log. The patch runner only logs a patch's exception, so
@@ -670,6 +675,7 @@ def patch_mlperf_logging(ctx: PatchContext):
                 # rank 0 or the last rank, every log_interval steps); reading it on every step and rank
                 # would stall the host on a device sync each time.
                 rank = int(os.environ.get("RANK", "0"))
+                progress_rank = 0 if pipeline_size == 1 else _last_rank()
                 log_step = iteration % log_interval == 0 and rank in (0, progress_rank)
                 if log_step and hasattr(loss_val, "item"):
                     loss_val = loss_val.item()
