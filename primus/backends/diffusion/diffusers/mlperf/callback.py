@@ -228,11 +228,18 @@ class MLPerfCallback(BaseStepCallback):
             mllog_utils.import_mllog()  # on every rank: a missing package fails everywhere
         self._log_path(cfg, output_dir)
         if bool((sections.get("checkpoint") or {}).get("resume", True)) and output_dir:
+            from primus.backends.diffusion.diffusers.resilience.retention import (
+                unsettled_resaves,
+            )
             from primus.backends.diffusion.diffusers.trainer.loop import (
                 latest_checkpoint,
             )
 
             latest = latest_checkpoint(output_dir)
+            # a complete re-save that a crash left unswapped is one too: the loop settles it and restores it
+            pending = unsettled_resaves(output_dir)
+            if not latest and pending:
+                latest = pending[-1][1]
             if latest:
                 raise ValueError(
                     f"MLPerf mode does not resume: checkpoint.resume is on (the default) and {output_dir} holds the "

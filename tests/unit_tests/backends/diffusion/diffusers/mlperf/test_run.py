@@ -731,6 +731,22 @@ def test_on_setup_refuses_a_resume_when_the_output_dir_holds_a_checkpoint(tmp_pa
     cb.on_setup(_setup_trainer(output_dir=str(out), checkpoint={"resume": False}))
 
 
+def test_on_setup_counts_a_complete_re_save_that_a_crash_left_alone_as_a_checkpoint(tmp_path, fresh_options):
+    """A kill between the two renames of a re-save leaves ``step_N.resave`` and no ``step_N``; the loop settles it into
+    place and restores it, so the refusal counts it before anything is built, and changes nothing in the directory.
+    """
+    options.load({SECTION: {**MLPERF, "output_file": str(tmp_path / "mlperf.log")}})
+    cb = MLPerfCallback()
+    out = tmp_path / "out"
+    (out / "step_3.resave").mkdir(parents=True)
+    cb.on_setup(_setup_trainer(output_dir=str(out)))  # a write that did not finish: nothing to resume
+    (out / "step_3.resave" / "COMPLETE").write_text("{}")
+    with pytest.raises(ValueError, match=r"does not resume.*checkpoint\.resume.*step_3\.resave"):
+        cb.on_setup(_setup_trainer(output_dir=str(out)))
+    assert os.listdir(out) == ["step_3.resave"]
+    cb.on_setup(_setup_trainer(output_dir=str(out), checkpoint={"resume": False}))
+
+
 def test_on_setup_needs_a_log_path_and_the_mllog_package(tmp_path, fresh_options, monkeypatch):
     options.load({SECTION: MLPERF})  # no output_file
     cb = MLPerfCallback()
