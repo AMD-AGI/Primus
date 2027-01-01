@@ -95,6 +95,7 @@ def _tiny_loaders():
 @pytest.mark.parametrize("idx", [0, 1, 2])
 def test_every_loader_uses_the_shared_rule(tmp_path, monkeypatch, idx):
     """Each loader hands the helper's answer to ``from_pretrained`` and raises on a mistyped local dir."""
+    pytest.importorskip("diffusers")  # the loaders are diffusers models; the rule tests above need none
     cls = _tiny_loaders()[idx]
     seen = []
     monkeypatch.setattr(
