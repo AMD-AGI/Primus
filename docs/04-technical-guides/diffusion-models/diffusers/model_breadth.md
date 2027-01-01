@@ -120,6 +120,13 @@ Preset: `primus/configs/models/diffusion/mochi_diffusers.yaml` (`model.name: moc
   `attn1.norm_added_q.weight` of that block (a zero tensor, not `None`; they still run their backward, so the FLOPs count
   keeps them). Every other parameter gets a non-zero gradient. A check that wants a non-zero gradient on every
   parameter should skip the declared ones; the declared set is checked against a measured backward on a tiny model.
+  A zero tensor is still a gradient, so these two parameters are not left alone: with a weight decay above 0
+  (`optimizer.weight_decay`, default 0, which no Mochi preset sets) the optimizer shrinks each of them by
+  `1 - lr * weight_decay` per step, and nothing else moves them. That holds under every sharding of this backend
+  (`zero3`, `zero2`, `zero1` and `ddp` alike: each one reduces and steps the zero tensor like any other gradient), and with
+  weight decay 0 they stay at their loaded values. The forward never reads their values (the output of a tiny model
+  is bit-equal with their initial values put back), so the shrinkage changes no output, and the checkpoint and the
+  export keep both parameters. (Measured on a tiny Mochi-1 on CPU, 2 ranks for the sharded runs; not run on a GPU.)
 * Known perf limit: the stock `MochiAttnProcessor2_0` does a `torch.nonzero` per sample per block, which is a host
   sync each time. That defeats the sync-free loop (it still resolves on under `policy: performance` when nothing else
   pins it off, and `sync_census: error` would raise) and is slow at batch > 1. The processor is correct otherwise; this is a limit of the
