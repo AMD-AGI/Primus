@@ -196,11 +196,84 @@ def test_gluon_kernels_are_bitwise_the_triton_kernels(monkeypatch, vocab, round_
         (loss * upstream).sum().backward()
         return loss, a.grad
 
+    monkeypatch.setattr(sk, "_lds_kernels", lambda *a: None)
     assert sk._gluon_kernels(x, CAP, sk.softcap_tz_table(MULT, CAP, DEV)) is not None
     loss, grad = run()
     monkeypatch.setattr(sk, "_gluon_kernels", lambda *a: None)
     loss0, grad0 = run()
     assert torch.equal(_bits(loss), _bits(loss0)) and torch.equal(_bits(grad), _bits(grad0))
+
+
+def _flydsl():
+    turbo = sk._turbo()
+    if turbo is None:
+        pytest.skip("the installed Primus-Turbo has no soft-capped cross entropy kernels")
+    if not turbo[0](torch.empty(1, 202048, dtype=torch.bfloat16, device=DEV), CAP):
+        pytest.skip("Primus-Turbo's soft-capped cross entropy kernels serve gfx1250")
+
+
+def test_flydsl_gate_for_the_muse_spark_cap():
+    _flydsl()
+    tz = sk.softcap_tz_table(MULT, CAP, DEV)
+    half = sk._t3_half(tz)
+    assert half is not None and half.shape == (32768,)
+    assert torch.equal(half.view(torch.int16), ((tz[:32768] >> 16).to(torch.int16)))
+    assert sk._lds_kernels(torch.empty(1, 202048, dtype=torch.bfloat16, device=DEV), MULT, CAP) is not None
+    assert sk._lds_kernels(torch.empty(1, 5000, dtype=torch.bfloat16, device=DEV), MULT, CAP) is None
+    assert sk._lds_kernels(torch.empty(1, 50257, dtype=torch.bfloat16, device=DEV), MULT, CAP) is None
+    assert sk._lds_kernels(torch.empty(1, 202048, dtype=torch.bfloat16, device=DEV), MULT, 64.0) is None
+
+
+def _run_softcap_ce(x, target, upstream, round_once, zero_ignored, compiled=False):
+    def step(a):
+        return sk.softcap_cross_entropy(a * 1, target, MULT, CAP, round_once, zero_ignored) * upstream
+
+    a = x.clone().requires_grad_()
+    if compiled:
+        torch._dynamo.reset()
+        step = torch.compile(step, fullgraph=True)
+    loss = step(a)
+    loss.sum().backward()
+    return loss.detach(), a.grad
+
+
+@pytest.mark.parametrize("scale", [2.0, 300.0])
+@pytest.mark.parametrize("round_once, zero_ignored", [(False, False), (True, False), (True, True)])
+@pytest.mark.parametrize("vocab", [65536, 202112])
+def test_flydsl_kernels_are_bitwise_the_triton_kernels(monkeypatch, vocab, round_once, zero_ignored, scale):
+    _flydsl()
+    rows = 300
+    torch.manual_seed(1)
+    x = (torch.randn(rows, vocab, device=DEV) * scale).bfloat16()
+    target = torch.randint(0, vocab, (rows,), device=DEV)
+    target[::7] = -100
+    upstream = torch.randn(rows, device=DEV)
+    assert sk._lds_kernels(x, MULT, CAP) is not None
+    loss, grad = _run_softcap_ce(x, target, upstream, round_once, zero_ignored)
+    monkeypatch.setattr(sk, "_lds_kernels", lambda *a: None)
+    monkeypatch.setattr(sk, "_gluon_kernels", lambda *a: None)
+    loss0, grad0 = _run_softcap_ce(x, target, upstream, round_once, zero_ignored)
+    assert torch.equal(_bits(loss), _bits(loss0)) and torch.equal(_bits(grad), _bits(grad0))
+
+
+@pytest.mark.parametrize("vocab", [5000, 202112])
+def test_softcap_cross_entropy_under_torch_compile(monkeypatch, vocab):
+    """One graph (no break) for the forward, and its compiled backward; the forward / backward ops still take the
+    FlyDSL kernels on gfx1250, with the eager bits."""
+    torch.manual_seed(2)
+    x = (torch.randn(64, vocab, device=DEV) * 50).bfloat16()
+    target = torch.randint(0, vocab, (64,), device=DEV)
+    target[::5] = -100
+    upstream = torch.randn(64, device=DEV)
+    taken = []
+    lds_kernels = sk._lds_kernels
+    monkeypatch.setattr(sk, "_lds_kernels", lambda *a: taken.append(lds_kernels(*a)) or taken[-1])
+    loss, grad = _run_softcap_ce(x, target, upstream, False, False)
+    n_eager = len(taken)
+    loss_c, grad_c = _run_softcap_ce(x, target, upstream, False, False, compiled=True)
+    assert torch.equal(_bits(loss_c), _bits(loss)) and torch.equal(_bits(grad_c), _bits(grad))
+    assert len(taken) == 2 * n_eager
+    assert taken[n_eager:] == taken[:n_eager]
 
 
 def test_checks_accept_the_kernels_and_reject_a_mismatch():
