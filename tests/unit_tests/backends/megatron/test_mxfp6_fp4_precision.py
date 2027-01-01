@@ -435,6 +435,7 @@ class TestHeal:
         )
 
     def test_patch_wraps_train_step(self, monkeypatch):
+        import megatron.training as megatron_training_pkg
         import megatron.training.training as megatron_training
 
         from primus.backends.megatron.patches import _patch_guard
@@ -445,14 +446,28 @@ class TestHeal:
         monkeypatch.setattr(_patch_guard, "mark_patched", lambda *a: None)
         args = SimpleNamespace(mxfp6_fwd_fp4_heal_iter=5, train_iters=100)
         monkeypatch.setattr(heal, "get_args", lambda ctx: args)
+        logged = []
+        monkeypatch.setattr(heal, "_log", logged.append)
         heal.patch_mxfp6_fwd_fp4_heal(None)
         model = _model()
         step = megatron_training.train_step
+        # Megatron passes the number of completed steps as ``iteration``: heal_iter=5 first heals the step it logs as 6.
         for it in (3, 4, 5, 6):
             step(None, None, [model], iteration=it)
             healed = model.transformer.layers[0].context_mlp.linear_fc1._mxfp6_fwd_fp4_healed
             assert healed == (it >= 5)
         assert calls == [3, 4, 5, 6]
+        assert [m for m in logged if m.startswith("after ")] == [
+            "after 5 completed steps (the step logged as 6): 3/3 layers back on the MXFP6 forward"
+        ]
+        # An unknown iteration (no kwarg, no curr_iteration) counts as no completed steps: the layers healed above go
+        # back to the MXFP4 forward (0/3 healed), and the log line must not raise.
+        monkeypatch.setattr(megatron_training_pkg, "get_args", lambda: SimpleNamespace(curr_iteration=None))
+        step(None, None, [model])
+        assert (
+            logged[-1]
+            == "after None completed steps (the step logged as ?): 0/3 layers back on the MXFP6 forward"
+        )
 
 
 # ---------------------------------------------------------------------------

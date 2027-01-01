@@ -7,10 +7,13 @@
 """Forward healing for the MXFP6 local spec: at a preset iteration the MXFP4 forwards go back to MXFP6.
 
 ``mxfp6_fwd_fp4_joint_mlp`` (``_parts``) and ``mxfp6_fwd_fp4_joint_txt_proj`` run some of the Flux joint blocks'
-forward GEMMs in MXFP4 (``_mxfp6_fwd_fp4`` on those linears). From ``mxfp6_fwd_fp4_heal_iter`` on they run MXFP6:
-each such linear carries ``_mxfp6_fwd_fp4_healed``, which its forward reads where it chooses the format. Nothing
-else changes -- no weights, optimizer state or gradient buffers -- and the backward keeps whatever precision its
-keys give it (the forward packs the backward's operands in the formats it asks for either way).
+forward GEMMs in MXFP4 (``_mxfp6_fwd_fp4`` on those linears). After ``mxfp6_fwd_fp4_heal_iter`` completed steps they
+run MXFP6: each such linear carries ``_mxfp6_fwd_fp4_healed``, which its forward reads where it chooses the format.
+Nothing else changes -- no weights, optimizer state or gradient buffers -- and the backward keeps whatever precision
+its keys give it (the forward packs the backward's operands in the formats it asks for either way).
+
+The key counts what Megatron passes to ``train_step`` as ``iteration``: the steps already completed. So
+``mxfp6_fwd_fp4_heal_iter: N`` first heals the step that Megatron logs as iteration N+1.
 
 The switch lands on a ``train_step`` boundary, all at once or ``mxfp6_fwd_fp4_heal_layers_per_iter`` transformer
 layers per iteration in ``mxfp6_fwd_fp4_heal_order`` (``deep_to_shallow`` or ``shallow_to_deep``). The healed set is
@@ -76,7 +79,10 @@ def build_heal_plan(models: Sequence[torch.nn.Module], order: str = "deep_to_sha
 
 
 def target_layer_count(iteration: Optional[int], heal_iter: int, layers_per_iter: int, plan_len: int) -> int:
-    """How many planned layers are healed at ``iteration``. Pure. ``layers_per_iter <= 0`` heals all at once."""
+    """How many planned layers are healed at ``iteration`` (the steps already completed). Pure.
+
+    ``layers_per_iter <= 0`` heals all at once.
+    """
     if iteration is None or heal_iter <= 0 or iteration < heal_iter:
         return 0
     if layers_per_iter <= 0:
@@ -135,7 +141,9 @@ def patch_mxfp6_fwd_fp4_heal(ctx: PatchContext) -> None:
                     )
                 state["plan"] = plan
                 mode = "all at once" if layers_per_iter <= 0 else f"{layers_per_iter}/iter"
-                _log(f"Planned {len(plan)} layers; switch at iteration {heal_iter}, {mode}, order={order}")
+                _log(
+                    f"Planned {len(plan)} layers; switch after {heal_iter} completed steps, {mode}, order={order}"
+                )
         plan = state["plan"] or []
         # The iteration kwarg is authoritative; curr_iteration is the live value Megatron sets before train_step.
         iteration = fn_kwargs.get("iteration")
@@ -147,7 +155,11 @@ def patch_mxfp6_fwd_fp4_heal(ctx: PatchContext) -> None:
         if count != state["applied"]:
             set_heal(plan, count)
             state["applied"] = count
-            _log(f"iteration={iteration}: {count}/{len(plan)} layers back on the MXFP6 forward")
+            logged_as = "?" if iteration is None else iteration + 1
+            _log(
+                f"after {iteration} completed steps (the step logged as {logged_as}): "
+                f"{count}/{len(plan)} layers back on the MXFP6 forward"
+            )
         return original_train_step(*fn_args, **fn_kwargs)
 
     _patched_train_step.heal_state = state  # inspection (tests)

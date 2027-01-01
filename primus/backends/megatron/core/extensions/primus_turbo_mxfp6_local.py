@@ -86,7 +86,7 @@ Hadamard along the contraction axis) from the same read, the gradient is packed 
 and the GEMM runs on Turbo's ``gemm_fp6_impl(layout="fp4")``. A linear can also run its forward in
 MXFP4: the Flux joint blocks mark the linears that ``mxfp6_fwd_fp4_joint_mlp`` (``_parts``) and
 ``mxfp6_fwd_fp4_joint_txt_proj`` name (``diffusion/flux/mxfp6_fusions.mark_joint_fp4_forwards``),
-until ``mxfp6_fwd_fp4_heal_iter`` switches them back to MXFP6 (``mxfp6_fwd_fp4_heal_patches``).
+until ``mxfp6_fwd_fp4_heal_iter`` steps have completed and ``mxfp6_fwd_fp4_heal_patches`` switches them back to MXFP6.
 A linear carries its forward choice on the module (``_mxfp6_fwd_fp4``, ``_mxfp6_fwd_fp4_healed``),
 read in the forward, so a compiled block guards it; the backward's formats are fixed by the
 forward that packed for it. The MXFP4 operands are rounded to nearest. No shipped recipe sets

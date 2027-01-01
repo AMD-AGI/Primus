@@ -99,8 +99,8 @@ Forward healing moves the MXFP4 forwards back to MXFP6 at a preset iteration. Th
 
 | key | default | what it does |
 |---|---|---|
-| `mxfp6_fwd_fp4_heal_iter` | `0` | From this iteration the marked forwards run MXFP6. `0` never switches. |
-| `mxfp6_fwd_fp4_heal_layers_per_iter` | `0` | Transformer layers switched per iteration; `0` switches all at once. |
+| `mxfp6_fwd_fp4_heal_iter` | `0` | After N (this value) completed steps (the first healed step is the one logged as N+1) the marked forwards run MXFP6. `0` never switches. |
+| `mxfp6_fwd_fp4_heal_layers_per_iter` | `0` | Transformer layers switched per step from then on; `0` switches all at once. |
 | `mxfp6_fwd_fp4_heal_order` | `deep_to_shallow` | Order of a gradual switch: `deep_to_shallow` or `shallow_to_deep`. |
 
 The healed set is a function of the iteration only, so every rank switches the same layers at the same step and a
