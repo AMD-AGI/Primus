@@ -41,7 +41,8 @@ if TYPE_CHECKING:  # pragma: no cover
 INTERFACE_VERSION = 1
 
 #: The MX linear formats a model can declare in ``Capabilities.mx_formats``. Each name is also a capability request key:
-#: a recipe requests the format of every MX GEMM it runs (``Precision.capability_requests``).
+#: a recipe requests the format of every MX GEMM it runs (``Precision.capability_requests``). A format that a tree has no
+#: linear for is never requested there, so naming it here changes nothing in that tree.
 MX_FORMATS = ("mxfp8", "mxfp6", "mxfp4")
 
 #: Model-specific conditioning tensors (text embeddings, masks, image latents, ...), keyed
@@ -102,8 +103,8 @@ def declared_mx_formats(caps: Capabilities) -> Tuple[str, ...]:
 
 
 def has_capability(caps: Capabilities, name: str) -> bool:
-    """Whether ``caps`` declares the request key ``name``. An MX format (``mxfp8``, ``mxfp6``, ``mxfp4``) is declared
-    when ``mx`` is set and ``mx_formats`` is None or names it."""
+    """Whether ``caps`` declares the request key ``name``. An MX format (a name in ``MX_FORMATS``) is declared when ``mx``
+    is set and ``mx_formats`` is None or names it."""
     if name in MX_FORMATS:
         return name in declared_mx_formats(caps)
     return bool(getattr(caps, name))

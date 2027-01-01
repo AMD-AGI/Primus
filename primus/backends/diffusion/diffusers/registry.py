@@ -145,8 +145,8 @@ def validate_requests(model_or_cls: Any, requests: Mapping[str, Any]) -> None:
 
     ``requests`` holds the config values keyed by capability name: parallel degrees for
     ``cp``/``tp``/``ep``/``pp`` (``> 1`` means requested) and booleans for ``fp8``/``mx``/``lora``/``varlen`` and for
-    the MX formats ``mxfp8``/``mxfp6``/``mxfp4`` (requested when a GEMM of the run uses the format; the model must
-    name it in ``Capabilities.mx_formats`` or leave that ``None``). Missing or ``None`` entries count as not
+    the MX formats in ``MX_FORMATS`` (requested when a GEMM of the run uses the format; the model must name it in
+    ``Capabilities.mx_formats`` or leave that ``None``). Missing or ``None`` entries count as not
     requested; unknown keys raise.
     """
     caps: Capabilities = capabilities_of(model_or_cls)
