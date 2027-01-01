@@ -123,6 +123,11 @@ Preset: `primus/configs/models/diffusion/mochi_diffusers.yaml` (`model.name: moc
 * Latents `[B, 12, F, H, W]`, used unpacked. `conditioning`: `encoder_hidden_states` (T5, 4096) and a boolean
   `encoder_attention_mask` (all-ones when the batch has none). `conditioning_adapter(normalize_latents=True)` applies the
   per-channel VAE statistics and the scaling factor to a raw-posterior dataset.
+* Text mask of a latent cache: the `latents` source derives `text_mask` from the non-zero rows, so a Mochi cache must
+  zero-pad its prompts. A cache that stored the T5 encoder's own padding rows, which are not zero, would get an all-true
+  mask, and the padded positions would be attended to (`MochiPipeline` passes the tokenizer's attention mask). No shipped
+  cache has that format, and no check can tell a raw padding row from a real one, so nothing refuses it; FLUX.2's
+  refusal above has the same blind spot.
 * Released weights: the repo `genmo/mochi-1-preview`, which the preset names, is gone from the Hub; it is not gated. The Hub
   answers `Repository not found`, with or without a token, so the preset's default path cannot download it. Set
   `PRETRAINED_PATH` (or `model.config.load_from_pretrained_path`) to a local directory in the diffusers format (the

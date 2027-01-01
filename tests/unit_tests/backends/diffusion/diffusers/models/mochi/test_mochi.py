@@ -464,6 +464,29 @@ def test_adapter_reads_the_in_tree_text_mask_key():
     assert torch.equal(cond["encoder_attention_mask"], mask)
 
 
+def test_a_latent_cache_mask_comes_from_the_non_zero_rows_so_raw_padding_rows_count_as_text():
+    """The ``latents`` source derives the text mask from the non-zero rows (``collate_text``). A cache that zero-pads its
+    prompts gets the right mask. One that kept the encoder's own padding rows, which are not zero, gets an all-true mask
+    and the padded positions are attended to; nothing can tell such a row from a real one, so the guide says which
+    format a cache must have."""
+    from primus.backends.diffusion.diffusers.data.latents import collate_text
+
+    g = torch.Generator().manual_seed(5)
+    dim = CFG["text_embed_dim"]
+    short, long = torch.randn(3, dim, generator=g), torch.randn(5, dim, generator=g)
+    _, mask = collate_text([short, long])  # zero-padded by the collate
+    assert mask.tolist() == [[True] * 3 + [False] * 2, [True] * 5]
+    raw_padding = torch.cat([short, torch.randn(2, dim, generator=g)])  # the encoder's padding rows: not zero
+    _, mask = collate_text([raw_padding, long])
+    assert bool(mask.all())
+    _, cond = (
+        tiny()
+        .conditioning_adapter()
+        .adapt({**raw_batch(), "text_mask": mask, "prompt_embeds": torch.randn(2, 5, dim, generator=g)})
+    )
+    assert bool(cond["encoder_attention_mask"].all())
+
+
 @pytest.mark.parametrize("decode", ["flux", "wan"])
 def test_validation_decode_is_refused_at_the_start_for_mochi(fresh_options, decode):
     """Mochi-1 has no decode family (``wan`` is the Wan pipeline, ``flux`` the FLUX.1 one): refused at the start, not at
