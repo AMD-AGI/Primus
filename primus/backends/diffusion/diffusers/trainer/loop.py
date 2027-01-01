@@ -757,13 +757,17 @@ class TrainerLoop:
                 already = self.last_checkpoint is not None and os.path.realpath(
                     self.last_checkpoint
                 ) == os.path.realpath(os.path.join(self.output_dir, f"step_{self.step}"))
-                if (
+                # a rollback since that save dropped a window: the directory holds the data position and the noise from
+                # before it, and a resume from it would replay the batches that caused the rollback
+                stale = already and self._dropped_batches > self._dropped_at_checkpoint
+                if stale or (
                     not (self.save_steps and self.step % self.save_steps == 0)
                     and self.step > 0
                     and not already
                 ):
-                    # final checkpoint when steps is not a multiple of save_steps; not again when this step was
-                    # saved or resumed from (a finished run relaunched: a rewrite would un-complete the only copy)
+                    # final checkpoint when steps is not a multiple of save_steps, or when a rollback left the run at the
+                    # step it saved; not again when this step was saved or resumed from (a finished run relaunched: a
+                    # rewrite would un-complete the only copy)
                     self.save()
                 self.wait_for_saves()
                 self.prune_checkpoints()  # the final save is complete now: apply the policy to it as well
