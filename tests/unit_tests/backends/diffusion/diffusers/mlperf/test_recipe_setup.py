@@ -57,7 +57,7 @@ def test_the_recipe_configs_are_found():
 def test_the_one_node_config_takes_the_batch_values_of_the_environment():
     """As the native 1-node config does: ``LOCAL_BATCH_SIZE`` and ``GRADIENT_ACCUMULATION_STEPS`` keep the value the
     launcher gives and default to the submission's; the global batch it exports follows them."""
-    script = next(p for p in CONFIGS if NODE_CONFIG.search(p.name).group(1) == "1")
+    script = next(p for p in CONFIGS if NODE_CONFIG.search(p.name).group(1, 4) == ("1", "a6w6"))
     default = _exports(script)
     assert (
         default["LOCAL_BATCH_SIZE"],
