@@ -24,6 +24,12 @@ import torch
 
 from primus.backends.diffusion.diffusers.engine import DiffusersEngine, objective_loss
 from primus.backends.diffusion.diffusers.protocols import ExtensionPoints
+from primus.backends.diffusion.diffusers.resilience.retention import (
+    discard_resave,
+    resave_dir,
+    settle_resaves,
+    swap_resave,
+)
 
 
 class _RngState:
@@ -231,9 +237,13 @@ class TrainerLoop:
             self.touch()
 
     # ------------------------------------------------------------------ checkpoints
-    def save(self) -> Optional[str]:
+    def save(self, resave: bool = False) -> Optional[str]:
         """Save ``step_N``. With an async engine this returns once the state is staged; ``on_checkpoint`` then
         fires with a path that is complete only after :meth:`wait_for_saves`.
+
+        ``resave``: ``step_N`` exists and is complete, and stays so while the new state is written beside it, into
+        ``step_N.resave`` (a name no loader, retention pass or wrapper matches). The caller waits for the save and then
+        calls :meth:`finish_resave`, which puts the new directory in place of the old one.
 
         Retention keeps ``keep_last_n`` complete checkpoints. A synchronous save is complete when it returns, so the
         policy is applied right after it and the directory holds ``keep_last_n`` checkpoints. An async save is still
@@ -242,14 +252,17 @@ class TrainerLoop:
         if not self.output_dir:
             return None
         path = os.path.join(self.output_dir, f"step_{self.step}")
+        target = resave_dir(self.output_dir, self.step) if resave else path
         self._census_tag("save")
         with self.busy():
             # nothing is in flight here and the previous save is COMPLETE: the retention barrier cannot meet the
             # async writer's collectives on the checkpoint group
             self.wait_for_saves()
             self.prune_checkpoints()
+            if resave:  # the write starts in an empty directory, so a left-over one cannot mix into it
+                self._rank0_then_barrier(lambda: discard_resave(self.output_dir, self.step))
             self.engine.save_checkpoint(
-                path, global_step=self.step, extra_state={"providers": self.ext.collect_state()}
+                target, global_step=self.step, extra_state={"providers": self.ext.collect_state()}
             )
             self.last_checkpoint = path
             self._dropped_at_checkpoint = self._dropped_batches
@@ -323,11 +336,32 @@ class TrainerLoop:
             with self.busy():
                 wait()
 
-    def _agreed_latest(self) -> Optional[str]:
-        """The newest complete checkpoint as rank 0 sees it, broadcast so every rank loads the same one."""
-        path = latest_checkpoint(self.output_dir) if self.output_dir else None
+    def _rank0_then_barrier(self, work: Callable[[], Any]) -> None:
+        """Run ``work`` on rank 0 of the checkpoint group (on the only process without one), then wait for it on every
+        rank (a collective)."""
         group_fn = getattr(self.engine, "_checkpoint_group", None)
         group = group_fn() if group_fn else None
+        if group is None or torch.distributed.get_rank() == 0:
+            work()
+        if group is not None:
+            torch.distributed.barrier(group=group)
+
+    def finish_resave(self) -> None:
+        """Put the complete ``step_N.resave`` (see ``save(resave=True)``, after :meth:`wait_for_saves`) in the place of
+        ``step_N``: the old directory is renamed aside, the new one renamed into place, the directory flushed, the old
+        one removed. A crash at any point leaves one complete checkpoint; the next start finishes the swap."""
+        if self.output_dir:
+            self._rank0_then_barrier(lambda: swap_resave(self.output_dir, self.step))
+
+    def _agreed_latest(self) -> Optional[str]:
+        """The newest complete checkpoint as rank 0 sees it, broadcast so every rank loads the same one. Rank 0 first
+        finishes or discards the swap of an interrupted re-save, before anything is chosen or pruned."""
+        path = None
+        group_fn = getattr(self.engine, "_checkpoint_group", None)
+        group = group_fn() if group_fn else None
+        if self.output_dir and (group is None or torch.distributed.get_rank() == 0):
+            settle_resaves(self.output_dir)
+            path = latest_checkpoint(self.output_dir)
         if group is not None:
             box = [path]
             torch.distributed.broadcast_object_list(box, src=0, group=group)
@@ -766,10 +800,13 @@ class TrainerLoop:
                     and not already
                 ):
                     # final checkpoint when steps is not a multiple of save_steps, or when a rollback left the run at the
-                    # step it saved; not again when this step was saved or resumed from (a finished run relaunched: a
-                    # rewrite would un-complete the only copy)
-                    self.save()
+                    # step it saved; not again when this step was saved or resumed from (a finished run relaunched has
+                    # nothing new to write). A stale one is written beside the old directory and swapped in when
+                    # complete, so the old one stays the newest complete checkpoint until then
+                    self.save(resave=stale)
                 self.wait_for_saves()
+                if stale:
+                    self.finish_resave()
                 self.prune_checkpoints()  # the final save is complete now: apply the policy to it as well
                 self.engine.save_pretrained(os.path.join(self.output_dir, "final"))
                 if self.final_export is not None:

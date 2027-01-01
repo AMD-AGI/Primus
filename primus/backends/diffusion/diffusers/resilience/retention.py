@@ -21,6 +21,12 @@ Safety rules, in the order they matter:
 * A deleted directory is first renamed to ``step_N.deleting`` (which no loader or wrapper matches), then removed, so a
   crash in the middle of the removal can never leave a half-deleted directory that still looks like a checkpoint.
   Leftover ``*.deleting`` directories are swept on the next call.
+* A checkpoint written again at the step of an existing one (a run that ends after a rollback, at the step the rollback
+  returned to) is written into ``step_N.resave``, which no loader, retention pass or wrapper matches, so the old
+  ``step_N`` stays complete until the new one is. The swap is ``step_N`` to ``step_N.deleting``, ``step_N.resave`` to
+  ``step_N``, a flush of the directory, then the removal of ``.deleting`` (:func:`swap_resave`); a crash anywhere in it
+  leaves either the old or the new checkpoint, and :func:`settle_resaves` finishes or discards what is left at the next
+  start, before the newest checkpoint is chosen.
 
 Import-light (no torch): the loop calls :func:`prune` on rank 0 and synchronizes the ranks itself.
 """
@@ -36,6 +42,75 @@ from typing import Iterable, List, Optional, Set
 _LOG = logging.getLogger(__name__)
 _STEP_DIR = re.compile(r"^step_(\d+)$")
 _DELETING = re.compile(r"^step_\d+\.deleting$")
+_RESAVE = re.compile(r"^step_(\d+)\.resave$")
+
+
+def _fsync_dir(path: str) -> None:
+    """Flush a directory's entries (the renames in it). Best effort: a few filesystems refuse it."""
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        _LOG.debug("fsync of the directory %s is not supported here", path)
+    finally:
+        os.close(fd)
+
+
+def resave_dir(output_dir: str, step: int) -> str:
+    """The directory a checkpoint of ``step`` is written into when ``step_<step>`` exists and stays complete."""
+    return os.path.join(output_dir, f"step_{step}.resave")
+
+
+def discard_resave(output_dir: str, step: int) -> None:
+    """Remove a ``step_<step>.resave`` (and a ``.deleting``) an earlier attempt left, so the write starts in an empty
+    directory. Rank 0 only."""
+    for name in (f"step_{step}.resave", f"step_{step}.deleting"):
+        shutil.rmtree(os.path.join(output_dir, name), ignore_errors=True)
+
+
+def swap_resave(output_dir: str, step: int) -> None:
+    """Put the complete ``step_<step>.resave`` in the place of ``step_<step>``. Rank 0 only, after the re-save is
+    complete. Every point of a crash leaves one complete checkpoint (see :func:`settle_resaves` for the next start).
+    """
+    final = os.path.join(output_dir, f"step_{step}")
+    side = resave_dir(output_dir, step)
+    old = final + ".deleting"
+    shutil.rmtree(old, ignore_errors=True)
+    if os.path.exists(final):  # (gone only if something removed it meanwhile: the new one then goes in alone)
+        os.rename(final, old)
+    os.rename(side, final)
+    _fsync_dir(output_dir)
+    shutil.rmtree(old, ignore_errors=True)
+
+
+def settle_resaves(output_dir: str) -> List[str]:
+    """Finish or discard what an interrupted re-save left in ``output_dir``. Rank 0 only, at the start of a run, before
+    the newest checkpoint is chosen and before any retention pass.
+
+    A complete ``step_N.resave`` with no ``step_N`` is the crash between the two renames of :func:`swap_resave`: it is
+    renamed into place. Every other ``.resave`` (a write that did not finish, or one whose ``step_N`` is still there)
+    and every ``.deleting`` is removed. Returns the checkpoints put into place."""
+    if not os.path.isdir(output_dir):
+        return []
+    restored = []
+    for name in sorted(os.listdir(output_dir)):
+        m = _RESAVE.match(name)
+        if not m:
+            continue
+        side, final = os.path.join(output_dir, name), os.path.join(output_dir, f"step_{m.group(1)}")
+        if not os.path.exists(final) and os.path.isfile(os.path.join(side, "COMPLETE")):
+            os.rename(side, final)
+            restored.append(final)
+            _LOG.warning("completed an interrupted re-save: %s is in place", final)
+    if restored:
+        _fsync_dir(output_dir)
+    for name in os.listdir(output_dir):
+        if _RESAVE.match(name) or _DELETING.match(name):
+            shutil.rmtree(os.path.join(output_dir, name), ignore_errors=True)
+    return restored
 
 
 def complete_checkpoints(output_dir: str) -> List[tuple]:

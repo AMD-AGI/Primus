@@ -1041,6 +1041,7 @@ class DiffusersEngine:
         finish. One save is in flight: this call first waits for the previous one. The time this call blocked
         the caller is in ``self.checkpoint_stats["blocking_s"]``."""
         import torch.distributed.checkpoint as dcp
+        from torch.distributed.checkpoint import FileSystemWriter
         from torch.distributed.checkpoint.state_dict import (
             StateDictOptions,
             get_state_dict,
@@ -1078,12 +1079,20 @@ class DiffusersEngine:
                 self.module, self.optimizer, options=StateDictOptions(ignore_frozen_params=True)
             )
             state = {"model": msd, "optim": osd}
+            # ``overwrite`` is passed, not left to torch's default (which torch plans to flip to False): a save into a
+            # directory that holds an earlier one replaces its files, as it always has
+            writer = FileSystemWriter(local_path, overwrite=True)
             if use_async:  # returns after staging to CPU: the live tensors may change from here on
                 future = dcp.async_save(
-                    state, checkpoint_id=local_path, process_group=self._checkpoint_group()
+                    state,
+                    checkpoint_id=local_path,
+                    storage_writer=writer,
+                    process_group=self._checkpoint_group(),
                 )
             else:
-                dcp.save(state, checkpoint_id=local_path)  # a collective: every rank is done here
+                dcp.save(
+                    state, checkpoint_id=local_path, storage_writer=writer
+                )  # a collective: every rank is done here
         pm = self._pmesh()
         extra = dict(extra_state or {})
         # the loop counts every attempted step, skipped ones included, and ``TrainerLoop.resume`` reads this value as
