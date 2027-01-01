@@ -134,6 +134,27 @@ def _units(model: Any, name: str):
     return list(getattr(model, name)())
 
 
+def _refuse_unkept_attention(model: Any) -> None:
+    """``keep_self_attention_outputs`` on a model that says the policy cannot keep its attention is refused at setup.
+
+    The policy keeps an attention forward whose query and key have the same shape (``selective_ac.is_self_attention``). A model
+    whose attention never meets that declares it with ``ac_keep_self_attention_refusal()``, which returns the reason (a string) or
+    ``None``. With the key on, the checkpoint would recompute every attention forward as plain activation checkpointing does,
+    and only the first forward would say so (the report warns when fewer outputs than blocks were kept), so the key is refused
+    instead. A model without the method, or one that returns ``None``, is not asked anything: the warning stays its check.
+    """
+    from primus.backends.diffusion.diffusers.distributed import selective_ac
+
+    hook = getattr(model, "ac_keep_self_attention_refusal", None)
+    why = hook() if options.flag(selective_ac.KEEP_ATTENTION_KEY, False) and callable(hook) else None
+    if why:
+        raise ValueError(
+            f"{selective_ac.KEEP_ATTENTION_KEY} is refused for {type(model).__name__}: the policy would keep none of its "
+            f"attention outputs ({why}), so every attention forward would be recomputed as under plain activation "
+            "checkpointing. Leave the key off"
+        )
+
+
 def apply_activation_checkpointing(model: Any) -> Any:
     """Wrap each ``activation_checkpoint_units()`` module in place (non-reentrant checkpointing). With
     ``keep_self_attention_outputs`` / ``keep_ffn_up_outputs`` the checkpoint is selective: see ``selective_ac``.
@@ -145,6 +166,7 @@ def apply_activation_checkpointing(model: Any) -> Any:
 
     from primus.backends.diffusion.diffusers.distributed import selective_ac
 
+    _refuse_unkept_attention(model)
     keep_attention, keep_ffn_up = selective_ac.keep_options()
     extra = {}
     if keep_attention or keep_ffn_up:

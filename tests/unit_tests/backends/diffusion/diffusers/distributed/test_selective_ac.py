@@ -183,6 +183,39 @@ def test_model_without_ffn_up_linears_is_refused(opts):
         fsdp.apply_activation_checkpointing(Bare())
 
 
+class _Unkept(Toy):
+    """A model that says the policy cannot keep its attention (``ac_keep_self_attention_refusal``)."""
+
+    def ac_keep_self_attention_refusal(self):
+        return "its keys hold more tokens than its queries"
+
+
+def test_a_model_that_declares_its_attention_unkeepable_is_refused_at_setup(opts):
+    opts(activation_checkpointing=True, keep_self_attention_outputs=True)
+    with pytest.raises(
+        ValueError,
+        match=r"keep_self_attention_outputs is refused for _Unkept: the policy would keep none of its attention "
+        r"outputs \(its keys hold more tokens than its queries\)",
+    ):
+        fsdp.apply_activation_checkpointing(_Unkept())
+
+
+def test_the_refusal_is_only_for_the_model_and_the_key(opts):
+    # the key off: the model is plain full AC, nothing is asked; a model without the hook, or with one that returns None, keeps its key
+    opts(activation_checkpointing=True)
+    fsdp.apply_activation_checkpointing(_Unkept())
+    opts(activation_checkpointing=True, keep_self_attention_outputs=True)
+    fsdp.apply_activation_checkpointing(toy())
+
+    class Capable(Toy):
+        def ac_keep_self_attention_refusal(self):
+            return None
+
+    fsdp.apply_activation_checkpointing(Capable())
+    opts(activation_checkpointing=True, keep_ffn_up_outputs=True)
+    fsdp.apply_activation_checkpointing(_Unkept())  # the FFN key is not the attention key
+
+
 # ---- policy: what is kept, what is recomputed -----------------------------------------------------------------
 
 
