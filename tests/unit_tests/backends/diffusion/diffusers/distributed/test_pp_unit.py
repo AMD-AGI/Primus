@@ -318,11 +318,11 @@ def test_each_unsupported_pair_is_a_setup_error(fresh_options, kw, match):
                     "activation_checkpointing": True,
                 }
             },
-            "GEMMs by call depth",
+            "keep_self_attention_outputs: the selective-AC rule keeps each self-attention forward's output by op identity",
         ),
         (
             {"primus_diffusion_parallel": {"keep_ffn_up_outputs": True, "activation_checkpointing": True}},
-            "GEMMs by call depth",
+            "keep_ffn_up_outputs: the selective-AC rule keeps the FFN up-projection's GEMM output",
         ),
     ],
 )
@@ -331,8 +331,16 @@ def test_option_driven_refusals(fresh_options, section, match):
 
     components.load_all()
     options.load(section)
-    with pytest.raises(ValueError, match=match):
+    with pytest.raises(ValueError, match=match) as refused:
         _validate()
+    # each keep key gets its own reason: the attention keep is by op identity, not a GEMM rule, and neither names the
+    # other key
+    if "keep_self_attention_outputs" in match:
+        assert "GEMM" not in str(refused.value) and "keep_ffn_up_outputs" not in str(refused.value)
+    if "keep_ffn_up_outputs" in match:
+        assert "self-attention" not in str(refused.value) and "keep_self_attention_outputs" not in str(
+            refused.value
+        )
 
 
 def test_the_trainer_passes_the_data_source_to_the_pp_refusals(fresh_options):

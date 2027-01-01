@@ -186,11 +186,16 @@ def validate_pp(
     from primus.backends.diffusion.diffusers.distributed import selective_ac
 
     keep_attention, keep_ffn_up = selective_ac.keep_options()
-    if keep_attention or keep_ffn_up:
+    allowed = "plain AC and activation_checkpointing_skip_last_blocks, counted over all blocks, are allowed"
+    if keep_attention:
         raise ValueError(
-            f"{where} is refused with keep_self_attention_outputs / keep_ffn_up_outputs: the selective-AC rule counts "
-            "GEMMs by call depth and is not validated under a stage forward (plain AC and "
-            "activation_checkpointing_skip_last_blocks, counted over all blocks, are allowed)"
+            f"{where} is refused with keep_self_attention_outputs: the selective-AC rule keeps each self-attention "
+            f"forward's output by op identity and is not validated under a stage forward ({allowed})"
+        )
+    if keep_ffn_up:
+        raise ValueError(
+            f"{where} is refused with keep_ffn_up_outputs: the selective-AC rule keeps the FFN up-projection's GEMM "
+            f"output and is not validated under a stage forward ({allowed})"
         )
     if data_source == "online":
         raise ValueError(
