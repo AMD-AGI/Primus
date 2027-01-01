@@ -1211,12 +1211,7 @@ class DiffusersEngine:
             # ``overwrite`` is passed here as for the layouts below: torch plans to flip its default to False
             writer = FileSystemWriter(local_path, overwrite=True)
             if use_async:
-                future = dcp.async_save(
-                    state,
-                    checkpoint_id=local_path,
-                    storage_writer=writer,
-                    process_group=self._checkpoint_group(),
-                )
+                future = _async_save(state, local_path, writer, self._checkpoint_group())
             else:
                 dcp.save(state, checkpoint_id=local_path, storage_writer=writer)
         else:

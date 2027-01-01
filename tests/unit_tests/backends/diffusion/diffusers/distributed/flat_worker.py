@@ -71,6 +71,7 @@ def run(rank, world, port, case, result_dir, arg=None):
                 "accumulation": _accumulation,
                 "resume": _resume,
                 "overwrite": _overwrite,
+                "stager": _stager,
                 "compile": _compile,
                 "export": _export,
                 "initsync": _initsync,
@@ -417,6 +418,51 @@ def _overwrite(rank, world, pm, result_dir, arg):
         FileSystemWriter.__init__ = init
     assert len(seen) >= 3 and all(flag is True for flag in seen), seen
     say(rank, f"overwrite world={world}: {len(seen)} writers, all with overwrite=True")
+    dist.barrier()
+
+
+# --------------------------------------------------------------------------------------------------- stager
+def _stager(rank, world, pm, result_dir, arg):
+    """The async save of a zero1_flat checkpoint stages with the stager torch builds for a call without a writer (a
+    blocking copy to CPU memory, no pinned or shared memory) and not through the writer, which is a
+    ``BlockingAsyncStager`` that ``dcp.async_save`` would use if none was passed. The stager that was passed is closed
+    when the write ends."""
+    from torch.distributed.checkpoint.staging import (
+        BlockingAsyncStager,
+        DefaultStager,
+        StagingOptions,
+    )
+
+    built, staged_by_writer, closed = [], [], []
+    init, stage, close = DefaultStager.__init__, BlockingAsyncStager.stage, DefaultStager.close
+
+    def record_init(self, config=StagingOptions(), *args, **kwargs):
+        built.append(config)
+        return init(self, config, *args, **kwargs)
+
+    def record_stage(self, state_dict, *args, **kwargs):
+        staged_by_writer.append(type(self).__name__)
+        return stage(self, state_dict, *args, **kwargs)
+
+    def record_close(self):
+        closed.append(True)
+        return close(self)
+
+    DefaultStager.__init__, BlockingAsyncStager.stage, DefaultStager.close = (
+        record_init,
+        record_stage,
+        record_close,
+    )
+    try:
+        engine = _engine(pm)
+        _train_step(engine, rank, world, 0)
+        engine.save_checkpoint(os.path.join(result_dir, "ckpt"), global_step=1, async_save=True)
+        engine.wait_for_checkpoint()
+    finally:
+        DefaultStager.__init__, BlockingAsyncStager.stage, DefaultStager.close = init, stage, close
+    assert built == [StagingOptions(False, False, False, False)], built
+    assert staged_by_writer == [] and closed == [True], (staged_by_writer, closed)
+    say(rank, f"stager world={world}: one DefaultStager, closed after the write, the writer staged nothing")
     dist.barrier()
 
 
