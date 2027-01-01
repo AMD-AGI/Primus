@@ -176,6 +176,11 @@ class PrimusDiffusionModel:
 
     INTERFACE_VERSION: ClassVar[int] = INTERFACE_VERSION
     capabilities: ClassVar[Capabilities] = Capabilities()
+    #: Whether the model's attention goes through diffusers' attention dispatch, so that
+    #: ``primus_diffusion_attention.backend`` can select Primus-Turbo attention for it. A model whose attention processor
+    #: calls torch SDPA directly sets False: with the backend key unset the run records ``sdpa`` for it, and an explicit
+    #: ``flash`` / ``fp8`` still fails at setup (the model's ``set_attention_backend`` refuses it).
+    attention_dispatch: ClassVar[bool] = True
 
     def predict(
         self,
@@ -250,6 +255,22 @@ class PrimusDiffusionModel:
         ``None`` and are expected to use a forward-hook installer.
         """
         return getattr(self, "_cp_plan", None)
+
+    def check_context_parallel(
+        self, ulysses_degree: int, ring_degree: int = 1, autocast_dtype: Optional["torch.dtype"] = None
+    ) -> None:
+        """Called by the context-parallel build hook (degree > 1) before the plan is installed, with the engine's
+        autocast dtype (``None`` = no autocast); raise ``ValueError`` for a run this model cannot do. Default: nothing
+        to refuse."""
+
+    def check_backward_outside_autocast(
+        self, ulysses_degree: int, ring_degree: int = 1, autocast_dtype: Optional["torch.dtype"] = None
+    ) -> None:
+        """Called from a hook that ``DiffusersEngine.compute_log_probs`` puts on its result (context parallelism is on,
+        ``autocast_dtype`` is set, and the result has a graph): it runs when the backward starts outside the engine's
+        autocast; raise ``ValueError`` when this model's attention backward cannot run there. The autocast state at the
+        call does not matter, only the one at the backward. The engine's own backward is inside autocast and never gets
+        here. Default: nothing to refuse."""
 
     def tp_plan(self) -> Optional[Mapping[str, Any]]:
         """Tensor-parallel plan, or ``None`` (default; ``capabilities.tp`` must then be False)."""
