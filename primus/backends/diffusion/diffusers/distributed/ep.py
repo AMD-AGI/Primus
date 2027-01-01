@@ -50,7 +50,7 @@ so the MoE layer is called with fp32 inputs and the stock layer returns fp32, wh
 gradient) fp32 from the first MoE block on; the dense FFN ends in a ``Linear`` and returns bf16. ``output_dtype: stock`` (default) keeps that
 behaviour. ``output_dtype: compute`` rounds the layer's output once to the autocast compute dtype before the residual add, as a dense FFN's
 output is, so the stream, its gradient and a pipeline stage's activation sends stay bf16 (``models/nucleus_image/moe_dtype.py``). It changes
-the numerics of a GPU bf16-autocast run at bf16 rounding level (no convergence run has compared the two), and it is the identity without
+the numerics of a GPU bf16-autocast run at bf16 rounding level (not a bit-identical change), and it is the identity without
 autocast and on CPU.
 
 **Memory at init.** Under EP the model is built with only the local expert slice: the experts are constructed on the

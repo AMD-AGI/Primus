@@ -33,7 +33,7 @@ refusals), `distributed/ep_token_choice.py` (token-choice routing) and `models/n
   the dense FFN returns bf16. `stock` keeps that behaviour (the layers are the stock ones; nothing is swapped). `compute` makes the layer return
   the autocast compute dtype (bf16), as the dense FFN does, so the residual stream stays bf16, its gradient is bf16 as well, and a pipeline
   stage sends bf16 activations. It changes the numerics of a GPU bf16-autocast run: the layer's output (still summed over its experts in fp32) is
-  rounded to bf16 before the residual add, as a dense block's FFN output is; no convergence run has compared the two. Without autocast, and on
+  rounded to bf16 before the residual add, as a dense block's FFN output is; not a bit-identical change. Without autocast, and on
   CPU, it is the identity (`models/nucleus_image/moe_dtype.py`; with `compute` the stock expert-choice layers are swapped in place by the
   model's `load`, parameters, names and checkpoint keys unchanged). The pipeline x expert pair presets set `compute` (see their headers); the other
   presets keep the default.
