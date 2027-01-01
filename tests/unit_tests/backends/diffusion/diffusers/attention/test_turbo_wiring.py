@@ -392,6 +392,24 @@ def test_fp8_context_parallel_needs_the_bf16_usp_kernel_too(fake_turbo):
     assert db._cp_kernel_if_available(False, False) is not None
 
 
+@pytest.mark.parametrize("fp8", [False, True])
+def test_the_usp_kernel_always_passes_both_groups_of_the_config(fake_turbo, fp8):
+    """The call names the ring group of diffusers' config even when it has size 1 (pure Ulysses), next to the Ulysses
+    group, so the result does not depend on how Turbo reads a missing ring group (the default group, or no ring).
+    """
+    seen = []
+    fake_turbo.flash_attn_usp_func = lambda q, *a, **kw: seen.append(kw) or q
+    fake_turbo.flash_attn_fp8_usp_func = lambda q, *a, **kw: seen.append(kw) or q
+    config = _ulysses_config(2)
+    cp_config = config.context_parallel_config
+    x = torch.zeros(1, 64, 4, 8, dtype=torch.bfloat16)
+    db._usp_kernel(fp8, False)(x, x, x, parallel_config=config)
+    (kwargs,) = seen
+    assert kwargs["ulysses_group"] is cp_config._ulysses_mesh.get_group()
+    assert kwargs["ring_group"] is cp_config._ring_mesh.get_group()
+    assert kwargs["ring_group"] is not kwargs["ulysses_group"]
+
+
 def test_pad_to_block():
     t = torch.ones(1, 100, 2, 4)
     padded, real = db.pad_to_block(t)

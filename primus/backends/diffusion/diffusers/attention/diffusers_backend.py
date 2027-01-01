@@ -577,8 +577,9 @@ def _usp_kernel(fp8: bool, deterministic: bool) -> Callable:
             from primus_turbo.pytorch.ops import flash_attn_fp8_usp_func as fn
         else:
             from primus_turbo.pytorch.ops import flash_attn_usp_func as fn
-        # Both groups even at size 1: Turbo takes the ulysses degree from its group and reads a missing
-        # ring group as the world group, which also spans the data-parallel ranks.
+        # Both groups even at size 1: Turbo takes the ulysses degree from its group, and this call always names its
+        # ring group (size 1 for pure Ulysses) so the result does not depend on how Turbo reads a missing one (the
+        # default group, which also spans the data-parallel ranks, or no ring).
         return fn(
             q,
             k,
