@@ -14,7 +14,9 @@ A model implements ``PrimusDiffusionModel.flops_per_sample`` with these helpers:
 2*in*out FLOPs per token for each ``nn.Linear`` (and the conv equivalent), with the token count of each
 module chosen by glob rules, then add the attention matmuls (which have no parameters and so are not in the
 tree). Training FLOPs are 3x the forward (backward costs 2x); the forward recompute of activation
-checkpointing is *not* counted, since MFU measures model work, not what the implementation repeats.
+checkpointing is *not* counted, since MFU measures model work, not what the implementation repeats. With packed text
+(``primus_diffusion_varlen``) the text positions are each sample's real rows, not the padded width
+(:func:`per_sample_over_text_rows`).
 """
 
 from __future__ import annotations
@@ -22,7 +24,7 @@ from __future__ import annotations
 import fnmatch
 import logging
 import math
-from typing import Optional, Sequence, Tuple
+from typing import Any, Callable, Optional, Sequence, Tuple
 
 import torch.nn as nn
 
@@ -114,6 +116,30 @@ def matmul_flops(
                     fwd *= TRAIN_FACTOR if trainable else FROZEN_TRAIN_FACTOR
             total += fwd
     return total
+
+
+def packed_text_lengths(conditioning: Any) -> Optional[Tuple[int, ...]]:
+    """The real text length of every sample of a batch with packed text (``primus_diffusion_varlen``: the host ints
+    ``lengths`` of the ``text_packing`` dict in the conditioning, the same segments as its ``cu_seqlens`` without a
+    read of the device tensor), ``None`` for a batch that is not packed."""
+    from primus.backends.diffusion.diffusers.data.packing import CONDITIONING_KEY
+
+    packing = conditioning.get(CONDITIONING_KEY) if isinstance(conditioning, dict) else None
+    lengths = packing.get("lengths") if isinstance(packing, dict) else None
+    return tuple(int(n) for n in lengths) if lengths else None
+
+
+def per_sample_over_text_rows(count: Callable[[int], float], conditioning: Any, padded: int) -> float:
+    """Mean over the samples of a batch of ``count(text_rows)``, the FLOPs of one sample whose text has ``text_rows``
+    positions. A batch without packed text is counted at its padded width (``count(padded)``, as it always was); a
+    batch with packed text is counted at each sample's real length, which is what the samples cost run alone
+    (the padded rows are waste, not model work). The mean times the batch size is the batch's sum, also for a count
+    that is not linear in the text rows (joint attention)."""
+    lengths = packed_text_lengths(conditioning)
+    if lengths is None:
+        return count(padded)
+    by_length = {n: count(n) for n in set(lengths)}
+    return sum(by_length[n] for n in lengths) / len(lengths)
 
 
 def training_flops(forward_flops: float) -> float:

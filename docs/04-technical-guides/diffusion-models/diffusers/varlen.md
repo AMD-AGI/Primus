@@ -54,6 +54,10 @@ primus_diffusion_attention:
   (Flux, Qwen-Image) processors. No `forward` is copied. The processors pass a key-padding mask to the stock processor
   (Qwen-Image builds its own from `encoder_hidden_states_mask`). `predict` refuses a packing whose batch or text width
   does not match the model inputs.
+* **FLOPs and MFU**: the throughput log counts every text position (text embedder, text-stream and cross-attention
+  projections, attention matmuls) at each sample's real length (the host `lengths` of the packing), the mean over the
+  batch: what the samples cost run alone. The padded rows, which the projections and the `sdpa` backend still compute,
+  are not model work. A batch that is not packed is counted at its padded width as before.
 * **Activation checkpointing**: the block is recomputed inside `backward()`, after `predict` returned. The state is
   also kept on a holder shared by the model's processors (replaced by the next `predict`) and used when the context
   variable is empty and the call runs inside a backward. One forward must be followed by its backward before the next
