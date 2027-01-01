@@ -1624,7 +1624,7 @@ class TestModulesGPU:
 
     @staticmethod
     def _joint_layers(**overrides):
-        """The joint (MMDiT) layers of a small Flux block on the MXFP6 local spec, with the recipe's text-stream MXFP4
+        """The joint (MMDiT) layers of a small Flux block on the MXFP6 local spec, with the text-stream MXFP4
         forward keys on, built the way ``Flux`` builds its transformer."""
         from primus.backends.megatron.core.models.diffusion.flux.config import (
             FluxConfig,
@@ -1673,7 +1673,7 @@ class TestModulesGPU:
     @needs_fp4_turbo
     def test_joint_layers_mark_the_text_stream_for_the_mxfp4_forward(self):
         """``MMDiTLayer`` marks the text stream's MLP and out-projection (the image stream stays MXFP6): without the
-        marking the recipe's text stream silently runs the MXFP6 forward."""
+        marking the text stream silently runs the MXFP6 forward."""
         layers = self._joint_layers()
         assert [self._fp4_forward_flags(layer) for layer in layers] == [self.TEXT_STREAM_FP4] * 3
 

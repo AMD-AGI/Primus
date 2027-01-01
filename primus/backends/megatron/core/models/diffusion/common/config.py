@@ -117,9 +117,9 @@ class BaseDiffusionConfig(TransformerConfig):
     # turbo_gemm_backend: fp6:... .
     mxfp6_default_backend: str = "default"
 
-    # Per-direction precision of the MXFP6 linears (the keys of the MXFP6 / MXFP4 Flux recipe: MXFP6
-    # forward, MXFP4 backward). The backward GEMMs in MXFP4 (A4W4), every operand rounded to nearest,
-    # from MXFP4 directions of the same packs.
+    # Per-direction precision of the MXFP6 linears (opt-in; no shipped recipe sets these keys). The
+    # backward GEMMs in MXFP4 (A4W4), every operand rounded to nearest, from MXFP4 directions of the
+    # same packs.
     mxfp6_bwd_fp4_dgrad: bool = False
     mxfp6_bwd_fp4_wgrad: bool = False
     # The forward in MXFP4 for the Flux joint blocks' stream MLP GEMMs named by _parts ("all" or a comma

@@ -284,7 +284,7 @@ class TestModuleFlags:
         )
         return mlp(), mlp(), _bare_linear(mx.MXFP6RowParallelLinear)
 
-    def test_marks_the_recipe_text_stream(self):
+    def test_marks_the_text_stream(self):
         img, txt, proj = self._block()
         cfg = SimpleNamespace(
             mxfp6_fwd_fp4_joint_mlp=True,
@@ -350,7 +350,7 @@ class TestConfig:
         assert not (cfg.mxfp6_bwd_fp4_dgrad or cfg.mxfp6_bwd_fp4_wgrad or cfg.mxfp6_fwd_fp4_joint_mlp)
         assert cfg.mxfp6_fwd_fp4_joint_mlp_parts == "all" and not cfg.mxfp6_fwd_fp4_joint_txt_proj
 
-    def test_recipe_keys(self):
+    def test_every_per_direction_key_builds(self):
         _diffusion_config(
             mxfp6_bwd_fp4_dgrad=True,
             mxfp6_bwd_fp4_wgrad=True,

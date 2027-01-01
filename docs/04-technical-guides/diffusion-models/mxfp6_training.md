@@ -81,6 +81,10 @@ directions in its MXFP6 packers (`gemm_fp6_impl(layout="fp4")`, `mxfp6_fp4_gemm_
 building a layer with one of them set raises. A GEMM whose shape Turbo does not serve in MXFP4 runs MXFP6 and is
 reported once per direction and shape by a warning (from an eager forward; not while torch.compile traces).
 
+No shipped recipe sets these keys, or the forward healing keys below. Their numerics are checked only at unit level
+(each MXFP4 GEMM equals a composition of Turbo's packers and GEMMs on the same packs); training quality with them is
+not validated.
+
 | key | default | what it does |
 |---|---|---|
 | `mxfp6_bwd_fp4_dgrad` | `false` | Every MXFP6 linear's dgrad in MXFP4. |

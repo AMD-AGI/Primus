@@ -18,8 +18,8 @@ a pure function of the iteration, so every rank flips the same layers at the sam
 resumed run lands in the right state. The flag is read inside the compiled blocks, so Dynamo guards it: the first
 step after a switch compiles the healed variant of each block class.
 
-Same keys and semantics as the forward healing of the MXFP6 / MXFP4 Flux recipe (MXFP6 forward, MXFP4
-backward), with its default target (``mxfp6``).
+The switch target is MXFP6; no other target is implemented. No shipped recipe sets these keys: the schedule is
+checked only by unit tests.
 """
 
 from __future__ import annotations

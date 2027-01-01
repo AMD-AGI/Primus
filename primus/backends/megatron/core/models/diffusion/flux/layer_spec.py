@@ -206,8 +206,7 @@ class MMDiTLayer(TransformerLayer):
             self.context_mlp = None
 
         # MXFP6 local spec: the joint block's linears that mxfp6_fwd_fp4_joint_mlp (_parts) /
-        # mxfp6_fwd_fp4_joint_txt_proj move to the MXFP4 forward (the text stream in the MXFP6 /
-        # MXFP4 Flux recipe).
+        # mxfp6_fwd_fp4_joint_txt_proj move to the MXFP4 forward.
         if getattr(config, "fp6", None) is not None and (
             getattr(config, "mxfp6_fwd_fp4_joint_mlp", False)
             or getattr(config, "mxfp6_fwd_fp4_joint_txt_proj", False)

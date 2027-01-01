@@ -89,9 +89,9 @@ MXFP4: the Flux joint blocks mark the linears that ``mxfp6_fwd_fp4_joint_mlp`` (
 until ``mxfp6_fwd_fp4_heal_iter`` switches them back to MXFP6 (``mxfp6_fwd_fp4_heal_patches``).
 A linear carries its forward choice on the module (``_mxfp6_fwd_fp4``, ``_mxfp6_fwd_fp4_healed``),
 read in the forward, so a compiled block guards it; the backward's formats are fixed by the
-forward that packed for it. These are the keys and numerics of the MXFP6 / MXFP4 Flux recipe
-(MXFP6 forward, MXFP4 dgrad and wgrad rounded to nearest, the joint blocks' text stream forward in
-MXFP4 until a heal step): MXFP4 GEMMs bit for bit as its A4W4 ones on the same packs.
+forward that packed for it. The MXFP4 operands are rounded to nearest. No shipped recipe sets
+these keys: the MXFP4 GEMMs are checked only at unit level (equal bit for bit to a composition of
+Turbo's packers and A4W4 GEMMs on the same packs), and training quality with them is not validated.
 
 Shape contract: M, N and K of every linear must be multiples of 256 (each is an output
 dimension of one of the three GEMMs). N and K are checked when the layer is built, M by
