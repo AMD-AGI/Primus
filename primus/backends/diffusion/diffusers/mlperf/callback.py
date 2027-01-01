@@ -236,6 +236,7 @@ class MLPerfCallback(BaseStepCallback):
         if self._logger_factory is MLPerfCallback._open_logger:  # the default logger needs the package
             mllog_utils.import_mllog()  # on every rank: a missing package fails everywhere
         self._log_path(cfg, output_dir)
+        self._check_no_slice_run()
         if bool((sections.get("checkpoint") or {}).get("resume", True)) and output_dir:
             from primus.backends.diffusion.diffusers.resilience.retention import (
                 unsettled_resaves,
@@ -276,6 +277,23 @@ class MLPerfCallback(BaseStepCallback):
                 raise ValueError(
                     "closed division: the run does not start as the reference does: " + "; ".join(problems)
                 )
+
+    @staticmethod
+    def _check_no_slice_run() -> None:
+        """Refuse a slice run (``primus_diffusion_pp.virtual``): it plays one rank of a pipeline with ``parallelism.pp_size: 1``, so the
+        mesh check of :meth:`_check_run` does not see the pipeline, and the log would disclose ``pipeline_parallelism`` 1 for it. The
+        key is read by name: the slice run may not be merged, and without it nothing is refused here."""
+        if not options.explicit("primus_diffusion_pp.virtual"):
+            return
+        from primus.backends.diffusion.diffusers.distributed.slice_engine import (
+            slice_config,
+        )
+
+        raise ValueError(
+            f"MLPerf mode does not support pipeline parallelism (a slice run of a pipeline of {slice_config().pp}: "
+            "primus_diffusion_pp.virtual): the log discloses pipeline_parallelism 1 and the gradient accounting is the "
+            "data-parallel one; run with pp_size: 1 and without primus_diffusion_pp.virtual"
+        )
 
     # ------------------------------------------------------------------------------------------ wiring checks
     def _check_wiring(self, trainer: Any, cfg: MlperfConfig) -> None:

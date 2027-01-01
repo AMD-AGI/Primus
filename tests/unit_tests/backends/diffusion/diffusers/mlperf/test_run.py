@@ -634,6 +634,23 @@ def test_on_setup_validates_early(train_ds, val_ds, fresh_options):
     cb.on_setup(types.SimpleNamespace(objective_name="flow_matching"))  # off: inert
 
 
+def test_on_setup_refuses_a_slice_run_as_it_refuses_a_real_pipeline(fresh_options):
+    """A slice run (``primus_diffusion_pp.virtual``) plays one rank of a pipeline with ``parallelism.pp_size: 1``: the mesh check
+    does not see the pipeline, so setup reads the emulated degree."""
+    slice_run = {"pp": 2, "V": 1, "rank": 0, "microbatches": 2, "schedule": "1f1b", "neighbours": "synthetic"}
+    cb = MLPerfCallback()
+    options.load({SECTION: MLPERF, "primus_diffusion_pp": {"virtual": slice_run}})
+    with pytest.raises(
+        ValueError,
+        match=r"does not support pipeline parallelism \(a slice run of a pipeline of 2: primus_diffusion_pp\.virtual\)",
+    ):
+        cb.on_setup(_setup_trainer())
+    options.load({SECTION: MLPERF})
+    cb.on_setup(_setup_trainer())  # the same run without the slice passes
+    options.load({SECTION: {"enable": False}, "primus_diffusion_pp": {"virtual": slice_run}})
+    cb.on_setup(_setup_trainer())  # MLPerf mode off: nothing is refused here
+
+
 def test_mllog_file_and_line_name_the_callback(train_ds, val_ds, tmp_path, fresh_options):
     pytest.importorskip("mlperf_logging")
     path = tmp_path / "m.log"

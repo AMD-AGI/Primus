@@ -4,7 +4,7 @@
 > stages, one stage per rank of the `pp` mesh axis, to fit models whose parameters, gradients and optimizer state do not fit
 > next to FSDP2 alone. It is tested on CPU (gloo). On MI355X GPUs (RCCL) the GPU smoke of the worker cases and the `pp4_uneven` case passed on the tiny Wan model with 2 and 4 GPUs; the other worker cases, Wan 2.2 A14B, real model sizes and the example configs below have not been run on a GPU. Only Wan 2.1, Wan 2.2 A14B and the Nucleus-Image MoE (`nucleus_moe`, with expert parallelism: see
 > [expert_parallel.md](expert_parallel.md)) declare it. No speedup and no memory saving is claimed; per-GPU memory is expected to be higher than FSDP over the same GPUs.
-> MLPerf mode refuses `parallelism.pp_size > 1`.
+> MLPerf mode refuses `parallelism.pp_size > 1` and a slice run (`primus_diffusion_pp.virtual`).
 
 ## Configuration
 
@@ -159,7 +159,8 @@ export (`training.save_steps` unset, no `training.output_dir` with `checkpoint.f
 `training.gradient_accumulation_steps`. Everything else is refused at setup with a message that names the key and says "not supported yet".
 A slice run is refused what a real pipeline is refused by the key table (`keep_qkv_outputs`, the Wan projection, fused-op and head/tail keys, the
 Flux fused-op keys) and by packed variable-length batches (`primus_diffusion_varlen.enable`): those checks read the emulated degree (`pp` of
-`primus_diffusion_pp.virtual`), because `parallelism.pp_size` is 1 in a slice run.
+`primus_diffusion_pp.virtual`), because `parallelism.pp_size` is 1 in a slice run. The flat-bucket sharding (`sharding: zero1_flat`) and MLPerf mode
+refuse a slice run as they refuse a real pipeline, each with its own message.
 
 A trainer-runnable slice of pipeline rank 1 of a 2-stage `1f1b` pipeline, replaying a recording of the real run:
 

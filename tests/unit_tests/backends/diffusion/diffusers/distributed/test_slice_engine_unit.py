@@ -152,6 +152,7 @@ def test_the_micro_batches_are_the_accumulation_steps():
     "kw,section,match",
     [
         ({"sharding": "ddp"}, {}, "every pipeline stage is an FSDP2 root"),
+        ({"sharding": "zero1_flat"}, {}, "flat buckets and the sharded optimizer are not tested"),
         ({"quantized": True}, {}, "low-precision"),
         ({"lora": True}, {}, "LoRA"),
         ({"objective": "dpo"}, {}, "dpo"),
