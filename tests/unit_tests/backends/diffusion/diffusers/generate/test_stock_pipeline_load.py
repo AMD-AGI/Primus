@@ -64,7 +64,8 @@ def _vae(family):
 
 def _drop_tensor(folder, shard):
     """Remove one tensor from a checkpoint folder's weights (its index keeps listing it): from the last shard of a sharded
-    checkpoint with ``shard``, else from the single file. Never the embeddings (tied in some encoders). Returns its name.
+    checkpoint with ``shard``, else from the single file. Never an embedding (``embed_tokens``, or the ``shared`` weight that
+    T5 and UMT5 tie to it), so the test drops an ordinary weight and not the tie. Returns its name.
     """
     if shard:
         (weight_index,) = folder.glob("*.index.json")
@@ -74,7 +75,7 @@ def _drop_tensor(folder, shard):
     else:
         (file,) = folder.glob("*.safetensors")
     tensors = load_file(str(file))
-    key = sorted(name for name in tensors if "embed" not in name)[-1]
+    key = sorted(name for name in tensors if "embed" not in name and not name.startswith("shared."))[-1]
     del tensors[key]
     save_file(tensors, str(file), metadata={"format": "pt"})
     return key
