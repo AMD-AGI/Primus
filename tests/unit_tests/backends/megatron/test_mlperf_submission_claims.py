@@ -202,7 +202,9 @@ class TestResolveSubmissionClaims:
 
         assert claims.output_file == "/results/from_key.out"
 
-    @pytest.mark.parametrize("key, unset", [("eval_interval", None), ("eval_interval", 0), ("clip_grad", None)])
+    @pytest.mark.parametrize(
+        "key, unset", [("eval_interval", None), ("eval_interval", 0), ("clip_grad", None)]
+    )
     def test_a_training_key_the_log_reads_is_required(self, key, unset):
         with pytest.raises(RuntimeError, match=f"missing: .*{key}"):
             patches.resolve_submission_claims(_args(**{key: unset}), "flux1")
