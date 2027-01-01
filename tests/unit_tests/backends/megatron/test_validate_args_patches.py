@@ -533,6 +533,18 @@ def _validate_through_the_wrapper(
     return megatron_args.validate_args(_make_args(**overrides))
 
 
+def _assert_names_both_causes(refusal, patch_id):
+    """The install refusals cover a patch that failed and one that never ran (left out of PRIMUS_PATCHES)."""
+    message = str(refusal)
+    assert f"the patch {patch_id} did not install" in message
+    # it failed: run_patches only logs that
+    assert "patch failures are only logged: look for its failure in the log" in message
+    # it did not run: the allow-list, and where its ids show in the log
+    assert "it did not run (PRIMUS_PATCHES is an allow-list" in message
+    assert f"check that it lists {patch_id}" in message
+    assert "enabled_ids= in the '[Patch] Executing patches' line" in message
+
+
 class TestReferenceLrWarmupGuard:
     """``reference_lr_warmup`` refusals must stop the run, which only the argument validation can.
 
@@ -631,8 +643,11 @@ class TestReferenceLrWarmupGuard:
 
     def test_refused_when_its_patch_did_not_install(self, monkeypatch):
         """A failed install is only logged; without this the run would train on the stock warmup."""
-        with pytest.raises(RuntimeError, match="megatron.lr_schedule.reference_warmup did not install"):
+        with pytest.raises(
+            RuntimeError, match="megatron.lr_schedule.reference_warmup did not install"
+        ) as err:
             self._validate(monkeypatch, lr_patched=False, reference_lr_warmup=True)
+        _assert_names_both_causes(err.value, "megatron.lr_schedule.reference_warmup")
 
     def test_accepted_once_its_patch_has_installed(self, monkeypatch):
         args = self._validate(monkeypatch, lr_patched=True, reference_lr_warmup=True)
@@ -658,17 +673,19 @@ class TestNemoAlignedLrWarmupGuard:
 
     def test_refused_when_its_patch_did_not_install(self, monkeypatch):
         """Without this the run would train on Megatron's stock warmup and the key would do nothing."""
-        with pytest.raises(RuntimeError, match="megatron.lr_schedule.nemo_aligned did not install"):
+        with pytest.raises(RuntimeError, match="megatron.lr_schedule.nemo_aligned did not install") as err:
             _validate_through_the_wrapper(
                 monkeypatch, lr_patched=False, nemo_patched=False, nemo_aligned_lr_warmup=True
             )
+        _assert_names_both_causes(err.value, "megatron.lr_schedule.nemo_aligned")
 
     def test_refused_when_get_lr_is_the_reference_warmup_instead(self, monkeypatch):
         """Another warmup's get_lr in place is not the nemo patch's install."""
-        with pytest.raises(RuntimeError, match="megatron.lr_schedule.nemo_aligned did not install"):
+        with pytest.raises(RuntimeError, match="megatron.lr_schedule.nemo_aligned did not install") as err:
             _validate_through_the_wrapper(
                 monkeypatch, lr_patched=True, nemo_patched=False, nemo_aligned_lr_warmup=True
             )
+        _assert_names_both_causes(err.value, "megatron.lr_schedule.nemo_aligned")
 
     def test_accepted_once_its_patch_has_installed(self, monkeypatch):
         args = _validate_through_the_wrapper(
@@ -708,6 +725,7 @@ class TestReferenceWeightDecayGuard:
         assert "megatron.core.optimizer.get_standard_config_overrides" in str(err.value)
         # two bindings: "are", and each is not the wrapper
         assert "are not the reference weight-decay wrapper" in str(err.value)
+        _assert_names_both_causes(err.value, "megatron.optimizer.reference_weight_decay")
 
     @staticmethod
     def _validate_directly():
@@ -730,6 +748,7 @@ class TestReferenceWeightDecayGuard:
         assert "megatron.training.training.get_standard_config_overrides" not in str(err.value)
         # one binding: "is"
         assert "get_standard_config_overrides is not the reference weight-decay wrapper" in str(err.value)
+        _assert_names_both_causes(err.value, "megatron.optimizer.reference_weight_decay")
 
     def test_refused_when_megatron_renamed_the_function_and_the_patch_failed(self, monkeypatch):
         """A binding that is gone counts as one without the wrapper; the validator stops the run.
@@ -769,3 +788,53 @@ class TestReferenceWeightDecayGuard:
     def test_the_install_check_is_off_with_the_key_off(self, monkeypatch, overrides):
         args = _validate_through_the_wrapper(monkeypatch, wd_patched=False, **overrides)
         assert args._validate_args_called is True
+
+
+class TestPatchLeftOutOfThePatchesAllowList:
+    """A patch that never ran gets the install refusal, though no patch failed.
+
+    ``PRIMUS_PATCHES`` is an allow-list. One that keeps ``megatron.validate_args`` but leaves out a
+    key's patch leaves Megatron's own function in place, like a patch that failed to install, with
+    no failure logged: the ``enabled_ids=`` of the ``[Patch] Executing patches`` line is the trace.
+    These tests run the real ``run_patches`` the way a launch does (the runtime passes no
+    ``enabled_ids``, so the environment variable is read).
+    """
+
+    @pytest.mark.parametrize(
+        "overrides, patch_id",
+        [
+            ({"reference_lr_warmup": True, "lr_warmup_iters": 10}, "megatron.lr_schedule.reference_warmup"),
+            ({"nemo_aligned_lr_warmup": True}, "megatron.lr_schedule.nemo_aligned"),
+            ({"reference_weight_decay": True}, "megatron.optimizer.reference_weight_decay"),
+        ],
+        ids=["reference_lr_warmup", "nemo_aligned_lr_warmup", "reference_weight_decay"],
+    )
+    def test_the_refusal_names_the_allow_list_and_no_patch_failed(self, monkeypatch, overrides, patch_id):
+        from primus.core.patches.patch_registry import PatchRegistry
+        from primus.core.patches.patch_runner import run_patches
+
+        _install_fake_megatron(monkeypatch)
+        _silence_logging(monkeypatch)
+        _install_reference_patch_targets(monkeypatch, lr_patched=False, wd_patched=False)
+        logged, failures = [], []
+        monkeypatch.setattr("primus.core.patches.patch_runner.log_rank_0", logged.append)
+        monkeypatch.setattr("primus.core.patches.patch_runner.error_rank_0", failures.append)
+        monkeypatch.setenv("PRIMUS_PATCHES", "megatron.validate_args")
+
+        assert PatchRegistry.get(patch_id) is not None  # registered, and it would apply with the key set
+        params = SimpleNamespace(**overrides)
+        applied = run_patches(
+            backend="megatron",
+            phase="before_train",
+            extra={"backend_args": params, "module_config": SimpleNamespace(params=params)},
+        )
+        assert applied == 1  # only the validate_args wrapper
+        assert failures == []  # the key's patch did not fail: it never ran
+        executing = [line for line in logged if "Executing patches" in line]
+        assert len(executing) == 1 and "enabled_ids=['megatron.validate_args']" in executing[0]
+
+        import megatron.training.arguments as megatron_args
+
+        with pytest.raises(RuntimeError, match=f"{patch_id} did not install") as err:
+            megatron_args.validate_args(_make_args(**overrides))
+        _assert_names_both_causes(err.value, patch_id)
