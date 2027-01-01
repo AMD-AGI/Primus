@@ -975,3 +975,75 @@ def test_flat_small_grad_bytes_is_declared_accepted_by_zero1_flat_and_validated(
             _validate()
     _load(sharding="zero1_flat")
     assert flat_buckets.small_grad_bytes_from_options() == 0  # default: off
+
+
+# ---------------------------------------------------------------------- parameters a model declares without a gradient
+class _DeclaringNet(_Net):
+    """``_Net`` that declares ``extra`` as its parameters without a gradient, as Qwen-Image declares its last-block text stream."""
+
+    def grad_free_prefixes(self):
+        return ("extra",)
+
+
+def test_the_reason_a_parameter_without_a_gradient_is_not_kept_under_the_flat_buckets(group):
+    """Why the refusal exists: under the flat buckets the unused parameter has a zero gradient, so AdamW's decoupled weight decay
+    moves it; an ordinary optimizer step leaves a parameter whose ``.grad`` is ``None`` alone."""
+    net, flat, _ = _build(group)
+    net.use_extra = False
+    opt = torch.optim.AdamW(flat.master_params(), lr=1e-2, weight_decay=0.5)
+    flat.attach_optimizer(opt)
+    before = flat.full_masters()["extra.weight"].clone()
+    flat.zero_grad()
+    net(
+        torch.randn(3, 4, generator=torch.Generator().manual_seed(2)).to(torch.bfloat16)
+    ).float().square().mean().backward()
+    flat.finish_grad_sync()
+    opt.step()
+    assert not torch.equal(flat.full_masters()["extra.weight"], before)
+
+    plain = _Net()
+    plain.use_extra = False
+    weight = plain.extra.weight.detach().clone()
+    plain_opt = torch.optim.AdamW(plain.parameters(), lr=1e-2, weight_decay=0.5)
+    plain(torch.randn(3, 4)).square().mean().backward()
+    plain_opt.step()
+    assert plain.extra.weight.grad is None and torch.equal(plain.extra.weight, weight)
+
+
+def test_a_model_that_declares_parameters_without_a_gradient_is_refused_at_build(group):
+    net = _DeclaringNet()
+    with pytest.raises(
+        ValueError,
+        match=r"zero1_flat is refused for _DeclaringNet: 2 of its trainable parameters get no gradient",
+    ):
+        apply_flat(net, SimpleNamespace(dp_group=group, dp_rank=0, dp_size=1), bucket_mb=0.0003)
+    assert not flat_of(net)  # nothing was attached, the parameters are untouched
+
+
+def test_the_refusal_reads_the_declaration_through_wrappers_and_skips_frozen_parameters(group):
+    wrapped = _DeclaringNet()
+    wrapped.extra = (
+        torch.nn.Sequential()
+    )  # the declared module sits under an activation-checkpoint style wrapper
+    wrapped.extra._checkpoint_wrapped_module = torch.nn.Linear(2, 2)
+    wrapped.grad_free_prefixes = lambda: ("extra.",)
+    with pytest.raises(ValueError, match="get no gradient"):
+        flat_buckets.refuse_grad_free_parameters(wrapped)
+    frozen = _DeclaringNet()
+    for p in frozen.extra.parameters():
+        p.requires_grad_(False)
+    flat_buckets.refuse_grad_free_parameters(frozen)  # a frozen parameter is not in the buckets
+
+
+def test_only_the_models_that_declare_parameters_without_a_gradient_are_refused(group):
+    from tests.unit_tests.backends.diffusion.diffusers.fixtures import tiny_models as tm
+
+    flat_buckets.refuse_grad_free_parameters(_Net())  # declares nothing
+    flat_buckets.refuse_grad_free_parameters(tm.tiny_wan())  # Wan: every parameter has a gradient
+    qwen = tm.tiny_qwen_image()  # the text stream of its last block gets none
+    with pytest.raises(
+        ValueError, match=r"zero1_flat is refused for TinyQwenImage: 6 of its trainable parameters"
+    ):
+        flat_buckets.refuse_grad_free_parameters(qwen)
+    with pytest.raises(ValueError, match="get no gradient"):
+        apply_flat(qwen, SimpleNamespace(dp_group=group, dp_rank=0, dp_size=1))

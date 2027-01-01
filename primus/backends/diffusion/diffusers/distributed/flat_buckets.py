@@ -43,6 +43,8 @@ Limits (the README repeats them):
   accumulates in fp32. The MLPerf Flux recipe uses ``gradient_accumulation_steps: 1``.
 * The weight wait is a forward-pre-hook on the module that owns the parameter, so code that reads a weight without
   calling that module, or traces the hook, is not supported.
+* A model that declares parameters without a gradient (``grad_free_prefixes()``: Qwen-Image's last-block text stream) is
+  refused (:func:`refuse_grad_free_parameters`): their zeroed views would be decayed by the optimizer every step.
 
 Import-light: no torch at module level (``options.declare`` has to run when this module is imported).
 """
@@ -627,6 +629,7 @@ def apply_flat(model: Any, pmesh: Any, device: Any = None, bucket_mb: Optional[f
         # the views must be made on the final device: a later ``.to`` would copy them away
         model = model.to(device)
     base = model.get_base_model() if hasattr(model, "get_base_model") else model
+    refuse_grad_free_parameters(base)
     units = _outer_units(base)
     unit_of: Dict[int, Tuple[int, Any]] = {}
     for k, unit in enumerate(units):
@@ -701,6 +704,31 @@ def refuse_model_parallel(parallelism: Any) -> None:
                 f"primus_diffusion_parallel.sharding: {FLAT} is refused with {name} parallelism (parallelism.{axis} > 1): "
                 "the flat buckets and the sharded optimizer are not tested with it; use sharding: zero2 / zero3"
             )
+
+
+def refuse_grad_free_parameters(base: Any) -> None:
+    """``sharding: zero1_flat`` with a model that declares trainable parameters without a gradient is refused at build.
+
+    A model declares them in ``grad_free_prefixes()`` (Qwen-Image: the text stream of its last block, whose output stock
+    diffusers drops). Every other sharding leaves such a parameter alone, its ``.grad`` stays ``None``. The flat
+    buckets give it a zero gradient (:meth:`FlatDataParallel.finish_grad_sync` zeroes its view), so the optimizer still
+    steps it: the decoupled weight decay of AdamW shrinks it every step, a drift the run would not show in its loss.
+    Models that declare nothing are unaffected. The refusal lifts once a parameter without a gradient is kept out of the
+    buckets and out of the optimizer step."""
+    from primus.backends.diffusion.diffusers.export.names import clean_name
+
+    declared = getattr(base, "grad_free_prefixes", None)
+    prefixes = tuple(declared()) if callable(declared) else ()
+    if not prefixes:
+        return
+    names = [n for n, p in base.named_parameters() if p.requires_grad and clean_name(n).startswith(prefixes)]
+    if names:
+        raise ValueError(
+            f"primus_diffusion_parallel.sharding: {FLAT} is refused for {type(base).__name__}: {len(names)} of its trainable "
+            f"parameters get no gradient (it declares them in grad_free_prefixes(), e.g. {names[0]}). The flat buckets give them "
+            "a zero gradient and the optimizer's weight decay moves them every step; use sharding: zero2 / zero3 / zero1 / ddp, "
+            "which leave them unchanged"
+        )
 
 
 def validate_flat(dp_replicate: int, cp: int) -> None:
