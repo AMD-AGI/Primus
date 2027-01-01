@@ -402,7 +402,10 @@ def test_refusal_lists_what_the_model_declares(isolated_registry):
 
 
 def test_declared_capabilities_covers_every_field():
-    every = Capabilities(**{f: True for f in Capabilities.__dataclass_fields__})
+    # every field is a flag, except mx_formats (a tuple that narrows mx), which gets one value
+    every = Capabilities(
+        **{f: ("mxfp8",) if f == "mx_formats" else True for f in Capabilities.__dataclass_fields__}
+    )
     assert registry.declared_capabilities(every) == list(Capabilities.__dataclass_fields__)
     assert registry.declared_capabilities(Capabilities()) == []
 
