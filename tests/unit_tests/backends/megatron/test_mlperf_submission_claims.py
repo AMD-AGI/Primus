@@ -277,6 +277,44 @@ class TestResolveSubmissionClaims:
 
 
 # ---------------------------------------------------------------------------
+# The precision values against the installed ruleset
+# ---------------------------------------------------------------------------
+
+
+def test_both_precision_lists_are_the_enum_of_the_installed_ruleset():
+    """The Megatron logger and the diffusion logger each keep a copy of what the ruleset accepts.
+
+    The two backends do not import each other (importing the diffusion one registers its adapter), so
+    this is what keeps the copies from drifting apart or away from the ruleset the checker applies.
+    """
+    import ast
+
+    import yaml
+
+    from primus.backends.diffusion.patches.flux_mlperf_v61_logging import (
+        ALLOWED_NUMERICAL_PRECISIONS,
+    )
+
+    mlperf_logging = pytest.importorskip("mlperf_logging")
+    common = Path(mlperf_logging.__file__).parent / "compliance_checker/training_6.1.0/common.yaml"
+    if not common.exists():
+        pytest.skip("installed mlperf_logging has no training_6.1.0 ruleset")
+
+    enums = {}
+    for rule in yaml.safe_load(common.read_text()):
+        key = rule.get("KEY") or {}
+        if str(key.get("NAME", "")).startswith("lowest_numerical_precision_in_"):
+            allowed = key["CHECK"].split(" in ", 1)[1]  # the CHECK is " v['value'] in ['fp64', 'fp32', ...] "
+            enums[key["NAME"]] = frozenset(ast.literal_eval(allowed.strip()))
+
+    assert set(enums) == set(patches._PRECISION_KEYS)
+    for name, values in enums.items():
+        assert patches._PRECISION_VALUES == values, name
+        assert ALLOWED_NUMERICAL_PRECISIONS == values, name
+    assert patches._WIDE_PRECISIONS < patches._PRECISION_VALUES
+
+
+# ---------------------------------------------------------------------------
 # The precision claims against the switches of the same config
 # ---------------------------------------------------------------------------
 
