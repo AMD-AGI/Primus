@@ -42,7 +42,7 @@ head sharding         ``heads % tp != 0`` and, with Ulysses, ``(heads / tp) % ul
                       plain ``nn.RMSNorm`` (a fused across-heads kernel op normalises the local slice only: silently
                       wrong) refused
 compile               explicit ``compile.enable: true`` refused; the policy default is pinned off
-keep_ffn_up_outputs   refused: the selective-AC GEMM count sees DTensor dispatch (not validated)
+keep_ffn_up_outputs   refused: the kept FFN up-projection output is not validated under DTensor dispatch
 model without tp      refused by the capability check (``Capabilities.tp``)
 ====================  ==========================================================================================
 
@@ -142,7 +142,7 @@ def validate_tp(
 
     if options.flag(KEEP_FFN_UP_KEY, False):
         raise ValueError(
-            f"{where} is refused with {KEEP_FFN_UP_KEY}: the selective-AC rule counts GEMMs by call depth and "
+            f"{where} is refused with {KEEP_FFN_UP_KEY}: keeping the FFN up-projection output in selective AC "
             "has not been validated under DTensor dispatch (keep_self_attention_outputs is allowed)"
         )
 

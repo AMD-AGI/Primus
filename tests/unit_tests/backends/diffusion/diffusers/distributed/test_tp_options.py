@@ -190,8 +190,12 @@ def test_tp_refuses_explicit_compile():
 
 def test_tp_refuses_keep_ffn_up_but_allows_keep_attention():
     _load(primus_diffusion_parallel={"activation_checkpointing": True, "keep_ffn_up_outputs": True})
-    with pytest.raises(ValueError, match="keep_ffn_up_outputs"):
+    with pytest.raises(ValueError, match="keep_ffn_up_outputs") as refused:
         _ok()
+    # the reason names the FFN up-projection keep under DTensor dispatch, not how the policy finds the GEMM (that differs
+    # between the branches that have the op routing and those that do not)
+    assert "FFN up-projection output" in str(refused.value) and "DTensor dispatch" in str(refused.value)
+    assert "call depth" not in str(refused.value) and "kept_linear" not in str(refused.value)
     _load(primus_diffusion_parallel={"activation_checkpointing": True, "keep_self_attention_outputs": True})
     _ok()
 
