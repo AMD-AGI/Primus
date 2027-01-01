@@ -4,8 +4,12 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""The MoE layer of a Nucleus-Image block returns the dtype the dense FFN returns (``models/nucleus_image/moe_dtype.py``), so a MoE block
-keeps the residual stream in the dtype of a dense block's.
+"""The MoE layer of a Nucleus-Image block and its output dtype (``models/nucleus_image/moe_dtype.py``,
+``primus_diffusion_moe.output_dtype``).
+
+Default ``stock``: the layers are the stock ones and return what the stock layer returns; on a GPU bf16-autocast run that is fp32, which
+turns the residual stream fp32 from the first MoE block on. ``compute``: the layer returns the dtype the dense FFN returns (the autocast
+compute dtype), so a MoE block keeps the residual stream in the dtype of a dense block's.
 
 CPU autocast keeps ``layer_norm`` in bf16, so the fp32 pre-MLP norm of a GPU run does not appear on CPU. ``GpuLikeAutocast`` adds the two CUDA
 autocast rules that decide the residual dtype (``layer_norm`` on the fp32 list, ``scatter_add`` on the promote list; the torch autocast
@@ -67,24 +71,24 @@ def _load(**sections):
     options.validate()
 
 
-def _model(load=True, router="expert_choice"):
+def _model(load=True, router="expert_choice", output_dtype="stock"):
     from primus.backends.diffusion.diffusers.models.nucleus_image.model import (
         PrimusNucleusMoEImageTransformer as M,
     )
 
-    _load(primus_diffusion_moe={"router": router})
+    _load(primus_diffusion_moe={"router": router, "output_dtype": output_dtype})
     model = M.load({"arch": dict(ep_worker.ARCH), "seed": 0}) if load else M(**dict(ep_worker.ARCH))
     if router == "token_choice":
         model.to_token_choice(top_k=2)
     return model
 
 
-def _pair(router="expert_choice"):
-    """``(stock, fixed)``: the same weights, the stock layers (built directly) and the swapped ones (built by ``load``)."""
-    fixed = _model(router=router)
+def _pair(router="expert_choice", output_dtype="compute"):
+    """``(stock, built)``: the same weights, the stock layers (built directly) and the model ``load`` builds for ``output_dtype``."""
+    built = _model(router=router, output_dtype=output_dtype)
     stock = _model(load=False, router=router)
-    stock.load_state_dict(fixed.state_dict())
-    return stock, fixed
+    stock.load_state_dict(built.state_dict())
+    return stock, built
 
 
 def _block_dtypes(model, gpu_like=True):
@@ -107,10 +111,49 @@ def test_control_the_stock_layers_turn_the_residual_fp32_under_gpu_like_autocast
 
 
 @pytest.mark.parametrize("router", ["expert_choice", "token_choice"])
-def test_a_moe_block_keeps_the_dense_blocks_dtype_under_gpu_like_autocast(router):
-    blocks, out = _block_dtypes(_model(router=router))
+def test_the_default_gives_the_stock_dtypes_under_gpu_like_autocast(router):
+    """``output_dtype`` unset (and ``stock``): nothing is swapped and the run has the dtypes of the stock layers, fp32 residual included."""
+    for given in (None, "stock"):
+        if given is None:
+            _load(primus_diffusion_moe={"router": router})
+            from primus.backends.diffusion.diffusers.models.nucleus_image.model import (
+                PrimusNucleusMoEImageTransformer as M,
+            )
+
+            model = M.load({"arch": dict(ep_worker.ARCH), "seed": 0})
+            if router == "token_choice":
+                model.to_token_choice(top_k=2)
+        else:
+            model = _model(router=router, output_dtype=given)
+        blocks, out = _block_dtypes(model)
+        assert blocks == [BF16, FP32, FP32, FP32], (given, blocks)
+        moe = [b.img_mlp for b in list(model.transformer_blocks)[1:]]
+        if router == "expert_choice":
+            assert all(type(m) is NucleusMoELayer for m in moe)  # the stock class, not swapped
+        else:
+            assert all(type(m) is ntc.NucleusTokenChoiceMoE and not m.cast_output for m in moe)
+
+
+@pytest.mark.parametrize("router", ["expert_choice", "token_choice"])
+def test_a_moe_block_keeps_the_dense_blocks_dtype_under_gpu_like_autocast_with_output_dtype_compute(router):
+    blocks, out = _block_dtypes(_model(router=router, output_dtype="compute"))
     assert blocks == [BF16] * ep_worker.LAYERS, blocks
     assert out == BF16
+
+
+def test_output_dtype_is_validated():
+    from primus.backends.diffusion.diffusers.distributed.ep import EpConfig
+
+    _load(primus_diffusion_moe={"output_dtype": "fp32"})
+    with pytest.raises(
+        ValueError,
+        match=r"primus_diffusion_moe.output_dtype must be one of \('stock', 'compute'\), got 'fp32'",
+    ):
+        EpConfig.from_options()
+    with pytest.raises(ValueError, match=r"output_dtype must be one of"):
+        moe_dtype.output_dtype_is_compute()
+    _load(primus_diffusion_moe={"output_dtype": "COMPUTE"})
+    assert EpConfig.from_options().output_dtype == "compute" and moe_dtype.output_dtype_is_compute()
 
 
 @pytest.mark.parametrize("router", ["expert_choice", "token_choice"])
@@ -122,7 +165,7 @@ def test_the_native_cpu_autocast_run_is_bit_for_bit_unchanged(router):
         with torch.no_grad(), torch.autocast("cpu", dtype=BF16):
             return model.predict(batch["latents"], torch.tensor([0.5]), batch["conditioning"])
 
-    stock, fixed = _pair(router)
+    stock, fixed = _pair(router, "compute")
     assert torch.equal(run(stock), run(fixed))
 
 
@@ -172,3 +215,13 @@ def test_to_compute_dtype():
         assert moe_dtype.to_compute_dtype(b) is b
     with torch.autocast("cpu", enabled=False):
         assert moe_dtype.to_compute_dtype(x) is x
+
+
+def test_to_token_choice_sets_the_cast_from_the_option_and_a_retarget_follows_it():
+    """A token-choice checkpoint that ``load`` swaps is retargeted by the YAML again: the layers take the cast from the option each time."""
+    model = _model(router="token_choice", output_dtype="compute")
+    layers = [m for m in model.modules() if isinstance(m, ntc.NucleusTokenChoiceMoE)]
+    assert layers and all(m.cast_output for m in layers)
+    _load(primus_diffusion_moe={"router": "token_choice", "output_dtype": "stock"})
+    model.to_token_choice(top_k=2)  # already token choice: retarget
+    assert not any(m.cast_output for m in layers)

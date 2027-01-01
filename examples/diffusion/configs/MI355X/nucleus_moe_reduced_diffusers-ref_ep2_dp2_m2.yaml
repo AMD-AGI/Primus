@@ -17,6 +17,11 @@ platform:
 # (primus_diffusion_pp.build: meta in both). The pipeline build seeds every module by name, so a run starts from the same weights
 # at any pipeline layout; the default build without a pipeline draws the attention, norms, gates and embedders from one global
 # seed (only the experts agree), so the reference must ask for the meta build too or the pair starts from different weights.
+# Output dtype: primus_diffusion_moe.output_dtype: compute in both runs. Under GPU bf16 autocast the stock MoE layer returns fp32 (its input is
+# the fp32 output of the pre-MLP LayerNorm), which turns the residual stream fp32 from the first MoE block on: a pipeline stage would send twice
+# the activation bytes at its boundary (a dense block returns bf16), and the two runs of the pair would differ in the dtype of what they add to
+# the residual. `compute` rounds the layer output to bf16 in both, so the pair compares the same arithmetic. The default (stock) keeps the fp32
+# stream and is what the other Nucleus presets use (none of them compiles or pipelines).
 modules:
   pre_trainer:
     framework: diffusion
@@ -54,6 +59,7 @@ modules:
 
       primus_diffusion_moe:
         router_dtype: model
+        output_dtype: compute
 
       primus_diffusion_objective:
         name: flow_matching

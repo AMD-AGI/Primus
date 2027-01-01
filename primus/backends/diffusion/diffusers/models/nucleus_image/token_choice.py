@@ -21,8 +21,9 @@ layers no longer match the expert-choice model's). ``primus_diffusion_moe.top_k`
 (``TokenChoiceBackendHook``). Routing is dropless: every token reaches ``top_k`` experts, no capacity.
 
 The block calls ``img_mlp(img_modulated, img_normed, timestep=temb)`` and takes one tensor back, which this layer returns (the aux loss
-joins the backward pass through ``AuxLossAutoScaler`` and is not a return value). Under autocast the tensor is in the compute dtype, as the
-dense FFN's (``moe_dtype.py``), so the residual stream of a MoE block keeps the dtype of a dense block's.
+joins the backward pass through ``AuxLossAutoScaler`` and is not a return value). With ``primus_diffusion_moe.output_dtype: compute`` the tensor
+is in the autocast compute dtype, as the dense FFN's (``moe_dtype.py``), so the residual stream of a MoE block keeps the dtype of a dense
+block's; with the default (``stock``) it is the dtype of the layer's input, fp32 under GPU bf16 autocast.
 """
 
 from __future__ import annotations
@@ -51,6 +52,9 @@ class NucleusTokenChoiceMoE(TokenChoiceMoE):
     signature of the stock ``NucleusMoELayer``. The router reads ``cat([timestep, unmodulated])``; the experts and the shared expert read the
     modulated hidden state. Built only by ``to_token_choice`` (a class swap of a stock layer)."""
 
+    #: round the output to the autocast compute dtype (``primus_diffusion_moe.output_dtype: compute``); set by ``swap_layer`` / ``retarget_layer``
+    cast_output = False
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -68,16 +72,23 @@ class NucleusTokenChoiceMoE(TokenChoiceMoE):
         out = self.experts(hidden_states.reshape(bs * slen, dim), weights, indices)
         if self.shared_expert is not None:
             out = out + self.shared_expert(hidden_states).reshape(bs * slen, dim)
-        # under autocast the inputs are fp32 (the pre-MLP LayerNorm) and so is ``out``; return the dtype the dense FFN returns (moe_dtype.py)
-        return to_compute_dtype(out).reshape(bs, slen, dim)
+        if (
+            self.cast_output
+        ):  # under autocast ``out`` is fp32 (the fp32 pre-MLP LayerNorm): the dtype the dense FFN returns (moe_dtype.py)
+            out = to_compute_dtype(out)
+        return out.reshape(bs, slen, dim)
 
 
-def retarget_layer(layer: nn.Module, top_k: Optional[int], shared_expert: Optional[bool]) -> None:
+def retarget_layer(
+    layer: nn.Module, top_k: Optional[int], shared_expert: Optional[bool], cast_output: bool = False
+) -> None:
     """A layer that is already token-choice (a token-choice checkpoint loaded by ``load``): a given ``top_k`` replaces its own (the YAML wins,
-    as for the other gate options) and a given ``shared_expert`` that disagrees with the layer is refused (the weights are not there, or would
-    be dropped)."""
+    as for the other gate options), a given ``shared_expert`` that disagrees with the layer is refused (the weights are not there, or would
+    be dropped), and ``cast_output`` (``primus_diffusion_moe.output_dtype: compute``) is set as the YAML says.
+    """
     import dataclasses
 
+    layer.cast_output = cast_output
     if shared_expert is not None and shared_expert != (layer.shared_expert is not None):
         raise ValueError(
             f"primus_diffusion_moe.shared_expert: {str(shared_expert).lower()} disagrees with the token-choice checkpoint "
@@ -92,8 +103,10 @@ def retarget_layer(layer: nn.Module, top_k: Optional[int], shared_expert: Option
         layer.cfg = layer.gate.cfg = dataclasses.replace(layer.gate.cfg, top_k=k)
 
 
-def swap_layer(layer: nn.Module, top_k: Optional[int], shared_expert: bool) -> None:
-    """Swap one stock ``NucleusMoELayer`` to ``NucleusTokenChoiceMoE`` in place. Parameters are moved, not copied, so a layer on the meta
+def swap_layer(
+    layer: nn.Module, top_k: Optional[int], shared_expert: bool, cast_output: bool = False
+) -> None:
+    """Swap one stock ``NucleusMoELayer`` to ``NucleusTokenChoiceMoE`` in place (``cast_output``: see the class). Parameters are moved, not copied, so a layer on the meta
     device stays on it (the bias buffer is created on the router weight's device)."""
     experts, old_gate = layer.experts, layer.gate
     num_experts = int(experts.num_experts)
@@ -126,3 +139,4 @@ def swap_layer(layer: nn.Module, top_k: Optional[int], shared_expert: bool) -> N
     if not shared_expert:
         layer.shared_expert = None
     layer.__class__ = NucleusTokenChoiceMoE
+    layer.cast_output = cast_output

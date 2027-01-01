@@ -27,14 +27,16 @@ refusals), `distributed/ep_token_choice.py` (token-choice routing) and `models/n
   performance policy pins that off. The key applies to the expert-choice router only: a token-choice gate always computes
   its logits in fp32 from its own weight, so `router_dtype` changes nothing for it and `bf16_all_gather` is not refused with
   `router: token_choice` (the gate then reads the weight as gathered in bf16, and computes the logits from it in fp32).
-* Output dtype (Nucleus-Image, both routers): under GPU (CUDA or ROCm) bf16 autocast the block's pre-MLP `LayerNorm` runs in fp32 (CPU
-  autocast keeps it in bf16), so the MoE layer is called with fp32 inputs. The layer returns the autocast compute dtype (bf16), as the dense
-  FFN does, so the residual stream of a MoE block stays bf16, its gradient is bf16 as well, and a pipeline stage sends bf16 activations. The
-  stock diffusers layer returns fp32, which turned the residual stream (and its gradient) fp32 from the first MoE block on; this changes the
-  numerics of a bf16-autocast run: the layer's output (still summed over its experts in fp32) is rounded to bf16 before the residual add, as
-  a dense block's FFN output is. Without autocast it is the identity
-  (`models/nucleus_image/moe_dtype.py`; the stock expert-choice layers are swapped in place by the model's `load`, parameters, names and
-  checkpoint keys unchanged).
+* Output dtype (Nucleus-Image, both routers): `primus_diffusion_moe.output_dtype`, `stock` (default) or `compute`. Under GPU (CUDA or ROCm) bf16
+  autocast the block's pre-MLP `LayerNorm` runs in fp32 (CPU autocast keeps it in bf16), so the MoE layer is called with fp32 inputs and the
+  stock diffusers layer returns fp32, which turns the residual stream of a MoE block (and its gradient) fp32 from the first MoE block on, while
+  the dense FFN returns bf16. `stock` keeps that behaviour (the layers are the stock ones; nothing is swapped). `compute` makes the layer return
+  the autocast compute dtype (bf16), as the dense FFN does, so the residual stream stays bf16, its gradient is bf16 as well, and a pipeline
+  stage sends bf16 activations. It changes the numerics of a GPU bf16-autocast run: the layer's output (still summed over its experts in fp32) is
+  rounded to bf16 before the residual add, as a dense block's FFN output is; no convergence run has compared the two. Without autocast, and on
+  CPU, it is the identity (`models/nucleus_image/moe_dtype.py`; with `compute` the stock expert-choice layers are swapped in place by the
+  model's `load`, parameters, names and checkpoint keys unchanged). The pipeline x expert pair presets set `compute` (see their headers); the other
+  presets keep the default.
 * Init and load: under EP each rank builds only its local expert slice (meta device, then real `[E/ep, ...]` tensors). Expert
   init draws one generator per global expert, so a slice equals the same rows of the full-model init at any `ep_size`. A
   local safetensors checkpoint reads only the local expert rows; a hub id or `.bin` file falls back to the full build, which is
@@ -131,11 +133,10 @@ performance policy compiles a model with MoE layers by default only in the cases
 compiled only Nucleus with expert choice at `ep_size: 1`, as a whole-block graph, and (4) it now compiles token choice under pipeline parallelism
 with `1f1b` or `dualpipev` with `defer_wgrad` (without activation checkpointing), where it was off. Why: the whole-block compile of
 an expert-choice MoE block failed in Inductor's generated code on CPU (unbacked per-expert sizes); it was not run on a GPU.
-(5) Not a compile change, and it applies to every Nucleus run, compiled or not, with or without pipeline or expert parallelism: under GPU (CUDA or
-ROCm) bf16 autocast the Nucleus MoE layers (either router) now return the autocast compute dtype (bf16) instead of the stock layer's fp32, so
-the residual stream of a MoE block and its gradient stay bf16 and a pipeline stage sends bf16 activations; the layer's output is rounded to bf16
-before the residual add, as a dense block's FFN output is, which changes the numerics of an existing bf16-autocast Nucleus run (see "Output dtype"
-above; without autocast it is the identity).
+(5) Not a compile change: `primus_diffusion_moe.output_dtype: compute` makes the Nucleus MoE layers (either router) return the autocast compute dtype
+(bf16) under GPU (CUDA or ROCm) bf16 autocast, instead of the stock layer's fp32, so the residual stream of a MoE block and its gradient stay bf16 and a
+pipeline stage sends bf16 activations (see "Output dtype" above). The default is `stock`, the behaviour before this option; it changes no run that
+does not set it.
 
 ## Refusals (at setup)
 

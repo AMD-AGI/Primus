@@ -500,16 +500,21 @@ class PrimusNucleusMoEImageTransformer(PrimusDiffusionModel, NucleusMoEImageTran
         ``token_choice.py``: the DeepSeek-V3-style preset, ``top_k`` and ``shared_expert`` from the YAML; ``None`` = the preset, a shared
         expert kept). ``top_k`` is the same for every layer. On a model that is already swapped (a token-choice checkpoint) a given
         ``top_k`` replaces the layers' and a ``shared_expert`` that disagrees with the layers is refused."""
+        from primus.backends.diffusion.diffusers.models.nucleus_image.moe_dtype import (
+            output_dtype_is_compute,
+        )
         from primus.backends.diffusion.diffusers.models.nucleus_image.token_choice import (
             retarget_layer,
             swap_layer,
         )
 
+        # ``primus_diffusion_moe.output_dtype: compute`` rounds the layers' output to the autocast dtype (``moe_dtype.py``)
+        cast_output = output_dtype_is_compute()
         for layer in self.ep_plan():
             if isinstance(layer, NucleusMoELayer):
-                swap_layer(layer, top_k, True if shared_expert is None else shared_expert)
+                swap_layer(layer, top_k, True if shared_expert is None else shared_expert, cast_output)
             else:
-                retarget_layer(layer, top_k, shared_expert)
+                retarget_layer(layer, top_k, shared_expert, cast_output)
         layers = [m for m in self.modules() if isinstance(m, TokenChoiceMoE)]
         if layers:
             # the effective settings live on the root: a pipeline stage that is trimmed to dense blocks later still knows them (the export
@@ -622,15 +627,18 @@ class PrimusNucleusMoEImageTransformer(PrimusDiffusionModel, NucleusMoEImageTran
 
     @classmethod
     def load(cls, config, torch_dtype=None, ep_slice=None, meta=False) -> "PrimusNucleusMoEImageTransformer":
-        """``_load`` (below), then the stock expert-choice layers swapped to ``NucleusExpertChoiceMoE``: their output keeps the dtype a dense
-        FFN returns under autocast (``moe_dtype.py``). One place for every build path (random init, checkpoint, local slice, meta build).
+        """``_load`` (below), then, with ``primus_diffusion_moe.output_dtype: compute``, the stock expert-choice layers swapped to
+        ``NucleusExpertChoiceMoE``: their output keeps the dtype a dense FFN returns under autocast (``moe_dtype.py``). With the default
+        (``stock``) the layers stay the stock ones. One place for every build path (random init, checkpoint, local slice, meta build).
         """
         from primus.backends.diffusion.diffusers.models.nucleus_image.moe_dtype import (
+            output_dtype_is_compute,
             swap_expert_choice_layers,
         )
 
         model = cls._load(config, torch_dtype, ep_slice, meta)
-        swap_expert_choice_layers(model)
+        if output_dtype_is_compute():
+            swap_expert_choice_layers(model)
         return model
 
     @classmethod
