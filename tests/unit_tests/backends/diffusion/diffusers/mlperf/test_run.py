@@ -644,6 +644,9 @@ REFERENCE_START = {"variant": "schnell", "init": "torchtitan", "load_from_pretra
             r"model\.config\.load_from_pretrained_path '/ckpt/flux'",
         ),
         ({"init": "default"}, 7, r"model\.config\.init 'default' != 'torchtitan'"),
+        ({"variant": "dev"}, 7, r"model\.config\.variant 'dev' != 'schnell'"),
+        ({"variant": None}, 7, r"model\.config\.variant None != 'schnell'"),
+        ({"arch": {"num_layers": 2}}, 7, r"model\.config\.arch \['num_layers'\] overrides the model's shape"),
         ({"seed": 8}, 7, r"model\.config\.seed 8 != training\.seed 7"),
         ({"seed": 3}, None, r"model\.config\.seed 3 != training\.seed 0"),
     ],
@@ -665,6 +668,17 @@ def test_closed_division_refuses_a_start_the_reference_does_not_use(fresh_option
     )
 
 
+@pytest.mark.parametrize(
+    "config", [{}, {"variant": "schnell"}, {"variant": "schnell", "arch": {}}, {"arch": None}]
+)
+def test_closed_division_accepts_the_reference_variant_with_no_arch_override(fresh_options, config):
+    """The default variant is schnell and an empty ``arch`` changes nothing: neither is a difference to name."""
+    options.load({SECTION: CLOSED})
+    MLPerfCallback().on_setup(
+        _setup_trainer(optimizer=REFERENCE_OPTIMIZER, model_config={"init": "torchtitan", **config})
+    )
+
+
 def test_closed_division_refuses_lora(fresh_options):
     options.load({SECTION: CLOSED, "primus_diffusion_lora": {"rank": 8}})
     with pytest.raises(
@@ -679,12 +693,20 @@ def test_closed_division_refuses_lora(fresh_options):
 
 def test_closed_division_names_every_start_difference_at_once(fresh_options):
     options.load({SECTION: CLOSED, "primus_diffusion_lora": {"rank": 4}})
-    config = {"load_from_pretrained_path": "/ckpt/flux", "init": "default", "seed": 9}
+    config = {
+        "load_from_pretrained_path": "/ckpt/flux",
+        "init": "default",
+        "seed": 9,
+        "variant": "dev",
+        "arch": {"num_layers": 2},
+    }
     with pytest.raises(ValueError) as err:
         MLPerfCallback().on_setup(_setup_trainer(optimizer=REFERENCE_OPTIMIZER, model_config=config, seed=1))
     for key in (
         "load_from_pretrained_path",
         "model.config.init",
+        "model.config.variant",
+        "model.config.arch",
         "primus_diffusion_lora.rank",
         "model.config.seed",
     ):

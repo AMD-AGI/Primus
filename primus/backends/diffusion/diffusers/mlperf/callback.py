@@ -64,9 +64,10 @@ def _optimizer_problems(betas, eps, weight_decay, max_grad_norm) -> list:
 
 
 def _start_problems(model_config: Any, training_seed: Any, lora_rank: Any) -> list:
-    """Where the run starts that the reference does not: the reference trains the full weights of a model it
-    initializes itself (the torchtitan init, drawn from the run seed), so the closed division refuses stock weights, the
-    stock diffusers init, LoRA, and a weight seed that is not the seed the log states. Each message names its YAML key.
+    """Where the run starts that the reference does not: the reference trains the full weights of a FLUX.1-schnell model
+    it initializes itself (the torchtitan init, drawn from the run seed), so the closed division refuses stock weights,
+    the stock diffusers init, another variant (``dev``), an ``arch`` override of the model's shape, LoRA, and a weight
+    seed that is not the seed the log states. Each message names its YAML key.
     """
     config = model_config if isinstance(model_config, dict) else {}
     problems = []
@@ -77,6 +78,16 @@ def _start_problems(model_config: Any, training_seed: Any, lora_rank: Any) -> li
         )
     if config.get("init", "torchtitan") != "torchtitan":
         problems.append(f"model.config.init {config.get('init')!r} != 'torchtitan' (the reference's init)")
+    variant = config.get("variant", "schnell")
+    if variant != "schnell":
+        problems.append(
+            f"model.config.variant {variant!r} != 'schnell' (the reference is the FLUX.1-schnell shape)"
+        )
+    if config.get("arch"):
+        problems.append(
+            f"model.config.arch {sorted(config['arch'])} overrides the model's shape, the reference trains the "
+            "FLUX.1-schnell shape as it is"
+        )
     if int(lora_rank or 0) > 0:
         problems.append(
             f"primus_diffusion_lora.rank {lora_rank} trains an adapter, the reference trains the full weights"
