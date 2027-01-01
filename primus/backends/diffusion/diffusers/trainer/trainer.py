@@ -67,13 +67,15 @@ class KeyRefusal(NamedTuple):
     ``key`` is the option path, read by name: no model package is imported for it. ``family`` is the model family of
     the key; it selects the reason given for a tensor or pipeline refusal. ``axes`` are the ``parallelism`` keys that
     refuse it when their degree is above 1. ``on`` says whether the key is on (a reader may itself raise for a
-    missing dependency). ``lora`` also refuses it with ``primus_diffusion_lora.rank > 0``."""
+    missing dependency). ``lora`` also refuses it with ``primus_diffusion_lora.rank > 0``, giving ``lora_why`` as the
+    reason when it is set."""
 
     key: str
     family: str
     axes: "tuple[str, ...]"
     on: Callable[[], bool]
     lora: bool = False
+    lora_why: str = ""
 
 
 #: ``parallelism`` key -> (name used in the message, reason by key family). A family without a reason gets none.
@@ -91,8 +93,8 @@ def wan_key_refusals() -> "tuple[KeyRefusal, ...]":
     """The Wan projection and fused-op keys that setup refuses with a parallelism axis, one row per key. The axes are
     read by name, like ``sp_size``: ``tp_size`` and ``pp_size`` exist only once the tensor and pipeline-parallel
     backends are merged, so on a base without them those axes are inert. A refusal lifts only together with a CPU
-    parity test of the key under that axis. Later PRs add their keys here (the Wan head/tail keys, the Flux fused
-    keys) instead of writing another check."""
+    parity test of the key under that axis. The Flux fused keys join this table when the PRs that carry them are
+    merged, instead of another check."""
     from primus.backends.diffusion.diffusers.distributed import selective_ac
 
     all_axes = ("sp_size", "tp_size", "pp_size")
@@ -106,6 +108,18 @@ def wan_key_refusals() -> "tuple[KeyRefusal, ...]":
             all_axes,
             lambda: options.flag("primus_diffusion_wan.fused_qkv", False),
             lora=True,
+            lora_why="a LoRA on the fused to_qkv is a different adapter and cannot be exported to diffusers LoRA names",
+        ),
+        *(
+            KeyRefusal(
+                f"primus_diffusion_wan.{name}",
+                "wan",
+                all_axes,
+                lambda name=name: options.flag(f"primus_diffusion_wan.{name}", False),
+                lora=True,
+                lora_why="a LoRA wrapper replaces the patch embedding and proj_out modules the head/tail forward reads",
+            )
+            for name in ("patch_embed_linear", "compile_head_tail")
         ),
         # without AC or without the Turbo op the reader fails; context and pipeline parallelism are refused here (a stage
         # forward walks only its slice of ``model.blocks``, which may hold placeholders); tensor parallelism is refused at
@@ -125,11 +139,10 @@ def refuse_keys(rows: "tuple[KeyRefusal, ...]", parallelism: Any, lora_on: bool)
         if not row.on():
             continue
         if row.lora and lora_on:  # also refused by the build hook; this fails at setup
-            from primus.backends.diffusion.diffusers.distributed.projection_fusion import (
-                lora_message,
+            raise ValueError(
+                f"{row.key} is not supported with LoRA (primus_diffusion_lora.rank > 0)"
+                + (f": {row.lora_why}" if row.lora_why else "")
             )
-
-            raise ValueError(lora_message(row.key))
         for axis in row.axes:
             if int(parallelism.get(axis, 1) or 1) > 1:
                 name, reasons = _REFUSED_AXES[axis]
@@ -297,11 +310,14 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
         )
 
         sharding = sharding_from_options()
+        fp8_attention = attention_turbo.installed_backend() == "fp8"
         facts = perf_policy.Facts(
             fsdp=self._world_size() > 1 and sharding in FSDP_SHARDINGS,
             sharding=sharding if self._world_size() > 1 else "zero3",
             cp=int(args.sections["parallelism"].get("sp_size", 1) or 1),
-            quantized=precision != "bf16" or attention_turbo.installed_backend() == "fp8",
+            quantized=precision != "bf16" or fp8_attention,
+            quant_modes=perf_policy.quant_modes_from_options(),
+            fp8_attention=fp8_attention,
             # every model subclasses PrimusDiffusionModel, whose fsdp_wrap_units raises: it is implemented if overridden
             has_wrap_units=registration.primus_cls.fsdp_wrap_units
             is not PrimusDiffusionModel.fsdp_wrap_units,
@@ -426,8 +442,12 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
 
     def _validate_sharding(self, args) -> None:
         """``primus_diffusion_parallel.sharding`` against the layout and the checkpoint mode ."""
-        from primus.backends.diffusion.diffusers.distributed import ddp
+        from primus.backends.diffusion.diffusers.distributed import ddp, sdma_all_gather
 
+        # the key pair fails here, before the model is built, not at the FSDP wrap
+        sdma_all_gather.validate_options(
+            sdma_all_gather.all_gather_backend_from_options(), sdma_all_gather.sdma_modules_from_options()
+        )
         parallelism = args.sections["parallelism"]
         if (
             getattr(self, "objective_name", None) == "dpo"
@@ -438,6 +458,13 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
                 f"{ddp.KEY}: {ddp.sharding_from_options()} is refused with objective dpo (several forwards with "
                 "gradient before one backward do not work through the DDP wrapper); use sharding: zero2 or zero3"
             )
+        if any(
+            options.flag(f"primus_diffusion_wan.{name}", False)
+            for name in ("patch_embed_linear", "compile_head_tail")
+        ):  # read by name: no Wan import otherwise
+            from primus.backends.diffusion.diffusers.models.wan import head_tail
+
+            head_tail.check_sharding(ddp.sharding_from_options(), self._world_size())
         ddp.validate_sharding(
             ddp.sharding_from_options(),
             self._world_size(),
@@ -543,16 +570,69 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
                         "primus_diffusion_flux.fused_adaln_dual",
                         options.flag("primus_diffusion_flux.fused_adaln_dual", False),
                     ),
+                    (
+                        "primus_diffusion_flux.fused_qk_norm_rope",
+                        options.flag("primus_diffusion_flux.fused_qk_norm_rope", False),
+                    ),
+                    (
+                        "primus_diffusion_flux.fused_ln_modulate_bwd",
+                        options.flag("primus_diffusion_flux.fused_ln_modulate_bwd", False),
+                    ),
+                    (
+                        "primus_diffusion_flux.fused_mlp",
+                        options.flag("primus_diffusion_flux.fused_mlp", False),
+                    ),
+                    (
+                        "primus_diffusion_flux.fused_single_mlp",
+                        options.flag("primus_diffusion_flux.fused_single_mlp", False),
+                    ),
+                    (
+                        "primus_diffusion_flux.fused_gated_residual",
+                        options.flag("primus_diffusion_flux.fused_gated_residual", False),
+                    ),
+                    (
+                        "primus_diffusion_flux.fused_bias_colsum",
+                        options.flag("primus_diffusion_flux.fused_bias_colsum", False),
+                    ),
+                    (
+                        "primus_diffusion_flux.joint_single_stream",
+                        options.flag("primus_diffusion_flux.joint_single_stream", False),
+                    ),
+                    (
+                        "primus_diffusion_flux.fused_attn_out_bias",
+                        options.flag("primus_diffusion_flux.fused_attn_out_bias", False),
+                    ),
+                    (
+                        "primus_diffusion_flux.fused_linear1",
+                        options.flag("primus_diffusion_flux.fused_linear1", False),
+                    ),
                 ):
                     if on:
                         raise ValueError(
                             f"{key} is not supported with {name} parallelism (parallelism.{axis} > 1) yet: {why}"
                         )
+        if options.string("primus_diffusion_flux.fused_qk_norm_rope_tables", "") and not options.flag(
+            "primus_diffusion_flux.fused_qk_norm_rope", False
+        ):  # read by name, like the keys below; only the main key reads the table dtype, so it would be ignored
+            raise ValueError(
+                "primus_diffusion_flux.fused_qk_norm_rope_tables is set but primus_diffusion_flux.fused_qk_norm_rope "
+                "is off: the table dtype is only read with the key on (turn fused_qk_norm_rope on, or remove "
+                "fused_qk_norm_rope_tables)"
+            )
         for fused_key in (
             "primus_diffusion_flux.fused_qkv",
             "primus_diffusion_flux.fused_gelu",
             "primus_diffusion_flux.fused_adaln",
             "primus_diffusion_flux.fused_adaln_dual",
+            "primus_diffusion_flux.fused_qk_norm_rope",
+            "primus_diffusion_flux.fused_ln_modulate_bwd",
+            "primus_diffusion_flux.fused_mlp",
+            "primus_diffusion_flux.fused_single_mlp",
+            "primus_diffusion_flux.fused_gated_residual",
+            "primus_diffusion_flux.fused_bias_colsum",
+            "primus_diffusion_flux.joint_single_stream",
+            "primus_diffusion_flux.fused_attn_out_bias",
+            "primus_diffusion_flux.fused_linear1",
         ):
             if not options.flag(fused_key, False):  # read by name: no Flux import for other models
                 continue
@@ -574,6 +654,20 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
             from primus.backends.diffusion.diffusers.models.flux import fused_ops
 
             fused_ops.check_keys_at_setup()
+        # the two glue keys act through the MLP ops of the keys they need: without them no build hook applies and the key
+        # would be ignored, so the combination is checked here, whenever either key is on
+        if options.flag("primus_diffusion_flux.fused_gated_residual", False) or options.flag(
+            "primus_diffusion_flux.fused_bias_colsum", False
+        ):  # read by name: no Flux import otherwise
+            from primus.backends.diffusion.diffusers.models.flux import fused_ops
+
+            fused_ops.check_glue_keys()
+        if options.flag(
+            "primus_diffusion_flux.fused_linear1", False
+        ):  # read by name: no Flux import otherwise
+            from primus.backends.diffusion.diffusers.models.flux import fused_linear1
+
+            fused_linear1.check_options()  # the keys it needs, the recipe it is wired for
         from primus.backends.diffusion.diffusers.data.synthetic import validate_for_run
 
         validate_for_run(args.sections["data"])  # the synthetic_latents shape, or a stray synthetic mapping

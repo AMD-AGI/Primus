@@ -4,7 +4,7 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""Setup refusals of the Wan projection and fused-op keys (``trainer.wan_key_refusals``, checked by
+"""Setup refusals of the Wan projection, fused-op and head/tail keys (``trainer.wan_key_refusals``, checked by
 ``DiffusersTrainer._validate_run_options``): one case per key and refused parallelism axis, LoRA for the key that refuses it,
 and the helper on its own. They fail before any model is built, from the options alone.
 
@@ -61,11 +61,13 @@ def _load(key, **extra):
     options.load(sections)
 
 
-def test_the_table_lists_the_wan_q_k_v_and_ffn_keys():
+def test_the_table_lists_the_wan_projection_ffn_and_head_tail_keys():
     assert {row.key for row in wan_key_refusals()} == {
         "primus_diffusion_parallel.keep_qkv_outputs",
         "primus_diffusion_wan.fused_qkv",
         "primus_diffusion_wan.ffn_down_fused",
+        "primus_diffusion_wan.patch_embed_linear",
+        "primus_diffusion_wan.compile_head_tail",
     }
     assert {row.family for row in wan_key_refusals()} == {"wan"}
     assert {a for row in wan_key_refusals() for a in row.axes} <= set(AXIS_NAMES)

@@ -9,8 +9,12 @@
 
 from primus.backends.diffusion.diffusers.models.flux import (  # noqa: F401
     data,
+    fused_linear1,
+    fused_mlp,
     fused_ops,
     fused_qkv,
+    fused_single_mlp,
+    joint_single,
     model,
     objective,
 )
@@ -19,6 +23,11 @@ from primus.backends.diffusion.diffusers.protocols import (  # noqa: E402
     register_model_build_hook,
 )
 
-_hook = fused_ops.FusedOpsBuildHook()
-if not any(h.name == _hook.name for h in extension_points.model_build_hooks):
-    register_model_build_hook(_hook)
+for _hook in (
+    fused_ops.FusedOpsBuildHook(),
+    fused_mlp.FusedMlpBuildHook(),
+    fused_single_mlp.FusedSingleMlpBuildHook(),
+    joint_single.JointSingleStreamBuildHook(),
+):
+    if not any(h.name == _hook.name for h in extension_points.model_build_hooks):
+        register_model_build_hook(_hook)

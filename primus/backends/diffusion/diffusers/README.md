@@ -56,9 +56,10 @@ raises with a did-you-mean hint and the accepted list):
 | `objective` | the trainer: `name` (`flow_matching` default, `dpo`), timestep and weighting options |
 | `dpo` | the `dpo` objective; setting it with another objective is an error |
 | `perf` | the perf-safe defaults, one switch: `policy: performance | conservative` (see "Performance policy" below); `fold_grad_clip` (override), `sync_free` (the sync-free loop, see "Sync-free loop" below), `sync_census` (`off | count | warn | error`) |
-| `parallel` (FSDP policy) | `activation_checkpointing`, `reshard_after_forward` (true), `bf16_all_gather` (false | `blocks` | true: `blocks` gathers the wrap units in bf16 and keeps the root fp32, true gathers every unit in bf16); `reduce_dtype` (`float32` default or `bfloat16`), `reshard_root_after_forward` (unset: same as `reshard_after_forward`), `no_reshard_units` (indices, -1 = the last, into the model's `fsdp_wrap_units()` kept unsharded after forward). `keep_self_attention_outputs` / `keep_ffn_up_outputs` (false; need `activation_checkpointing`; selective checkpointing that saves each self-attention output / each FFN up-projection output and recomputes the rest, gradients bitwise equal to full AC; `keep_ffn_up_outputs` is Wan only and is accepted with `primus_diffusion_compile` (that pair is CPU-tested; with LoRA it is also tested on a GPU: a keep key with LoRA and compile makes the compile hook pass Inductor `inplace_buffers: false` and `allow_buffer_reuse: false` for every block, because Inductor otherwise overwrote a kept output of block 0 before the backward read it and the gradients came out wrong with no error, and a compile `mode` is refused with that combination, see `kept-turbo-ops.md`); `keep_qkv_outputs` (false; Wan only; the same for each block's self-attention `to_q` / `to_k` / `to_v`, three outputs per block, or one `to_qkv` output with `primus_diffusion_wan.fused_qkv`; with LoRA under `primus_diffusion_compile` it gets the same two Inductor options and the same compile `mode` refusal, see `kept-turbo-ops.md`; refused with `sp_size > 1`, `tp_size > 1` or `pp_size > 1`); the Wan option `primus_diffusion_wan.ffn_down_fused` (false; Primus-Turbo >= v0.8.0, needs `activation_checkpointing`, refused with `sp_size > 1`) keeps the fused FFN-down output, see `kept-turbo-ops.md`; setting either without `activation_checkpointing` is refused at setup. Rank 0 logs the block count and, at the first backward, how many self-attention / FFN-up outputs the first forward kept (0 for an enabled kind: nothing matched). Caveats: `keep_self_attention_outputs` with `primus_diffusion_compile` is accepted but untested; only the attention ops in `selective_ac.ATTENTION_FORWARD_OPS` are kept, so under context parallelism (`sp_size > 1`, USP kernels) nothing may be kept, silently; a call Turbo cannot serve (mask, dropout, grouped-query heads, an unsupported dtype) runs on torch SDPA, and only a call SDPA cannot express (`return_lse`, a sliding window, a ring context-parallel call) keeps diffusers' FLASH function, which needs the `flash_attn` package; GPU gradients are not bitwise equal to full AC (the Turbo backward is non-deterministic), compare to a tolerance). `activation_checkpointing_skip_last_blocks` (int, default 0, 0 <= N <= number of blocks; with `activation_checkpointing`, the last N blocks get no checkpoint wrapper: no recompute for them, about one block's worth of activation memory more per block (the size depends on the model and the micro-batch); they stay FSDP-wrapped under FSDP and are compiled when compile is on (compile is pinned off under `ddp` / `zero1` and under a quantized linear / fp8 attention backend); ignored, with a rank-0 warning, without `activation_checkpointing`; rank 0 logs `AC: N of M blocks run without checkpointing`). Defaults leave the FSDP calls unchanged; the five FSDP-only options `reshard_after_forward`, `bf16_all_gather`, `reduce_dtype`, `reshard_root_after_forward` and `no_reshard_units` are ignored, with a warning when set explicitly, where FSDP is not applied: a single process, or `sharding: ddp` / `zero1` |
+| `parallel` (FSDP policy) | `activation_checkpointing`, `reshard_after_forward` (true), `bf16_all_gather` (false | `blocks` | true: `blocks` gathers the wrap units in bf16 and keeps the root fp32, true gathers every unit in bf16); `reduce_dtype` (`float32` default or `bfloat16`), `reshard_root_after_forward` (unset: same as `reshard_after_forward`), `no_reshard_units` (indices, -1 = the last, into the model's `fsdp_wrap_units()` kept unsharded after forward). `keep_self_attention_outputs` / `keep_ffn_up_outputs` (false; need `activation_checkpointing`; selective checkpointing that saves each self-attention output / each FFN up-projection output and recomputes the rest, gradients bitwise equal to full AC; `keep_ffn_up_outputs` is Wan only and is accepted with `primus_diffusion_compile` (that pair has run on MI355X GPUs on this backend: kept counts, and loss and gradient norm within twice the run-to-run spread of compiled runs without the key; with LoRA, a keep key and compile make the compile hook pass Inductor `inplace_buffers: false` and `allow_buffer_reuse: false` for every block, because Inductor otherwise overwrote a kept output of block 0 before the backward read it and the gradients came out wrong with no error, and a compile `mode` is refused with that combination, see `kept-turbo-ops.md`); `keep_qkv_outputs` (false; Wan only; the same for each block's self-attention `to_q` / `to_k` / `to_v`, three outputs per block, or one `to_qkv` output with `primus_diffusion_wan.fused_qkv`; with LoRA under `primus_diffusion_compile` it gets the same two Inductor options and the same compile `mode` refusal, see `kept-turbo-ops.md`; refused with `sp_size > 1`, `tp_size > 1` or `pp_size > 1`); the Wan option `primus_diffusion_wan.ffn_down_fused` (false; Primus-Turbo >= v0.8.0, needs `activation_checkpointing`, refused with `sp_size > 1`) keeps the fused FFN-down output, see `kept-turbo-ops.md`; setting either without `activation_checkpointing` is refused at setup. Rank 0 logs the block count and, at the first backward, how many self-attention / FFN-up outputs the first forward kept (0 for an enabled kind: nothing matched). Caveats: `keep_self_attention_outputs` with `primus_diffusion_compile` is accepted and has run on a GPU, as a compiled kept count and as one of the keys of `wan2.2_t2v_a14b_diffusers-automodel-parity-480p29f-pretrain.yaml` (which enables it with `keep_ffn_up_outputs`, `keep_qkv_outputs` and `ffn_down_fused` through its `performance` policy; a short run of that preset kept the expected counts with finite loss and gradient norm), but its loss has not been compared with the eager run; only the attention ops in `selective_ac.ATTENTION_FORWARD_OPS` are kept, so under context parallelism (`sp_size > 1`, USP kernels) nothing may be kept, silently; a call Turbo cannot serve (mask, dropout, grouped-query heads, an unsupported dtype) runs on torch SDPA, and only a call SDPA cannot express (`return_lse`, a sliding window, a ring context-parallel call) keeps diffusers' FLASH function, which needs the `flash_attn` package; GPU gradients are not bitwise equal to full AC (the Turbo backward is non-deterministic), compare to a tolerance). `activation_checkpointing_skip_last_blocks` (int, default 0, 0 <= N <= number of blocks; with `activation_checkpointing`, the last N blocks get no checkpoint wrapper: no recompute for them, about one block's worth of activation memory more per block (the size depends on the model and the micro-batch); they stay FSDP-wrapped under FSDP and are compiled when compile is on (compile is pinned off under `ddp` / `zero1` and under a quantized linear / fp8 attention backend other than a pure `mxfp6` linear); ignored, with a rank-0 warning, without `activation_checkpointing`; rank 0 logs `AC: N of M blocks run without checkpointing`). Defaults leave the FSDP calls unchanged; the five FSDP-only options `reshard_after_forward`, `bf16_all_gather`, `reduce_dtype`, `reshard_root_after_forward` and `no_reshard_units` are ignored, with a warning when set explicitly, where FSDP is not applied: a single process, or `sharding: ddp` / `zero1` (the two copy-engine options `all_gather_backend` and `sdma_modules` of the next rows get the same warning in a single process and are refused under `ddp` / `zero1`) |
 | `parallel.sharding` | `zero3` (default: FSDP2 as always) \| `zero2` (FSDP2 without reshard after forward on every unit and the root; an explicit `reshard_after_forward: true` / `reshard_root_after_forward: true` is refused) \| `zero1` (DDP plus `ZeroRedundancyOptimizer`: optimizer state partitioned, weights and gradients replicated; checkpoint = consolidated state written by rank 0 synchronously, so `resilience.async_checkpoint: true` is refused; the clip is not folded and sync-free is pinned off; a resume loads the whole consolidated state (weights plus full Adam state) into host RAM on every rank) \| `ddp` (`DistributedDataParallel` over the data-parallel group, plain tensors, replicated optimizer; `optimizer.impl: local_shard` is refused). `ddp` / `zero1` hold a full replica per rank (small models), are refused with `parallelism.dp_replicate > 1` and `sp_size > 1`, keep compile pinned off (an explicit `compile.enable: true` is refused), pin sync-free off (an explicit `perf.sync_free: true` is refused), are refused with the `dpo` objective and with an engine `sampler=` (RL: several forwards with gradient before one backward fail through DDP), warn on rank 0 when the parameters alone exceed 50 % of the device memory (CUDA only; a lower bound) and reduce gradients once per optimizer step under gradient accumulation (`no_sync` on the non-final micro-batches). The DDP hook (order 400) and the FSDP hook are mutually exclusive. CPU evidence: 2-process gloo fp32 equals the single-process run. GPU evidence: `ddp` and `zero1` trained 10 steps on 2 GPUs with the FLUX.1 precomputed data (the loss moved and `zero1` followed `ddp`); that run was made at an earlier head and has not been repeated on this one |
-| `compile` | per-block `torch.compile`, default off: `enable`, `strategy` (`per_block` only), `backend` (`inductor`), `mode` (unset = default; the MLPerf recipe uses `max-autotune-no-cudagraphs`), `fullgraph` (true), `dynamic` (false). Two model-build hooks: `compile_prepare` (order 290, before activation checkpointing and FSDP wrap the blocks) runs the model's `prepare_for_compile()`, and `compile` (order 500, after FSDP) calls `nn.Module.compile` on every `fsdp_wrap_units()` block, as native does. **Recompile budget**: each block class is its own compile unit with its own cache of `torch._dynamo.config.recompile_limit` (default 8) entries (a Flux model has two: the double-block and the single-block class), so the budget is per block class, not shared. Every distinct input shape, stride layout and grad mode (train / eval) is one entry. At the limit, `fullgraph: true` (default) raises `FailOnRecompileLimitHit` and there is no eager fallback; only `fullgraph: false` falls back to eager silently. Flux's single blocks are switched to a variant with contiguous outputs when compile is on (stock diffusers returns slices of the joint tensor, which would be a second stride-keyed entry per mode); the tiny-Flux CPU count is 2 graphs per mode (6 for train, eval batch 2, eval tail 1), also under activation checkpointing and FSDP2; the swap raises if a block cannot be swapped. The hook logs a one-time warning; check `TORCH_LOGS=recompiles`. There is no option to raise the limit. `primus_diffusion_compile.enable` is refused with context parallelism (`parallelism.sp_size > 1`): not validated yet (the root cause of the compile problems is to be investigated, not worked around). Untested: compile with Turbo quantization ops under `fullgraph`, with LoRA `disable_adapter` |
+| `parallel.all_gather_backend`, `parallel.sdma_modules` | `all_gather_backend`: `nccl` (default: the FSDP2 parameter all-gather runs as an RCCL kernel) \| `rccl_sdma` (the wrap units named by `sdma_modules` gather on the GPU copy engines: RCCL's zero-CTA all-gather over symmetric memory on a twin of each FSDP group, so the gather takes no CUs from the GEMMs and quantize kernels; the same bytes move, no value changes). `sdma_modules`: module-path prefixes under the model (a list or a comma-separated string, e.g. `[single_transformer_blocks]` for Flux's 38 single-stream blocks); required with `rccl_sdma`, refused without it; a prefix that matches no wrap unit, a unit with more than one FSDP parameter group, a torch without `SymmMemAllGather` / `NCCL_CTA_POLICY_ZERO` / `set_custom_all_gather`, and `sharding: ddp` / `zero1` are refused at setup. The root and the units not named keep the kernel gather; the reduce-scatter is unchanged. Mirrors the native trainer's `FSDP_ALL_GATHER_BACKEND=rccl_sdma` / `FSDP_SDMA_MODULES` / `FSDP_ALL_GATHER_IMPL=symm` (this package may not import it, so `distributed/sdma_all_gather.py` carries the small group / attach logic). RCCL's own runtime settings are not read by the package: the launch command sets `FSDP_ALL_GATHER_BACKEND=rccl_sdma` for the launcher hook `runner/helpers/hooks/06_enable_sdma_all_gather.sh` (it exports `NCCL_CUMEM_ENABLE=1`, `NCCL_LOCAL_REGISTER=0`, `TORCH_NCCL_USE_TENSOR_REGISTER_ALLOCATOR_HOOK=true`, `NCCL_CTA_POLICY=2` and builds the `LD_PRELOAD` interposer with gcc; needs Linux >= 6.8) and `NCCL_CROSS_NIC=2 NCCL_SYM_GIN_KERNELS_ENABLE=0 NCCL_DMABUF_ENABLE=1 NCCL_HIER_CE_COLL_NUM_CTX=1`. The two halves are not checked against each other (the package checks the torch symbols and reads no environment variable); set both or neither. With the YAML keys on and `FSDP_ALL_GATHER_BACKEND` unset, the twin group still carries the zero-CTA policy in its own options, but cuMem, the allocator hook, the interposer and the process-wide policy are not set; what the first gather does then (an error at the first rendezvous, or a gather that is not on the copy engines) was run on 2 GPUs at an earlier head of this branch: no error was raised, the attach line was logged and 8 steps ran with a finite loss and gradient norm; whether the gather used the copy engines was not checked. With the variable set and the YAML keys off, `NCCL_CTA_POLICY=2` is exported for the whole process, so every NCCL group of the run takes it, while no unit takes the copy-engine path. Rank 0 logs `FSDP2/SDMA: copy-engine all-gather (symm) attached to N modules`. Default off |
+| `compile` | per-block `torch.compile`, default off: `enable`, `strategy` (`per_block` only), `backend` (`inductor`), `mode` (unset = default; the native MLPerf recipe uses `max-autotune-no-cudagraphs`), `fullgraph` (true), `dynamic` (false), `options` (unset; a mapping of Inductor config names to scalar values passed as `torch.compile(options=...)`, e.g. `{combo_kernels: true}`; every unit gets it; refused with a `mode` other than `default` (torch accepts a mode or options, not both) and with a backend other than `inductor`; an empty mapping leaves the call exactly as it was; Inductor itself refuses an unknown name or a value of the wrong type at the compile call). Two model-build hooks: `compile_prepare` (order 290, before activation checkpointing and FSDP wrap the blocks) runs the model's `prepare_for_compile()`, and `compile` (order 500, after FSDP) calls `nn.Module.compile` on every `fsdp_wrap_units()` block, as native does. **Recompile budget**: each block class is its own compile unit with its own cache of `torch._dynamo.config.recompile_limit` (default 8) entries (a Flux model has two: the double-block and the single-block class), so the budget is per block class, not shared. Every distinct input shape, stride layout and grad mode (train / eval) is one entry. At the limit, `fullgraph: true` (default) raises `FailOnRecompileLimitHit` and there is no eager fallback; only `fullgraph: false` falls back to eager silently. Flux's single blocks are switched to a variant with contiguous outputs when compile is on (stock diffusers returns slices of the joint tensor, which would be a second stride-keyed entry per mode); the tiny-Flux CPU count is 2 graphs per mode (6 for train, eval batch 2, eval tail 1), also under activation checkpointing and FSDP2; the swap raises if a block cannot be swapped. The hook logs a one-time warning; check `TORCH_LOGS=recompiles`. There is no option to raise the limit. `primus_diffusion_compile.enable` is refused with context parallelism (`parallelism.sp_size > 1`): not validated yet (the root cause of the compile problems is to be investigated, not worked around). Run on 8 GPUs under `fullgraph`: compile with the Turbo MXFP6 linears (`linear: mxfp6`). Untested: compile with the fp8 / mxfp8 / mxfp4 Turbo ops, with LoRA `disable_adapter` |
 | `export` | the end-of-training export (the section present, even empty, means export with the defaults): `<output_dir>/export/diffusion_pytorch_model.safetensors` (or `pytorch_lora_weights.safetensors`) with `dtype` and `lora_only` applied, written atomically (tmp file, fsync, rename; all ranks then barrier) by rank 0 (`export/writer.py`); needs `training.output_dir`; `lora_only: true` needs LoRA and `lora_only: false` with LoRA is refused (the adapter is not merged, the file would hold the untrained base). Rank 0 holds the whole exported state in host memory (fp32: Wan 14B ~56 GB, Qwen-Image 20B ~80 GB; half with `dtype: bfloat16`; a LoRA export is small); shard-wise writing is a follow-up. The diffusers-loadable `final/` directory is written regardless (it follows `dtype` too: unset keeps the stored dtype, which is fp32 for a run with fp32 master weights, so set `dtype: bfloat16` to release a bf16 checkpoint) |
 | `validation` | validation sampling during training: `every_n_steps` (0 = off), `num_samples`, `num_steps`, `seed` (sample `i` uses `seed + i`, the same noise at every validation), `conditioning_path` (a `torch.save` of conditioning dicts, or `{"conditioning": [...], "negative_conditioning": {...}}`; unset: prompt `i` of the latest training batch for sample `i`, starting again at the first when `num_samples` is larger than the batch, each data-parallel rank its own slice; every rank samples `num_samples` times whatever its batch size), `guidance_scale` (embedded, Flux dev), `cfg_scale`, `output_dir` (default `<training.output_dir>/validation`), `decode` (`flux` or `wan`, with `pipeline_path`: a stock pipeline with the VAE, loaded on rank 0 only, writes PNGs / frames next to the `.pt` latents). Every rank samples (a sharded forward is a collective), rank 0 writes; the schedule is `primus_diffusion_sampler` (Flux: `sigma_schedule: linspace`). Refused with context parallelism and with a timestep-expert model (Wan 2.2 A14B: the one expert would denoise the whole schedule). CPU-tested on 2 FSDP2 ranks with LoRA |
 | `generate` | read by the generation CLI only: `python -m primus.backends.diffusion.diffusers.generate --config gen.yaml [--set key=value]` (prompt -> image / video from a diffusers-format export or `final/` directory, optionally a LoRA-only checkpoint; `model` flux or wan, `model_path`, `pipeline_path`, `lora_path`, `prompt`, `negative_prompt`, `height`, `width`, `frames`, `num_steps`, `guidance_scale`, `cfg_scale`, `seed`, `dtype`, `device`, `output_dir`, `save_latents`). Deterministic ODE sampler: a seed reproduces the output. Wan uses Euler on the pipeline's `flow_shift` (not UniPC); Wan 2.2 A14B is refused; DCP step checkpoints are not read |
@@ -113,7 +114,7 @@ defaults; `trainer_state.pt` stores the resolved record of the run that saved it
 | Root and last unit resharding (`parallel.reshard_root_after_forward`, `no_reshard_units`) | resharded | `false` and `[-1]`: not resharded | no FSDP: inert; a model without wrap units pins the last-unit default off (recorded as pinned) |
 | `optimizer.impl` | `torch` (foreach) | `auto`: `local_shard` under FSDP2, `fused` for plain tensors (on one GPU `auto` -> `fused` is not bitwise equal to `torch`, the foreach AdamW) | at build: DTensor Shard/Replicate params, or fused supported; else `torch` with the reason |
 | Gradient clip (`perf.fold_grad_clip`) | explicit `clip_grad_norm_` (grads multiplied) | folded: the fused kernel divides the grads by `grad_scale = 1/c` (c = the clip coefficient) and writes the clipped gradient back into `p.grad`; the post-step state matches the explicit clip | `impl` is `local_shard` or `fused` on plain tensors; fp32 gradients checked at every step; else the explicit clip |
-| Compile (`compile.enable`) | off; at the recompile limit `fullgraph: true` raises, `fullgraph: false` falls back to eager | per-block compile for CP = 1 (`perf.policy.COMPILE_DEFAULT_ON` is true) | CP > 1, single-process (no FSDP) and `parallel.sharding: ddp` / `zero1` runs are pinned off (an explicit `compile.enable: true` with `ddp` / `zero1` is refused) (an explicit enable with CP > 1 is still refused); a quantized linear or fp8 attention backend pins the compile default off (logged; an explicit `true` is honoured): quantized + compile has no 8-GPU check yet. The recompile at the `fprop_switch_step` (the forward changes precision, so the graph changes) is expected but not validated |
+| Compile (`compile.enable`) | off; at the recompile limit `fullgraph: true` raises, `fullgraph: false` falls back to eager | per-block compile for CP = 1 (`perf.policy.COMPILE_DEFAULT_ON` is true) | CP > 1, single-process (no FSDP) and `parallel.sharding: ddp` / `zero1` runs are pinned off (an explicit `compile.enable: true` with `ddp` / `zero1` is refused) (an explicit enable with CP > 1 is still refused); a quantized linear or fp8 attention backend pins the compile default off (logged; an explicit `true` is honoured) unless every linear mode in use is `mxfp6` (`linear: mxfp6`, or `groups` modes all `mxfp6` or `bf16`) and the attention backend is not `fp8` (`perf.policy.COMPILE_EVIDENCE_MODES`: the MXFP6 forward / MXFP4 backward Flux run compiled 57 units with no recompile and no graph break on 8 GPUs; the policy keys on the mode name `mxfp6` alone, so every mxfp6 variant takes the compile default without a compile run of its own: `mxfp6_backward: mxfp6` (the same `gemm_fp6` function with another config), each `mxfp6_backend`, and any variant a later change adds to the mxfp6 linear, such as an MXFP4 forward weight); fp8, mxfp8, mxfp4 and fp8 attention have no compile run on this backend yet. The recompile at the `fprop_switch_step` (the forward changes precision, so the graph changes) is expected but not validated |
 | Sync-free loop (`perf.sync_free`) | off | on (`perf.policy.SYNC_FREE_DEFAULT_ON` is true) | `optimizer.impl` is not `torch` (the fused kernel's `found_inf` gates the update); `parallel.sharding` is not `ddp` / `zero1` (pinned off; an explicit `true` is refused); no loss-spike guard with `spike_action: skip`; per-block compile is not on (the default does not combine the two, because the loop has not been run together with compile; an explicit `true` is honoured next to compile); else pinned off. An explicit `true` that fails one of the first three conditions is refused at setup |
 
 Known compile caveat: `compile/config.py` uses `fullgraph: true`, `dynamic: false`, so a run whose batch shapes vary
@@ -281,8 +282,8 @@ All opt-in, default off, no kernels and no environment variables (`models/flux/f
 `to_added_qkv` (originals deleted; the build hook is `distributed/projection_fusion.py`, order 150: after the attention backend,
 before quantization, LoRA, CP, AC and FSDP; `save_pretrained` and the weight export write the stock diffusers names, the
 fused rows are split back; a DCP resume checkpoint keeps the fused names, so a resume needs the same value, and a mismatch
-is refused at resume; refused with LoRA, a quantized precision, DTensor or non-plain projections, `primus_diffusion_precision.groups`, context,
-tensor and pipeline parallelism). `fused_gelu` (Turbo `linear_gelu`: MLP
+is refused at resume; refused with LoRA, DTensor or non-plain projections, `primus_diffusion_precision.groups`, context,
+tensor and pipeline parallelism, and a quantized precision other than `linear: mxfp6`, see below). `fused_gelu` (Turbo `linear_gelu`: MLP
 up-projection + tanh GELU of both block types, and the single-stream concat), `fused_adaln` (`adaln_modulate`, needs
 `fused_gelu`, gfx950 only) and `fused_adaln_dual` (`gated_residual_adaln`, gfx950 only) bind the AutoModel backend's
 fused block forwards to the block instances of the model (build hook `flux_fused_ops`, order 160), so no diffusers class
@@ -303,7 +304,192 @@ of this. The three op keys are not bit-identical to the unfused forward under au
 LayerNorm output (`norm(x) * (1 + scale) + shift`) to BF16 once, inside the kernel, where the unfused forward keeps it in
 FP32 until the next linear's input cast, and an op rounds the gated residual (`x + gate * attn`) once, where the unfused
 forward rounds `gate * attn` and then the sum. The difference is BF16 rounding, and the op rounds less. Confirm in a
-trace that the ops ran. The fused q/k RMSNorm + RoPE op is not wired by these keys.
+trace that the ops ran.
+
+With a quantized precision (`primus_diffusion_precision`): `linear: mxfp6` composes with `fused_qkv`, `fused_adaln_dual`,
+`fused_ln_modulate_bwd` and `fused_qk_norm_rope`. Their ops have no linear inside: they take the BF16
+outputs of the MXFP6 projections and hand a BF16 tensor to the next one (the q/k op adds the projection bias itself, after
+`Float6Linear.forward_without_bias`), and the concatenated `to_qkv` projection keeps every 32-element MXFP6 scale block,
+because the blocks run along the contraction dimension. Still refused at build, with a message that names the allowed keys:
+`fused_gelu` and `fused_adaln` with any quantized precision (Turbo's `linear_gelu` needs a stock BF16 `nn.Linear`, and a
+quantized linear is a subclass, so the call would fall back silently), every quantized mode other than `mxfp6` (also as a
+`groups` entry), and `primus_diffusion_precision.groups` together with `fused_qkv` (the groups name the stock q/k/v linears
+that fusing replaces).
+
+`fused_qk_norm_rope` (Turbo `dit_qk_norm_rope`, `models/flux/fused_qk_norm_rope.py`; the same build hook, order 160) replaces
+every attention's processor with one that hands the fused q/k/v projection output to the op: one kernel per direction adds
+the projection bias, RMS-normalizes and rotates q and k (interleaved RoPE from the fp32 tables diffusers builds), copies v
+and writes `[B, S_txt + S_img, H, D]` (a double block passes both streams in one call, text first); the backward writes
+`d(qkv)` and the norm-weight and bias gradients. It needs `fused_qkv`, Primus-Turbo with the op, the stock
+`FluxAttnProcessor` of the pinned diffusers 0.43.0 source, weighted `nn.RMSNorm` q/k norms of one eps over the head
+dimension (a power of two in [16, 256]), and plain `nn.Linear` projections (or the MXFP6 `Float6Linear`, where a build hook
+lets `linear: mxfp6` through); anything else raises at build. A norm weight or bias whose dtype differs from the activation
+dtype is cast to it under autocast in that dtype (FP32 master weights, the default precision; the cast is differentiable, so
+the gradient returns to the master) and raises per call without autocast (run with BF16 parameters). With FP32 masters this
+means the q/k RMSNorm weights, and the projection bias the op adds, are rounded to BF16 at every call, by design (the op
+needs them in the dtype of the projection output, here BF16; the unfused path normalizes against the FP32 master weight,
+and rounds the bias to BF16 as autocast does for every linear). The gradients of the norm weights are BF16 too: the op
+returns them in that dtype, so the FP32 masters receive BF16-valued norm-weight gradients, where without the key they have
+FP32 precision. The bias gradient is BF16-valued on both paths. The key has not been validated for convergence: no
+convergence run with it has been made, so run one at the intended precision before relying on it. Refused with LoRA,
+context, tensor and pipeline parallelism.
+`fused_qk_norm_rope_tables` (`float32` default: diffusers' own tables, exact; `bfloat16`: Megatron's convention, the only
+case that can use Turbo's FlyDSL backward) picks the cos / sin dtype the op reads. Rank 0 logs
+`fused qk_norm_rope: N attentions (a double, b single), cos/sin tables <dtype>`; the arithmetic is the unfused path's up
+to rounding (norm and RoPE in fp32, one rounding per output) but not bit for bit. Confirm in a trace that
+`dit_qk_norm_rope_*` ran (per attention one forward kernel, and one backward kernel plus a reducer for the norm-weight and
+bias gradients: `reduce_partials_kernel` behind the Triton backward, `colsum_kernel` behind the FlyDSL one). No kernels, no
+environment variables.
+
+`fused_ln_modulate_bwd` (Turbo `adaln_modulate_bsh_rows_alias`; Triton, so not gfx950-only) replaces the LayerNorm + adaLN
+modulation of the double blocks' `norm1` and `norm1_context` (and `norm2` / `norm2_context` unless `fused_adaln_dual` is on)
+and of the single block's `norm` with one op whose backward reads the gradient and the input once in chunks of 32 rows per
+program (the per-chunk column sums of the modulation gradients are reduced in a fixed order by a second small kernel). It has
+no `linear_gelu` and no linear inside: the blocks are diffusers' forwards with only the norms replaced, so the op itself does
+not depend on the type of the linears, and it composes with `linear: mxfp6` (see above). It is refused together with
+`fused_gelu` / `fused_adaln` (they bind the single block's whole forward). Per call it needs a BF16 CUDA contiguous
+`[B, S, H]` stream, an FP32 modulation operand and a stock norm; anything else keeps diffusers' forward, and the first such call
+of an eager run logs its reason once (a compiled run decides at trace time and logs nothing: confirm in a trace that the op
+ran). With `fused_adaln_dual` on, a call the dual op declines is served by this key's forward, which takes all four norms.
+The double blocks' first norm re-implements `AdaLayerNormZero.forward` as it is in diffusers 0.43.0 only (a digest of that
+source is checked at model build, and any other version raises there); the other Flux keys accept diffusers 0.38.0 to 0.43.0.
+`models/flux/fused_ops.py` lists which norm each key replaces. Its forward is the stock block's arithmetic (`1 + scale`
+formed in the dtype of `scale`, as diffusers forms it) except that the result is rounded to BF16 before the next linear, and
+its backward sums in another order than the unfused block. With `fused_single_mlp` the single block's modulated stream goes to
+its two consumers (the attention projections and `proj_mlp`) as two aliases of one tensor (Turbo `adaln_modulate_bsh_rows_split`),
+so the backward adds the two gradients in registers instead of the compiled graph summing them in a pass of its own. The single
+block's residual is likewise handed over as two views, the text rows and the image rows (Turbo `res_rows`), and the block's two
+outputs are each `residual part + projection part` (with `fused_gated_residual`, one `gated_bias_residual` call with `resid2`),
+so the gradients of the two outputs reach the backward as they are; one joined residual makes the compiled single block slower
+than without the op (`fused_single_mlp.LN_RESIDUAL_HALVES`). Off by default.
+
+`fused_mlp` (`models/flux/fused_mlp.py`, build hook `flux_fused_mlp`, order 210) runs the feed-forward of each double-block
+stream (`ff`, `ff_context`) as Turbo's `mlp_fp6`: fc1, tanh GELU and fc2 on MXFP6 GEMMs, with fc1's bias and the GELU
+(forward), and the GELU's gradient with fc1's bias gradient (backward), applied inside the MXFP6 packers, so the activation
+and its gradient never reach HBM. It needs `primus_diffusion_precision.linear: mxfp6` on every double-block feed-forward
+linear (the MXFP6 or MXFP4 backward, the GEMM backend and the operand layout are those linears' `Float6QuantConfig`) and
+refuses, at build, any other precision, a `groups` entry in another mode (all double-block streams share one config, and
+a stream with a forward-precision switch (`heal_config` / `fprop_override`), which the fused forward would not follow, is refused), Primus-Turbo without
+`mlp_fp6`, LoRA, a frozen, hooked or DTensor linear, an existing instance `forward`, and context, tensor or pipeline
+parallelism. Per call, extra
+arguments, a non-CUDA or non-BF16 activation, tokens below `min_tokens` and `eval()` mode with `eval_precision: bf16` keep
+the stock `Float6Linear` path. The single-stream blocks are `fused_single_mlp`'s (below). The result is not bit-identical to the
+unfused chain: Turbo's packer evaluates the GELU as `2 / (1 + exp(-2u))` (a few packed codes per million differ by one step),
+and fc1's bias gradient is summed in another fp32 order; run the precision gate before relying on it. The activation is rounded
+to BF16 as in the unfused chain (the packer rounds the bias add and the GELU result to BF16 in registers before it packs
+them); it is only not written to memory. Confirm in a trace that the op ran: the GELU kernels of the double blocks are gone and
+the fused packers (`quantize_mxfp6_kernel` with the BIAS_GELU and BIAS_GELU_BACKWARD prologues) appear once per
+feed-forward and pass.
+
+`fused_single_mlp` (`models/flux/fused_single_mlp.py`, build hook `flux_fused_single_mlp`, order 215) runs the MLP and the
+out-projection of every single-stream block as Turbo's `mlp_proj_fp6`: `proj_out` contracts over `[attention output | tanh
+GELU(proj_mlp(x))]`, so its weight splits by columns and the projection is the sum of an attention-half GEMM and an
+activation-half GEMM on MXFP6 operands (the composition Megatron's local MXFP6 single block uses). `proj_mlp`'s bias and the
+GELU (forward), and the GELU's gradient with `proj_mlp`'s bias gradient (backward), are applied inside the MXFP6 packers, so
+the activation, its gradient and the `[tokens, 15360]` concatenation never reach HBM. It is not bit-identical to the
+unfused block (the K split sums two bf16-rounded GEMM outputs; the packer's GELU rounding differs by a few packed codes per
+million), so check the numerics before relying on it. At build it splits each `proj_out` into two parameters (the reverse
+of `fused_qkv`; `models/flux/split_proj_out.py`): `proj_out_attn` (`weight [H, Ko]`, the bias) and `proj_out_mlp` (`weight
+[H, F]`), both `Float6Linear`s of `proj_out`'s config and bitwise copies of its columns, so the op reads the halves in place
+(no copy of a weight half per forward, no concatenation of the weight gradient per backward) and the live `Float6Linear`
+count is one per single block higher than the swap's census line. Exports and `save_pretrained` write the stock `proj_out`
+back (the halves concatenated); a DCP resume checkpoint keeps the split names and must be resumed with the same setting
+(`check_resume_state` refuses a mismatch). It needs `primus_diffusion_precision.linear: mxfp6` on every
+single-block `proj_mlp` / `proj_out` (the MXFP6 or MXFP4 backward, the GEMM backend and the operand layout are those linears'
+`Float6QuantConfig`) and refuses, at build, any other precision or a `groups` entry in another mode, a forward-precision
+switch (`heal_config` / `fprop_override`), Primus-Turbo without `mlp_proj_fp6`, LoRA, a frozen, hooked or DTensor linear, an existing instance
+`forward`, and context, tensor or pipeline parallelism. Per call, a non-CUDA or non-BF16 activation, tokens below `min_tokens`
+and `eval()` mode with `eval_precision: bf16` do not run the op: they run the K-split sum `proj_out_attn(attn_output) +
+proj_out_mlp(act)` through each half's own `Float6Linear` path. That sum rounds the two halves separately, where the block
+without the key runs one `proj_out` GEMM over the joint width, so such a call is not bit-identical to the model without the
+key (it is the stock expression of the split block, not of the original one). `fused_mlp`'s fallbacks keep the original
+`Float6Linear` path and are bit-identical. The double blocks are `fused_mlp`'s. Confirm in a
+trace that the op ran: the single block's `add_cat_gelu_quantize` and `gelu_backward_slice` kernels and its full-width
+(`K = 15360`) pack are gone, and the fused packers (`quantize_mxfp6_kernel` with the BIAS_GELU and BIAS_GELU_BACKWARD
+prologues) appear once per single block and pass.
+
+`fused_single_act_pack` (opt-in, default off; needs `fused_single_mlp`) also packs the attention output with the activation:
+Turbo's `mlp_proj_fp6(..., merged_act_pack=True)` replaces the single block's two forward packs, the plain dual pack of the
+attention output (before fc1) and the `BIAS_GELU` fused pack of fc1's output (after it), with one kernel that reads both once,
+after fc1, and writes the bytes of the two it replaces (same operands, same results, bit for bit; one launch and one read
+fewer per single block). It applies to the training forward; it needs `primus_diffusion_precision.mxfp6_backward: mxfp4` and
+`mxfp6_backend: flydsl_hybrid` (the MXFP6 tilescale rows and MXFP4 columns that kernel writes), and refuses, at build, a
+Primus-Turbo whose `mlp_proj_fp6` has no `merged_act_pack` and a linear config that is not that recipe. The kernel takes a padded
+token count whose 256-row tiles are even in number and at least four (for Flux, B x (text + image tokens) padded to 256); any
+other count keeps the two separate packs, which write the same bytes (one launch and one read more), so the key does not raise
+on a shape. Together with `fused_linear1` under the A6W6 recipe it has no effect on the output or the op calls: Turbo's `mlp_proj_fp6` ignores `merged_act_pack` on that path,
+where the joined pack of `[o | activation]` is already one launch at the token counts the merged kernel takes. Confirm in a trace, at a token count the kernel takes, that it ran: the single block's `quantize_mxfp6_kernel` launch on the attention output is gone, and the activation's BIAS_GELU pack is
+replaced by one pair-pack kernel per single block.
+
+`fused_gated_residual` (`models/flux/fused_mlp.py`, `fused_single_mlp.py`; helpers in `fused_ops.py`, default off) ends each double-block
+feed-forward and each single block with Turbo's `gated_bias_residual` (`resid + gate * (y + bias)`): the projection's output is saved
+without the bias (fc2's bias in the double blocks, `proj_out`'s bias in the single blocks), and the backward is one Triton pass that reads
+the output gradient and the saved output once and writes the gradient of the output (`gate * dy`), of the gate and of the bias, with the
+single block's two outputs (text, image) handed to it as a pair, so they are not concatenated first. It needs `fused_adaln_dual`, `fused_mlp`
+and `fused_single_mlp` on (the three blocks whose forwards it ends) and refuses, at build, a missing one, Primus-Turbo without
+`gated_bias_residual`, and the keys' other refusals (LoRA, context / tensor / pipeline parallelism). Per call, a non-CUDA or non-BF16 activation,
+operands the op's `gated_bias_residual_shape_error` declines, and the calls `mlp_fp6` / `mlp_proj_fp6` do not take keep the stock expression.
+The single block with the key returns fresh outputs itself (the op's), so it does not clone them again for `prepare_for_compile`.
+`fused_bias_colsum` finishes fc1's bias gradient of `mlp_fp6` / `mlp_proj_fp6` with one Triton column sum of the packer's fp32 partials (their
+`triton_colsum` argument) instead of `.sum(0).to(bf16)`; it needs `fused_mlp` or `fused_single_mlp`. Neither key is bit-identical to the
+stock path (column sums regroup the fp32 partials; the saved activation has no bias rounding), so check the numerics before relying on them.
+The ops are opaque to the compiler: measure the whole compiled block, not the replaced kernels (a change in one block's graph can make
+Inductor fuse the LayerNorm backward around it differently).
+
+`joint_single_stream` (`models/flux/joint_single.py`, build hook `flux_joint_single_stream`, order 216, default off) keeps one joint text + image
+tensor from the first single block to the last. diffusers' single block concatenates its two input streams and returns two slices of its joint
+output; each slice has the joint tensor's batch stride, so in the backward AOTAutograd copies the two tangents of every compiled single block to a
+contiguous layout before running it (two `maybe_strided_chunk_copy` kernels per block under `CompiledFunctionBackward`, outside every compiled graph).
+With the key on the model concatenates once before the first single block and slices once after the last; `fused_single_mlp`'s forward takes the
+joint tensor as `hidden_states` with `encoder_hidden_states=None` and returns the joint tensor, so the block's output tangent is the contiguous
+joint gradient, the folded gated residual (`fused_gated_residual`) has no split, and every single block sees one stride layout. It runs diffusers' own
+`FluxTransformer2DModel.forward` with the block list swapped, for the call, for a one-item stand-in that is the joint loop (no copy of that forward);
+the forward's source is pinned by a digest (0.39.0 and 0.43.0 were read), so another source raises at build. It needs `fused_single_mlp` on, and
+refuses, at build, a single block that `fused_single_mlp` does not bind, an instance `forward` on the model, diffusers' `gradient_checkpointing`, LoRA,
+and context / tensor / pipeline parallelism; a call with `controlnet_single_block_samples` raises. Not bit-identical to the pair mode under
+`torch.compile` (Inductor fuses a different graph), so check the numerics before relying on it. Confirm in a trace that the single blocks' strided
+copies are gone (`maybe_strided_chunk_copy` under `CompiledFunctionBackward`: two per single block before, a few per step after, whatever the block count).
+
+`fused_linear1` (`models/flux/fused_linear1.py`; wired in `fused_single_mlp.py`, default off) holds each single block's two first linears, `attn.to_qkv` and
+`proj_mlp`, which multiply the same modulated stream, as ONE parameter, `linear1` (`weight [3H + F, K]` with the rows q, k, v, then the MLP, and `bias [3H + F]`:
+the layout of the native Flux single block's `linear1`), and runs it as one GEMM: Turbo's `linear_act_fp6` over the one weight, one pack of the stream, one GEMM,
+one gradient pack and one dgrad over the whole width. `linear1` takes `proj_mlp`'s slot in the block and `to_qkv` and `proj_mlp` are deleted, as `fused_qkv` does
+for `to_q` / `to_k` / `to_v`, so no sharding layer sees two weights that have to stay adjacent (FSDP2 gathers one tensor per parameter, `ddp` holds one, and a flat-buffer
+sharding such as `zero1_flat`, which a later change adds, places one range). The q/k/v columns go to the fused q/k norm and RoPE op in place (the processor takes them as `qkv_out` and the bias `linear1.bias[:3H]` as
+`qkv_bias`; that op adds it) and the MLP columns reach `mlp_proj_fp6` as a pending activation, with the bias `linear1.bias[3H:]` (the tanh GELU and the bias are
+applied inside that op's input pack, so the activation is never written), which contracts `[attention output | activation]` against the whole `proj_out`
+(`[H, Ko + F]`: under this key the single block's `proj_out` is not split into `proj_out_attn` / `proj_out_mlp`). A call the op does not take (a non-BF16 or non-CUDA
+activation, fewer rows than `min_tokens`, `eval_bf16`) is one call of `linear1` split into the q/k/v columns and the MLP columns. The parameters are renamed: weight
+exports and `save_pretrained` write the stock names back (`PrimusFluxTransformer.export_splits` maps the rows of `linear1` to `to_q`, `to_k`, `to_v` and `proj_mlp`), and a DCP
+resume across the key is refused (`check_resume_state` names it). The weights are built from the ones the model already holds, which the init draws on the fused
+shapes in native's order, so a `linear1` holds the values native's would. The key is recipe-neutral like `fused_mlp` and `fused_single_mlp`: the precision config
+alone picks the recipe, and no sharding is refused, since `linear1` is one parameter; the key needs `mxfp6_backend: flydsl_hybrid`, as `fused_single_act_pack` does. It composes with `mxfp6_prequant_gather` (the weight is the one pre-quantized weight a `Float6Linear`
+holds). The call-site arguments of every fused op that write a weight gradient into `main_grad` are in `quantization/wgrad_args.py`; nothing in this change sets the flag they read
+(`flat_fused_wgrad` does, in a later change), so here the call passes none, as a recipe without a weight gradient into `main_grad` (A6W4, a later change) does later. It refuses, as the other fused keys do, LoRA and tensor / pipeline /
+context parallelism, a missing `fused_single_mlp`, `fused_qkv`, `fused_qk_norm_rope`, `linear: mxfp6` or `mxfp6_backend: flydsl_hybrid`, a to_qkv that is not an MXFP6 `Float6Linear` of
+`proj_mlp`'s config, and a Primus-Turbo without `linear_act_fp6`. It accepts `fused_single_act_pack` (the A6W6 recipe sets both keys), which has no effect on the output or the op calls
+with `fused_linear1` under A6W6: Turbo's `mlp_proj_fp6` ignores `merged_act_pack` on the unsplit path, so they are the same with and without
+it (the key's build checks still apply: a Turbo whose `mlp_proj_fp6` takes `merged_act_pack`, and the MXFP4 backward on `flydsl_hybrid`). It composes with `fused_gated_residual`, `fused_bias_colsum` (passed to the producer), `joint_single_stream` and `fused_ln_modulate_bwd` (the block's modulated stream has one consumer then,
+so it is handed over as one alias, not as `ln_modulate_split`'s two; the residual halves belong to the split, so the residual stays one joined tensor
+and the joined-residual cost given for `fused_ln_modulate_bwd` above applies to the combination). Not bit-identical to the unfused block, in the forward and
+in the backward: the contraction over the whole `proj_out` (forward, so the block's output differs too) and the input gradient of the whole `3H + F` width
+(backward) are single accumulations where the unfused block sums two bf16-rounded GEMM outputs, so the precision gate applies before any default flip. CPU tests (fake ops with the op contracts) cover the build, the export and
+resume, the forward and backward against the unfused block, the refusals, the fallbacks, a BF16-autocast call, a fullgraph per-block compile and a 2-process gloo run
+under DDP and under FSDP2 against the unfused model; Turbo's own kernels are not run there, and no GPU run of this key is part of this change.
+
+`fused_attn_out_bias` (`models/flux/fused_forwards.py` `dual_block_forward`, `fused_qk_norm_rope.py` `pre_bias`; checks in `fused_ops.py`, default off) moves the
+two attention out-projection biases of each double block (`attn.to_out[0]`, `attn.to_add_out`) into Turbo's `gated_residual_adaln` (`bias_img`,
+`bias_txt`). The attention then returns the projections' outputs without the bias (`QKNormRopeAttnProcessor(pre_bias=True)`; for `Float6Linear` that is
+`forward_without_bias`, for a plain `nn.Linear` the GEMM alone), and the op adds the bias in its row pass, rounded to BF16 as a separate bias add rounds
+it, so the forward is bit-identical to the unfused add for an MXFP6 projection (a plain `nn.Linear` rounds the bias add separately from the GEMM, where
+the epilogue would round once). The two bias adds of the forward disappear, and the backward's bias gradient (the column sum of the projection output's
+gradient) is a fourth column sum of the op's backward kernel, finished by one small Triton launch instead of two separate reduction kernels. It needs
+`fused_adaln_dual` and `fused_qk_norm_rope` on (the op, and the Primus processor that takes `pre_bias`; diffusers' attention would drop a keyword argument
+that its processor does not take) and refuses, at build, Primus-Turbo whose `gated_residual_adaln` has no `bias_img`, an out-projection that is not a
+plain `nn.Linear` with a bias, hooks on it, a dropout with `p > 0`, and the keys' other refusals (LoRA, context / tensor / pipeline parallelism). A call
+the op declines (`gated_residual_adaln_shape_error`, `joint_attention_kwargs`) runs diffusers' forward, which adds the biases. The summation order of the
+bias gradient differs from Inductor's reduction, so it is not bit-identical in the backward; the op is opaque to the compiler, so measure the whole
+compiled block.
 
 Switching `fused_qkv` between runs: a fused checkpoint and an unfused run refuse each other at resume, in both
 directions. To change the key, take the diffusers-format directory the run wrote (`final/`, or `save_pretrained`; both use
@@ -322,8 +508,27 @@ resume). `keep_qkv_outputs` then keeps one output per block. Refused at setup or
 projections, I2V (`added_kv_proj_dim`), a model already fused by diffusers' `fuse_projections()`, a partially fused model, context parallelism (`sp_size > 1`; lifted only with a CP2 parity test), and tensor or pipeline parallelism (`tp_size > 1`, `pp_size > 1`; refused at setup, lifted only with a CPU TP2 / PP2 parity test). Numerics: the weights round-trip bitwise; the GEMM
 regrouping changes accumulation order only, and FP8 tensorwise scaling shares one weight scale over q/k/v. See
 `kept-turbo-ops.md` for the options table. Memory: the one `to_qkv` output kept by `keep_qkv_outputs` has the same bytes as the
-three separate outputs (`fused_qkv` changes the count, not the size; see "Memory" there). GPU: not run for `fused_qkv` and
-`keep_qkv_outputs`; both are CPU-tested only.
+three separate outputs (`fused_qkv` changes the count, not the size; see "Memory" there). GPU: both `fused_qkv` and
+`keep_qkv_outputs` have run on MI355X GPUs, with kept counts and with loss and gradient norm within the run-to-run spread of the run without them.
+
+## Wan head and tail (`primus_diffusion_wan.patch_embed_linear`, `compile_head_tail`)
+
+Opt-in, default off (`models/wan/head_tail.py`; the build hook is `wan_head_tail`, order 270: after quantization, LoRA and
+context parallelism, before AC, FSDP and compile). `patch_embed_linear` runs the stride-equals-kernel patch-embedding
+`Conv3d` as a reshape plus one `F.linear` (no flatten/transpose/contiguous copies of the convolution output; values match
+to rounding, parameters and state dict unchanged). `compile_head_tail` runs the output head (shift/scale, fp32 LayerNorm,
+modulation, `proj_out`, unpatchify) through `torch.compile` (`primus_diffusion_compile` backend, `dynamic: false`; the
+per-block compile covers the blocks only). With either key the model's `forward` is replaced on the instance by a copy of
+the diffusers 0.43 forward. The copy is checked against the installed `WanTransformer3DModel.forward` at build time by the
+digest of its source (`head_tail.FORWARD_DIGEST`, `models/pinned_source.py`; identical in diffusers 0.40.0 to 0.43.0): a
+changed or already-wrapped forward fails with the key named, so a diffusers bump cannot silently run a stale copy. A per-token
+timestep (`[B, S]`, TI2V) runs the stock forward, logged once. Neither key: the stock forward, untouched. Refused at setup
+(the Wan rows of `trainer.wan_key_refusals()`, before any model is built): context, tensor and pipeline parallelism, and
+LoRA; also `compile_head_tail` with `sharding: ddp | zero1` and either key with `sharding: zero1_flat` on several ranks
+(`head_tail.check_sharding`: under `zero1_flat` a weight is waited in a forward-pre-hook of the module that owns it, and the
+linear form reads the patch embedding's weight without calling that module while the compiled head puts the hook inside the
+traced region; use `zero3` or `zero2`). Refused at build: a patch embedding or `proj_out` that is not the plain module (quantized, LoRA-wrapped, DTensor).
+The first forward logs which path ran. No kernels, no environment variables.
 
 ## Wan 2.2 A14B (two timestep experts)
 
@@ -385,7 +590,15 @@ tokenizer=None, scheduler=None)`; loading with the real VAE, text encoder and sc
 Presets (`examples/diffusion/configs/MI355X/`): `wan2.2_t2v_a14b_diffusers-pretrain.yaml` (encoded latents, `performance`
 policy and flash attention as the Wan 2.1 14B preset; low-noise expert via `overrides.model.config.stage`) and
 `wan2.2_t2v_a14b_diffusers-synthetic-480p29f-pretrain.yaml` (the counterpart of PAM's `wan2_2_t2v_a14b_480p29f-BF16-pretrain.yaml`:
-synthetic 16 x 8 x 60 x 104 latents, 2 samples per GPU; `conservative` base variant like the other measurement recipes). Both presets set
+synthetic 16 x 8 x 60 x 104 latents, 2 samples per GPU; `conservative` base variant like the other measurement recipes);
+`wan2.2_t2v_a14b_diffusers-automodel-parity-480p29f-pretrain.yaml` is the same cell with AutoModel-style choices
+(`performance` policy, full AC of all blocks keeping the self-attention, fused qkv, FFN-up and fused FFN-down outputs,
+`reshard_after_forward: false`, bf16 reduce and all-gather incl. the root, `fused_qkv`, `patch_embed_linear`,
+`compile_head_tail`; opt-in keys, no other preset changes). It is a diffusers-backend preset, not the AutoModel
+recipe: the YAML header lists the differences from the two 480p29f recipes (that recipe runs with
+activation checkpointing off; `patch_embed_linear` and `compile_head_tail` have no AutoModel counterpart). **Unit-tested,
+and run on MI355X GPUs as a short smoke run (finite loss and gradient norm at every step); no peak memory, step time or
+convergence is claimed.** All three presets set
 `primus_diffusion_parallel.activation_checkpointing: true`. AC is expected to be needed for Wan 2.2 A14B on one 288 GB
 GPU (no run with AC off has been made); it costs some step time.
 
@@ -775,12 +988,15 @@ primus_diffusion_precision:
   fp8_granularity: tensorwise # fp8 only: tensorwise (the only one; rowwise and blockwise are not supported)
   fp8_format: e4m3         # fp8: e4m3 (default) | e5m2 | hybrid (also the gradient format, see below); mxfp8 takes e4m3 only (setup refuses the others)
   mxfp4_backward: fp8      # mxfp4: mxfp4 (default) | fp8 | bf16 (precision of both backward GEMMs)
+  mxfp6_backward: mxfp4    # mxfp6: mxfp6 (default) | mxfp4 (MXFP6 forward, MXFP4 backward)
+  mxfp6_backend: default   # mxfp6: default | flydsl | aiter | flydsl_hybrid (Float6QuantConfig.default_backend)
   mxfp4_sensitive_layers: true   # optional band of first/last blocks kept above MXFP4
   mxfp4_sensitive_start: 2       # (mxfp4_sensitive_end: 8, mxfp4_sensitive_precision: tw_fp8 | bf16)
   groups: {text: mxfp4, single: bf16}  # optional: per-group mode, first listed wins; `linear` for the rest
   fprop_switch_step: 0           # >0: from this step MXFP4 forwards run in fprop_after_switch (fp8 | bf16)
-  fprop_after_switch: fp8        # must equal mxfp4_backward (a forward-only switch needs a Turbo op with per-pass precision: refused)
+  fprop_after_switch: fp8        # must equal mxfp4_backward (refused: a forward-only switch needs a tensorwise-fp8 or bf16 forward with an MXFP4 backward, which no Turbo op gives)
   eval_precision: same           # same | bf16: forward of the quantized linears in eval() mode
+  mxfp6_prequant_gather: false   # mxfp6: gather the shards' MXFP6 / MXFP4 packs instead of the bf16 weight (see below)
 ```
 
 `fp8_format` is also the format of the output gradient in the backward of a `linear: fp8` layer (Primus-Turbo's `gemm_fp8`
@@ -795,9 +1011,50 @@ and logs one warning at setup, naming it, so a recipe that does not do what its 
 (joint blocks): 114 / 114 / 114 / 190 of the 418 eligible linears (`qkv` overlaps `image` and `text`; list it first).
 `linear` stays the default mode of unlisted linears and must not be `bf16` when `groups` is set. The schedule is a
 step callback (`quantization/schedule.py`): a pure function of the step, so it survives resume; steps `0 .. N-1` run
-MXFP4. Only today's Turbo ops are used, so the reference recipe (MXFP6/8 forward, MXFP4 backward) waits for a Turbo op with per-pass precision.
+MXFP4. The MXFP6-forward / MXFP4-backward recipe is `linear: mxfp6` with `mxfp6_backward: mxfp4` below (needs a Turbo whose `Float6QuantConfig` has `dgrad_format` / `wgrad_format`). A forward-only switch of an MXFP4 linear (`fprop_switch_step`) is still refused: `gemm_fp6` gives an MXFP6 forward with an MXFP4 backward, but no Turbo op gives a tensorwise-fp8 or bf16 forward with one.
 
-Opting a model in: set `capabilities.fp8` (fp8) and/or `capabilities.mx` (mxfp8, mxfp4; `mx_formats=("mxfp8",)` with `mx=True` declares mxfp8 only, and the default `None` every MX format) **and override
+`linear: mxfp6` runs Turbo's `gemm_fp6` (MXFP6, E2M3, 32-point Hadamard) through a `Float6QuantConfig`; `mxfp6_backward: mxfp4`
+sets `dgrad_format` / `wgrad_format` = `E2M1_X2` (the MXFP4 operands come from Turbo's MXFP6 packers, round to nearest, so
+`mxfp4_gradient_sr` / `mxfp4_preshuffle` do not apply and `mxfp4_gradient_sr` alone is refused), and `mxfp6_backend` sets
+`default_backend` (a default, not a pin). Features (in and out) must be 256-aligned or the linear stays bf16; tokens are
+zero-padded to 256. The build hook checks the public Turbo symbols it needs (`ops.gemm_fp6`, `Float6QuantConfig`, its fields,
+`Format.E2M1_X2`, `BackendType`) and raises, naming the key and the installed version, when one is missing. When no linear runs
+mxfp4, `mxfp4_sensitive_*` and `mxfp4_preshuffle` are refused when set (any value, `0` and `false` included) and so is
+`mxfp4_gradient_sr: true`, whatever `mxfp6_backward` is; an fp16 model or fp16 autocast is refused at setup (`gemm_fp6`
+returns bf16 only). A change of `mxfp6_backend` on resume does not warn (it changes no bits).
+The MLPerf disclosure lists `mxfp6` as the lowest linear precision, or `mxfp4` when `mxfp6_backward: mxfp4`.
+
+`mxfp6_prequant_gather: true` (default false) changes what FSDP2 gathers for the `mxfp6` linears of the wrap units: each rank packs
+its own weight shard on the all-gather copy-in stream (Turbo's `ops.mxfp6_prequant`: the MXFP6 forward pack and the MXFP4 dgrad
+pack, one packer launch per weight, or one CUDA graph replay per wrap unit: Turbo's `MXFP6UnitShardPacker` packs the shards of a unit's weights together and falls back to one packer launch per weight, with a warning, where it cannot capture; the unit's payload buffers, about two thirds of the unit's bf16 shard bytes, then stay allocated) and the packs are all-gathered instead of the bf16 weight, about two thirds of its bytes. The unsharded
+parameter is then a Turbo `MXFP6PrequantizedWeight` that `gemm_fp6` / `mlp_fp6` / `mlp_proj_fp6` read in place of the bf16 weight,
+so the forward no longer packs the whole weight on the compute stream and no bf16 copy of it exists. The gathered bytes are bit for
+bit the full weight's packs (Turbo's `tests/pytorch/ops/test_mxfp6_prequant.py` is the gate; measured again on the Flux shapes, with
+the shard packer and the unit graph packer, at every step of a 2-GPU run), so the GEMMs read the same bits as the default path and an
+eager run (`compile.enable: false`) is bitwise the same with and without the key. Under per-block `torch.compile` it is not: with the
+key the weight enters the compiled block as packed buffers instead of being packed inside it, Inductor generates other kernels, and
+it does not reproduce its tuned reduction kernels across graphs or across cold compiles, so the two runs differ by compile noise
+(see below). The collective itself is not touched: it gathers opaque per-rank buffers, so it is
+independent of `all_gather_backend` (`rccl_sdma` or the RCCL kernels); `reshard_after_forward` is supported (the unsharded
+parameter is refilled in place).
+`distributed/mx6_prequant_gather.py` (the build hook, order 350) wraps the weights; `mx6_prequant_shard.py` is the FSDP2 extension
+tensor. Refused at setup: no `mxfp6` linear, `mxfp6_backward` other than `mxfp4`, `mxfp6_backend` other than `flydsl_hybrid` (the
+tilescale layout, the only layout both packs share), `eval_precision: bf16` (there is no bf16 weight), FSDP not applied, and
+`parallel.bf16_all_gather: false`; also when no weight is eligible. A weight stays on the bf16 gather when it is frozen, wrapped
+by tensor parallelism, or its out-features do not split into whole 32-row groups over the shard group (the log line says how many
+and why). A GEMM whose plan would need another pack (e.g. an MXFP4 dgrad that Turbo tiles other than 256 x 256 and runs in MXFP6)
+raises naming the pack. The sharded parameter keeps the bf16/fp32 master values (`state_dict` and the optimizer see a plain
+shard), so a checkpoint does not record the key.
+
+Per-block `torch.compile` with `mxfp6_prequant_gather` has run on 2 GPUs (reduced Flux, 12 steps) without graph breaks, but the
+pair is not bit for bit: with the key the run differs from the run without it by about as much as a compiled run of the default
+path differs from an eager one, or as two cold-cache compiles of the same config differ from each other. The first difference is in
+the gradients of the modulation linears, which are not `mxfp6` linears. The compile evidence the `performance` policy cites
+(`COMPILE_EVIDENCE_MODES`, `perf/policy.py`) was taken with the default gather. The policy keys on the mode name only, so under
+`policy: performance` an `mxfp6` run with the key on gets per-block compile over the gathered `MXFP6PrequantizedWeight` unless
+`compile.enable: false` is set.
+
+Opting a model in: set `capabilities.fp8` (fp8) and/or `capabilities.mx` (mxfp8, mxfp6, mxfp4; `mx_formats=("mxfp8",)` with `mx=True` declares mxfp8 only, and the default `None` every MX format) **and override
 `quant_filters()`** (the hook refuses a model that inherits the default, which would swap every linear). Exclude
 the timestep, text and condition embedders, modulation/AdaLN linears (`*norm*`, `*_mod*`), `proj_out`/`norm_out`
 and anything whose input is one vector per sample. Linears whose in/out features are not aligned (16 for fp8, 32
@@ -884,5 +1141,6 @@ repository's third-party attribution, not here.
 | `models/flux/init.py` | TorchTitan `experiments/flux` (`init_weights` rules), Meta Platforms, Inc. and affiliates, BSD 3-Clause License; TorchTitan's own comment on these rules reads "Adapted from DiT weight initialization" | https://github.com/pytorch/torchtitan |
 | `objectives/profiles.py` (the Wan time-shifted timestep weighting lines) | DiffSynth-Studio v1.1.8 `diffsynth/schedulers/flow_match.py`, Zhongjie Duan, Apache License 2.0 | https://github.com/modelscope/DiffSynth-Studio |
 | `objectives/dpo.py` | diffusers `train_diffusion_dpo.py` (loss form), The HuggingFace Team | https://github.com/huggingface/diffusers |
+| `models/wan/head_tail.py` (`build_forward`, `tail`) | diffusers `models/transformers/transformer_wan.py` (`WanTransformer3DModel.forward`), The Wan Team and The HuggingFace Team, Apache License 2.0 | https://github.com/huggingface/diffusers |
 | `models/wan/ffn_down_fused.py` (`fused_block_forward`) | diffusers `models/transformers/transformer_wan.py` (`WanTransformerBlock.forward`, up to the FFN tail), The Wan Team and The HuggingFace Team, Apache License 2.0 | https://github.com/huggingface/diffusers |
 | `tests/unit_tests/backends/diffusion/diffusers/samplers/verl_flow_match_sde_oracle.py` | vendored VeRL-Omni file with its original Apache header (test oracle only) | https://github.com/verl-project/verl-omni |
