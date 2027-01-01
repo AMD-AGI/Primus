@@ -937,3 +937,30 @@ def test_a_key_that_diffusers_kept_at_its_initial_value_is_refused(pipelines, tm
     with pytest.raises(ValueError, match="does not match") as err:
         encoders._load_strict(AutoencoderKL, cfg, "vae", "vae", ignore_mismatched_sizes=True)
     assert key in str(err.value) and "whose shape differs" in str(err.value)
+
+
+@pytest.mark.parametrize("keys", ["encoder.embed_tokens.weight", "shared.weight"])
+@pytest.mark.parametrize(
+    "kind,role,cls_name",
+    [("wan", "text_encoder", "UMT5EncoderModel"), ("flux", "text_encoder_2", "T5EncoderModel")],
+)
+def test_a_t5_checkpoint_that_names_its_embedding_either_way_loads(
+    pipelines, tmp_path, kind, role, cls_name, keys
+):
+    """The embedding is tied (``shared`` and ``encoder.embed_tokens``): a checkpoint that stores it under only one of the
+    two names has no missing key, and the loaded embedding is the stored one."""
+    import importlib
+
+    from safetensors.torch import load_file, save_file
+
+    dst = tmp_path / kind
+    shutil.copytree(pipelines[kind], dst)
+    (weights,) = (dst / role).glob("*.safetensors")
+    tensors = load_file(str(weights))
+    embedding = tensors.get("shared.weight", tensors.get("encoder.embed_tokens.weight"))
+    tensors = {k: v for k, v in tensors.items() if k not in ("shared.weight", "encoder.embed_tokens.weight")}
+    tensors[keys] = embedding.clone()
+    save_file(tensors, str(weights), metadata={"format": "pt"})
+    cls = getattr(importlib.import_module("transformers"), cls_name)
+    model = encoders._load_strict(cls, OnlineEncoderConfig(route=kind, model=str(dst)), role, role)
+    assert torch.equal(model.shared.weight, embedding) and not model.shared.weight.is_meta
