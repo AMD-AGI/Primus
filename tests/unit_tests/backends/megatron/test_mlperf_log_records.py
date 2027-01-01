@@ -78,7 +78,7 @@ class TestSamplesCountMetadata:
         assert [m["samples_count"] for m in mllog.metadata("block_stop")] == [512 * 512]
         assert [m["samples_count"] for m in mllog.metadata("eval_start")] == [512 * 512]
         assert [m["samples_count"] for m in mllog.metadata("eval_stop")] == [512 * 512]
-        # the key the v6.1 ruleset rejects a block record for
+        # what the logger used to write: a block_start with it and no samples_count fails the v6.1 checker
         assert not any("first_epoch_num" in (record[3] or {}) for record in mllog.records)
 
 

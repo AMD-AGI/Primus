@@ -381,7 +381,7 @@ def test_dropping_a_disclosure_makes_the_checker_reject_the_log(monkeypatch, cap
 
 
 def test_a_log_whose_blocks_carry_the_old_epoch_key_is_rejected(monkeypatch, caplog, log_path):
-    """block_start/block_stop must carry samples_count (or epoch_count), not first_epoch_num."""
+    """A block_start needs samples_count or epoch_count: first_epoch_num, which the logger wrote, fails."""
     mt, _ = _install_run(monkeypatch)
     _drive_a_run(mt, log_path, eval_losses=[0.9, 0.5])
     assert _check(log_path)

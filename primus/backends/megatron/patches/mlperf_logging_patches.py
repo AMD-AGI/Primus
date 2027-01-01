@@ -107,10 +107,11 @@ def _text(value) -> str:
 def resolve_submission_claims(args, benchmark: str):
     """The claims the log of ``benchmark`` makes, or None for a benchmark without a compliance ruleset.
 
-    Nothing is inferred or defaulted: a claim the config does not state is a claim the log must not
-    make, because a default is how a wrong one gets submitted without anyone noticing. Every missing
-    or invalid key is reported at once, and every rank calls this, so no rank starts training while
-    another is about to refuse.
+    None of the required keys has a default: a claim the config does not state is a claim the log must
+    not make, because a default is how a wrong one gets submitted without anyone noticing.
+    ``mlperf_submission_status`` is not required; the module config defaults it to ``onprem``, and an
+    empty value is read as ``onprem`` here. Every missing or invalid key is reported at once, and every
+    rank calls this, so no rank starts training while another is about to refuse.
     """
     if benchmark not in _COMPLIANCE_BENCHMARKS:
         return None
@@ -877,8 +878,9 @@ def patch_mlperf_terminal_run_stop(ctx: PatchContext):
     evaluated (validation off) would leave a log with run_start and no run_stop. The ruleset requires
     exactly one, and a run that missed the target is still evidence: it belongs in the comparison as a
     run that did not make it, not as an unparseable file. ``log_run_stop`` is once-only, so a run that
-    already stopped falls through here. A run that raised never reaches this phase and so logs no
-    run_stop.
+    already stopped falls through here. A run that raised, or that Megatron ends with sys.exit
+    (exit_interval, exit_duration_in_mins, exit_signal_handler, phase_transition_iterations, the rerun
+    state machine), never reaches this phase and so logs no run_stop.
     """
     import megatron.training.training as megatron_training
 
