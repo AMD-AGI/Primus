@@ -163,6 +163,19 @@ def resolve_submission_claims(args, benchmark: str):
             invalid.append(f"{config_key}={value!r} (one of: {', '.join(sorted(_PRECISION_VALUES))})")
         precisions[mllog_key] = value
 
+    # The log also states values it reads from the training keys: a key that is empty is not made up
+    # (an evaluation frequency of 0, a clip norm of 1.0), and a warmup that lr_warmup_iters does not
+    # hold would be logged as 0 steps.
+    if not getattr(args, "eval_interval", None):
+        missing.append("eval_interval")
+    if getattr(args, "clip_grad", None) is None:
+        missing.append("clip_grad")
+    if getattr(args, "lr_warmup_fraction", None) or getattr(args, "lr_warmup_samples", 0):
+        invalid.append(
+            "lr_warmup_fraction / lr_warmup_samples (opt_learning_rate_warmup_steps is logged from "
+            "lr_warmup_iters; state the warmup there)"
+        )
+
     if missing or invalid:
         problems = []
         if missing:
@@ -369,7 +382,7 @@ class FluxMLPerfLogger:
             # how often evaluation runs, in samples (a literal: no mlperf_logging release has a constant)
             self._event(
                 key="evaluation_frequency",
-                value=int(getattr(args, "eval_interval", 0) or 0) * self.gbs,
+                value=int(args.eval_interval) * self.gbs,
             )
         gas = max(self.gbs // (self.mbs * _data_parallel_size(args)), 1)
         self._event(key=self._constants.GRADIENT_ACCUMULATION_STEPS, value=gas)
@@ -396,7 +409,7 @@ class FluxMLPerfLogger:
         )
         if self.claims is not None:
             self._event(key="opt_learning_rate_warmup_steps", value=getattr(args, "lr_warmup_iters", 0))
-            self._event(key="opt_gradient_clip_norm", value=getattr(args, "clip_grad", 1.0))
+            self._event(key="opt_gradient_clip_norm", value=args.clip_grad)
 
     def _log_disclosures(self, args):
         """The v6.1 disclosure keys: precision, parallelism, micro-batch size, configuration."""

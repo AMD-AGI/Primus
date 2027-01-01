@@ -486,7 +486,7 @@ The Flux log states who submitted the run, at what precision it ran and how it w
 | `mlperf_lowest_numerical_precision_in_comm` | `null` (required) | The same, for communication (gradient reduction and parameter gather). |
 | `mlperf_output_file` | `null` | File rank 0 writes the MLPerf log to. `null` falls back to the `MLLOG_OUTPUT_FILE` environment variable, the name the native Flux launcher uses for it; with neither, the run is refused. |
 
-Also logged for such a run, from keys the run already has: `evaluation_frequency` (`eval_interval` x `global_batch_size`, in samples), `opt_learning_rate_warmup_steps` (`lr_warmup_iters`), `opt_gradient_clip_norm` (`clip_grad`), `micro_batch_size`, and the tensor, pipeline, context and expert parallel sizes. Block and evaluation records carry `samples_count`, which the 6.1 ruleset requires; `run_start` and `run_stop` are each emitted once, and a run that exhausts its step budget ends with `run_stop` with status `aborted`.
+Also logged for such a run, from keys the run already has: `evaluation_frequency` (`eval_interval` x `global_batch_size`, in samples), `opt_learning_rate_warmup_steps` (`lr_warmup_iters`), `opt_gradient_clip_norm` (`clip_grad`), `micro_batch_size`, and the tensor, pipeline, context and expert parallel sizes. `eval_interval` and `clip_grad` must be set (`null` is refused), and the warmup must be given in `lr_warmup_iters`: a run that sets `lr_warmup_fraction` or `lr_warmup_samples` is refused, because the log states the warmup in steps. Block and evaluation records carry `samples_count`, which the 6.1 ruleset requires; `run_start` and `run_stop` are each emitted once, and a run that exhausts its step budget ends with `run_stop` with status `aborted`.
 
 ---
 

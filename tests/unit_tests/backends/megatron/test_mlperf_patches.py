@@ -92,6 +92,9 @@ def _install_fake_megatron(monkeypatch):
 
 # What a Flux MLPerf run has to state (resolve_submission_claims refuses to start without them).
 _FLUX_CLAIMS = dict(
+    eval_interval=512,
+    clip_grad=1.0,
+    lr_warmup_iters=0,
     mlperf_submission_org="AMD",
     mlperf_submission_division="closed",
     mlperf_submission_platform="MI355X",

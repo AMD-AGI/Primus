@@ -202,6 +202,24 @@ class TestResolveSubmissionClaims:
 
         assert claims.output_file == "/results/from_key.out"
 
+    @pytest.mark.parametrize("key, unset", [("eval_interval", None), ("eval_interval", 0), ("clip_grad", None)])
+    def test_a_training_key_the_log_reads_is_required(self, key, unset):
+        with pytest.raises(RuntimeError, match=f"missing: .*{key}"):
+            patches.resolve_submission_claims(_args(**{key: unset}), "flux1")
+
+    @pytest.mark.parametrize(
+        "over",
+        [dict(lr_warmup_fraction=0.3), dict(lr_warmup_samples=819200)],
+        ids=["fraction", "samples"],
+    )
+    def test_a_warmup_the_log_cannot_state_in_steps_is_refused(self, over):
+        with pytest.raises(RuntimeError, match=r"invalid: lr_warmup_fraction / lr_warmup_samples"):
+            patches.resolve_submission_claims(_args(**over), "flux1")
+
+    @pytest.mark.parametrize("over", [dict(), dict(lr_warmup_fraction=0.0, lr_warmup_samples=0)])
+    def test_a_warmup_in_steps_or_none_is_accepted(self, over):
+        patches.resolve_submission_claims(_args(lr_warmup_iters=1600, **over), "flux1")
+
     @pytest.mark.parametrize("benchmark", ["muse_spark_open", "image_qa"])
     def test_a_benchmark_without_a_ruleset_is_left_alone(self, benchmark):
         assert patches.resolve_submission_claims(SimpleNamespace(), benchmark) is None
@@ -250,6 +268,15 @@ class TestFluxLogDisclosures:
         assert mllog.values("evaluation_frequency") == [512 * 512]
         assert mllog.values("opt_learning_rate_warmup_steps") == [1600]
         assert mllog.values("opt_gradient_clip_norm") == [1.0]
+
+    def test_the_training_keys_are_disclosed_as_the_config_states_them(self, mllog):
+        args = _args(global_batch_size=1024, eval_interval=256, lr_warmup_iters=40, clip_grad=0.5)
+
+        _logger(args).log_hyperparams(args)
+
+        assert mllog.values("evaluation_frequency") == [256 * 1024]
+        assert mllog.values("opt_learning_rate_warmup_steps") == [40]
+        assert mllog.values("opt_gradient_clip_norm") == [0.5]
 
     def test_cache_clear_precedes_init_start(self, mllog):
         _logger(_args()).log_init(seed=1)
