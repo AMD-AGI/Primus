@@ -785,30 +785,39 @@ class DiffusersEngine:
         has them enabled (a training step); wrap in ``torch.no_grad()`` for the old-policy values.
 
         The forward runs under the engine's autocast, the backward runs wherever the caller calls it. Inside
-        ``train_batch`` (the loss function calls this) that is the engine's own backward, inside autocast. Called
-        directly with gradients and autocast off, a model whose attention backward cannot run outside autocast refuses
-        (``check_backward_outside_autocast``: FLUX.2 with context parallelism, fp32 blocks and the native sdpa
-        backend); run the backward under ``torch.autocast`` or use ``backend: flash`` there."""
+        ``train_batch`` (the loss function calls this) that is the engine's own backward, inside autocast. For a
+        model whose attention backward cannot run outside autocast (``check_backward_outside_autocast``: FLUX.2 with
+        context parallelism, fp32 blocks and the native sdpa backend) the result carries a hook that refuses a
+        backward outside autocast, when that backward starts: call this and run its backward inside
+        ``torch.autocast`` (the autocast state at the call does not matter), or use ``backend: flash``."""
         if self.sampler is None:
             raise NotImplementedError("compute_log_probs needs a Sampler; pass sampler= to the engine")
-        self._check_backward_outside_autocast()
         with self._autocast():
-            return self.sampler.replay_log_probs(self.module.predict, trajectory, conditioning, **kwargs)
+            log_probs = self.sampler.replay_log_probs(self.module.predict, trajectory, conditioning, **kwargs)
+        self._refuse_backward_outside_autocast(log_probs)
+        return log_probs
 
-    def _check_backward_outside_autocast(self) -> None:
-        """Ask the model whether it can take a backward outside autocast, for a graph built with gradients and
-        autocast off at the call (inside ``forward_backward_batch`` autocast is on: the engine's own backward).
-        """
-        if self.config.autocast_dtype is None or not torch.is_grad_enabled():
-            return
-        if torch.is_autocast_enabled(torch.device(self.config.device).type):
+    def _refuse_backward_outside_autocast(self, log_probs: Any) -> None:
+        """Put a hook on a result that has a graph: when its backward starts outside autocast, ask the model whether
+        its attention backward can run there (it raises if not). What fails is the backward, not the call, so the
+        autocast state at the call is not read; inside ``forward_backward_batch`` the engine's backward is inside
+        autocast and the hook passes."""
+        if self.config.autocast_dtype is None or not (torch.is_tensor(log_probs) and log_probs.requires_grad):
             return
         from primus.backends.diffusion.diffusers.attention import cp
 
         ulysses, ring = cp.cp_degrees()
         check = getattr(self._base_model(), "check_backward_outside_autocast", None)
-        if ulysses * ring > 1 and check is not None:
-            check(ulysses, ring, self.config.autocast_dtype)
+        if ulysses * ring <= 1 or check is None:
+            return
+        device_type = torch.device(self.config.device).type
+        dtype = self.config.autocast_dtype
+
+        def refuse(_grad: torch.Tensor) -> None:
+            if not torch.is_autocast_enabled(device_type):
+                check(ulysses, ring, dtype)
+
+        log_probs.register_hook(refuse)
 
     # ------------------------------------------------------------------ weights
     def get_per_tensor_param(

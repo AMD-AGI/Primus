@@ -75,10 +75,11 @@ config decides. Preset: `primus/configs/models/diffusion/flux2_klein_diffusers.y
   not refused at build time, and `compute_log_probs` inside the loss function of `train_batch` works. A caller with its
   own loop that runs the backward outside autocast fails there on the mixed dtypes (the same check ran on the GPU); it
   should use `backend: flash`, gather the blocks in bf16 under FSDP2 (`primus_diffusion_parallel.bf16_all_gather:
-  blocks`) or load the model in bf16. Still refused: `DiffusersEngine.compute_log_probs` called directly with gradients
-  and autocast off (outside `train_batch`), for FLUX.2 with context parallelism, fp32 blocks and the native `sdpa`
-  backend; run the backward under `torch.autocast`, or use one of the ways out above. A loop of your own that builds
-  its graph some other way is not checked.
+  blocks`) or load the model in bf16. Still refused: the backward of `DiffusersEngine.compute_log_probs` when it
+  starts outside autocast (a hook on the result raises then), for FLUX.2 with context parallelism, fp32 blocks and
+  the native `sdpa` backend. What fails is the backward, so what counts is the autocast state when `backward()` runs, not
+  at the call: call `compute_log_probs` and run its backward inside `torch.autocast`, or use one of the ways out above.
+  A loop of your own that builds its graph some other way is not checked.
 * Random init (smokes): omit `load_from_pretrained_path` and give `model.config.arch` (diffusers constructor arguments,
   `{}` = stock dev shape) and optionally `seed`.
 * Fine-tune example: `black-forest-labs/FLUX.2-klein-base-4B`, the undistilled Klein and the preset default.

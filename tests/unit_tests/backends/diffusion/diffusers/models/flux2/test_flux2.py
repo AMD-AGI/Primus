@@ -460,10 +460,14 @@ def test_the_engine_runs_the_backward_inside_autocast():
 
 
 class _LogProbSampler:
-    """A sampler whose replay returns a fixed tensor: only the engine's own checks are under test."""
+    """A sampler whose replay hangs off one parameter, so the result has a graph when gradients are on (and none under
+    ``no_grad``): only the engine's own checks are under test."""
+
+    def __init__(self):
+        self.weight = torch.nn.Parameter(torch.ones(2, 1))
 
     def replay_log_probs(self, predict, trajectory, conditioning, **kwargs):
-        return torch.zeros(2, 1)
+        return self.weight * 2
 
 
 def _rl_engine(fresh_options, monkeypatch, model=None, autocast=torch.bfloat16, ulysses=2):
@@ -481,18 +485,40 @@ def _rl_engine(fresh_options, monkeypatch, model=None, autocast=torch.bfloat16, 
     return eng
 
 
-def test_compute_log_probs_refuses_a_backward_outside_autocast_for_fp32_blocks_with_cp_and_sdpa(
-    fresh_options, monkeypatch
+_REFUSAL = r"outside autocast.*compute_log_probs.*inside torch.autocast.*backend: flash.*bf16_all_gather"
+
+
+@pytest.mark.parametrize("call_inside_autocast", [False, True])
+def test_compute_log_probs_refuses_a_backward_that_starts_outside_autocast(
+    fresh_options, monkeypatch, call_inside_autocast
 ):
-    """The one case of the combination that is still refused: ``compute_log_probs`` called directly with gradients and
-    autocast off hands its graph to a backward outside autocast, which fails on the mixed dtypes on a GPU."""
+    """What fails on a GPU is the backward (diffusers' native attention backward re-runs SDPA on mixed dtypes), so the
+    refusal is made when the backward starts, and the autocast state at the call does not decide it: the usual AMP
+    pattern (call inside the block, ``backward()`` after it) is refused too."""
     eng = _rl_engine(fresh_options, monkeypatch)
-    with pytest.raises(ValueError, match=r"outside autocast.*train_batch.*backend: flash.*bf16_all_gather"):
-        eng.compute_log_probs(None, {})
+
+    def call():
+        if not call_inside_autocast:
+            return eng.compute_log_probs(None, {})
+        with torch.autocast("cpu", dtype=torch.bfloat16):
+            return eng.compute_log_probs(None, {})
+
+    log_probs = call()  # the call itself is never refused
+    with pytest.raises(ValueError, match=_REFUSAL):
+        log_probs.sum().backward()
+    assert eng.sampler.weight.grad is None
+    log_probs = call()
+    # the backward inside autocast is the remedy the message gives
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        log_probs.sum().backward()
+    assert torch.equal(eng.sampler.weight.grad, torch.full((2, 1), 2.0))
+
+
+def test_compute_log_probs_without_a_graph_carries_no_refusal(fresh_options, monkeypatch):
+    eng = _rl_engine(fresh_options, monkeypatch)
     with torch.no_grad():  # old-policy values: no graph, no backward
-        assert eng.compute_log_probs(None, {}).shape == (2, 1)
-    with torch.autocast("cpu", dtype=torch.bfloat16):  # the caller's own autocast around the call
-        assert eng.compute_log_probs(None, {}).shape == (2, 1)
+        values = eng.compute_log_probs(None, {})
+    assert values.shape == (2, 1) and not values.requires_grad
 
 
 def test_compute_log_probs_inside_train_batch_is_not_refused(fresh_options, monkeypatch):
@@ -504,10 +530,11 @@ def test_compute_log_probs_inside_train_batch_is_not_refused(fresh_options, monk
 
     def loss_fn(outputs, b):
         calls.append(eng.compute_log_probs(None, {}).shape)
-        return outputs.prediction.float().square().mean(), {}
+        return outputs.prediction.float().square().mean() + eng.compute_log_probs(None, {}).sum(), {}
 
     out = eng.train_batch({"noisy_latents": x, "timesteps": t, "conditioning": cond}, loss_fn)
     assert calls == [(2, 1)] and out["metrics"]["grad_norm"] > 0
+    assert eng.sampler.weight.grad is not None  # the log-probabilities took part in the engine's backward
 
 
 @pytest.mark.parametrize("case", ["flash", "bf16_blocks", "no_autocast", "no_cp"])
@@ -528,7 +555,8 @@ def test_compute_log_probs_is_not_refused_where_the_backward_outside_autocast_wo
         case == "flash"
     ):  # the Primus-Turbo flash backend does not take the native backward (not installable on CPU)
         monkeypatch.setattr(attention_turbo, "_installed", "flash")
-    assert eng.compute_log_probs(None, {}).shape == (2, 1)
+    eng.compute_log_probs(None, {}).sum().backward()  # a backward outside autocast
+    assert eng.sampler.weight.grad is not None
 
 
 def test_the_backward_outside_autocast_refusal_is_lifted_by_the_bf16_gather_only_under_fsdp(fresh_options):

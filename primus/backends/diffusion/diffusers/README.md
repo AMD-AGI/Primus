@@ -229,7 +229,9 @@ files under `models/<name>/`, a preset, an example config and tests.
        def conditioning_adapter(self): ...   # raw batch -> (clean latents, conditioning); needed for training
        # optional: normalize/denormalize_latents, pack/unpack_latents, load(), activation_checkpoint_units,
        #           cp_plan, check_context_parallel (raise for a context-parallel run the model cannot do),
-       #           tp_plan, quant_filters, export_map; the class flag attention_dispatch (step 3)
+       #           check_backward_outside_autocast (raise when the backward of compute_log_probs, started outside
+       #           autocast, would fail on this model's attention), tp_plan, quant_filters, export_map;
+       #           the class flag attention_dispatch (step 3)
    ```
 
 2. Import it from `models/<name>/__init__.py` (`from . import model  # noqa: F401`). `models.load_all()` discovers every subpackage, so no shared file is edited.
