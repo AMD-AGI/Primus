@@ -199,6 +199,14 @@ class PrimusNucleusMoEImageTransformer(PrimusDiffusionModel, NucleusMoEImageTran
     def fsdp_wrap_units(self):
         return list(self.transformer_blocks)
 
+    def grad_free_prefixes(self):
+        """Modules no gradient reaches: the attention of every block builds a ``norm_added_q`` (a text-query norm) that the stock
+        processor never applies (the text stream is keys and values only, ``norm_added_k`` is applied), so its ``.grad`` stays ``None``.
+        The trainer reads this declaration (``ddp`` and ``zero1`` set ``find_unused_parameters``; without it they stop at step 2 with "Expected
+        to have finished reduction"). Only a norm: no linear or convolution is in it, so a FLOPs count that reads it as forward-only is
+        unchanged."""
+        return tuple(f"transformer_blocks.{i}.attn.norm_added_q" for i in range(self.config.num_layers))
+
     def ep_plan(self):
         """The MoE layers (``img_mlp`` of every block the dense/MoE strategy made a MoE block), found by type so an
         activation-checkpoint wrapper around a block does not hide them."""

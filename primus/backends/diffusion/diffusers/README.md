@@ -260,7 +260,8 @@ checkpoint time (`DiffusersEngine._init_unstepped_optimizer_state`), or a checkp
 Its text query (`attn.add_q_proj`, `attn.norm_added_q`) is in the graph and gets a gradient of exactly zero, not `None`;
 `grad_zero_prefixes()` declares it separately, because those modules still run their backward (the FLOPs count and the
 DDP unused-parameter flag read only `grad_free_prefixes()`). A check that wants a non-zero gradient on every parameter
-should skip both declared sets.
+should skip both declared sets. Nucleus-Image declares one such module per block in `grad_free_prefixes()`: the stock attention
+builds a text-query norm (`attn.norm_added_q`) that its processor never applies.
 
 ### Rules for a model that runs sharded (FSDP2, HSDP, context parallelism)
 
