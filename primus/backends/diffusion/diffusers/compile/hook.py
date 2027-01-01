@@ -128,7 +128,7 @@ def apply_compile(model: Any, cfg: CompileConfig, lora: bool = False) -> Any:
 
     # a keep key with LoRA needs Inductor options that keep a kept output intact (the logged kwargs show them); the user's
     # ``options`` (``cfg.compile_kwargs()``) are the caller's: the helper only fills in what the caller left unset
-    kwargs = selective_ac.kept_output_compile_kwargs(cfg.compile_kwargs(), lora=lora)
+    kwargs = selective_ac.kept_output_compile_kwargs(cfg.compile_kwargs(), lora=lora, warn=True)
     layers = moe_layers(model)
     if layers:
         # a MoE block has one deliberate graph break, at its MoE layer: the block compiles with ``fullgraph=False``

@@ -101,7 +101,7 @@ LORA_RANK_KEY = "primus_diffusion_lora.rank"
 KEPT_OUTPUT_INDUCTOR_OPTIONS = {"inplace_buffers": False, "allow_buffer_reuse": False}
 
 
-def kept_output_compile_kwargs(kwargs: Mapping[str, Any], lora: bool = False) -> dict:
+def kept_output_compile_kwargs(kwargs: Mapping[str, Any], lora: bool = False, warn: bool = False) -> dict:
     """The ``torch.compile`` keyword arguments of a block (``CompileConfig.compile_kwargs()``), with the Inductor options that
     keep a kept output intact when a keep key and LoRA are both on; otherwise the arguments unchanged. LoRA is on when
     ``primus_diffusion_lora.rank`` is positive, or when the caller says so with ``lora`` (an engine built directly with
@@ -112,8 +112,10 @@ def kept_output_compile_kwargs(kwargs: Mapping[str, Any], lora: bool = False) ->
     in-place kernels); the recompute then runs on the overwritten tensor, with no error (PyTorch's version check does not see
     the write). That happens where the block's input needs no gradient (block 0) and the first layers have no trainable weight,
     which LoRA leaves them without. ``inplace_buffers: false`` and ``allow_buffer_reuse: false`` stop it, at the cost of a
-    block's graph that reuses less memory. An option the caller already set is kept. Inductor options and a ``mode`` cannot
-    both go to ``torch.compile``, so a ``mode`` is refused with the combination; another backend reuses no Inductor buffers.
+    block's graph that reuses less memory. An option the caller already set is kept, and with ``warn`` a caller's value that
+    brings the overwrite back (``allow_buffer_reuse: true`` or ``inplace_buffers: true``) is logged as a warning: the run
+    goes on with it and its gradients can be wrong. Inductor options and a ``mode`` cannot both go to ``torch.compile``, so a
+    ``mode`` is refused with the combination; another backend reuses no Inductor buffers.
     """
     kept = any(options.flag(key, False) for key in KEPT_OUTPUT_KEYS)
     has_lora = lora or (options.integer(LORA_RANK_KEY, 0) or 0) > 0
@@ -126,6 +128,19 @@ def kept_output_compile_kwargs(kwargs: Mapping[str, Any], lora: bool = False) ->
             "to keep a kept output intact, and torch.compile takes a mode or options, not both. Leave the mode unset"
         )
     merged = dict(kwargs.get("options") or {})
+    if warn:
+        unsafe = [
+            key
+            for key, value in KEPT_OUTPUT_INDUCTOR_OPTIONS.items()
+            if key in merged and merged[key] != value
+        ]
+        if unsafe:
+            _warn(
+                f"primus_diffusion_compile.options sets {', '.join(f'{key}: {merged[key]}' for key in unsafe)} next to "
+                f"{' / '.join(key for key in KEPT_OUTPUT_KEYS if options.flag(key, False))} and LoRA: Inductor can write over a kept "
+                "output, and the recompute then runs on the overwritten tensor, which gives wrong gradients without an error. "
+                f"Leave {' / '.join(unsafe)} unset (they are turned off for this combination) or set them to false"
+            )
     for key, value in KEPT_OUTPUT_INDUCTOR_OPTIONS.items():
         merged.setdefault(key, value)
     return {**kwargs, "options": merged}
