@@ -85,6 +85,37 @@ def _fsync_dir(path: str) -> None:
         os.close(fd)
 
 
+def _async_save(state: Dict[str, Any], path: str, writer: Any, group: Any):
+    """``dcp.async_save`` of *state* into *path* with *writer* and the stager torch builds for a call without a writer.
+
+    Given a writer, ``async_save`` stages through it when it is an ``AsyncStager`` (a ``FileSystemWriter`` is a
+    ``BlockingAsyncStager``) and builds no stager of its own, so the staging would depend on whether the writer is
+    given. Without one it builds ``DefaultStager(StagingOptions(False, False, False, False))``: a blocking copy to CPU
+    memory, no pinned or shared memory. That one is passed here. A stager that is passed belongs to the caller, so it is
+    closed when the write ends (torch closes the one it builds itself). Checked in torch 2.14, 2.15 and 2.16: all have
+    the ``async_stager`` argument and ``DefaultStager`` with these options."""
+    import torch.distributed.checkpoint as dcp
+    from torch.distributed.checkpoint.staging import DefaultStager, StagingOptions
+
+    stager = DefaultStager(
+        StagingOptions(
+            use_pinned_memory=False,
+            use_shared_memory=False,
+            use_async_staging=False,
+            use_non_blocking_copy=False,
+        )
+    )
+    try:
+        future = dcp.async_save(
+            state, checkpoint_id=path, storage_writer=writer, async_stager=stager, process_group=group
+        )
+    except BaseException:
+        stager.close()
+        raise
+    future.add_done_callback(lambda _: stager.close())
+    return future
+
+
 options.declare("primus_diffusion_lora", "rank", "alpha", "dropout", "target_modules")
 
 
@@ -1083,12 +1114,7 @@ class DiffusersEngine:
             # directory that holds an earlier one replaces its files, as it always has
             writer = FileSystemWriter(local_path, overwrite=True)
             if use_async:  # returns after staging to CPU: the live tensors may change from here on
-                future = dcp.async_save(
-                    state,
-                    checkpoint_id=local_path,
-                    storage_writer=writer,
-                    process_group=self._checkpoint_group(),
-                )
+                future = _async_save(state, local_path, writer, self._checkpoint_group())
             else:
                 dcp.save(
                     state, checkpoint_id=local_path, storage_writer=writer
