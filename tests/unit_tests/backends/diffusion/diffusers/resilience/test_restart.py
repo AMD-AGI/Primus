@@ -442,6 +442,8 @@ def test_the_summary_name_is_the_one_a_run_writes():
 def test_a_run_killed_while_writing_final_is_not_finished_and_a_relaunch_finishes_it(tmp_path):
     """With the real loop: killed inside ``save_pretrained(final)``, the last checkpoint exists but the run is not
     finished; the relaunch resumes from it, writes final/ and the summary, and then it is."""
+    # the loop below trains a tiny diffusers model; the module also holds tests that need none
+    pytest.importorskip("diffusers")
     from primus.backends.diffusion.diffusers.metrics.register import MetricsCallback
     from primus.backends.diffusion.diffusers.protocols import ExtensionPoints
     from tests.unit_tests.backends.diffusion.diffusers.resilience.helpers import (
@@ -476,6 +478,7 @@ def test_a_summary_left_by_an_earlier_process_does_not_finish_a_killed_relaunch(
     """Run 1 finishes: its summary says so. Run 2 in the same directory is killed while writing ``final/``: the chain
     must not take the summary of run 1 for its own, so the summary goes at the start of run 2 (global rank 0).
     """
+    pytest.importorskip("diffusers")
     from primus.backends.diffusion.diffusers.metrics.register import MetricsCallback
     from primus.backends.diffusion.diffusers.protocols import ExtensionPoints
     from tests.unit_tests.backends.diffusion.diffusers.resilience.helpers import (
