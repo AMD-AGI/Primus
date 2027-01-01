@@ -594,7 +594,7 @@ def prepare(
         qkv_per_block = per_block
         _log(
             f"selective AC: keeping the outputs of {done} of {len(linears)} self-attention q/k/v projections, "
-            "routed through primus_automodel::kept_linear"
+            "routed through primus_diffusion::kept_linear"
         )
         if qkv_shape is not None:
             kinds[qkv_shape] = "qkv"

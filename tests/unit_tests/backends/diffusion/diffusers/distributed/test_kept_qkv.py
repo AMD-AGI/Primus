@@ -5,7 +5,7 @@
 ###############################################################################
 
 """``primus_diffusion_parallel.keep_qkv_outputs``: selective AC keeping each Wan block's self-attention ``to_q`` /
-``to_k`` / ``to_v`` outputs through ``primus_automodel::kept_linear`` (three per block), eager and under
+``to_k`` / ``to_v`` outputs through ``primus_diffusion::kept_linear`` (three per block), eager and under
 ``torch.compile`` (CPU). The toy model has ``ffn_dim`` != ``dim`` so the two kept_linear kinds differ in shape."""
 
 import logging
@@ -15,16 +15,14 @@ import pytest
 torch = pytest.importorskip("torch")
 pytest.importorskip("diffusers")
 
-from primus.backends.automodel.models.wan import (  # noqa: E402  (registers the op)
-    kept_linear,
-)
 from primus.backends.diffusion.diffusers import options  # noqa: E402
 from primus.backends.diffusion.diffusers.compile import hook as chook  # noqa: E402
 from primus.backends.diffusion.diffusers.compile.config import (  # noqa: E402
     CompileConfig,
 )
-from primus.backends.diffusion.diffusers.distributed import (  # noqa: E402
+from primus.backends.diffusion.diffusers.distributed import (  # noqa: E402  (registers the op); noqa: E402
     fsdp,
+    kept_linear,
     selective_ac,
 )
 
@@ -229,7 +227,7 @@ def test_qkv_outputs_are_kept_not_recomputed_and_grads_are_unchanged(load, spy, 
     if compile_on:
         chook.apply_compile(model, CompileConfig(enable=True, backend="inductor", fullgraph=True))
     grads = step(model)
-    assert spy == [("primus_automodel.kept_linear.default", (DIM, DIM))] * (
+    assert spy == [("primus_diffusion.kept_linear.default", (DIM, DIM))] * (
         QKV * n
     )  # exactly 3 per block, nothing else
     assert gemm_runs == {(DIM, DIM): QKV * n}, gemm_runs  # QKV per block per step, not 2x (no recompute)
