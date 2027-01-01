@@ -71,13 +71,14 @@ def test_fused_sigmoid_topk_bitwise(num_tokens, num_experts, logit_scale, ties, 
     z_ref = z.clone().requires_grad_()
     ref = _eager(z_ref, bias, scale, tpe_ref)
     z_fused = z.clone().requires_grad_()
-    probs, rmap, asc, order, w = router_topk.fused_sigmoid_topk(z_fused, bias, 1.0, scale, K, tpe)
+    probs, rmap, asc, order, w, aw = router_topk.fused_sigmoid_topk(z_fused, bias, 1.0, scale, K, tpe)
 
     assert torch.equal(probs, ref[0])
     assert torch.equal(rmap, ref[1])
     assert torch.equal(order, ref[2])
     assert torch.equal(w, ref[3])
     assert torch.equal(asc, ref[4])
+    assert torch.equal(aw, ref[0].gather(1, ref[4]).float())
     assert torch.equal(tpe, tpe_ref)
 
     g = torch.Generator(device="cuda").manual_seed(7)
@@ -86,8 +87,10 @@ def test_fused_sigmoid_topk_bitwise(num_tokens, num_experts, logit_scale, ties, 
     (want,) = torch.autograd.grad(ref[3], z_ref, gw, retain_graph=True)
     (got,) = torch.autograd.grad(w, z_fused, gw, retain_graph=True)
     assert torch.equal(got, want)
-    (want,) = torch.autograd.grad(ref[0].gather(1, ref[4]), z_ref, gw)
-    (got,) = torch.autograd.grad(probs.gather(1, asc), z_fused, gw)
+    (want,) = torch.autograd.grad(ref[0].gather(1, ref[4]), z_ref, gw, retain_graph=True)
+    (got,) = torch.autograd.grad(probs.gather(1, asc), z_fused, gw, retain_graph=True)
+    assert torch.equal(got, want)
+    (got,) = torch.autograd.grad(aw, z_fused, gw)
     assert torch.equal(got, want)
 
 
@@ -101,7 +104,7 @@ def test_the_multiplier_folds_into_the_kernel():
     z_ref = z.clone().requires_grad_()
     ref = _eager(z_ref * mult, bias, 1.0, torch.zeros(256, device="cuda"))
     z_fused = z.clone().requires_grad_()
-    _, _, _, order, w = router_topk.fused_sigmoid_topk(z_fused, bias, mult, 1.0, K, None)
+    _, _, _, order, w, _ = router_topk.fused_sigmoid_topk(z_fused, bias, mult, 1.0, K, None)
     assert torch.equal(order, ref[2]) and torch.equal(w, ref[3])
     gw = torch.randn_like(w)
     (want,) = torch.autograd.grad(ref[3], z_ref, gw)

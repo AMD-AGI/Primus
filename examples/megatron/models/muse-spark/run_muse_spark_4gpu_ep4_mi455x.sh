@@ -10,7 +10,7 @@
 #
 #   From the host (starts DOCKER_IMAGE and re-runs this script inside it):
 #     MOE=deepep  bash examples/megatron/models/muse-spark/run_muse_spark_4gpu_ep4_mi455x.sh
-#     MOE=megamoe MBS=1 bash examples/megatron/models/muse-spark/run_muse_spark_4gpu_ep4_mi455x.sh
+#     MOE=megamoe bash examples/megatron/models/muse-spark/run_muse_spark_4gpu_ep4_mi455x.sh
 #     DTYPE=MXFP8 MOE=megamoe bash examples/megatron/models/muse-spark/run_muse_spark_4gpu_ep4_mi455x.sh
 #   Already inside the container:
 #     PRIMUS_LAUNCHER=direct MOE=alltoall bash examples/megatron/models/muse-spark/run_muse_spark_4gpu_ep4_mi455x.sh
@@ -24,8 +24,8 @@
 # Primus-Turbo: megamoe's merged expert wgrads need AMD-AGI/Primus-Turbo#895; the FlyDSL norm / SwiGLU backward
 # kernels come with AMD-AGI/Primus-Turbo#896 (without them the compiled backward runs); deepep's faster notify and
 # sync-free permute come with AMD-AGI/Primus-Turbo#897 / #898. See README.md.
-# GBS defaults to 48, the MAIDAS projection's Config 1; MBS to 3 with deepep (4 micro-batches per GPU) and to 2 with
-# megamoe / alltoall (6, the expert-parameter gradients added six micro-batches at a time).
+# GBS defaults to 48, the MAIDAS projection's Config 1; MBS to 3 with deepep (4 micro-batches per GPU), to 6 with
+# megamoe (2) and to 2 with alltoall (6); the other parameters' gradients are added once per step (grad_accum_group).
 # Extra Megatron overrides go in EXTRA_ARGS.
 set -euo pipefail
 
@@ -79,9 +79,15 @@ export GPUS_PER_NODE=4
 export HIP_VISIBLE_DEVICES=${HIP_VISIBLE_DEVICES:-0,1,2,3}
 
 case "${MOE}" in
-  alltoall) MOE_ARGS=(--use_turbo_deepep False --grad_accum_group 6) && export MBS=${MBS:-2} ;;
+  alltoall)
+    MOE_ARGS=(--use_turbo_deepep False --turbo_deepep_worst_case_recv False --grad_accum_group 6)
+    export MBS=${MBS:-2}
+    ;;
   deepep) MOE_ARGS=() && export MBS=${MBS:-3} ;;
-  megamoe) MOE_ARGS=(--muse_spark_mega_moe True --use_turbo_deepep False --grad_accum_group 6) && export MBS=${MBS:-2} ;;
+  megamoe)
+    MOE_ARGS=(--muse_spark_mega_moe True --use_turbo_deepep False --turbo_deepep_worst_case_recv False --grad_accum_group 2)
+    export MBS=${MBS:-6}
+    ;;
   *)
     echo "[muse-spark] unknown MOE=${MOE}, expected alltoall, deepep or megamoe" >&2
     exit 1

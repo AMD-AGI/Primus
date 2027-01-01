@@ -221,15 +221,17 @@ def test_chained_step_rejects_separate_grad_norm_group(monkeypatch):
         _chained_step_with_device_clip(optimizer, adam_type)
 
 
-def test_chained_step_rejects_param_remainders(monkeypatch):
+def test_chained_step_forwards_device_norm_to_a_param_remainder_adam(monkeypatch):
+    norm = torch.tensor([3.0])
     monkeypatch.setattr(
         "primus.backends.megatron.patches.te_patches.fused_adam_clip_patches._get_grad_norm_tensor",
-        lambda optimizer: torch.tensor([3.0]),
+        lambda optimizer: norm,
     )
+    monkeypatch.delenv("PRIMUS_FUSED_ADAM_BF16_WRITEBACK", raising=False)
     optimizer, adam_type = _chained_optimizer(store_param_remainders=True)
 
-    with pytest.raises(RuntimeError, match="PRIMUS_FUSED_ADAM_MCORE_MASTER=1"):
-        _chained_step_with_device_clip(optimizer, adam_type)
+    assert _chained_step_with_device_clip(optimizer, adam_type) == (True, None, None)
+    assert optimizer.chained_optimizers[0].optimizer._primus_clip_norm is norm
 
 
 def test_metadata_carries_bf16_writeback_address():
@@ -239,7 +241,7 @@ def test_metadata_carries_bf16_writeback_address():
     exp_avg_sq = torch.zeros(5, dtype=torch.bfloat16)
     model_param = torch.zeros(5, dtype=torch.bfloat16)
 
-    addresses, sizes, block_map, chunk_offsets, chunks, moment_dtype, grad_dtype = _build_metadata(
+    addresses, sizes, block_map, chunk_offsets, chunks, moment_dtype, grad_dtype, remainder = _build_metadata(
         4,
         [[grad], [param], [exp_avg], [exp_avg_sq]],
         {param.data_ptr(): model_param},
@@ -258,6 +260,38 @@ def test_metadata_carries_bf16_writeback_address():
     assert chunks == 2
     assert moment_dtype == 1
     assert grad_dtype == 0
+    assert remainder == 0
+
+
+def test_metadata_carries_param_remainder_address():
+    grad = torch.zeros(5, dtype=torch.float32)
+    param = torch.zeros(5, dtype=torch.bfloat16)
+    exp_avg = torch.zeros(5, dtype=torch.float32)
+    exp_avg_sq = torch.zeros(5, dtype=torch.float32)
+    remainder = torch.zeros(5, dtype=torch.int16)
+
+    metadata = _build_metadata(
+        4, [[grad], [param], [exp_avg], [exp_avg_sq], [remainder]], param_remainders=True
+    )
+
+    assert metadata[0].tolist() == [t.data_ptr() for t in (grad, param, exp_avg, exp_avg_sq, remainder)]
+    assert metadata[5:] == (0, 0, 1)
+
+
+@pytest.mark.parametrize("bad", ["fp32_param", "fp32_remainder", "four_lists"])
+def test_metadata_rejects_a_malformed_param_remainder_call(bad):
+    lists = [
+        [torch.zeros(4, dtype=torch.float32)],
+        [torch.zeros(4, dtype=torch.float32 if bad == "fp32_param" else torch.bfloat16)],
+        [torch.zeros(4, dtype=torch.float32)],
+        [torch.zeros(4, dtype=torch.float32)],
+        [torch.zeros(4, dtype=torch.float32 if bad == "fp32_remainder" else torch.int16)],
+    ]
+    if bad == "four_lists":
+        lists = lists[:4]
+
+    with pytest.raises(RuntimeError, match="PRIMUS_FUSED_ADAM_CLIP requires"):
+        _build_metadata(4, lists, param_remainders=True)
 
 
 def test_metadata_accepts_direct_bf16_gradient():
@@ -266,7 +300,7 @@ def test_metadata_accepts_direct_bf16_gradient():
     exp_avg = torch.zeros(8, dtype=torch.bfloat16)
     exp_avg_sq = torch.zeros(8, dtype=torch.bfloat16)
 
-    *_, moment_dtype, grad_dtype = _build_metadata(8, [[grad], [param], [exp_avg], [exp_avg_sq]])
+    *_, moment_dtype, grad_dtype, _ = _build_metadata(8, [[grad], [param], [exp_avg], [exp_avg_sq]])
 
     assert moment_dtype == 1
     assert grad_dtype == 1
@@ -384,6 +418,36 @@ def test_prepare_bf16_writeback_maps_master_to_param_buffer(monkeypatch):
     destination = optimizer.optimizer._primus_bf16_writeback_by_param_ptr[main_param.data_ptr()]
     assert destination.data_ptr() == param_buffer[2:6].data_ptr()
     assert optimizer._primus_bf16_writeback_active
+
+
+@pytest.mark.parametrize("store_param_remainders", [True, False])
+def test_prepare_bf16_writeback_under_the_precision_aware_optimizer(monkeypatch, store_param_remainders):
+    """With param remainders the Adam updates the BF16 params themselves: nothing to write back. Without, TE
+    holds FP32 masters the writeback cannot reach."""
+
+    class FakeAdam:
+        pass
+
+    adam = FakeAdam()
+    adam.store_param_remainders = store_param_remainders
+    optimizer = type(
+        "FakeDistributedOptimizer",
+        (),
+        {
+            "is_stub_optimizer": False,
+            "ddp_config": type("DDPConfig", (), {"use_megatron_fsdp": False})(),
+            "config": type("Config", (), {"use_precision_aware_optimizer_no_fp8_or_ds_fp8": True})(),
+            "optimizer": adam,
+        },
+    )()
+    monkeypatch.setenv("PRIMUS_FUSED_ADAM_BF16_WRITEBACK", "1")
+
+    if store_param_remainders:
+        _prepare_bf16_writeback(optimizer, FakeAdam)
+        assert not getattr(optimizer, "_primus_bf16_writeback_active", False)
+    else:
+        with pytest.raises(RuntimeError, match="separate FP32 master"):
+            _prepare_bf16_writeback(optimizer, FakeAdam)
 
 
 def _grad_buffer(factor, params):
@@ -873,3 +937,138 @@ def test_kernel_matches_te_on_misaligned_shards():
         _te_step(ref_v)
         _fused_step(got_v, grad_norm=0.5)
     _assert_same_bits(ref, got)
+
+
+def _remainder_state(sizes, seed):
+    """FP32 grads and moments with BF16 params + int16 remainders (TE's five-list remainder path): FP32 masters
+    split as TE stores them, every remainder pattern (the tie 0x8000 and the sign bit's both sides) included.
+    """
+    g = torch.Generator(device="cpu").manual_seed(seed)
+    lists = [[], [], [], [], []]
+    for n in sizes:
+        master = (0.02 * torch.randn(n, generator=g)).view(torch.int32)
+        low = torch.randint(0, 1 << 16, (n,), generator=g, dtype=torch.int32)
+        low[: min(n, 4)] = torch.tensor([0, 0x7FFF, 0x8000, 0xFFFF], dtype=torch.int32)[: min(n, 4)]
+        master = (master & ~0xFFFF) | low
+        param, remainder = _split_master(master.view(torch.float32))
+        lists[0].append((1e-3 * torch.randn(n, generator=g)).cuda())
+        lists[1].append(param.cuda())
+        lists[2].append((1e-4 * torch.randn(n, generator=g)).cuda())
+        lists[3].append((1e-8 * torch.rand(n, generator=g)).cuda())
+        lists[4].append(remainder.cuda())
+    return lists
+
+
+def _split_master(master):
+    bits = master.view(torch.int32).long() & 0xFFFFFFFF
+    low = bits & 0xFFFF
+    high = ((bits >> 16) + (low >= 0x8000).long()) & 0xFFFF
+    as_int16 = lambda x: torch.where(x >= 0x8000, x - 0x10000, x).to(torch.int16)
+    return as_int16(high).view(torch.bfloat16), as_int16(low)
+
+
+def _join_master(param, remainder):
+    high = param.view(torch.int16).long() & 0xFFFF
+    low = remainder.long() & 0xFFFF
+    high = (high - (low >= 0x8000).long()) & 0xFFFF
+    bits = (high << 16) | low
+    return torch.where(bits >= 1 << 31, bits - (1 << 32), bits).to(torch.int32).view(torch.float32)
+
+
+def _te_remainder_step(lists):
+    pytest.importorskip("transformer_engine.pytorch")
+    import transformer_engine_torch as tex
+    from transformer_engine.pytorch.optimizers import multi_tensor_applier
+
+    noop = torch.zeros(1, dtype=torch.int, device="cuda")
+    a = _ADAM
+    multi_tensor_applier(
+        tex.multi_tensor_adam_param_remainder, noop, lists, a["lr"], a["beta1"], a["beta2"], a["eps"], a["step"],
+        a["mode"], a["bias_correction"], a["weight_decay"],
+    )  # fmt: skip
+
+
+def _fused_remainder_step(lists, grad_norm, max_norm=1.0, chunk_size=2048 * 32):
+    metadata = _build_metadata(chunk_size, lists, param_remainders=True)
+    a = _ADAM
+    _load_extension().fused_adam_clip(
+        *metadata[:5], chunk_size, a["lr"], a["beta1"], a["beta2"], a["eps"], a["step"], a["mode"],
+        a["bias_correction"], a["weight_decay"], *metadata[5:],
+        torch.tensor([grad_norm], dtype=torch.float32, device="cuda"), max_norm, 1.0,
+    )  # fmt: skip
+
+
+def _assert_same_remainder_bits(ref, got):
+    for name, r, g in zip(("grad", "param", "exp_avg", "exp_avg_sq", "remainder"), ref, got):
+        for i, (a, b) in enumerate(zip(r, g)):
+            assert torch.equal(a.view(torch.int16), b.view(torch.int16)), f"{name}[{i}] differs"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_param_remainder_split_matches_te_encoding():
+    """The host split / join used by these tests is TE's: a TE step with lr 0 and no weight decay leaves every
+    master as it was and stores it again as this split does (ties included)."""
+    pytest.importorskip("transformer_engine.pytorch")
+    import transformer_engine_torch as tex
+    from transformer_engine.pytorch.optimizers import multi_tensor_applier
+
+    ref = _remainder_state([4096 + 5], seed=4)
+    got = _clone(ref)
+    noop = torch.zeros(1, dtype=torch.int, device="cuda")
+    multi_tensor_applier(tex.multi_tensor_adam_param_remainder, noop, got, 0.0, 0.9, 0.95, 1e-8, 7, 1, 1, 0.0)
+    assert torch.equal(got[1][0].view(torch.int16), ref[1][0].view(torch.int16))
+    assert torch.equal(got[4][0], ref[4][0])
+    master = _join_master(ref[1][0], ref[4][0])
+    assert torch.equal(master.view(torch.int32), _join_master(*_split_master(master)).view(torch.int32))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_param_remainder_kernel_matches_te_without_clipping():
+    """A norm below max_norm: TE's ``multi_tensor_adam_param_remainder`` step. With FP32 gradients and moments the
+    FP32-master kernel's fused multiply-adds differ from TE's in the last bit (TE's remainder kernel is bitwise its
+    FP32 one), so the update is compared to rounding and the encoding of the result exactly."""
+    sizes = [8, 13, 4096 + 5, 2048 * 32 + 24]
+    ref = _remainder_state(sizes, seed=0)
+    got = _clone(ref)
+    _te_remainder_step(ref)
+    _fused_remainder_step(got, grad_norm=0.5)
+    for i in range(len(sizes)):
+        master = _join_master(got[1][i], got[4][i])
+        torch.testing.assert_close(master, _join_master(ref[1][i], ref[4][i]), rtol=1e-6, atol=1e-8)
+        param, remainder = _split_master(master)
+        assert torch.equal(got[1][i].view(torch.int16), param.view(torch.int16))
+        assert torch.equal(got[4][i], remainder)
+        for index in (2, 3):
+            torch.testing.assert_close(got[index][i], ref[index][i], rtol=1e-5, atol=1e-10)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+@pytest.mark.parametrize("grad_norm", [0.5, 4.0])
+@pytest.mark.parametrize("offset", [0, 1, 3])
+def test_param_remainder_master_matches_the_fp32_master_kernel(grad_norm, offset):
+    """The master rebuilt from the BF16 param and remainder after a step is the FP32-master kernel's master bit
+    for bit, with and without clipping, aligned and on views 1 and 3 elements into a buffer (the per-element
+    path), and the BF16 param is that master rounded as TE rounds it."""
+    sizes = [13, 4096 + 5, 2048 * 32 + 24]
+    remainder_lists = _remainder_state([n + offset for n in sizes], seed=3)
+    fp32_lists = [
+        remainder_lists[0],
+        [_join_master(p, r) for p, r in zip(remainder_lists[1], remainder_lists[4])],
+        remainder_lists[2],
+        remainder_lists[3],
+    ]
+    views = lambda lists: [[t[offset : offset + n] for t, n in zip(ts, sizes)] for ts in lists]
+    fp32_lists = views(_clone(fp32_lists))
+    remainder_lists = views(_clone(remainder_lists))
+    _fused_step(fp32_lists, grad_norm=grad_norm)
+    _fused_remainder_step(remainder_lists, grad_norm=grad_norm)
+
+    for i, master in enumerate(fp32_lists[1]):
+        rebuilt = _join_master(remainder_lists[1][i], remainder_lists[4][i])
+        assert torch.equal(rebuilt.view(torch.int32), master.view(torch.int32)), f"master[{i}] differs"
+        param, remainder = _split_master(master)
+        assert torch.equal(remainder_lists[1][i].view(torch.int16), param.view(torch.int16))
+        assert torch.equal(remainder_lists[4][i], remainder)
+    for name, index in (("exp_avg", 2), ("exp_avg_sq", 3)):
+        for i, (a, b) in enumerate(zip(fp32_lists[index], remainder_lists[index])):
+            assert torch.equal(a.view(torch.int32), b.view(torch.int32)), f"{name}[{i}] differs"

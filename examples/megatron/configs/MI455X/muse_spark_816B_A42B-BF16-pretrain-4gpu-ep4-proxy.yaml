@@ -6,15 +6,20 @@ workspace: ${PRIMUS_WORKSPACE:./output}
 # Muse-Spark-Open-816B-A42B BF16 pretraining proxy on FOUR MI455X (gfx1250), one node:
 # the first 4 released layers (sliding, full / NoPE, sliding, sliding) with all 256 experts
 # top-8, EP 4 (64 experts per GPU, the shape of muse_spark_816B_A42B-BF16-pretrain-1gpu-proxy.yaml
-# per GPU) with the all-to-all. EP 4, DP 4, PP 1, TP 1, seq 4096, MBS 3 (DeepEP; 2 with Mega MoE),
+# per GPU) with the all-to-all. EP 4, DP 4, PP 1, TP 1, seq 4096, MBS 3 (DeepEP; 6 with Mega MoE),
 # GBS 48: the MAIDAS projection's Config 1 (4-layer proxy, 4 GPUs, TP / PP / CP 1, EP 4, ZeRO-1, GBS
-# 48 sequences = 196,608 tokens), so a step is 4 micro-batches per GPU with DeepEP (6 with Mega MoE).
+# 48 sequences = 196,608 tokens), so a step is 4 micro-batches per GPU with DeepEP (2 with Mega MoE).
 # MBS 2 instead of 1 (12 micro-batches, expert wgrad merge 6, Mega MoE's 4): -5% step time with DeepEP
 # and -7% with Mega MoE, and in the MXFP8 sibling -6% / -18%; the loss within 3e-4 of MBS 1's at
 # iterations 10 / 20 / 30. MBS 3 with DeepEP: a further -1.0% (BF16) / -2.5% (MXFP8), peak device memory
 # unchanged; its larger GEMMs round differently (loss -2e-5 relative at iteration 1, within ~0.1% at 30).
-# Mega MoE stays at MBS 2: MBS=2 and --grad_accum_group 6, as run_muse_spark_4gpu_ep4_mi455x.sh passes
-# for MOE=megamoe.
+# Mega MoE runs MBS 6: MBS=6 and --grad_accum_group 2, as run_muse_spark_4gpu_ep4_mi455x.sh passes for
+# MOE=megamoe, its expert wgrad merged once per step (the cap 2 below): -9.3% (MXFP8) / -6.6% (BF16) step
+# time against MBS 2, peak device memory +6.5 / +10 points of HBM, under 91%. MBS 4 (merge 3) gained
+# less (-7.7% / -5.8%); MBS 12 filled the MXFP8 run's HBM and was no faster with BF16. The merge of two
+# fits with the bf16 + remainder master weights (use_precision_aware_optimizer below); with FP32 masters
+# it peaks at 95-99%, and --muse_spark_mega_moe_wgrad_accum_merge 1 is nearly as fast (under 92%).
+# The loss is ~2e-6 relative off MBS 2's at iterations 1-2 and ~0.2% at 30, as DeepEP's at MBS 6.
 #
 # On top of the 1-GPU proxy's settings below:
 #   - ddp_average_in_collective: true: the dense gradients are averaged by the reduce
@@ -76,14 +81,16 @@ workspace: ${PRIMUS_WORKSPACE:./output}
 #     gradient_accumulation_fusion stays false, so the dense / head wgrads keep the separate
 #     add: hipBLASLt's bf16 -> fp32 wgrad on gfx1250 is much slower than its bf16 -> bf16 one.
 #   - env PRIMUS_TURBO_GRAD_OWNERSHIP, PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT and
-#     PRIMUS_TURBO_WGRAD_ACCUM_MERGE: 2: the expert wgrad runs once per two micro-batches
-#     (their operands held, ~2.6 GiB per layer and held micro-batch at MBS 2, ~3.9 at MBS 3), the
-#     step's first write stores the fp32 main_grad instead of adding to it, and the slices it
-#     replaces are not cleared. At MBS 3 two hold as much as three did at MBS 2 and six at MBS 1.
+#     PRIMUS_TURBO_WGRAD_ACCUM_MERGE: 4: the expert wgrad runs once per step at MBS 3 (its
+#     operands held, ~3.9 GiB per layer and held micro-batch at MBS 3), the step's first write
+#     stores the fp32 main_grad instead of adding to it, and the slices it replaces are not
+#     cleared. Merge 4 holds twice what merge 2 did; it fits with the master weights stored as
+#     bf16 + 16-bit remainders (use_precision_aware_optimizer below) and the smaller RCCL
+#     communicators (nccl_low_traffic_groups).
 #     muse_spark_mega_moe_wgrad_accum_merge keeps Mega MoE at 2 (its fused launches leave less
-#     device memory for held operands).
+#     device memory for held operands): the whole step at its MBS 6.
 #   - grad_accum_group: 4 with grad_accum_first_write: the other parameters' gradients go into
-#     main_grad four micro-batches (the whole step at MBS 3; Mega MoE's MBS 2 run passes 6) at a
+#     main_grad four micro-batches (the whole step at MBS 3; Mega MoE's MBS 6 run passes 2) at a
 #     time, the step's first pass storing instead of adding.
 #     Neither depends on the rank count: anything held is added before the gradient reduction.
 #   - ddp_skip_single_rank_grad_reduce: the experts' data-parallel group is one rank, so their
@@ -106,7 +113,7 @@ env:
   PRIMUS_FUSED_ADAM_EXPERT_GRAD_SCALE: "1"
   PRIMUS_TURBO_GRAD_OWNERSHIP: "1"
   PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT: "1"
-  PRIMUS_TURBO_WGRAD_ACCUM_MERGE: "2"
+  PRIMUS_TURBO_WGRAD_ACCUM_MERGE: "4"
   PRIMUS_TURBO_MEGA_DISPATCH_TDM: "1"
   PRIMUS_TURBO_MEGA_COMBINE_TDM: "1"
 
@@ -189,9 +196,11 @@ modules:
       # grad is not caught; keep the check (or a deferred one) for real training runs.
       check_for_nan_in_loss_and_grad: false
 
-      # optimizer: FP32 master weights and moments (see the header for the fused Adam env)
+      # optimizer: FP32 moments; the FP32 master weights kept as the bf16 params + 16-bit remainders
+      # (TE's store_param_remainders, ~27 GB per GPU less, the fused Adam's update unchanged; the bf16
+      # params round ties away from zero, so the loss is ~1e-5 off the FP32-master run's)
       use_distributed_optimizer: true
-      use_precision_aware_optimizer: false
+      use_precision_aware_optimizer: true
 
       # recompute: off
       recompute_granularity: null
@@ -228,7 +237,7 @@ modules:
       muse_spark_mega_moe: ${PRIMUS_MUSE_MEGA_MOE:false}
       # the post-norm stage2 without the fused communication launches (see the header)
       muse_spark_mega_moe_post_norm_overlap: ${PRIMUS_MUSE_MEGA_POST_NORM_OVERLAP:false}
-      # Mega MoE's expert wgrads merge at most 2 micro-batches (as the others, see the header)
+      # Mega MoE's expert wgrads merge at most 2 micro-batches, its whole step at MBS 6 (see the header)
       muse_spark_mega_moe_wgrad_accum_merge: 2
       # training_log one step late from asynchronous device-to-host copies, no host wait per step (as on the 1-GPU
       # proxies). The 1-GPU proxies' moe_skip_idle_dtoh_sync only skips the all-to-all dispatcher's wait at EP 1:

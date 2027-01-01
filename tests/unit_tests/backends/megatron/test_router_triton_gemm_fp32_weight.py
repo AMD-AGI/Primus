@@ -82,17 +82,29 @@ def test_tiled_forward_is_bitwise_one_tile_of_all_experts(monkeypatch, tokens):
 
 @needs_gfx1250
 @pytest.mark.parametrize("tokens", [4096, 777])
-def test_wide_dw_column_block_is_bitwise_the_default(monkeypatch, tokens):
-    # the dW partials' column block (256 experts) changes no sum: the row block and the splits fix them
+def test_tiled_backward_is_bitwise_the_default(monkeypatch, tokens):
+    # dX's loop over the experts and the dW partials' tile (256 experts) change no sum: dX sums each term over all
+    # experts in order, and dW's row block and splits fix its sums
     from primus.backends.megatron.core.extensions._triton import router_gemm
 
     x, w, g = _inputs(tokens, 8192, 256, seed=3)
     p = router_gemm.split3(w)
-    assert router_gemm._DW_G3_BLOCK_H[256] != router_gemm._dw_config(256)[1]
+    dev = torch.cuda.current_device()
+    assert router_gemm._dx_w2_tile(256, dev)[2] < 256
+    assert router_gemm._dw_g3_tile(256)[:2] != (256, router_gemm._dw_config(256)[1])
     dx, dw = router_gemm.backward_fp32_weight(g, x, p)
-    monkeypatch.setattr(router_gemm, "_DW_G3_BLOCK_H", {})
+    main = torch.full_like(w, 0.5)
+    router_gemm.backward_fp32_weight(g, x, p, main_grad=main)
+    monkeypatch.setattr(router_gemm, "_DX_W2_TILES", {})
+    monkeypatch.setattr(router_gemm, "_DW_G3_TILES", {})
+    assert router_gemm._dx_w2_tile(256, dev)[2] == 256
+    assert router_gemm._dw_g3_tile(256)[:2] == (256, router_gemm._dw_config(256)[1])
     dx0, dw0 = router_gemm.backward_fp32_weight(g, x, p)
-    assert torch.equal(dx, dx0) and torch.equal(dw.view(torch.int32), dw0.view(torch.int32))
+    main0 = torch.full_like(w, 0.5)
+    router_gemm.backward_fp32_weight(g, x, p, main_grad=main0)
+    assert torch.equal(dx.view(torch.int16), dx0.view(torch.int16))
+    assert torch.equal(dw.view(torch.int32), dw0.view(torch.int32))
+    assert torch.equal(main.view(torch.int32), main0.view(torch.int32))
 
 
 @needs_gfx1250

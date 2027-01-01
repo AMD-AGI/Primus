@@ -21,6 +21,14 @@ The global norm and clip coefficient remain device-resident. The Adam kernel
 loads the one-element norm tensor and derives the coefficient in-kernel, so the
 optimizer no longer drains the GPU pipeline through ``Tensor.item()``.
 
+With ``use_precision_aware_optimizer`` and TE's ``store_param_remainders`` (BF16 params, FP32
+``main_params_dtype``), TE keeps each FP32 master as the BF16 param plus an int16 remainder of its low 16
+bits and steps them through ``multi_tensor_adam_param_remainder``; the same kernel then rebuilds the master
+from the two, updates it in FP32 and writes both back (TE's encoding: the param is the master rounded to
+nearest with ties away from zero, not to even as the FP32-master path's BF16 copy). The master arithmetic
+is the FP32-master path's; per parameter the step moves 2 bytes less and the optimizer state holds 2
+bytes less.
+
 ``PRIMUS_FUSED_ADAM_EXPERT_GRAD_SCALE=1`` also moves DDP's expert gradient
 scaling (``expert_dp / dp`` with ``average_in_collective``, else ``1 / dp``) from
 a pass over the expert gradient buffers into the same in-register multiply. The
@@ -65,7 +73,7 @@ from primus.core.patches import PatchContext, register_patch
 from primus.core.utils.module_utils import log_rank_0
 
 _PATCH_KEY = "megatron.optimizer.te_fused_adam_clip"
-_EXTENSION_NAME = "primus_te_fused_adam_clip_v7"
+_EXTENSION_NAME = "primus_te_fused_adam_clip_v8"
 _extension = None
 
 
@@ -391,11 +399,19 @@ def _metadata_key(chunk_size: int, tensor_lists, writeback_by_param_ptr) -> tupl
     )
 
 
-def _build_metadata(chunk_size: int, tensor_lists, writeback_by_param_ptr=None):
-    if len(tensor_lists) != 4:
+def _build_metadata(chunk_size: int, tensor_lists, writeback_by_param_ptr=None, param_remainders=False):
+    """Device metadata of one Adam launch. ``param_remainders``: TE's five lists (grad, BF16 param, exp_avg,
+    exp_avg_sq, int16 remainder) instead of its four FP32-param lists."""
+    num_lists = 5 if param_remainders else 4
+    if len(tensor_lists) != num_lists:
         raise RuntimeError(
-            "PRIMUS_FUSED_ADAM_CLIP currently requires TE's four-list "
-            f"FP32 Adam path (grad, param, exp_avg, exp_avg_sq), got {len(tensor_lists)} lists"
+            "PRIMUS_FUSED_ADAM_CLIP requires TE's four-list FP32 Adam path (grad, param, exp_avg, exp_avg_sq) "
+            "or its five-list BF16 param + int16 remainder path, got "
+            f"{len(tensor_lists)} lists for the {'remainder' if param_remainders else 'FP32-param'} path"
+        )
+    if param_remainders and writeback_by_param_ptr:
+        raise RuntimeError(
+            "PRIMUS_FUSED_ADAM_BF16_WRITEBACK has no FP32 master to write back with param remainders"
         )
     num_tensors = len(tensor_lists[0])
     if num_tensors == 0 or any(len(tensors) != num_tensors for tensors in tensor_lists):
@@ -418,15 +434,18 @@ def _build_metadata(chunk_size: int, tensor_lists, writeback_by_param_ptr=None):
     writeback_by_param_ptr = writeback_by_param_ptr or {}
 
     for tensor_idx in range(num_tensors):
-        tensors = [tensor_lists[list_idx][tensor_idx] for list_idx in range(4)]
+        tensors = [tensor_lists[list_idx][tensor_idx] for list_idx in range(num_lists)]
         if any(tensor.device != device for tensor in tensors):
             raise RuntimeError("PRIMUS_FUSED_ADAM_CLIP requires one device per Adam call")
-        expected_dtypes = (grad_dtype, torch.float32, moment_dtype, moment_dtype)
+        if param_remainders:
+            expected_dtypes = (grad_dtype, torch.bfloat16, moment_dtype, moment_dtype, torch.int16)
+        else:
+            expected_dtypes = (grad_dtype, torch.float32, moment_dtype, moment_dtype)
         if any(tensor.dtype != expected for tensor, expected in zip(tensors, expected_dtypes)):
             dtypes = tuple(tensor.dtype for tensor in tensors)
             raise RuntimeError(
-                "PRIMUS_FUSED_ADAM_CLIP requires uniform FP32/BF16 gradients, FP32 "
-                "parameters, and matching FP32 or BF16 moments; tensor "
+                "PRIMUS_FUSED_ADAM_CLIP requires uniform FP32/BF16 gradients, FP32 parameters (BF16 "
+                "with int16 remainders), and matching FP32 or BF16 moments; tensor "
                 f"{tensor_idx} has dtypes {dtypes}"
             )
         if any(not tensor.is_contiguous() for tensor in tensors):
@@ -443,7 +462,8 @@ def _build_metadata(chunk_size: int, tensor_lists, writeback_by_param_ptr=None):
             if not writeback.is_contiguous() or writeback.numel() != tensors[1].numel():
                 raise RuntimeError("PRIMUS_FUSED_ADAM_BF16_WRITEBACK received an incompatible destination")
         addresses.extend(tensor.data_ptr() for tensor in tensors)
-        addresses.append(0 if writeback is None else writeback.data_ptr())
+        if not param_remainders:
+            addresses.append(0 if writeback is None else writeback.data_ptr())
         numel = tensors[0].numel()
         sizes.append(numel)
         chunk_offsets.append(total_chunks)
@@ -459,6 +479,7 @@ def _build_metadata(chunk_size: int, tensor_lists, writeback_by_param_ptr=None):
         total_chunks,
         0 if moment_dtype == torch.float32 else 1,
         0 if grad_dtype == torch.float32 else 1,
+        1 if param_remainders else 0,
     )
 
 
@@ -525,6 +546,9 @@ def _prepare_bf16_writeback(distributed_optimizer, fused_adam_type) -> None:
     if distributed_optimizer.ddp_config.use_megatron_fsdp:
         raise RuntimeError("PRIMUS_FUSED_ADAM_BF16_WRITEBACK does not support Megatron FSDP")
     if distributed_optimizer.config.use_precision_aware_optimizer_no_fp8_or_ds_fp8:
+        if getattr(distributed_optimizer.optimizer, "store_param_remainders", False):
+            # the remainder Adam updates the BF16 params themselves
+            return
         raise RuntimeError("PRIMUS_FUSED_ADAM_BF16_WRITEBACK requires separate FP32 master parameters")
 
     inner_optimizer = distributed_optimizer.optimizer
@@ -597,18 +621,6 @@ def _copy_only_fp32_model_groups(distributed_optimizer) -> None:
             shard_model_param.copy_(shard_main_param)
 
 
-def _reject_param_remainders(inner_optimizer) -> None:
-    # TE then steps the BF16 params through multi_tensor_adam_param_remainder, which this patch does
-    # not replace, so the deferred clip would never be applied.
-    if getattr(inner_optimizer, "store_param_remainders", False):
-        raise RuntimeError(
-            "PRIMUS_FUSED_ADAM_CLIP replaces TE's FP32-param Adam only, but this FusedAdam keeps its FP32 "
-            "masters as BF16 params with int16 remainders (store_param_remainders, set by "
-            "use_precision_aware_optimizer); set PRIMUS_FUSED_ADAM_MCORE_MASTER=1 to keep Megatron's FP32 "
-            "masters, or PRIMUS_FUSED_ADAM_CLIP=0"
-        )
-
-
 def _chained_step_with_device_clip(optimizer, fused_adam_type):
     """Run ChainedOptimizer.step while deferring clipping to each fused Adam."""
 
@@ -654,7 +666,6 @@ def _chained_step_with_device_clip(optimizer, fused_adam_type):
                 "PRIMUS_FUSED_ADAM_CLIP requires Transformer Engine FusedAdam, got "
                 f"{type(inner_optimizer).__module__}.{type(inner_optimizer).__name__}"
             )
-        _reject_param_remainders(inner_optimizer)
         inner_optimizer._primus_clip_norm = grad_norm
         inner_optimizer._primus_clip_max_norm = float(child_optimizer.config.clip_grad)
         inner_optimizer._primus_grad_prescale = _grad_prescale(child_optimizer) * token_scale
@@ -731,9 +742,9 @@ def _install_patch() -> None:
         self._primus_bf16_writeback_by_param_ptr = {}
         self._primus_bf16_writeback_tensors = []
 
-        def fused_multi_tensor_adam(
+        def launch(
+            param_remainders,
             chunk_size,
-            noop_flag,
             tensor_lists,
             lr,
             beta1,
@@ -744,12 +755,11 @@ def _install_patch() -> None:
             bias_correction,
             weight_decay,
         ):
-            del noop_flag
-            writeback_by_param_ptr = self._primus_bf16_writeback_by_param_ptr
-            key = _metadata_key(chunk_size, tensor_lists, writeback_by_param_ptr)
+            writeback_by_param_ptr = {} if param_remainders else self._primus_bf16_writeback_by_param_ptr
+            key = (param_remainders, _metadata_key(chunk_size, tensor_lists, writeback_by_param_ptr))
             metadata = self._primus_adam_metadata_cache.get(key)
             if metadata is None:
-                metadata = _build_metadata(chunk_size, tensor_lists, writeback_by_param_ptr)
+                metadata = _build_metadata(chunk_size, tensor_lists, writeback_by_param_ptr, param_remainders)
                 self._primus_adam_metadata_cache[key] = metadata
             (
                 addresses,
@@ -759,6 +769,7 @@ def _install_patch() -> None:
                 total_chunks,
                 moment_dtype,
                 grad_dtype,
+                param_remainder,
             ) = metadata
             if self._primus_clip_norm is None:
                 raise RuntimeError("PRIMUS_FUSED_ADAM_CLIP did not receive a device gradient norm")
@@ -779,14 +790,24 @@ def _install_patch() -> None:
                 float(weight_decay),
                 int(moment_dtype),
                 int(grad_dtype),
+                int(param_remainder),
                 self._primus_clip_norm,
                 float(self._primus_clip_max_norm),
                 float(self._primus_grad_prescale),
             )
 
-        # FusedAdam.step calls this attribute through TE's existing
+        def fused_multi_tensor_adam(chunk_size, noop_flag, tensor_lists, *hyperparameters):
+            del noop_flag
+            launch(False, chunk_size, tensor_lists, *hyperparameters)
+
+        def fused_multi_tensor_adam_param_remainder(chunk_size, noop_flag, tensor_lists, *hyperparameters):
+            del noop_flag
+            launch(True, chunk_size, tensor_lists, *hyperparameters)
+
+        # FusedAdam.step calls these attributes through TE's existing
         # multi_tensor_applier, so all Python-side grouping remains unchanged.
         self.multi_tensor_adam = fused_multi_tensor_adam
+        self.multi_tensor_adam_param_remainder = fused_multi_tensor_adam_param_remainder
 
     @wraps(original_adam_step)
     def patched_adam_step(self, closure=None, grad_scaler=None):
@@ -872,7 +893,6 @@ def _install_patch() -> None:
                 "PRIMUS_FUSED_ADAM_CLIP requires Transformer Engine FusedAdam, got "
                 f"{type(inner_optimizer).__module__}.{type(inner_optimizer).__name__}"
             )
-        _reject_param_remainders(inner_optimizer)
         inner_optimizer._primus_clip_norm = grad_norm
         inner_optimizer._primus_clip_max_norm = float(clip_grad)
         inner_optimizer._primus_grad_prescale = _grad_prescale(self)

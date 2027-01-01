@@ -64,7 +64,50 @@ __device__ __forceinline__ uint2 pack_bf16x4(const float* values) {
   return {words[0], words[1]};
 }
 
-template <bool AdamW, typename MomentT, typename GradT>
+// FP32 master weights stored as their BF16 parameter plus the low 16 bits (TE's multi_tensor_adam_param_remainder
+// encoding): the BF16 parameter is the master rounded to nearest with ties away from zero, so a remainder with its top
+// bit set marks a parameter rounded up in magnitude.
+__device__ __forceinline__ float join_param_remainder(uint16_t param, uint16_t remainder) {
+  uint32_t high = param;
+  if (remainder & UINT16_C(0x8000)) --high;
+  return __uint_as_float((high << 16) | remainder);
+}
+
+__device__ __forceinline__ void split_param_remainder(float master, uint16_t& param, uint16_t& remainder) {
+  const uint32_t bits = __float_as_uint(master);
+  remainder = static_cast<uint16_t>(bits);
+  param = static_cast<uint16_t>((bits >> 16) + ((remainder & UINT16_C(0x8000)) ? 1 : 0));
+}
+
+__device__ __forceinline__ void join_param_remainder_x4(const uint2& param, const uint2& remainder, float* values) {
+  const uint32_t params[2] = {param.x, param.y};
+  const uint32_t remainders[2] = {remainder.x, remainder.y};
+#pragma unroll
+  for (int j = 0; j < 2; ++j) {
+    values[j * 2] = join_param_remainder(static_cast<uint16_t>(params[j]), static_cast<uint16_t>(remainders[j]));
+    values[j * 2 + 1] = join_param_remainder(static_cast<uint16_t>(params[j] >> 16),
+                                             static_cast<uint16_t>(remainders[j] >> 16));
+  }
+}
+
+__device__ __forceinline__ void split_param_remainder_x4(const float* values, uint2& param, uint2& remainder) {
+  uint32_t params[2];
+  uint32_t remainders[2];
+#pragma unroll
+  for (int j = 0; j < 2; ++j) {
+    uint16_t p0, r0, p1, r1;
+    split_param_remainder(values[j * 2], p0, r0);
+    split_param_remainder(values[j * 2 + 1], p1, r1);
+    params[j] = static_cast<uint32_t>(p0) | (static_cast<uint32_t>(p1) << 16);
+    remainders[j] = static_cast<uint32_t>(r0) | (static_cast<uint32_t>(r1) << 16);
+  }
+  param = {params[0], params[1]};
+  remainder = {remainders[0], remainders[1]};
+}
+
+// ParamRemainder: the operands are (grad, BF16 param, exp_avg, exp_avg_sq, int16 remainder) and the FP32 master is
+// rebuilt from the param and remainder; otherwise (grad, FP32 master, exp_avg, exp_avg_sq, optional BF16 copy).
+template <bool AdamW, typename MomentT, typename GradT, bool ParamRemainder>
 __global__ __launch_bounds__(kBlockSize) void fused_adam_clip_kernel(
     int chunk_size,
     const int64_t* __restrict__ addresses,
@@ -91,19 +134,25 @@ __global__ __launch_bounds__(kBlockSize) void fused_adam_clip_kernel(
       reinterpret_cast<GradT*>(addresses[tensor_idx * 5 + 0]);
   float* __restrict__ param =
       reinterpret_cast<float*>(addresses[tensor_idx * 5 + 1]);
+  uint16_t* __restrict__ param_bf16 =
+      reinterpret_cast<uint16_t*>(addresses[tensor_idx * 5 + 1]);
   MomentT* __restrict__ exp_avg =
       reinterpret_cast<MomentT*>(addresses[tensor_idx * 5 + 2]);
   MomentT* __restrict__ exp_avg_sq =
       reinterpret_cast<MomentT*>(addresses[tensor_idx * 5 + 3]);
   c10::BFloat16* __restrict__ model_param =
       reinterpret_cast<c10::BFloat16*>(addresses[tensor_idx * 5 + 4]);
+  uint16_t* __restrict__ remainder =
+      reinterpret_cast<uint16_t*>(addresses[tensor_idx * 5 + 4]);
 
   const int64_t elem_offset = static_cast<int64_t>(chunk_idx) * chunk_size;
   grad += elem_offset;
   param += elem_offset;
+  param_bf16 += elem_offset;
   exp_avg += elem_offset;
   exp_avg_sq += elem_offset;
   if (model_param != nullptr) model_param += elem_offset;
+  remainder += elem_offset;
   const int n_this = static_cast<int>(
       min(sizes[tensor_idx] - elem_offset, static_cast<int64_t>(chunk_size)));
   // Optimizer shards can be views at any element offset of a flat buffer; the 16-byte vector path needs every
@@ -137,8 +186,12 @@ __global__ __launch_bounds__(kBlockSize) void fused_adam_clip_kernel(
       const int i = base + s * blockDim.x * 4;
       vectorized[s] = aligned && i + 4 <= n_this;
       if (vectorized[s]) {
-        const float4 p0 = load_f4(param + i);
-        p[s * 4 + 0] = p0.x; p[s * 4 + 1] = p0.y; p[s * 4 + 2] = p0.z; p[s * 4 + 3] = p0.w;
+        if constexpr (ParamRemainder) {
+          join_param_remainder_x4(load_u2(param_bf16 + i), load_u2(remainder + i), p + s * 4);
+        } else {
+          const float4 p0 = load_f4(param + i);
+          p[s * 4 + 0] = p0.x; p[s * 4 + 1] = p0.y; p[s * 4 + 2] = p0.z; p[s * 4 + 3] = p0.w;
+        }
         if constexpr (std::is_same_v<GradT, float>) {
           const float4 g0 = load_f4(grad + i);
           g[s * 4 + 0] = g0.x; g[s * 4 + 1] = g0.y; g[s * 4 + 2] = g0.z; g[s * 4 + 3] = g0.w;
@@ -159,7 +212,11 @@ __global__ __launch_bounds__(kBlockSize) void fused_adam_clip_kernel(
         for (int j = 0; j < 4; ++j) {
           if (i + j < n_this) {
             g[s * 4 + j] = grad[i + j];
-            p[s * 4 + j] = param[i + j];
+            if constexpr (ParamRemainder) {
+              p[s * 4 + j] = join_param_remainder(param_bf16[i + j], remainder[i + j]);
+            } else {
+              p[s * 4 + j] = param[i + j];
+            }
             m[s * 4 + j] = exp_avg[i + j];
             v[s * 4 + j] = exp_avg_sq[i + j];
           }
@@ -185,7 +242,14 @@ __global__ __launch_bounds__(kBlockSize) void fused_adam_clip_kernel(
     for (int s = 0; s < kPacks; ++s) {
       const int i = base + s * blockDim.x * 4;
       if (vectorized[s]) {
-        store_f4(param + i, p[s * 4 + 0], p[s * 4 + 1], p[s * 4 + 2], p[s * 4 + 3]);
+        if constexpr (ParamRemainder) {
+          uint2 param_out, remainder_out;
+          split_param_remainder_x4(p + s * 4, param_out, remainder_out);
+          store_u2(param_bf16 + i, param_out);
+          store_u2(remainder + i, remainder_out);
+        } else {
+          store_f4(param + i, p[s * 4 + 0], p[s * 4 + 1], p[s * 4 + 2], p[s * 4 + 3]);
+        }
         if constexpr (std::is_same_v<MomentT, float>) {
           store_f4(exp_avg + i, m[s * 4 + 0], m[s * 4 + 1], m[s * 4 + 2], m[s * 4 + 3]);
           store_f4(exp_avg_sq + i, v[s * 4 + 0], v[s * 4 + 1], v[s * 4 + 2], v[s * 4 + 3]);
@@ -193,15 +257,19 @@ __global__ __launch_bounds__(kBlockSize) void fused_adam_clip_kernel(
           store_u2(exp_avg + i, pack_bf16x4(m + s * 4));
           store_u2(exp_avg_sq + i, pack_bf16x4(v + s * 4));
         }
-        if (model_param != nullptr) store_u2(model_param + i, pack_bf16x4(p + s * 4));
+        if (!ParamRemainder && model_param != nullptr) store_u2(model_param + i, pack_bf16x4(p + s * 4));
       } else {
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
           if (i + j < n_this) {
-            param[i + j] = p[s * 4 + j];
+            if constexpr (ParamRemainder) {
+              split_param_remainder(p[s * 4 + j], param_bf16[i + j], remainder[i + j]);
+            } else {
+              param[i + j] = p[s * 4 + j];
+              if (model_param != nullptr) model_param[i + j] = static_cast<c10::BFloat16>(p[s * 4 + j]);
+            }
             exp_avg[i + j] = m[s * 4 + j];
             exp_avg_sq[i + j] = v[s * 4 + j];
-            if (model_param != nullptr) model_param[i + j] = static_cast<c10::BFloat16>(p[s * 4 + j]);
           }
         }
       }
@@ -226,6 +294,7 @@ void fused_adam_clip(
     double weight_decay,
     int moment_dtype,
     int grad_dtype,
+    int param_remainder,
     torch::Tensor grad_norm,
     double max_norm,
     double grad_prescale) {
@@ -247,6 +316,8 @@ void fused_adam_clip(
               "fused_adam_clip moment dtype must be 0 (FP32) or 1 (BF16)");
   TORCH_CHECK(grad_dtype == 0 || grad_dtype == 1,
               "fused_adam_clip gradient dtype must be 0 (FP32) or 1 (BF16)");
+  TORCH_CHECK(param_remainder == 0 || param_remainder == 1,
+              "fused_adam_clip param_remainder must be 0 (FP32 master) or 1 (BF16 param + int16 remainder)");
 
   float correction1 = 1.0f;
   float correction2 = 1.0f;
@@ -258,8 +329,8 @@ void fused_adam_clip(
   const float beta2_corr_inv = 1.0f / correction2;
   auto stream = at::cuda::getCurrentCUDAStream();
 
-#define LAUNCH(ADAMW, MOMENT_T, GRAD_T) \
-  fused_adam_clip_kernel<ADAMW, MOMENT_T, GRAD_T> \
+#define LAUNCH(ADAMW, MOMENT_T, GRAD_T, REMAINDER) \
+  fused_adam_clip_kernel<ADAMW, MOMENT_T, GRAD_T, REMAINDER> \
       <<<total_chunks, kBlockSize, 0, stream>>>( \
       chunk_size, addresses.data_ptr<int64_t>(), sizes.data_ptr<int64_t>(), \
       block_to_tensor.data_ptr<int>(), chunk_offsets.data_ptr<int>(), total_chunks, \
@@ -267,23 +338,30 @@ void fused_adam_clip(
       beta2_corr_inv, static_cast<float>(epsilon), static_cast<float>(lr), \
       static_cast<float>(weight_decay), grad_norm.data_ptr<float>(), \
       static_cast<float>(max_norm), static_cast<float>(grad_prescale))
-  if (mode == 1 && moment_dtype == 0 && grad_dtype == 0) {
-    LAUNCH(true, float, float);
-  } else if (mode == 1 && moment_dtype == 0) {
-    LAUNCH(true, float, c10::BFloat16);
-  } else if (mode == 1 && grad_dtype == 0) {
-    LAUNCH(true, c10::BFloat16, float);
-  } else if (mode == 1) {
-    LAUNCH(true, c10::BFloat16, c10::BFloat16);
-  } else if (moment_dtype == 0 && grad_dtype == 0) {
-    LAUNCH(false, float, float);
-  } else if (moment_dtype == 0) {
-    LAUNCH(false, float, c10::BFloat16);
-  } else if (grad_dtype == 0) {
-    LAUNCH(false, c10::BFloat16, float);
-  } else {
-    LAUNCH(false, c10::BFloat16, c10::BFloat16);
+#define LAUNCH_DTYPES(REMAINDER) \
+  if (mode == 1 && moment_dtype == 0 && grad_dtype == 0) { \
+    LAUNCH(true, float, float, REMAINDER); \
+  } else if (mode == 1 && moment_dtype == 0) { \
+    LAUNCH(true, float, c10::BFloat16, REMAINDER); \
+  } else if (mode == 1 && grad_dtype == 0) { \
+    LAUNCH(true, c10::BFloat16, float, REMAINDER); \
+  } else if (mode == 1) { \
+    LAUNCH(true, c10::BFloat16, c10::BFloat16, REMAINDER); \
+  } else if (moment_dtype == 0 && grad_dtype == 0) { \
+    LAUNCH(false, float, float, REMAINDER); \
+  } else if (moment_dtype == 0) { \
+    LAUNCH(false, float, c10::BFloat16, REMAINDER); \
+  } else if (grad_dtype == 0) { \
+    LAUNCH(false, c10::BFloat16, float, REMAINDER); \
+  } else { \
+    LAUNCH(false, c10::BFloat16, c10::BFloat16, REMAINDER); \
   }
+  if (param_remainder == 1) {
+    LAUNCH_DTYPES(true)
+  } else {
+    LAUNCH_DTYPES(false)
+  }
+#undef LAUNCH_DTYPES
 #undef LAUNCH
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }

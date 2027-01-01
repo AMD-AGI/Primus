@@ -421,26 +421,44 @@ def _router_fwd_w3_kernel(
     tl.store(O + rm[:, None] * som + rn[None, :], acc, mask=mmask[:, None])
 
 
+@triton.jit
+def _router_dx_w2_term(acc, G, W, rm, rh, mmask, sgm, swn, N: tl.constexpr, BLOCK_N: tl.constexpr):
+    rn = tl.arange(0, BLOCK_N)
+    for n0 in range(0, N, BLOCK_N):
+        g = tl.load(G + rm[:, None] * sgm + (n0 + rn)[None, :], mask=mmask[:, None], other=0.0)
+        acc += tl.dot(g, tl.load(W + (n0 + rn)[:, None] * swn + rh[None, :]))
+    return acc
+
+
 @direct_launch
 @triton.jit
 def _router_dx_w2_kernel(
-    G1, G2, W1, W2, DX, M, sgm, swn, sdm, N: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_H: tl.constexpr
+    G1,
+    G2,
+    W1,
+    W2,
+    DX,
+    M,
+    sgm,
+    swn,
+    sdm,
+    N: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+    BLOCK_N: tl.constexpr,
 ):
-    """DX[M, H] (bf16) = G1 W1 + G1 W2 + G2 W1 (G: the fp32 dlogits' pieces, W: the fp32 weight's)."""
+    """DX[M, H] (bf16) = G1 W1 + G1 W2 + G2 W1 (G: the fp32 dlogits' pieces, W: the fp32 weight's), each term summed
+    over the experts in BLOCK_N steps into one accumulator, term after term: the order of one dot over all N.
+    """
     pid_m = tl.program_id(0)
     pid_h = tl.program_id(1)
     rm = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
     rh = pid_h * BLOCK_H + tl.arange(0, BLOCK_H)
-    rn = tl.arange(0, N)
     mmask = rm < M
-    go = rm[:, None] * sgm + rn[None, :]
-    g1 = tl.load(G1 + go, mask=mmask[:, None], other=0.0)
-    g2 = tl.load(G2 + go, mask=mmask[:, None], other=0.0)
-    wo = rn[:, None] * swn + rh[None, :]
-    w1 = tl.load(W1 + wo)
-    acc = tl.dot(g1, w1)
-    acc += tl.dot(g1, tl.load(W2 + wo))
-    acc += tl.dot(g2, w1)
+    acc = tl.zeros((BLOCK_M, BLOCK_H), dtype=tl.float32)
+    acc = _router_dx_w2_term(acc, G1, W1, rm, rh, mmask, sgm, swn, N, BLOCK_N)
+    acc = _router_dx_w2_term(acc, G1, W2, rm, rh, mmask, sgm, swn, N, BLOCK_N)
+    acc = _router_dx_w2_term(acc, G2, W1, rm, rh, mmask, sgm, swn, N, BLOCK_N)
     tl.store(DX + rm[:, None] * sdm + rh[None, :], acc.to(tl.bfloat16), mask=mmask[:, None])
 
 
@@ -456,17 +474,18 @@ def _router_dw_g3_kernel(
     sxm,
     sps,
     spn,
-    N: tl.constexpr,
     M_PER_SPLIT,
+    BLOCK_N: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_H: tl.constexpr,
 ):
-    """P[s, N, H] (fp32) = (G1 + G2 + G3)[rows of split s, N]^T @ X[rows of split s, H]."""
+    """P[s, N, H] (fp32) = (G1 + G2 + G3)[rows of split s, N]^T @ X[rows of split s, H], one BLOCK_N x BLOCK_H tile
+    per program."""
     pid_h = tl.program_id(0)
     pid_s = tl.program_id(1)
-    rn = tl.arange(0, N)
+    rn = tl.program_id(2) * BLOCK_N + tl.arange(0, BLOCK_N)
     rh = pid_h * BLOCK_H + tl.arange(0, BLOCK_H)
-    acc = tl.zeros((N, BLOCK_H), dtype=tl.float32)
+    acc = tl.zeros((BLOCK_N, BLOCK_H), dtype=tl.float32)
     m_start = pid_s * M_PER_SPLIT
     for m0 in range(m_start, m_start + M_PER_SPLIT, BLOCK_M):
         rm = m0 + tl.arange(0, BLOCK_M)
@@ -574,19 +593,32 @@ def forward_fp32_weight(x: torch.Tensor, w_pieces: torch.Tensor) -> torch.Tensor
     return out
 
 
-# The three-piece dW partials' column block by expert count, where a wider one was faster (gfx1250, 4096 tokens x
-# 8192 hidden, 256 experts: -25%). The row block and the split count (_dw_config) fix each sum; the column block
-# does not change it.
-_DW_G3_BLOCK_H = {256: 128}
+# The three-piece dW partials' (BLOCK_N, BLOCK_H, launch kwargs) by expert count, where a tile of part of the
+# experts, pipelined, was faster (gfx1250, 256 experts: -25% at 4096 tokens x 8192 hidden for BLOCK_H 128, then
+# -21% at 12288 tokens for the expert tile and three stages). The row block and the split count (_dw_config) fix
+# each sum; the tile does not change it.
+_DW_G3_TILES = {256: (128, 128, {"num_warps": 4, "num_stages": 3})}
+
+# The three-piece dX's (BLOCK_M, BLOCK_H, BLOCK_N, launch kwargs) by expert count, where stepping over the experts
+# in a pipelined loop was faster than holding all of them (gfx1250, 256 experts x 8192 hidden: -20% at 12288 tokens).
+_DX_W2_TILES = {256: (128, 128, 64, {"num_warps": 4, "num_stages": 3})}
 
 
 def _dx_w2_tile(n: int, device: int):
-    """(BLOCK_M, BLOCK_H) of the gfx1250 dX kernel: the widest tile whose operands (g's two pieces, W's two) fit
-    in LDS."""
+    """(BLOCK_M, BLOCK_H, BLOCK_N, launch kwargs) of the gfx1250 dX kernel: the tile of ``_DX_W2_TILES``, else the
+    widest tile whose operands (g's two pieces, W's two, all ``n`` experts) fit in LDS."""
+    if n in _DX_W2_TILES:
+        return _DX_W2_TILES[n]
     for block_m, block_h in _DX_TILES:
         if 4 * (block_m + block_h) * n <= _lds_bytes(device):
-            return block_m, block_h
-    return _DX_TILES[-1]
+            return block_m, block_h, n, {"num_warps": _DX_WARPS}
+    return _DX_TILES[-1] + (n, {"num_warps": _DX_WARPS})
+
+
+def _dw_g3_tile(n: int):
+    """(BLOCK_N, BLOCK_H, launch kwargs) of the three-piece dW partials for ``n`` experts."""
+    _, block_h, _, warps = _dw_config(n)
+    return _DW_G3_TILES.get(n, (n, block_h, {"num_warps": warps}))
 
 
 def backward_fp32_weight(g: torch.Tensor, x: torch.Tensor, w_pieces: torch.Tensor, main_grad=None):
@@ -599,7 +631,7 @@ def backward_fp32_weight(g: torch.Tensor, x: torch.Tensor, w_pieces: torch.Tenso
     k = w_pieces.shape[2]
     gp = split3(g)
     dx = torch.empty(m, k, dtype=torch.bfloat16, device=g.device)
-    block_m, block_h = _dx_w2_tile(n, g.device.index)
+    block_m, block_h, block_n, launch = _dx_w2_tile(n, g.device.index)
     _router_dx_w2_kernel[(triton.cdiv(m, block_m), k // block_h)](
         gp[0],
         gp[1],
@@ -613,13 +645,14 @@ def backward_fp32_weight(g: torch.Tensor, x: torch.Tensor, w_pieces: torch.Tenso
         N=n,
         BLOCK_M=block_m,
         BLOCK_H=block_h,
-        num_warps=_DX_WARPS,
+        BLOCK_N=block_n,
+        **launch,
     )
-    dw_block_m, dw_block_h, splits, warps = _dw_config(n)
-    dw_block_h = _DW_G3_BLOCK_H.get(n, dw_block_h)
+    dw_block_m, _, splits, _ = _dw_config(n)
+    dw_block_n, dw_block_h, dw_launch = _dw_g3_tile(n)
     per = triton.cdiv(triton.cdiv(m, splits), dw_block_m) * dw_block_m
     p = torch.empty(splits, n, k, dtype=torch.float32, device=g.device)
-    _router_dw_g3_kernel[(k // dw_block_h, splits)](
+    _router_dw_g3_kernel[(k // dw_block_h, splits, n // dw_block_n)](
         gp[0],
         gp[1],
         gp[2],
@@ -630,11 +663,11 @@ def backward_fp32_weight(g: torch.Tensor, x: torch.Tensor, w_pieces: torch.Tenso
         x.stride(0),
         p.stride(0),
         p.stride(1),
-        N=n,
         M_PER_SPLIT=per,
+        BLOCK_N=dw_block_n,
         BLOCK_M=dw_block_m,
         BLOCK_H=dw_block_h,
-        num_warps=warps,
+        **dw_launch,
     )
     accum = main_grad is not None
     dw = main_grad if accum else torch.empty(n, k, dtype=torch.float32, device=g.device)
