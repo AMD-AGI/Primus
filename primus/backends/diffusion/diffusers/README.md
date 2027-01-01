@@ -540,7 +540,7 @@ instead of ignoring them.
 The reader refuses a caption that is not a string (a `null` would be encoded as the prompt "None"), naming the line and file.
 Captions are matched to files by base name: two captions with the same base name are refused, and files and captions without a partner are
 not used and logged with both counts. Its resume fingerprint hashes the names and captions of every file it uses, so a resume on changed captions or other files is refused (a file
-replaced under the same name is not detected: the pixels are not hashed).
+replaced under the same name is not detected: the pixels are not hashed, so the resume continues on the new pixels; keep the files of a run as they are, or rename a replaced file).
 
 ## Samplers, DPO and weight export
 

@@ -78,7 +78,8 @@ reach the text encoder as the prompt "None"); a line that is not is refused with
 to files by base name, so two lines with the same base name are refused (the second would replace the first); files
 without a caption and captions without a file are not used, and the reader logs both counts. The reader's resume
 fingerprint hashes the name and the caption of every file used (not the pixels), so a state saved on other files or other
-captions is refused.
+captions is refused. A file replaced under the same name by one with other pixels is not detected: the resume
+continues on the new pixels. Keep the files of a run as they are, or give a replaced file a new name.
 
 Each route logs one INFO line when its encoders are loaded and :class:`~.online.OnlineEncodingSource` one on the first
 encode call. The in-tree Wan route does not change the options of the generic source: ``reader`` / ``vae`` /
@@ -364,7 +365,9 @@ class MediaReader:
         self.frames, self.h, self.w = int(frames), int(height), int(width)
         self.shapes = [(self.h, self.w, self.frames)] * len(names)
         digest = hashlib.sha256()
-        for name in names:  # every name and caption of the used files: a resume must see the same data
+        # every name and caption of the used files: a resume must see the same data. Not the pixels: reading and
+        # decoding every file at setup is what this source avoids, so a replaced file of the same name is not seen.
+        for name in names:
             digest.update(f"{name}\0{caps[name]}\0".encode())
         self.fingerprint = f"media:{len(names)}:{names[0]}:{names[-1]}:{digest.hexdigest()[:32]}:{self.h}x{self.w}x{self.frames}"
 

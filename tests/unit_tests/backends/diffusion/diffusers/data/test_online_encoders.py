@@ -488,6 +488,21 @@ def _media(root, names, captions):
     return encoders.MediaReader(str(root), str(root / "captions.jsonl"), 1, 16, 16)
 
 
+def test_a_file_replaced_under_the_same_name_keeps_the_media_reader_fingerprint(tmp_path):
+    """The documented limit of the resume check: names and captions are hashed, pixels are not, so a file whose pixels
+    were replaced under the same name is not detected."""
+    import numpy as np
+    from PIL import Image
+
+    names, caps = [f"c{i}.png" for i in range(3)], [f"w{i}" for i in range(3)]
+    before = _media(tmp_path / "a", names, caps)
+    old_pixels = before._load(1)
+    Image.fromarray(np.full((20, 30, 3), 200, dtype=np.uint8)).save(tmp_path / "a" / "c1.png")
+    after = encoders.MediaReader(str(tmp_path / "a"), str(tmp_path / "a" / "captions.jsonl"), 1, 16, 16)
+    assert not torch.equal(old_pixels, after._load(1))  # the pixels did change
+    assert after.fingerprint == before.fingerprint
+
+
 def test_the_media_reader_fingerprint_follows_every_name_and_caption(tmp_path, opts):
     """The fingerprint held the file count, the first and last names and the size, so a resume was accepted after every
     caption changed or after a file in the middle was renamed or replaced."""

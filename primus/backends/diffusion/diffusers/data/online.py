@@ -13,7 +13,8 @@ Contracts:
 
 * reader: ``reader.shapes`` is a list of ``(height, width, frames)``; ``reader.read(i)`` returns
   ``{"pixels": [C, T, H, W] float in [-1, 1], "prompt": str}`` (optionally ``"video_path"``); optional
-  ``reader.fingerprint`` (a string identifying the dataset; default: a hash of the shapes).
+  ``reader.fingerprint`` (a string identifying the dataset; default: a hash of the shapes, which sees neither names,
+  captions nor pixels: a reader whose data can change between a save and a resume should give one that covers them).
 * vae: ``vae.encode(pixels [B, C, T, H, W], generator=...) -> latents``. If ``encode`` takes ``generator`` it gets a
   dedicated ``torch.Generator`` seeded from ``(seed, the batch's sample indices)``: the noise draw of a stochastic
   latent sample is then reproducible after a resume and the global RNG is never touched. The latents are bit-equal
