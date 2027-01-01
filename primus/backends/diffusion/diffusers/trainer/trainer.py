@@ -416,6 +416,10 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
                     "it has no effect; set primus_diffusion_parallel.activation_checkpointing: true or remove it"
                 )
                 _LOG.warning("%s is set without activation_checkpointing: no effect", SKIP_LAST_KEY)
+
+        from primus.backends.diffusion.diffusers.distributed import fsdp as fsdp_options
+
+        fsdp_options.param_dtype_from_options()  # raises on a value other than float32 | bfloat16
         lora_on = (options.integer("primus_diffusion_lora.rank", 0) or 0) > 0
         parallelism = args.sections["parallelism"]
         ring = parallelism.get("ring_degree", 1)
@@ -472,6 +476,17 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
                     "primus_diffusion_export.lora_only: false in a LoRA run would write the untrained base weights "
                     "(the adapter is not merged); leave lora_only unset to export the adapter, or train without LoRA "
                     "for full weights"
+                )
+        if options.flag("primus_diffusion_mlperf.enable", False):
+            from primus.backends.diffusion.diffusers.distributed import (
+                fsdp as fsdp_options,
+            )
+
+            if fsdp_options.param_dtype_from_options() != "float32":
+                raise ValueError(
+                    "primus_diffusion_parallel.param_dtype: bfloat16 is not allowed in MLPerf mode: the run keeps fp32 "
+                    "master weights under bfloat16 autocast (param_dtype: float32, the default); bf16 storage runs "
+                    "without autocast"
                 )
 
     @staticmethod
@@ -547,21 +562,32 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
         device = self.device_type  # chosen with the mesh in setup()
         if device == "cuda":
             device = f"cuda:{torch.cuda.current_device()}"
+        from primus.backends.diffusion.diffusers.distributed import fsdp as fsdp_options
+
+        param_dtype = fsdp_options.param_dtype_from_options()
         # ``load`` may draw the random init from the global generators. A process starts with generators seeded at random,
         # per process and per rank: seed first, with the same seed on every rank, so the init is the same on every rank and
         # in every process
         torch.manual_seed(int(training.get("seed", 0)))
         model = self.registration.primus_cls.load(
             args.model["config"],
-            torch_dtype=torch.float32,  # fp32 masters
+            torch_dtype=getattr(torch, param_dtype),  # fp32 masters unless param_dtype: bfloat16
             **_load_kwargs(self.registration.primus_cls, device),
         )
         self._apply_profile_to_model(model)
         self._apply_sigma_window(model)
         cfg = EngineConfig.from_sections(sections, device=device)
         # primus_diffusion_precision.autocast_dtype: bf16 (default) computes in bf16 over fp32 master weights; fp32
-        # turns autocast off (fp32 compute)
-        cfg.autocast_dtype = Precision.from_options().torch_autocast_dtype()
+        # turns autocast off (fp32 compute). With bf16 storage there is nothing to cast (no autocast, as AutoModel)
+        cfg.autocast_dtype = (
+            Precision.from_options().torch_autocast_dtype() if param_dtype == "float32" else None
+        )
+        cfg.param_dtype = param_dtype
+        if param_dtype != "float32":
+            log_rank_0(
+                "[diffusers] param_dtype bfloat16: parameters, gradients and optimizer state are bf16 (no master weights, "
+                "no autocast); a throughput / parity setting, not for convergence runs"
+            )
         cfg.optimizer_impl = self.perf.value(
             perf_policy.K_IMPL
         )  # explicit optimizer.impl or the policy's (auto)
