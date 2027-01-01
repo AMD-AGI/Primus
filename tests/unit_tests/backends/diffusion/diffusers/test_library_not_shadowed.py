@@ -18,6 +18,8 @@ import pathlib
 import subprocess
 import sys
 
+import pytest
+
 ROOT = pathlib.Path(__file__).resolve().parents[5]
 PKG = ROOT / "primus" / "backends" / "diffusion" / "diffusers"
 
@@ -43,6 +45,8 @@ def test_no_sys_path_entry_exposes_a_repo_diffusers_directory():
 
 
 def test_import_diffusers_resolves_to_the_library_not_the_package():
+    # the two tests that import the library skip where there is none; the others run
+    pytest.importorskip("diffusers")
     import diffusers
 
     origin = pathlib.Path(diffusers.__file__)
@@ -70,6 +74,7 @@ def _fresh_import(cwd: pathlib.Path):
 
 
 def test_fresh_interpreter_from_the_repo_root_gets_the_library():
+    pytest.importorskip("diffusers")
     out = _fresh_import(ROOT)
     assert out.returncode == 0, out.stderr[-2000:]
     lib, pkg = (pathlib.Path(x) for x in out.stdout.split("\n")[:2])

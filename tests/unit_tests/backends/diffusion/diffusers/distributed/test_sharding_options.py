@@ -263,6 +263,8 @@ def test_dpo_objective_is_refused_with_ddp_on_several_ranks(monkeypatch):
 
 
 def test_an_rl_sampler_is_refused_by_a_ddp_engine(monkeypatch):
+    # the tiny model below is a diffusers one; the module also holds tests that need none
+    pytest.importorskip("diffusers")
     from primus.backends.diffusion.diffusers.engine import DiffusersEngine, EngineConfig
     from tests.unit_tests.backends.diffusion.diffusers.fixtures import tiny_models as tm
 
