@@ -156,6 +156,9 @@ def test_a_text_encoder_that_lacks_a_key_is_refused_by_name(tmp_path, family, ga
     message = str(err.value)
     assert f"'{key}'" in message and "'text_encoder'" in message and str(tmp_path) in message
     assert _TEXT_ENCODERS[family]["text_encoder"] in message
+    # the remedy names the option that the text encoder comes from, not the transformer's (load_pretrained_strict's own)
+    assert "primus_diffusion_generate.pipeline_path" in message
+    assert "load_from_pretrained_path" not in message and "transformer checkpoint" not in message
 
 
 @pytest.mark.parametrize("family", ["flux", "wan"])

@@ -28,7 +28,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import torch
 
 from primus.backends.diffusion.diffusers import options
-from primus.backends.diffusion.diffusers.generate.config import GenerateConfig
+from primus.backends.diffusion.diffusers.generate.config import SECTION, GenerateConfig
 from primus.backends.diffusion.diffusers.samplers.config import (
     SECTION as SAMPLER_SECTION,
 )
@@ -322,10 +322,6 @@ def load_stock_pipeline(family: str, path: str, dtype: str, device: str, vae_onl
     (and only logs it), so the prompts would be encoded by weights other than the ones that were asked for."""
     from transformers import CLIPTextModel, T5EncoderModel, UMT5EncoderModel
 
-    from primus.backends.diffusion.diffusers.models._loading import (
-        load_pretrained_strict,
-    )
-
     if family == "flux":
         from diffusers import FluxPipeline as Pipe
 
@@ -336,12 +332,31 @@ def load_stock_pipeline(family: str, path: str, dtype: str, device: str, vae_onl
         encoders = {"text_encoder": UMT5EncoderModel}
     torch_dtype = getattr(torch, dtype)
     loaded = {
-        name: None if vae_only else load_pretrained_strict(cls, path, subfolder=name, torch_dtype=torch_dtype)
+        name: None if vae_only else _load_text_encoder(cls, path, name, torch_dtype)
         for name, cls in encoders.items()
     }
     pipe = Pipe.from_pretrained(path, transformer=None, torch_dtype=torch_dtype, **loaded)
     _refuse_meta_tensors(pipe, path)
     return pipe.to(device)
+
+
+def _load_text_encoder(model_cls: Any, path: str, name: str, torch_dtype: torch.dtype) -> Any:
+    """One text encoder of the stock pipeline through :func:`load_pretrained_strict`, with the remedy of this caller: the
+    strict loader's own message sends the user to the transformer checkpoint (``model_path``), and a text encoder comes
+    from ``pipeline_path``. The refusal and its key list are kept."""
+    from primus.backends.diffusion.diffusers.models._loading import (
+        load_pretrained_strict,
+    )
+
+    try:
+        return load_pretrained_strict(model_cls, path, subfolder=name, torch_dtype=torch_dtype)
+    except ValueError as err:
+        detail = str(err).split(" The model would run with", 1)[0]  # the strict loader's remedy follows this
+        raise ValueError(
+            f"{detail} The {name} of the stock pipeline would run with uninitialised or dropped weights. Check "
+            f"{SECTION}.pipeline_path (the stock pipeline directory; model_path is the transformer): its {name!r} "
+            f"subfolder must hold a complete {model_cls.__name__} checkpoint, every shard file named in its index included."
+        ) from err
 
 
 #: how many tensor names the error of :func:`_refuse_meta_tensors` lists before it says "and N more"
