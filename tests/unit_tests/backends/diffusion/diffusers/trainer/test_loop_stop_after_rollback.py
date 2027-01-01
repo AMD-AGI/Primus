@@ -343,6 +343,16 @@ def test_unsettled_resaves_names_what_settle_puts_in_place_and_changes_nothing(t
     assert retention.unsettled_resaves(str(tmp_path / "missing")) == []
 
 
+def test_settle_keeps_the_name_as_written_so_a_zero_padded_re_save_cannot_collide(tmp_path):
+    """``step_04.resave`` next to a complete ``step_4``: the check looks for ``step_04``, so the rename must go to
+    ``step_04`` too (it went to ``step_4``, a directory that is there, and failed)."""
+    _make(tmp_path, "step_4")
+    _make(tmp_path, "step_04.resave")
+    assert retention.settle_resaves(str(tmp_path)) == [str(tmp_path / "step_04")]
+    assert sorted(os.listdir(tmp_path)) == ["step_04", "step_4"]
+    assert (tmp_path / "step_4" / "payload").read_text() == "step_4"
+
+
 def test_settle_discards_a_re_save_that_did_not_finish(tmp_path):
     _make(tmp_path, "step_4")
     _make(tmp_path, "step_4.resave", complete=False)

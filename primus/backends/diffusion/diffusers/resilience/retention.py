@@ -115,8 +115,8 @@ def settle_resaves(output_dir: str) -> List[str]:
     if not os.path.isdir(output_dir):
         return []
     restored = []
-    for step, side in unsettled_resaves(output_dir):
-        final = os.path.join(output_dir, f"step_{step}")
+    for _, side in unsettled_resaves(output_dir):
+        final = side[: -len(".resave")]  # the name as written, the one the existence check looked at
         os.rename(side, final)
         restored.append(final)
         _LOG.warning("completed an interrupted re-save: %s is in place", final)
