@@ -63,9 +63,9 @@ class PrimusFlux2Transformer(PrimusDiffusionModel, Flux2Transformer2DModel):
     # check against the real Primus-Turbo FP8 linear passed on a tiny Klein-config model on GPUs. That check did not
     # run FP8 attention, so ``primus_diffusion_attention.backend: fp8`` is refused for this model
     # (:meth:`_refuse_fp8_attention`) although the ``fp8`` flag is declared. ``mx`` with ``mx_formats=("mxfp8",)``: MXFP8
-    # linears only. The same check through the real MXFP8 linear passed on that model; no check has run MXFP6 or MXFP4 on
-    # it, so a recipe that runs a GEMM in either is refused (``linear: mxfp4``, ``linear: mxfp6``, the MXFP4 backward of an
-    # MXFP6 linear, a group). ``tp``, ``pp``, ``varlen``: not declared.
+    # linears only. The same check through the real MXFP8 linear passed on that model; no check has run any other MX
+    # format on it, so a recipe that runs a GEMM in one is refused (for example ``linear: mxfp4``, or a group in another
+    # MX format). ``tp``, ``pp``, ``varlen``: not declared.
     capabilities = Capabilities(
         cp=True,
         fp8=True,

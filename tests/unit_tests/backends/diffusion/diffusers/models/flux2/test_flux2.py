@@ -86,7 +86,7 @@ def test_registered_and_capabilities():
 
 def test_fp8_and_mxfp8_are_declared_and_the_other_mx_formats_are_not():
     """``fp8`` (the linears) and ``mx`` with ``mx_formats=("mxfp8",)`` (MXFP8 linears only) are declared; the swaps run on
-    the model's own capabilities, and a request for MXFP4 or MXFP6 names the format and what the model declares. The
+    the model's own capabilities, and a request for another MX format names the format and what the model declares. The
     attention backend ``fp8`` is refused separately (below)."""
     registry.validate_requests(PrimusFlux2Transformer, {"fp8": True})
     registry.validate_requests(
