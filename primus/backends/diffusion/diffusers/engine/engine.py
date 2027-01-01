@@ -61,8 +61,9 @@ _LOG = logging.getLogger(__name__)
 
 def _fsync_file(path: str) -> None:
     """Flush a file that ``torch.save`` or ``json.dump`` wrote to disk. DCP syncs the shard files it writes; the small
-    files next to them (``trainer_state.pt``, ``providers_dp*.pt``, ``COMPLETE``) were not, so after a node crash a
-    ``COMPLETE`` directory could hold a truncated one."""
+    files next to them (``trainer_state.pt``, ``providers_dp*.pt``, ``COMPLETE``) were not, and neither was the
+    consolidated ``zero1_state.pt``, so after a node crash a ``COMPLETE`` directory could hold a truncated one.
+    """
     fd = os.open(path, os.O_RDONLY)
     try:
         os.fsync(fd)
@@ -1151,6 +1152,8 @@ class DiffusersEngine:
             model = get_model_state_dict(self.module, options=StateDictOptions(ignore_frozen_params=True))
             tmp = os.path.join(local_path, self.ZERO1_FILE + ".tmp")
             torch.save({"model": model, "optim": self.optimizer.state_dict()}, tmp)
+            # not a DCP shard, so nothing else syncs it; the marker must not name a truncated file
+            _fsync_file(tmp)
             os.replace(tmp, os.path.join(local_path, self.ZERO1_FILE))
 
     def _load_zero1(self, local_path: str) -> None:
