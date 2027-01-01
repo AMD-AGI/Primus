@@ -386,6 +386,15 @@ class SelectiveContext:
             + f" over {self.blocks} block(s) (0 for an enabled kind means the "
             "policy does not match the running ops: nothing is saved for it)"
         )
+        # self-attention: at least one output per checkpointed block. Not exactly one: an attention that runs one SDPA
+        # call per sample (Mochi-1) keeps one output per sample and block. Fewer means a block whose attention the
+        # policy did not see (an op it does not know, or q and k of different shapes, as in grouped-query attention)
+        if self.keep_attention and self.blocks is not None and self.kept["attention"] < self.blocks:
+            _warn(
+                f"selective AC: expected at least {self.blocks} kept attention output(s) (one per checkpointed block) "
+                f"but the first training forward kept {self.kept['attention']}: the attention of some blocks is not "
+                "seen by the policy, so it is recomputed"
+            )
         # routed FFN-up and the fused FFN-down keep exactly one output per checkpointed block, qkv three (one when
         # fused): any other count is a miss
         for kind, enabled, per_block in (

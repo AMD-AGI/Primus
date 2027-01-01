@@ -401,6 +401,68 @@ def test_first_backward_logs_how_many_outputs_were_kept(opts, monkeypatch):
     assert len(reports) == 1 and "2 self-attention" in reports[0] and "2 FFN-up" in reports[0]
 
 
+def _first_forward_warnings(monkeypatch, model):
+    """Run two backward passes (the first forward is reported when the next forward starts) and return the warnings."""
+    warnings = []
+    monkeypatch.setattr(selective_ac, "_warn", warnings.append)
+    x, ctx = data()
+    x.requires_grad_(True)
+    model(x, ctx).sum().backward()
+    model(x, ctx).sum().backward()
+    return warnings
+
+
+def test_first_forward_report_is_quiet_when_every_block_kept_one_self_attention_output(opts, monkeypatch):
+    model = build(opts, activation_checkpointing=True, keep_self_attention_outputs=True)
+    assert _first_forward_warnings(monkeypatch, model) == []
+
+
+def test_first_forward_report_warns_when_the_attention_count_is_wrong(opts, monkeypatch):
+    """A block whose attention the policy does not see (here: no fused attention op at all, the scores are written out)
+    keeps 0 outputs: the same report that warns about a wrong ``ffn_up`` / ``ffn_down`` / ``qkv`` count warns.
+    """
+
+    class PlainAttentionBlock(Block):
+        def forward(self, x, ctx):
+            q, k, v = (self._split(t) for t in self.qkv(x).chunk(3, -1))
+            scores = (q @ k.transpose(-1, -2) / q.shape[-1] ** 0.5).softmax(-1)
+            x = x + self.out((scores @ v).transpose(1, 2).reshape(x.shape))
+            return x + self.down(F.gelu(self.up(x), approximate="tanh"))
+
+    opts(activation_checkpointing=True, keep_self_attention_outputs=True)
+    toy_model = toy()
+    toy_model.blocks = torch.nn.ModuleList(PlainAttentionBlock() for _ in range(2))
+    model = fsdp.apply_activation_checkpointing(toy_model)
+    warnings = _first_forward_warnings(monkeypatch, model)
+    assert len(warnings) == 1
+    assert "expected at least 2 kept attention output(s) (one per checkpointed block)" in warnings[0]
+    assert "first training forward kept 0" in warnings[0]
+
+
+def test_first_forward_report_accepts_more_than_one_attention_output_per_block(opts, monkeypatch):
+    """An attention that runs one SDPA call per sample (Mochi-1 loops over the batch) keeps one output per sample and
+    block: not a miss."""
+
+    class PerSampleAttentionBlock(Block):
+        def forward(self, x, ctx):
+            q, k, v = (self._split(t) for t in self.qkv(x).chunk(3, -1))
+            outs = [
+                F.scaled_dot_product_attention(q[i : i + 1], k[i : i + 1], v[i : i + 1]) for i in range(2)
+            ]
+            x = x + self.out(torch.cat(outs).transpose(1, 2).reshape(x.shape))
+            return x + self.down(F.gelu(self.up(x), approximate="tanh"))
+
+    opts(activation_checkpointing=True, keep_self_attention_outputs=True)
+    toy_model = toy()
+    toy_model.blocks = torch.nn.ModuleList(PerSampleAttentionBlock() for _ in range(2))
+    assert _first_forward_warnings(monkeypatch, fsdp.apply_activation_checkpointing(toy_model)) == []
+
+
+def test_first_forward_report_does_not_check_attention_when_it_is_not_kept(opts, monkeypatch):
+    model = build(opts, activation_checkpointing=True, keep_ffn_up_outputs=True)
+    assert [w for w in _first_forward_warnings(monkeypatch, model) if "attention" in w] == []
+
+
 def test_op_lookup_is_cached(opts, monkeypatch):
     calls = []
     real = selective_ac.resolve_ops
