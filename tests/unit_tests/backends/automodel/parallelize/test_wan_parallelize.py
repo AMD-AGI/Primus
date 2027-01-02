@@ -106,6 +106,21 @@ class TestKeepSelfAttention:
         assert automodel.apply[-1]["activation_checkpointing"] is False, "parent must not wrap again"
         assert automodel.full == []
 
+    @pytest.mark.parametrize(
+        "kwargs, passed", [({}, False), ({"enable_compile": False}, False), ({"enable_compile": True}, True)]
+    )
+    def test_enable_compile_reaches_the_keep_wrapper(
+        self, automodel, set_option, monkeypatch, kwargs, passed
+    ):
+        """The context-parallel workarounds of the keep wrapper are for compiled blocks only."""
+        seen = []
+        monkeypatch.setattr(
+            wan.ac, "apply_keeping_self_attention", lambda *a, **k: seen.append(k["enable_compile"])
+        )
+        set_option("primus_wan.ac_keep_self_attention", True)
+        automodel.sidecar._apply(_model(), activation_checkpointing=True, **kwargs)
+        assert seen == [passed]
+
     def test_kept_linears_are_installed_and_their_ops_kept(self, automodel, keeps, set_option):
         from primus.backends.automodel.models.wan import kept_linear
 

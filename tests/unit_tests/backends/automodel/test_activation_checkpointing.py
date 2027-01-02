@@ -535,5 +535,279 @@ class TestSelectiveKeepsAttention:
         assert helpers._SELECTIVE_AC_MUST_SAVE_OPS == before
 
 
+def _in_thread(fn):
+    """Run ``fn`` on a new thread (which starts with no compile config overrides) and return its result.
+
+    ``fn`` returns what it saw; the assertions stay on the calling thread.
+    """
+    import threading
+
+    out = {}
+
+    def run():
+        try:
+            out["value"] = fn()
+        except Exception as exc:  # re-raised on the calling thread
+            out["error"] = exc
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    thread.join()
+    if "error" in out:
+        raise out["error"]
+    return out.get("value")
+
+
+def _compiler_config():
+    pytest.importorskip("torch")
+    import torch.compiler.config as compiler_config
+
+    if "compile_on_one_rank" not in compiler_config._config:
+        pytest.skip("this PyTorch build has no torch.compiler.config.compile_on_one_rank")
+    return compiler_config
+
+
+class TestCarriedCompileConfig:
+    """The keep policy's recompute runs on autograd's thread; it must see the training thread's compile config
+    overrides, or a guard that reads one (e.g. ``compile_on_one_rank`` when tracing a collective) recompiles there.
+    """
+
+    def test_overrides_reach_another_thread_and_are_undone_there(self):
+        import contextlib
+
+        compiler_config = _compiler_config()
+        with compiler_config.patch(compile_on_one_rank=True):
+            overrides = ac._compile_config_overrides()
+        assert overrides["torch.compiler.config"]["compile_on_one_rank"] is True
+        carried = []
+
+        def worker():
+            seen = {"before": compiler_config.compile_on_one_rank}
+            with ac._with_config_overrides(contextlib.nullcontext(), overrides, on_carry=carried.append):
+                seen["inside"] = compiler_config.compile_on_one_rank
+            seen["after"] = compiler_config.compile_on_one_rank
+            return seen
+
+        assert _in_thread(worker) == {"before": False, "inside": True, "after": False}
+        assert len(carried) == 1 and carried[0] >= 1
+
+    def test_nothing_is_patched_on_the_thread_that_already_has_the_overrides(self):
+        import contextlib
+
+        compiler_config = _compiler_config()
+        carried = []
+        with compiler_config.patch(compile_on_one_rank=True):
+            overrides = ac._compile_config_overrides()
+            with ac._with_config_overrides(contextlib.nullcontext(), overrides, on_carry=carried.append):
+                assert compiler_config.compile_on_one_rank is True
+            assert compiler_config.compile_on_one_rank is True
+        assert carried == []
+
+    def test_an_equal_value_that_is_another_object_is_not_patched_again(self):
+        """Reading a list, dict or set entry stores a copy as the thread's override, so the recompute thread's value
+        is never the training thread's object; an equal one must not be patched (and counted) at every recompute.
+        """
+        import contextlib
+        import copy
+        import importlib
+
+        _compiler_config()
+        name, key, default = next(
+            (name, key, entry.default)
+            for name, entries in ac._compile_config_vars()
+            for key, entry in importlib.import_module(name)._config.items()
+            if any(k == key for k, _ in entries) and isinstance(entry.default, (list, dict, set))
+        )
+        module = importlib.import_module(name)
+        overrides = {name: {key: copy.deepcopy(default)}}
+
+        def worker():
+            carried = []
+            with module.patch({key: copy.deepcopy(default)}):
+                with ac._with_config_overrides(contextlib.nullcontext(), overrides, on_carry=carried.append):
+                    pass
+            return carried
+
+        assert _in_thread(worker) == []
+
+    def test_an_inner_context_that_fails_to_enter_leaves_no_override_set(self):
+        compiler_config = _compiler_config()
+        overrides = {"torch.compiler.config": {"compile_on_one_rank": True}}
+
+        class FailsOnEnter:
+            def __enter__(self):
+                assert compiler_config.compile_on_one_rank is True
+                raise RuntimeError("enter failed")
+
+            def __exit__(self, *exc):
+                return False
+
+        def worker():
+            try:
+                with ac._with_config_overrides(FailsOnEnter(), overrides):
+                    pass
+            except RuntimeError as exc:
+                return str(exc), compiler_config.compile_on_one_rank
+            return None, compiler_config.compile_on_one_rank
+
+        assert _in_thread(worker) == ("enter failed", False)
+
+    def test_an_inner_context_that_fails_to_exit_still_undoes_the_overrides(self):
+        compiler_config = _compiler_config()
+        overrides = {"torch.compiler.config": {"compile_on_one_rank": True}}
+
+        class FailsOnExit:
+            def __enter__(self):
+                return "inner"
+
+            def __exit__(self, *exc):
+                raise RuntimeError("exit failed")
+
+        def worker():
+            inside = None
+            try:
+                with ac._with_config_overrides(FailsOnExit(), overrides) as entered:
+                    inside = (entered, compiler_config.compile_on_one_rank)
+            except RuntimeError as exc:
+                return inside, str(exc), compiler_config.compile_on_one_rank
+            return inside, None, compiler_config.compile_on_one_rank
+
+        assert _in_thread(worker) == (("inner", True), "exit failed", False)
+
+    def test_an_on_carry_that_raises_leaves_nothing_set(self):
+        """``on_carry`` runs once the recompute context is entered; if it raises (a logging handler, say), the
+        recompute's dispatch mode and the overrides must both be gone from the thread."""
+        # First, so that the test skips without torch.
+        compiler_config = _compiler_config()
+        from torch.utils._python_dispatch import is_in_torch_dispatch_mode
+        from torch.utils.checkpoint import (
+            CheckpointPolicy,
+            create_selective_checkpoint_contexts,
+        )
+
+        overrides = {"torch.compiler.config": {"compile_on_one_rank": True}}
+        calls = []
+
+        def on_carry(count):
+            calls.append((count, compiler_config.compile_on_one_rank, is_in_torch_dispatch_mode()))
+            raise RuntimeError("on_carry failed")
+
+        def worker():
+            # SAC's own recompute context, as context_fn wraps it.
+            _, recompute_ctx = create_selective_checkpoint_contexts(
+                lambda *a, **k: CheckpointPolicy.PREFER_RECOMPUTE
+            )
+            try:
+                with ac._with_config_overrides(recompute_ctx, overrides, on_carry=on_carry):
+                    pass
+            except RuntimeError as exc:
+                error = str(exc)
+            else:
+                error = None
+            return error, compiler_config.compile_on_one_rank, is_in_torch_dispatch_mode()
+
+        assert _in_thread(worker) == ("on_carry failed", False, False)
+        # on_carry ran once, with the override set and the recompute mode entered
+        assert calls == [(1, True, True)]
+
+
+@pytest.fixture
+def stub_tuning():
+    """``CachingAutotuner.coordinate_descent_tuning`` replaced by scratch work (a clone and a zero), restored after."""
+    pytest.importorskip("torch")
+    pytest.importorskip("torch._inductor.runtime.triton_heuristics")
+    from torch._inductor.runtime.triton_heuristics import CachingAutotuner
+
+    ac.uninstall_tuning_outside_checkpoint()
+    original = CachingAutotuner.__dict__["coordinate_descent_tuning"]
+
+    def scratch(self, x):
+        return x.clone().zero_()
+
+    CachingAutotuner.coordinate_descent_tuning = scratch
+    try:
+        yield CachingAutotuner, scratch
+    finally:
+        ac.uninstall_tuning_outside_checkpoint()
+        CachingAutotuner.coordinate_descent_tuning = original
+
+
+class TestTuningOutsideCheckpoint:
+    """Inductor's runtime tuning must not reach a selective-checkpoint dispatch mode (its scratch ops would make the
+    recompute disagree with the forward), and should leave every other mode alone."""
+
+    @staticmethod
+    def _ops_seen_by_selective_checkpointing(autotuner):
+        import torch
+        from torch.utils.checkpoint import (
+            CheckpointPolicy,
+            checkpoint,
+            create_selective_checkpoint_contexts,
+        )
+
+        seen = []
+
+        def policy(ctx, func, *args, **kwargs):
+            seen.append(func)
+            return CheckpointPolicy.PREFER_RECOMPUTE
+
+        def region(x):
+            autotuner.coordinate_descent_tuning(object.__new__(autotuner), x.detach())
+            return x.sin()
+
+        x = torch.ones(4, requires_grad=True)
+        out = checkpoint(
+            region, x, use_reentrant=False, context_fn=lambda: create_selective_checkpoint_contexts(policy)
+        )
+        out.sum().backward()
+        return set(seen)
+
+    def test_tuning_is_hidden_from_selective_checkpointing(self, stub_tuning):
+        import torch
+
+        autotuner, _ = stub_tuning
+        scratch_ops = {torch.ops.aten.clone.default, torch.ops.aten.zero_.default}
+        assert scratch_ops <= self._ops_seen_by_selective_checkpointing(autotuner), "the stub must reach SAC"
+        assert ac.install_tuning_outside_checkpoint() is True
+        seen = self._ops_seen_by_selective_checkpointing(autotuner)
+        assert not scratch_ops & seen
+        assert torch.ops.aten.sin.default in seen, "the region's own ops still reach SAC"
+
+    def test_tuning_outside_a_selective_checkpoint_is_left_alone(self, stub_tuning):
+        import torch
+        from torch.utils._python_dispatch import TorchDispatchMode
+
+        autotuner, _ = stub_tuning
+
+        class Recorder(TorchDispatchMode):
+            def __init__(self):
+                super().__init__()
+                self.seen = []
+
+            def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+                self.seen.append(func)
+                return func(*args, **(kwargs or {}))
+
+        assert ac.install_tuning_outside_checkpoint() is True
+        with Recorder() as recorder:
+            autotuner.coordinate_descent_tuning(object.__new__(autotuner), torch.ones(4))
+        assert torch.ops.aten.zero_.default in recorder.seen
+
+    def test_install_wraps_once_and_uninstall_restores(self, stub_tuning):
+        autotuner, scratch = stub_tuning
+        before = {name: autotuner.__dict__.get(name) for name in ac._TUNING_METHODS}
+        assert ac.install_tuning_outside_checkpoint() is True
+        wrapped = autotuner.__dict__["coordinate_descent_tuning"]
+        assert (
+            wrapped is not scratch and wrapped.__wrapped__ is scratch and wrapped.__name__ == scratch.__name__
+        )
+        assert ac.install_tuning_outside_checkpoint() is True
+        assert (
+            autotuner.__dict__["coordinate_descent_tuning"] is wrapped
+        ), "a second install must not wrap again"
+        ac.uninstall_tuning_outside_checkpoint()
+        assert {name: autotuner.__dict__.get(name) for name in ac._TUNING_METHODS} == before
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
