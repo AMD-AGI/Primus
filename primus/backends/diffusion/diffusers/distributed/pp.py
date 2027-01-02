@@ -62,6 +62,7 @@ import torch
 from primus.backends.diffusion.diffusers import options
 from primus.backends.diffusion.diffusers.distributed.state import get_parallel_mesh
 from primus.backends.diffusion.diffusers.engine.engine import (
+    PP_LAYOUT_KEY,
     DiffusersEngine,
     _mesh_groups,
     _record_stock_class_name,
@@ -71,9 +72,6 @@ from primus.backends.diffusion.diffusers.engine.engine import (
 _LOG = logging.getLogger(__name__)
 
 PP_HOOK_ORDER = 350
-PP_LAYOUT_KEY = (
-    "pp_layout"  #: key of the layout record in the checkpoint's ``extra`` state (``trainer_state.pt``)
-)
 SECTION = "primus_diffusion_pp"
 options.declare(
     SECTION,
@@ -495,6 +493,9 @@ class PipelineEngine(DiffusersEngine):
         self._check_checkpoint_layout(local_path)
         with self._flat_optim_state():
             return super().load_checkpoint(local_path, *args, **kwargs)
+
+    def _refuse_pipeline_checkpoint(self, local_path: str, meta: Dict[str, Any]) -> None:
+        """A pipeline run loads a pipeline checkpoint: its layout is checked by :meth:`_check_checkpoint_layout`."""
 
     def _check_checkpoint_layout(self, local_path: str) -> None:
         """A PP checkpoint resumes under the same layout only (stage-local names; the optimizer groups are per stage):

@@ -57,6 +57,8 @@ from primus.backends.diffusion.diffusers.sync_free.device_metrics import (
 LORA_ORDER = LORA_SLOT
 
 _LOG = logging.getLogger(__name__)
+#: key of the pipeline layout record in a checkpoint's ``extra`` state (``trainer_state.pt``), written by a pipeline run
+PP_LAYOUT_KEY = "pp_layout"
 
 
 def _fsync_file(path: str) -> None:
@@ -1326,6 +1328,7 @@ class DiffusersEngine:
         # weights_only: these files hold tensors, numbers, strings and plain containers, so a checkpoint directory
         # written by someone else cannot unpickle code. A state provider must return the same kinds of values.
         meta = torch.load(os.path.join(local_path, "trainer_state.pt"), weights_only=True)
+        self._refuse_pipeline_checkpoint(local_path, meta)
         check = getattr(self._base_model(), "check_resume_state", None)
         if check is not None:  # a checkpoint of another expert / setting fails before any state is applied
             check(meta.get("model_runtime"))
@@ -1371,6 +1374,18 @@ class DiffusersEngine:
         self._dev_applied, self._dev_attempts, self.last_step_ok = None, 0, None
         self._compare_perf_policy(meta.get("perf_policy"))
         return meta
+
+    def _refuse_pipeline_checkpoint(self, local_path: str, meta: Dict[str, Any]) -> None:
+        """A checkpoint written by a pipeline run holds stage-local names and per-stage optimizer groups: a run
+        without a pipeline cannot load it. Refuse it with the layout message, before the distributed checkpoint load
+        fails on a key. The pipeline engine checks the layout itself."""
+        saved = (meta.get("extra") or {}).get(PP_LAYOUT_KEY)
+        if saved is not None:
+            raise ValueError(
+                f"{local_path} was written with another pipeline layout and cannot be resumed here: "
+                f"pp: checkpoint {saved.get('pp')} vs this run 1 "
+                "(a PP checkpoint resumes only under the same pp_size, block split and data-parallel size)"
+            )
 
     @staticmethod
     def _own_providers_file(local_path: str, pm: Any, meta: Dict[str, Any]) -> Optional[str]:

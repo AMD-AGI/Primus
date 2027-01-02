@@ -244,3 +244,13 @@ def test_a_stop_at_a_save_boundary_does_not_save_weights_a_late_rollback_rejects
     # the stop outranks the rollback: the run ends at the restored step and does not train on to ``steps``
     assert lp.stopped
     assert lp.step == 2
+
+
+# ------------------------------------------------------------------ a pipeline checkpoint without a pipeline
+def test_a_checkpoint_of_a_pipeline_run_is_refused_without_a_pipeline_with_the_layout_message(tmp_path):
+    eng, _ = _trained(tmp_path / "run")  # the keys match, so the load itself would not fail
+    layout = {"pp": 2, "split": [[0, 1], [2, 3]], "schedule": "1f1b", "stage_size": 2}
+    path = tmp_path / "pipeline"
+    eng.save_checkpoint(str(path), global_step=2, extra_state={"pp_layout": layout})
+    with pytest.raises(ValueError, match=r"another pipeline layout.*pp: checkpoint 2 vs this run 1"):
+        eng.load_checkpoint(str(path))
