@@ -139,6 +139,23 @@ class MuseSparkTransformerConfig(TransformerConfig):
     With the deferred TE cross entropy (``deferred_cross_entropy``) the soft-cap runs inside the cross entropy:
     the soft-capped logits are never written. Each path checks itself once against the eager one and keeps the
     eager one on a mismatch. Parsed strictly (``bool_flag``)."""
+    muse_spark_mega_moe: bool = False
+    """Run the routed experts as Primus-Turbo's Mega MoE (gfx1250, bf16): stage1 (dispatch + fc1 grouped GEMM)
+    and the post-norm stage2 (SwiGLU + fc2 grouped GEMM + ``post_expert_norm`` with the routing prob + combine),
+    on the experts' own ``linear_fc1`` / ``linear_fc2`` weights, in place of the token dispatcher and the
+    grouped MLP. The router, the latent projections and ``pre_expert_norm`` stay as they are. Needs
+    Primus-Turbo grouped GEMM experts, expert parallelism within one node and bf16 parameters. Parsed strictly
+    (``bool_flag``)."""
+    muse_spark_mega_moe_post_norm_overlap: bool = True
+    """With ``muse_spark_mega_moe``: the post-norm stage2 hides its communication in fused launches (the fc2
+    grouped GEMM with the combine; the dy dispatch, the norm's backward and the dgrad), Primus-Turbo's
+    ``post_norm_overlap``. False runs them one after another (the grouped GEMM, then the combine; the dispatch,
+    then the norm's backward and the dgrad). Same results either way. Parsed strictly (``bool_flag``)."""
+    muse_spark_mega_moe_wgrad_accum_merge: Optional[int] = None
+    """With ``muse_spark_mega_moe``: the most micro-batches the Mega MoE experts merge into one wgrad. Caps
+    Primus-Turbo's ``PRIMUS_TURBO_WGRAD_ACCUM_MERGE`` (one setting for every merged wgrad) when the Mega MoE
+    layers are built, so a config can merge more micro-batches on the other expert paths than Mega MoE's held
+    operands leave memory for. None: no cap."""
     residual_gate_init_value: float = -0.9
     """Initial value of every residual gate ``g`` for a run from random weights (a checkpoint
     load overwrites it). HF initialises ``g ~ N(0, 0.02)`` (beta = 0.5, alpha = 0.87): the
@@ -199,6 +216,49 @@ class MuseSparkTransformerConfig(TransformerConfig):
     fragile in bf16: against fp32, HF's own bf16 tower gives 13 % feature error and a median
     92 % error in the tower's parameter gradients, so training it in bf16 trains it on rounding
     noise. About 1.9B parameters: weights 4 instead of 2 bytes each."""
+    muse_spark_vision_flydsl_attention: bool = False
+    """Run the vision tower's attention on Primus-Turbo's gfx1250 FlyDSL flash attention (with
+    ``muse_spark_vision``) instead of ``scaled_dot_product_attention``: bf16 kernels, so an fp32
+    tower (``muse_spark_vision_fp32``) casts q / k / v to bf16 and the output back. A segment
+    the kernels cannot take raises; there is no fallback."""
+    muse_spark_vision_fused_attention: bool = False
+    """With ``muse_spark_vision_flydsl_attention``: everything between the vision attention's
+    QKV and output linears is one operation: one Triton launch for the QKV split and the RoPE
+    (fp32 math, rounded to bf16 once), the varlen kernels, and one launch that takes their
+    gradients back through the rotation. Megatron's split and RoPE around the kernels are about
+    twenty launches per layer and direction, and with the attention on the FlyDSL kernels the
+    tower's step is bound by the host's launch rate. Where it does not apply (Triton missing,
+    a call the tower does not make) the layer runs Megatron's ``SelfAttention`` forward."""
+
+    muse_spark_vision_bf16x3_gemm: bool = False
+    """The fp32 vision tower's linear layers (``muse_spark_vision_fp32``) run on bf16 matrix
+    cores: each fp32 GEMM of a layer's QKV / output projections and MLP, forward and backward,
+    as three bf16 GEMMs with fp32 output and accumulation over the bf16 hi + lo pieces of its
+    two operands (16 significant bits of each; a few 1e-6 relative error per GEMM, against
+    about 1e-6 for an fp32 GEMM and 2e-3 for a bf16 one), and the weight gradient summed
+    straight into the weight's fp32 ``main_grad``. gfx1250 with Primus-Turbo and the ``local``
+    linear backend; anywhere else, and in a bf16 tower, the linears run as without the flag."""
+
+    muse_spark_vision_bf16x1_backward: bool = False
+    """With ``muse_spark_vision_bf16x3_gemm``: the backward GEMMs of those linears (the input
+    and the weight gradient) from the leading bf16 pieces alone, ``g_hi W_hi`` and
+    ``g_hi^T x_hi``: one bf16 GEMM each instead of three, five GEMMs per linear instead of nine.
+    The forward keeps its three GEMMs, so the features and the loss stay the fp32 tower's; the
+    gradients carry the rounding of bf16 operands (about 1e-3 of a GEMM's result, with fp32
+    accumulation and an fp32 residual stream: between the fp32 tower and a bf16 tower). Off by
+    default: a precision / speed tier of the fp32 tower, not the fp32 tower itself."""
+
+    muse_spark_vision_lean_layers: bool = False
+    """With ``muse_spark_vision_fused_attention``: the vision layers' operations (norm, QKV
+    linear, attention, output linear, residual, norm, MLP, residual) run as one loop over the
+    built modules' weights instead of through Megatron's ``TransformerBlock`` /
+    ``TransformerLayer`` / ``SelfAttention`` / ``MLP`` / parallel-linear modules: the same
+    kernels on the same values in the same order (the same bits), without the host time
+    between them, which is what bounds the tower's forward once its attention is fast. The
+    forward pre-hooks of the linears still run (DDP's ``overlap_param_gather``). Where it does
+    not apply (dropout, recompute, offloading, CUDA graphs, tensor parallelism, the ``te``
+    backend, a replaced or hooked module, no autograd) the layers run through Megatron's
+    block."""
 
     muse_spark_vision_linear_backend: str = "local"
     """The vision tower's linears and norms: ``local`` (Megatron's column / row parallel
@@ -236,12 +296,24 @@ class MuseSparkTransformerConfig(TransformerConfig):
             "muse_spark_vision",
             "muse_spark_vision_trainable",
             "muse_spark_vision_fp32",
+            "muse_spark_vision_fused_attention",
+            "muse_spark_vision_bf16x3_gemm",
+            "muse_spark_vision_bf16x1_backward",
+            "muse_spark_vision_lean_layers",
+            "muse_spark_vision_flydsl_attention",
+            "muse_spark_mega_moe",
+            "muse_spark_mega_moe_post_norm_overlap",
             "embedding_norm",
             "window_size_is_hf_sliding_window",
         ):
             # unset (None / blank) takes the field's own default, not False
             default = self.__dataclass_fields__[name].default
             setattr(self, name, bool_flag(getattr(self, name), name, default))
+        cap = self.muse_spark_mega_moe_wgrad_accum_merge
+        if cap is not None and (isinstance(cap, bool) or not isinstance(cap, int) or cap < 1):
+            raise ValueError(
+                f"muse_spark_mega_moe_wgrad_accum_merge must be a positive integer or null, got {cap!r}"
+            )
         # the vision tower's linear backend: checked here (every rank), not only when the
         # first stage builds the tower; an unset / blank value is the default
         backend = self.muse_spark_vision_linear_backend
@@ -277,10 +349,24 @@ class MuseSparkTransformerConfig(TransformerConfig):
             self.muse_spark_vision_num_layers = parse_vision_num_layers(self.muse_spark_vision_num_layers)
         if self.muse_spark_vision_fp32 and not self.muse_spark_vision:
             raise ValueError("muse_spark_vision_fp32 needs muse_spark_vision: true (the tower is not built)")
+        if self.muse_spark_vision_flydsl_attention and not self.muse_spark_vision:
+            raise ValueError(
+                "muse_spark_vision_flydsl_attention needs muse_spark_vision: true (the tower is not built)"
+            )
         if self.muse_spark_vision_trainable and not self.muse_spark_vision:
             raise ValueError(
                 "muse_spark_vision_trainable needs muse_spark_vision: true (the tower is not built)"
             )
+        # a switch that runs on top of another one: without that one the layers would keep the
+        # slower path and the run would only seem to use the switch
+        for name, needs in (
+            ("muse_spark_vision_fused_attention", "muse_spark_vision_flydsl_attention"),
+            ("muse_spark_vision_lean_layers", "muse_spark_vision_fused_attention"),
+            ("muse_spark_vision_bf16x3_gemm", "muse_spark_vision"),
+            ("muse_spark_vision_bf16x1_backward", "muse_spark_vision_bf16x3_gemm"),
+        ):
+            if getattr(self, name) and not getattr(self, needs):
+                raise ValueError(f"{name} needs {needs}: true")
         if self.muse_spark_vision:
             # the sizes the build uses (unset: RELEASED_VISION; in training the record patch
             # sets muse_spark_vision_fields from the checkpoint record before this runs), cut:

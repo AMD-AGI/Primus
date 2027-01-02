@@ -141,6 +141,8 @@ off by default, and the module that implements it documents its remaining keys.
 | `primus_train.defer_host_sync` | Move the train loop's per-step loss and gradient-norm host syncs to logging steps, so the CPU can queue work ahead of the GPU. Logged values are unchanged; between logging steps the loss and gradient norm stay GPU tensors. If AutoModel's loop no longer matches the rewrite, the patch logs an error naming this setting and the loop runs unchanged. |
 | `primus_train.fast_grad_clip` | Scale clipped gradients with one fused multiply per device and dtype instead of one kernel per tensor, on AutoModel's sharding-aware clip (FSDP2 DTensor gradients, pipeline or expert parallelism); DDP and single-GPU runs are unaffected. Bit-identical to torch's clipping. It rebinds `torch.nn.utils.clip_grads_with_norm_` for the whole process, and the binding calls torch's own function while the setting is off. |
 | `primus_train.clip_in_adam` | Applies AutoModel's gradient-clipping scale inside the fused AdamW step (`grad_scale`) instead of one multiply per parameter, when a single fused, non-capturable `torch.optim.AdamW` owns exactly the clipped parameters that have a gradient and the gradients are fp32 (the optimizers the diffusion recipe's loop steps after each clip; a clip made outside that loop is applied as usual). Any other optimizer, or several, get the usual clip before their step. Between the clip call and the step the gradients are unclipped. Not combined with `primus_train.fast_grad_clip`. |
+| `primus_perf.fsdp_ce_all_gather`, `fsdp_ce_all_gather_modules` | FSDP2 (on DDP or Megatron-FSDP, or with pipeline parallelism, the setting warns and is not applied): the all-gathers of every unit but the root, or of the units under the comma-separated module-path prefixes, run on the GPUs' copy engines (RCCL's zero-CTA path, into NCCL symmetric memory) instead of as RCCL kernels beside the GEMMs. Results are bit-identical. Needs Linux 6.8 or newer, a torch 2.15 release or newer (a 2.15 pre-release does not count), and, at launch, `FSDP_ALL_GATHER_BACKEND=rccl_sdma` (the runner then exports `NCCL_CTA_POLICY=2` and `NCCL_CUMEM_ENABLE=1`) and, on torch 2.15, `TORCH_DIST_USE_NCCL2=1`: the images set 0, and the legacy NCCL engine publishes no communicator to NCCL symmetric memory on ROCm. `GPU_MAX_HW_QUEUES` must be at least 4: with fewer hardware queues the collectives' stream can share one with the compute stream, which then waits behind them. The launcher sets 2 when `GPU_MAX_HW_QUEUES` is unset (the launch line above exports 6), and the FLUX.1-schnell sq256 recipes pin 2 in their `env:` block, which wins over the launch environment, so set `GPU_MAX_HW_QUEUES: "4"` there. When any rank lacks a requirement, the setting is not applied on any rank, with a warning; below 4 hardware queues it applies with a warning. See [Copy-engine collectives](#copy-engine-collectives) for a complete launch, how to confirm it and what has been validated. |
+| `primus_perf.fsdp_ce_reduce_scatter`, `fsdp_ce_reduce_scatter_modules`, `fsdp_ce_reduce_scatter_debug_check_calls` | FSDP2: the reduce-scatters of every unit but the root, or of the units under the prefixes, as an all-to-all on the copy engines into a symmetric-memory staging buffer, followed by the mean of the ranks' copies (their sum for SUM, and the sum times the factor for the premultiplied sum a gradient divide factor selects). It adds in FP32 and rounds once to the reduce dtype (`fsdp.reduce_dtype`, BF16 in the FLUX.1 recipes), in another order than RCCL's ring, which with a BF16 reduce dtype also rounds after each step, so gradients differ in the last bits, more with BF16. Async reduce-scatters and other ops stay on RCCL's kernels, with a warning the first time. Costs a staging buffer the size of the largest unit's gradients, plus the smaller ones it outgrew, which stay in the symmetric-memory pool. Same requirements as `primus_perf.fsdp_ce_all_gather`. `fsdp_ce_reduce_scatter_debug_check_calls: n` also runs RCCL's reduce-scatter for the first n calls and logs the largest relative difference; each compared call syncs the host, so it is for validating the path, not for timed runs. See [Copy-engine collectives](#copy-engine-collectives). |
 | `primus_perf.emit_model_tflops` | **On by default.** Before the train loop, log one `[PERF] model_tflops_per_sample=<f> tflops_convention=model_flops` line on rank 0: the model FLOPs (1 forward + 2 backward, no recompute) of one sample, so a log reader can derive TFLOP/s per GPU as that times `samples_per_sec_per_gpu` (`primus.tools.metrics.automodel_log`). FLUX.1 and Wan on the synthetic dataloaders only; other models and real-data loaders log nothing. Changes no numerics; set `false` to omit the line. |
 | `primus_perf.flux_single_block_fresh_outputs` | FLUX.1: the single-stream blocks return two fresh tensors instead of two slices of one, which removes a fill, a copy and an add at every block boundary in the backward when the blocks are compiled (`fsdp.enable_compile: true`). Without compilation the clones are extra copies. |
 | `primus_perf.flux_fused_gelu` | FLUX.1: the MLP's up-projection and tanh GELU (both block types), and the single-stream block's concatenation, as Primus-Turbo's `linear_gelu`. Takes stock `nn.Linear` modules in BF16 only. |
@@ -158,6 +160,31 @@ off by default, and the module that implements it documents its remaining keys.
 | `primus_ideogram4.varlen_attention` | Ideogram-4 variable-length packed attention. Its backward is non-deterministic: the deterministic kernel needs far more memory at image-sized sequences. |
 | `primus_ideogram4.ac_every: n` | Ideogram-4: checkpoint every nth block instead of all |
 | `primus_ideogram4.zero1` | ZeRO-1 optimizer sharding on the DDP path. A ZeRO-1 run cannot save or resume: model checkpoint saving (`checkpoint.enabled`, which defaults to true) must be set to false, or the optimizer build raises. Single-rank and FSDP2 runs keep the plain optimizer, with a warning. Tested on a single node only. |
+
+### Copy-engine collectives
+
+`primus_perf.fsdp_ce_all_gather` and `primus_perf.fsdp_ce_reduce_scatter` need launch settings
+besides their YAML keys. With the FLUX.1-schnell sq256 recipes:
+
+1. Add `FSDP_ALL_GATHER_BACKEND=rccl_sdma TORCH_DIST_USE_NCCL2=1` to the launch line above. The
+   runner's SDMA hook (`runner/helpers/hooks/06_enable_sdma_all_gather.sh`) then exports
+   `NCCL_CTA_POLICY=2`, `NCCL_CUMEM_ENABLE=1` and the rest of what RCCL's copy-engine path needs.
+2. Set `GPU_MAX_HW_QUEUES: "4"` in the recipe's `env:` block, in place of its `"2"`.
+3. Turn the collectives on, in the experiment's `overrides:` or on the launch line:
+   `primus_perf.fsdp_ce_all_gather=true primus_perf.fsdp_ce_reduce_scatter=true`.
+
+When the collectives attach, the first forward logs
+`[PrimusCEAllGather] copy-engine all-gather for <n> FSDP2 units` and
+`[PrimusCEReduceScatter] copy-engine reduce-scatter for <n> FSDP2 units`; when they do not, a
+warning names what is missing. To check that the copies run on the copy engines, use the profiler
+and copy-engine counter checks in
+[Checking that SDMA is active](../../docs/04-technical-guides/rccl-sdma-torchtitan.md#checking-that-sdma-is-active).
+
+Validated on one node of 8 MI355X GPUs, in `rocm/primus:v26.11` (torch 2.15 with the nccl2 engine),
+with the FLUX.1-schnell BF16 sq256 recipe. Multi-node runs are untested; across nodes, RCCL's
+copy-engine all-gather needs RCCL's RMA proxy, which `NCCL_CROSS_NIC=0`, the launcher's default,
+turns off (the SDMA hook warns about it). Neither collective applies with pipeline parallelism
+(`fsdp.pp_size` above 1).
 
 ## Ideogram-4 setup
 

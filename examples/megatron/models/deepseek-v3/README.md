@@ -130,6 +130,15 @@ rocm-libraries commit): log the example's GEMMs with `HIPBLASLT_LOG_MASK=32`, se
 --requested_solution -1 --rotating 512 --flush`, and keep the rows that are at least 3% faster when replayed
 through `HIPBLASLT_TUNING_OVERRIDE_FILE`.
 
+The directory also has the file of hipBLASLt 702906f4c (ROCm 10.4.0a20261215),
+`hipblaslt_tuning/deepseek_v3_proxy-gfx1250-hipblaslt_702906f4c-rocm_10.4.0a20261215.txt`: 11 rows, the shapes
+of a one-GPU run and of the file above for which a kernel other than that build's own choice is at least 3%
+faster when the GEMM is benchmarked alone. On an image with that build Primus uses it in place of the
+launcher's default (`hipblaslt_tuning_match_build`, `docs/03-configuration-reference/megatron-parameters.md`),
+and the log line `[Patch:megatron.env.hipblaslt_tuning_match_build]` names it. One GPU, 4 layers, 32 experts,
+MBS 2, against hipBLASLt's own choice: 92,294 -> 95,236 tokens/s/GPU (+3.2%) in BF16, 120,690 -> 121,773
+(+0.9%) in MXFP8.
+
 ## Reference
 
 What each step of the default configuration gains. ms/iter is Primus's average over iterations 3–10, the

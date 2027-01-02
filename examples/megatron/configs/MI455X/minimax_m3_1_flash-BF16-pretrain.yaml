@@ -13,10 +13,34 @@
 # launcher's (first three dense). The M3 experiment sets the two sparse patterns
 # to M3's, so they are put back to the preset's `1` (every layer), which follows
 # num_layers.
+#
+# The `env:` block runs Primus's HIP Adam as the Kimi K3.1 Pro config does
+# (kimi_k3.1_pro_4L-BF16-pretrain.yaml), without that config's expert gradient
+# scale and with PRIMUS_STATIC_BF16_LOSS_SCALE_CPU, which it does not set: the
+# gradient clip in the kernel (the grad norm stays on the device, so the log
+# shows no grad norm), BF16 gradient shards read directly, BF16 weights written
+# back by the kernel, Megatron's FP32 master shards kept
+# (PRIMUS_FUSED_ADAM_MCORE_MASTER; the clip does not cover TE's
+# BF16-plus-remainder masters, and an FP32 shard takes 2 bytes a parameter more
+# than a remainder), and the loss scale logged from the host. The MXFP8 sibling
+# inherits the block. PRIMUS_FUSED_ADAM_EXPERT_GRAD_SCALE stays off: it saves
+# a pass over the expert gradients on expert-parallel ranks without changing
+# the update, and the measurements were made without it. Set
+# PRIMUS_FUSED_ADAM_CLIP to "0" for TE's Adam with Megatron's clip; these values
+# replace any set in the shell. examples/megatron/models/minimax-m3/README.md
+# (HIP Adam on M3.1-Flash) has the measurements: a slightly shorter step for
+# about 20 GB more memory per GPU.
 ###############################################################################
 
 extends:
   - minimax_m3-BF16-pretrain.yaml
+
+env:
+  PRIMUS_FUSED_ADAM_CLIP: "1"
+  PRIMUS_FUSED_ADAM_MCORE_MASTER: "1"
+  PRIMUS_FUSED_ADAM_BF16_GRAD: "1"
+  PRIMUS_FUSED_ADAM_BF16_WRITEBACK: "1"
+  PRIMUS_STATIC_BF16_LOSS_SCALE_CPU: "1"
 
 exp_name: ${PRIMUS_EXP_NAME:minimax_m3_1_flash-pretrain}
 
