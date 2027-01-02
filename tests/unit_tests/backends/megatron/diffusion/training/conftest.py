@@ -4,9 +4,9 @@
 """
 Pytest fixtures for diffusion training tests.
 
-The Primus logger (required by log_rank_0) comes from the autouse
-``setup_logger`` fixture in the parent conftest; this module re-exports the
-parallel state fixture from there.
+The Primus logger (needed by helpers such as ``log_kv_rank_0``, which have no
+stdout fallback) comes from the autouse ``setup_logger`` fixture in the parent
+conftest; this module re-exports the parallel state fixture from there.
 """
 
 from tests.unit_tests.backends.megatron.conftest import (  # noqa: F401
