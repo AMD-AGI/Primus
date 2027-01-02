@@ -20,6 +20,26 @@ from primus.core.patches import PatchContext, register_patch
 from primus.core.utils.module_utils import log_rank_0
 
 
+def reset_in_kernel_balances(model):
+    """Primus-Turbo's in-kernel balance (``turbo_mega_moe_balance``) counts the micro-batches of a step to
+    gather on the last one: the warmup micro-batch is not one of them, and its backward may have left
+    gradient slots that nobody gathered. Restart the count and gather them (``reset_in_kernel_balance``),
+    then start a new weight generation, so that the first step plans from its own routing."""
+    found = False
+    for model_chunk in model:
+        for m in model_chunk.modules():
+            reset = getattr(m, "reset_in_kernel_balance", None)
+            if reset is not None:
+                reset()
+                found = True
+    if found:
+        from primus_turbo.pytorch.kernels.fused_mega_moe import (
+            advance_weight_generation,
+        )
+
+        advance_weight_generation()
+
+
 def reset_moe_replica_schedulers(model):
     """The warmup micro-batch is not part of a step of the MoE replica schedulers (``moe_replica_planner``): make
     them forget it, dropping its slot gradients."""
@@ -61,6 +81,8 @@ def run_pp_warmup(forward_step_func, model, optimizer, config):
       reductions are suppressed via `no_sync()`, so no warmup gradient or
       stale all-reduce can leak into the first real step.
     * MoE aux-loss trackers are cleared at the end of warmup.
+    * The MegaMoE in-kernel balance (``turbo_mega_moe_balance``) does not count
+      the warmup micro-batch, and gathers its gradient slots before they are zeroed.
     * The per-module `is_first_microbatch` flag (which the first forward flips
       to False to prime FP8 / transpose caches) is snapshotted and restored.
     * `rerun_state_machine` validation is disabled during warmup so the dummy
@@ -254,7 +276,9 @@ def run_pp_warmup(forward_step_func, model, optimizer, config):
     torch.cuda.synchronize()
 
     # --- 6. Wipe every trace of the warmup ---------------------------------------
-    # MoE expert replication first, so that a slot gradient it still returns lands in the main_grad zeroed next
+    # MegaMoE in-kernel balance and MoE expert replication first, so that the slot gradients they still gather or
+    # return land in the main_grad zeroed next
+    reset_in_kernel_balances(model)
     reset_moe_replica_schedulers(model)
     # (a) main_grad buffers
     for model_chunk in model:

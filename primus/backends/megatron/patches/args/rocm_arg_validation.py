@@ -137,8 +137,8 @@ def validate_eval_micro_batch_size(args) -> None:
 
     Evaluation swaps ``args.micro_batch_size`` to ``eval_micro_batch_size`` (so the
     tensor-parallel batch broadcast agrees), but buffers sized from the training
-    microbatch at init are not rebuilt: Turbo sync-free MoE stages 2 and 3, TP
-    communication overlap and per-layer CUDA graphs.
+    microbatch at init are not rebuilt: Turbo sync-free MoE stages 2 and 3, the Turbo DeepEP
+    worst-case receive buffers, TP communication overlap and per-layer CUDA graphs.
     """
     eval_size = getattr(args, "eval_micro_batch_size", None)
     if eval_size is None or eval_size == args.micro_batch_size:
@@ -146,6 +146,8 @@ def validate_eval_micro_batch_size(args) -> None:
     conflicts = []
     if (getattr(args, "turbo_sync_free_moe_stage", 0) or 0) >= 2:
         conflicts.append("turbo_sync_free_moe_stage >= 2")
+    if getattr(args, "turbo_deepep_worst_case_recv", False):
+        conflicts.append("turbo_deepep_worst_case_recv=True")
     if getattr(args, "tp_comm_overlap", False):
         conflicts.append("tp_comm_overlap=True")
     if getattr(args, "cuda_graph_impl", "none") in ("local", "transformer_engine"):
@@ -156,6 +158,62 @@ def validate_eval_micro_batch_size(args) -> None:
             f"which is incompatible with {', '.join(conflicts)}: their buffers are sized from the "
             "training microbatch at init. Set eval_micro_batch_size to null (or equal to "
             "micro_batch_size), or turn the option off."
+        )
+
+
+def _lr_warmup_configured(args) -> bool:
+    """Whether Megatron's scheduler gets a non-empty warmup from the run's settings.
+
+    ``get_optimizer_param_scheduler`` sets ``lr_warmup_steps`` to ``lr_warmup_fraction`` times the
+    decay length when the fraction is not null, whatever the other two say; otherwise to
+    ``lr_warmup_iters`` times the global batch size (iteration-based training) or to
+    ``lr_warmup_samples`` (sample-based training). Megatron's own argument validation, which runs
+    before this one, requires the setting of the other mode to be zero, so a run has a warmup
+    exactly when the fraction is positive or, with a null fraction, one of the two is. The patched
+    branch is taken only for ``lr_warmup_steps > 0``, and Megatron does not reject a negative
+    setting, which gives a negative ``lr_warmup_steps``: as inert as zero, so it counts as none.
+    """
+    fraction = getattr(args, "lr_warmup_fraction", None)
+    if fraction is not None:
+        return fraction > 0
+    return (getattr(args, "lr_warmup_iters", 0) or 0) > 0 or (getattr(args, "lr_warmup_samples", 0) or 0) > 0
+
+
+def validate_reference_lr_warmup(args) -> None:
+    """Refuse the settings ``reference_lr_warmup`` does not reproduce the reference under.
+
+    The patch (``lr_schedule_patches``) installs ``peak * (step + 1) / warmup_steps``, which is
+    the MLPerf Flux reference's warmup only for a fixed batch size and a warmup that starts at
+    zero, and it only replaces the scheduler's warmup branch, which a run with no warmup never
+    enters. Patch failures are only logged, so the checks have to stop the run here rather than in
+    the patch: a refusal raised there leaves the run training on a schedule the recipe did not ask
+    for.
+    """
+    if not getattr(args, "reference_lr_warmup", False):
+        return
+    if getattr(args, "nemo_aligned_lr_warmup", False):
+        raise ValueError(
+            "reference_lr_warmup and nemo_aligned_lr_warmup are mutually exclusive: they are two "
+            "different warmup formulas. Set only one."
+        )
+    if getattr(args, "rampup_batch_size", None):
+        raise ValueError(
+            "reference_lr_warmup does not support rampup_batch_size: the warmup factor assumes the "
+            "scheduler advances by the full global batch size every step, and the reference has no "
+            "batch-size ramp-up. Set rampup_batch_size to null."
+        )
+    lr_warmup_init = getattr(args, "lr_warmup_init", 0.0)
+    if lr_warmup_init:
+        raise ValueError(
+            f"reference_lr_warmup needs lr_warmup_init: 0.0 (got {lr_warmup_init}): the reference "
+            "warmup scales the peak lr from zero."
+        )
+    if not _lr_warmup_configured(args):
+        raise ValueError(
+            "reference_lr_warmup needs a warmup: none of lr_warmup_iters, lr_warmup_samples and "
+            "lr_warmup_fraction is positive (0 or null), so the scheduler has no warmup and the "
+            "patched warmup branch would never run. Set lr_warmup_iters (or lr_warmup_samples or "
+            "lr_warmup_fraction), or set reference_lr_warmup to false."
         )
 
 
@@ -200,6 +258,17 @@ def validate_turbo_grouped_gemm_with_muon(args) -> None:
             "3-D expert weights are not orthogonalized by Muon and would train with "
             f"{getattr(args, 'muon_scalar_optimizer', 'adam')} instead. {advice}."
         )
+
+
+def validate_turbo_deepep_worst_case_recv(args) -> None:
+    """The worst-case DeepEP receive buffers leave the per-expert token counts on the device, which
+    only the Turbo grouped GEMM experts read."""
+    option = "turbo_deepep_worst_case_recv"
+    if not getattr(args, option, False):
+        return
+    for required in ("enable_primus_turbo", "use_turbo_deepep", "use_turbo_grouped_gemm"):
+        if not getattr(args, required, False):
+            raise ValueError(f"{option}=True requires {required}=True.")
 
 
 def validate_turbo_fp8_permute(args) -> None:
@@ -278,6 +347,56 @@ def validate_mxfp8_on_gfx1250(args) -> None:
             "fp8_recipe=mxfp8 on gfx1250 needs a Primus-Turbo with the gfx1250 MXFP8 GEMMs; the installed one "
             "has none (no primus_turbo.pytorch.ops.mx_wgrad_accum_supported)."
         ) from None
+
+
+def validate_turbo_mega_moe_balance(args) -> None:
+    """Primus-Turbo's in-kernel expert balance (``turbo_mega_moe_balance``) runs in the BF16 fused MegaMoE op
+    on gfx1250 only, which has no expert bias."""
+    if not getattr(args, "turbo_mega_moe_balance", False):
+        return
+    from primus.core.utils.gpu_arch import is_gfx1250
+
+    option = "turbo_mega_moe_balance"
+    if not getattr(args, "use_turbo_mega_moe", False):
+        raise ValueError(f"{option} requires use_turbo_mega_moe=True.")
+    if (getattr(args, "turbo_mega_moe_precision", "bf16") or "bf16") != "bf16":
+        raise ValueError(f"{option} requires turbo_mega_moe_precision=bf16.")
+    if getattr(args, "add_bias_linear", False):
+        raise ValueError(f"{option} does not support add_bias_linear (the fused op has no bias).")
+    # Without these MegaMoE does not replace the MoE layer (mega_moe_patches), so the option would do nothing.
+    if not getattr(args, "enable_primus_turbo", False):
+        raise ValueError(f"{option} requires enable_primus_turbo=True.")
+    if not getattr(args, "bf16", False):
+        raise ValueError(f"{option} requires bf16=True.")
+    ep_size = int(getattr(args, "expert_model_parallel_size", 1))
+    if not 1 < ep_size <= 8:
+        raise ValueError(f"{option} requires 1 < expert_model_parallel_size <= 8, got {ep_size}.")
+    if getattr(args, "model_type", None) == "deepseek_v4":
+        raise ValueError(f"{option} is not supported for deepseek_v4: its MoE builds its own experts.")
+    if int(getattr(args, "tensor_model_parallel_size", 1)) != 1:
+        raise ValueError(f"{option} requires tensor_model_parallel_size=1 (MegaMoE is EP-only).")
+    # Each layer counts the step's training forwards and gathers on the get_num_microbatches()-th: features
+    # that replay a captured forward, split off the weight gradient or run a rank-local micro-batch count
+    # would gather on the wrong micro-batch, or after the gradient reduction.
+    if (getattr(args, "cuda_graph_impl", "none") or "none") != "none" or getattr(
+        args, "enable_cuda_graph", False
+    ):
+        raise ValueError(f"{option} does not support CUDA graphs.")
+    if getattr(args, "delay_wgrad_compute", False):
+        raise ValueError(f"{option} does not support delay_wgrad_compute.")
+    if getattr(args, "patch_zero_bubble", False) or getattr(args, "patch_primus_pipeline", False):
+        raise ValueError(f"{option} does not support patch_zero_bubble or patch_primus_pipeline.")
+    if getattr(args, "enable_odc_lb_mini", False):
+        raise ValueError(f"{option} does not support enable_odc_lb_mini (a rank-local micro-batch count).")
+    slots = getattr(args, "turbo_mega_moe_balance_slots", 4)
+    max_lend = getattr(args, "turbo_mega_moe_balance_max_lend", 8)
+    if slots < 1 or max_lend < 0:
+        raise ValueError(
+            "turbo_mega_moe_balance_slots must be >= 1 and turbo_mega_moe_balance_max_lend >= 0, "
+            f"got {slots} and {max_lend}."
+        )
+    if not is_gfx1250():
+        raise ValueError(f"{option} needs a gfx1250 GPU.")
 
 
 def _bf16_grouped_gemm_backend(value) -> str:
@@ -439,6 +558,7 @@ def validate_moe_replica(args) -> None:
             raise ValueError(f"{option} requires {name}=1, got {value}.")
     unsupported = {
         "use_turbo_mega_moe": "MegaMoE replaces the DeepEP dispatcher",
+        "muse_spark_mega_moe": "the Muse Spark MoE layer then runs Primus-Turbo's Mega MoE in place of the dispatcher",
         "turbo_fused_grouped_gemm": "replicas run on the BF16 grouped GEMM only",
         "fp8": "replicas run on the BF16 grouped GEMM only",
         "fp4": "replicas run on the BF16 grouped GEMM only",
@@ -579,6 +699,7 @@ def validate_args_on_rocm(args):
     validate_fsdp2_optimizer_exclusivity(args)
     validate_cross_entropy_exclusivity(args)
     validate_eval_micro_batch_size(args)
+    validate_reference_lr_warmup(args)
 
     use_turbo_gemm = getattr(args, "use_turbo_gemm", False)
     # Turbo FP8 linear check
@@ -659,10 +780,12 @@ def validate_args_on_rocm(args):
     validate_turbo_grouped_gemm_without_padding(args)
     validate_turbo_grouped_gemm_with_muon(args)
     validate_turbo_fp8_permute(args)
+    validate_turbo_deepep_worst_case_recv(args)
     validate_turbo_attention_backend(args)
     # After sync-free MoE, which may auto-enable use_turbo_grouped_gemm.
     warn_turbo_grouped_gemm_without_expandable_segments(args)
     validate_mxfp8_on_gfx1250(args)
+    validate_turbo_mega_moe_balance(args)
     validate_moe_replica(args)
 
     # turbo deepep

@@ -12,11 +12,14 @@ from primus.backends.megatron.patches.args import rocm_arg_validation
 from primus.backends.megatron.patches.args.rocm_arg_validation import (
     ALLOC_CONF_ENVS,
     validate_cross_entropy_exclusivity,
+    validate_eval_micro_batch_size,
     validate_moe_replica,
     validate_turbo_attention_backend,
+    validate_turbo_deepep_worst_case_recv,
     validate_turbo_fp8_permute,
     validate_turbo_grouped_gemm_with_muon,
     validate_turbo_grouped_gemm_without_padding,
+    validate_turbo_mega_moe_balance,
     warn_turbo_grouped_gemm_without_expandable_segments,
 )
 
@@ -252,6 +255,99 @@ def test_no_turbo_grouped_gemm_does_not_warn(captured_warnings, args):
     assert captured_warnings == []
 
 
+def _worst_case_recv_args(**overrides):
+    values = {
+        "turbo_deepep_worst_case_recv": True,
+        "enable_primus_turbo": True,
+        "use_turbo_deepep": True,
+        "use_turbo_grouped_gemm": True,
+    }
+    values.update(overrides)
+    return SimpleNamespace(**values)
+
+
+def _balance_args(**overrides):
+    values = dict(
+        turbo_mega_moe_balance=True,
+        use_turbo_mega_moe=True,
+        turbo_mega_moe_precision="bf16",
+        turbo_mega_moe_balance_slots=4,
+        turbo_mega_moe_balance_max_lend=8,
+        add_bias_linear=False,
+        enable_primus_turbo=True,
+        bf16=True,
+        expert_model_parallel_size=4,
+    )
+    values.update(overrides)
+    return SimpleNamespace(**values)
+
+
+def test_turbo_deepep_worst_case_recv_accepts_supported_config():
+    validate_turbo_deepep_worst_case_recv(_worst_case_recv_args())
+
+
+def test_turbo_deepep_worst_case_recv_disabled_is_noop():
+    validate_turbo_deepep_worst_case_recv(SimpleNamespace())
+    validate_turbo_deepep_worst_case_recv(SimpleNamespace(turbo_deepep_worst_case_recv=False))
+
+
+@pytest.mark.parametrize("missing", ["enable_primus_turbo", "use_turbo_deepep", "use_turbo_grouped_gemm"])
+def test_turbo_deepep_worst_case_recv_rejects_missing_turbo_path(missing):
+    with pytest.raises(ValueError, match=f"requires {missing}=True"):
+        validate_turbo_deepep_worst_case_recv(_worst_case_recv_args(**{missing: False}))
+
+
+def test_turbo_deepep_worst_case_recv_rejects_other_eval_micro_batch_size():
+    args = SimpleNamespace(micro_batch_size=1, eval_micro_batch_size=2, turbo_deepep_worst_case_recv=True)
+    with pytest.raises(ValueError, match="turbo_deepep_worst_case_recv=True"):
+        validate_eval_micro_batch_size(args)
+    validate_eval_micro_batch_size(
+        SimpleNamespace(micro_batch_size=1, eval_micro_batch_size=1, turbo_deepep_worst_case_recv=True)
+    )
+
+
+def test_turbo_mega_moe_balance_off_is_noop():
+    validate_turbo_mega_moe_balance(SimpleNamespace())
+    validate_turbo_mega_moe_balance(SimpleNamespace(turbo_mega_moe_balance=False, use_turbo_mega_moe=False))
+
+
+def test_turbo_mega_moe_balance_accepts_bf16_mega_moe(monkeypatch):
+    monkeypatch.setattr("primus.core.utils.gpu_arch.is_gfx1250", lambda: True)
+    validate_turbo_mega_moe_balance(_balance_args())
+    validate_turbo_mega_moe_balance(_balance_args(turbo_mega_moe_balance_max_lend=0))
+
+
+@pytest.mark.parametrize(
+    ("overrides", "match"),
+    [
+        ({"use_turbo_mega_moe": False}, "requires use_turbo_mega_moe"),
+        ({"turbo_mega_moe_precision": "mxfp8"}, "turbo_mega_moe_precision=bf16"),
+        ({"add_bias_linear": True}, "add_bias_linear"),
+        ({"enable_primus_turbo": False}, "enable_primus_turbo"),
+        ({"bf16": False}, "bf16=True"),
+        ({"expert_model_parallel_size": 1}, "expert_model_parallel_size"),
+        ({"expert_model_parallel_size": 16}, "expert_model_parallel_size"),
+        ({"model_type": "deepseek_v4"}, "deepseek_v4"),
+        ({"tensor_model_parallel_size": 2}, "tensor_model_parallel_size"),
+        ({"cuda_graph_impl": "local"}, "CUDA graphs"),
+        ({"enable_cuda_graph": True}, "CUDA graphs"),
+        ({"delay_wgrad_compute": True}, "delay_wgrad_compute"),
+        ({"patch_zero_bubble": True}, "patch_zero_bubble"),
+        ({"patch_primus_pipeline": True}, "patch_primus_pipeline"),
+        ({"enable_odc_lb_mini": True}, "enable_odc_lb_mini"),
+        ({"turbo_mega_moe_balance_slots": 0}, "turbo_mega_moe_balance_slots"),
+        ({"turbo_mega_moe_balance_max_lend": -1}, "turbo_mega_moe_balance_max_lend"),
+        ({"gfx1250": False}, "needs a gfx1250"),
+    ],
+)
+def test_turbo_mega_moe_balance_rejects_unsupported(monkeypatch, overrides, match):
+    overrides = dict(overrides)
+    gfx1250 = overrides.pop("gfx1250", True)
+    monkeypatch.setattr("primus.core.utils.gpu_arch.is_gfx1250", lambda: gfx1250)
+    with pytest.raises(ValueError, match=match):
+        validate_turbo_mega_moe_balance(_balance_args(**overrides))
+
+
 @pytest.mark.parametrize(
     ("backend", "ok"),
     [
@@ -440,6 +536,7 @@ def test_moe_replica_accepts_supported(overrides):
         ({"tensor_model_parallel_size": 2}, "tensor_model_parallel_size=1"),
         ({"expert_tensor_parallel_size": 2}, "expert_tensor_parallel_size=1"),
         ({"use_turbo_mega_moe": True}, "use_turbo_mega_moe"),
+        ({"muse_spark_mega_moe": True}, "muse_spark_mega_moe"),
         ({"fp8": "e4m3"}, "does not support fp8"),
         ({"turbo_fused_grouped_gemm": True}, "turbo_fused_grouped_gemm"),
         ({"delay_wgrad_compute": True}, "delay_wgrad_compute"),

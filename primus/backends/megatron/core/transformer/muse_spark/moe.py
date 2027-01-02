@@ -98,6 +98,19 @@ def _primus_router_args_present():
     return all(hasattr(args, k) for k in _PRIMUS_ROUTER_ARGS)
 
 
+# The expert indices / probs the dispatchers take, attached to the routing map by the fused top-k routing
+# (``extensions/_triton/router_topk.py``): (ascending experts [T, k] — DeepEP's ``token_indices``; the experts in
+# the order ``topk`` of the map gives them [T, k] — Mega MoE's ``topk_idx``; their probs [T, k]; the probs of the
+# ascending experts [T, k] — DeepEP's token probs; the dense probs [T, E] they were taken from).
+DISPATCH_TOPK_ATTR = "_primus_dispatch_topk"
+
+
+def _fused_topk_available() -> bool:
+    from primus.core.utils.gpu_arch import is_gfx1250
+
+    return is_gfx1250()
+
+
 __all__ = [
     "MuseSparkTopKRouter",
     "MuseSparkMoELayer",
@@ -106,6 +119,19 @@ __all__ = [
     "muse_spark_expert_cls",
     "muse_spark_turbo_grouped_mlp_cls",
 ]
+
+
+def _cap_wgrad_accum_merge(cap):
+    """Lower Primus-Turbo's ``PRIMUS_TURBO_WGRAD_ACCUM_MERGE`` to ``cap`` (None: leave it)."""
+    if cap is None:
+        return
+    from primus_turbo.common import envs
+
+    if envs.PRIMUS_TURBO_WGRAD_ACCUM_MERGE > cap:
+        log_rank_0(
+            f"Muse Spark Mega MoE: PRIMUS_TURBO_WGRAD_ACCUM_MERGE {envs.PRIMUS_TURBO_WGRAD_ACCUM_MERGE} -> {cap}"
+        )
+        envs.set_env("PRIMUS_TURBO_WGRAD_ACCUM_MERGE", str(cap))
 
 
 class _FSDP2LayoutBase(MegatronModule):
@@ -187,43 +213,117 @@ class MuseSparkTopKRouter(_FSDP2LayoutBase, _RouterBase):
         # exists yet. ``.to(device)`` / ``.cuda()`` / fp32 casts do not clone.
         return apply_keeping_fp32(self, "weight", fn, super()._apply, *args, **kwargs)
 
-    def routing(self, logits: torch.Tensor, **kwargs):
+    def _use_primus_routing(self):
         # PrimusTopKRouter.routing under Primus's args (training); upstream routing when the
         # global args are Megatron-only or unset (converter / parity harness / unit tests).
         # Decided once per router after the global args exist (cached on the instance);
         # while they are unset the answer is not cached.
-        use_primus = self.__dict__.get("_use_primus_routing")
+        use_primus = self.__dict__.get("_use_primus_routing_cached")
         if use_primus is None:
             use_primus = _primus_router_args_present()
             if use_primus is not None:
-                self.__dict__["_use_primus_routing"] = use_primus
+                self.__dict__["_use_primus_routing_cached"] = use_primus
+        return use_primus
+
+    def forward(self, input: torch.Tensor, padding_mask: Optional[torch.Tensor] = None):
+        # TopKRouter.forward without its optional steps (input jitter, forced balancing / bias, padding mask),
+        # so the fused top-k routing also applies the output multiplier: the raw GEMM logits go straight in.
+        c = self.config
+        if (
+            padding_mask is not None
+            or c.moe_input_jitter_eps is not None
+            or c.moe_router_force_load_balancing
+            or c.moe_router_force_biased is not None
+        ):
+            return super().forward(input, padding_mask)
+        self._maintain_float32_expert_bias()
+        z = self._gating_unscaled(input)
+        fused = self._fused_topk_routing(z, self._use_primus_routing(), mult=self.output_multiplier)
+        if fused is not None:
+            return fused
+        return self.routing(z * self.output_multiplier)
+
+    def routing(self, logits: torch.Tensor, **kwargs):
+        use_primus = self._use_primus_routing()
         # The top-k sigmoid weights are normalized by Megatron's topk_routing_with_score_function:
         # s / (sum + 1e-20). HF (norm_topk_prob_eps) and torchtitan's 816B flavor add 1e-15. In fp32
         # the two agree bit for bit unless the selected scores sum to less than about 5e-8 (every
         # selected logit below about -17), so the difference is not reproduced.
+        fused = self._fused_topk_routing(logits, use_primus, padding_mask=kwargs.get("padding_mask"))
+        if fused is not None:
+            return fused
         if PrimusTopKRouter is not None and not use_primus:
             # skip PrimusTopKRouter in the MRO: the upstream TopKRouter.routing
             return super(PrimusTopKRouter, self).routing(logits, **kwargs)
         return super().routing(logits, **kwargs)
+
+    def _fused_topk_routing(self, logits: torch.Tensor, use_primus, mult=1.0, padding_mask=None):
+        """(probs, routing_map) of the sigmoid top-k routing of ``logits * mult`` as one Triton kernel per pass
+        (``router_topk``: bit for bit the eager multiply and routing, its expert-bias token counts and its
+        gradient), with the dispatchers' expert indices attached to the map (``DISPATCH_TOPK_ATTR``); None when
+        the routing takes a step the kernel does not do (the caller runs the eager routing)."""
+        if not logits.is_cuda or padding_mask is not None or not _fused_topk_available():
+            return None
+        c = self.config
+        if (
+            self.score_function != "sigmoid"
+            or self.routing_type != "none"
+            or (c.moe_router_num_groups or 1) > 1
+            or c.moe_router_group_topk
+            or c.moe_router_fusion
+            or getattr(self, "router_replay", None) is not None
+            or c.moe_expert_capacity_factor is not None
+            or (c.moe_z_loss_coeff is not None and self.training and torch.is_grad_enabled())
+        ):
+            return None
+        if use_primus:
+            # PrimusTopKRouter.routing's own steps: logit soft-capping, the Turbo fused router, forced balancing
+            from megatron.training import get_args
+
+            args = get_args()
+            if (
+                (args.router_logit_softcapping or 0.0) > 0.0
+                or (args.enable_primus_turbo and args.moe_use_fused_router_with_aux_score)
+                or args.moe_router_force_load_balancing
+            ):
+                return None
+        from primus.backends.megatron.core.extensions._triton import router_topk
+
+        z = logits.reshape(-1, c.num_moe_experts)
+        if not router_topk.supported(z, self.topk):
+            return None
+        bias = self.expert_bias
+        if bias is None:
+            bias = self.__dict__.get("_zero_expert_bias")
+            if bias is None or bias.device != z.device:
+                bias = self.__dict__["_zero_expert_bias"] = torch.zeros(z.shape[1], device=z.device)
+        count = self.local_tokens_per_expert if self.enable_expert_bias and torch.is_grad_enabled() else None
+        probs, routing_map, asc, order, weights, asc_weights = router_topk.fused_sigmoid_topk(
+            z, bias.float(), mult, c.moe_router_topk_scaling_factor or 1.0, self.topk, count
+        )
+        setattr(routing_map, DISPATCH_TOPK_ATTR, (asc, order, weights, asc_weights, probs))
+        return probs, routing_map
 
     def _router_dtype(self):
         # HF computes the router logits in fp32; fp64 is honoured, bf16 / None fall back to fp32.
         return torch.float64 if getattr(self.config, "moe_router_dtype", None) == "fp64" else torch.float32
 
     def gating(self, input: torch.Tensor):
-        # HF: F.linear(x.float(), W.float()) * output_multiplier. Plain torch GEMM
-        # (TE's general_gemm finds no algorithm on ROCm for bf16 input x fp32 weight).
+        # HF: F.linear(x.float(), W.float()) * output_multiplier.
+        return self._gating_unscaled(input) * self.output_multiplier
+
+    def _gating_unscaled(self, input: torch.Tensor):
+        # Plain torch GEMM (TE's general_gemm finds no algorithm on ROCm for bf16 input x fp32 weight).
         dtype = self._router_dtype()
         if dtype == torch.float32 and config_flag(self.config, "muse_spark_router_bf16x3_gemm", False):
             logits = _router_bf16x3_logits(input, self.weight, self.bias)
             if logits is not None:
-                return logits * self.output_multiplier
+                return logits
         # one .to (a no-op when device and dtype match); a temporary copy under
         # use_cpu_initialization before the caller moves the model (the parameter is kept)
         weight = self.weight.to(device=input.device, dtype=dtype)
         bias = None if self.bias is None else self.bias.to(device=input.device, dtype=dtype)
-        logits = torch.nn.functional.linear(input.to(dtype), weight, bias)
-        return logits * self.output_multiplier
+        return torch.nn.functional.linear(input.to(dtype), weight, bias)
 
 
 def _run_forward_pre_hooks(module, x):
@@ -238,6 +338,46 @@ def _run_forward_pre_hooks(module, x):
     return args[0]
 
 
+_FLYDSL_SWIGLU = []
+
+
+def _flydsl_swiglu_bwd(x):
+    """Primus-Turbo's FlyDSL SwiGLU backward when it takes ``x`` (gfx1250, a supported width), else None."""
+    if not _FLYDSL_SWIGLU:
+        kernels = None
+        try:
+            from primus.core.utils.gpu_arch import is_gfx1250
+
+            if is_gfx1250():
+                from primus_turbo.flydsl.activation import (
+                    muse_swiglu_bwd_kernel as kernels,
+                )
+        except ImportError:
+            kernels = None
+        _FLYDSL_SWIGLU.append(kernels)
+    kernels = _FLYDSL_SWIGLU[0]
+    return kernels if kernels is not None and kernels.muse_swiglu_bwd_supported(x) else None
+
+
+class _SwiGLUFlyDSLBackward(torch.autograd.Function):
+    """``compiled(swiglu_math)`` forward; the backward as Primus-Turbo's FlyDSL kernel (the eager bf16 formula, at
+    about three times the bandwidth of the compiled region's backward on gfx1250)."""
+
+    @staticmethod
+    def forward(ctx, x, kernels):
+        ctx.save_for_backward(x)
+        ctx.kernels = kernels
+        return compiled(swiglu_math)(x)
+
+    @staticmethod
+    def backward(ctx, g):
+        (x,) = ctx.saved_tensors
+        return ctx.kernels.muse_swiglu_bwd(x, g.contiguous()), None
+
+
+_UNIT = {}
+
+
 class _PostExpertNormMixin:
     """Run the experts with unit probs, then ``post_expert_norm`` and the routing prob."""
 
@@ -245,21 +385,50 @@ class _PostExpertNormMixin:
         # Set by MuseSparkMoELayer (not registered here: the weight belongs to the MoE layer).
         object.__setattr__(self, "_muse_post_expert_norm", None)
 
-    def bias_act_func(self, intermediate_parallel, bias_parallel, permuted_probs):
-        # forward() passes unit probs (the routing prob is applied after post_expert_norm), so
-        # the eager glu's "* probs" is the identity: compile silu(a) * b alone.
+    def _compiled_swiglu(self) -> bool:
+        """The configuration under which ``bias_act_func`` (on GPU, without a bias) runs the compiled SwiGLU, which
+        does not read the probs."""
         c = self.config
-        if (
+        return (
             config_flag(c, "muse_spark_compile_norms", False)
-            and intermediate_parallel.is_cuda
-            and bias_parallel is None
+            and self.training
             and c.gated_linear_unit
             and self.activation_func is F.silu
             and not c.use_te_activation_func
             and not c.bias_activation_fusion
             and c.activation_func_clamp_value is None
             and not c.glu_linear_offset
+        )
+
+    def _unit_probs(self, x, permuted_probs):
+        """Unit probs for the experts: a broadcast 1 when only the compiled SwiGLU reads them (no fill launched),
+        else ``ones_like``."""
+        c = self.config
+        if (
+            self._compiled_swiglu()
+            and x.is_cuda
+            and not getattr(self, "use_turbo_fused_act_with_probs", False)
+            and not getattr(c, "moe_apply_probs_on_input", False)
+            and not getattr(self, "turbo_fused_grouped_gemm", False)
+            and not (
+                hasattr(self, "_use_explicit_quantization_padding")
+                and self._use_explicit_quantization_padding()
+            )
         ):
+            key = (permuted_probs.device, permuted_probs.dtype)
+            one = _UNIT.get(key)
+            if one is None:
+                one = _UNIT[key] = torch.ones((), dtype=permuted_probs.dtype, device=permuted_probs.device)
+            return one.expand_as(permuted_probs)
+        return torch.ones_like(permuted_probs)
+
+    def bias_act_func(self, intermediate_parallel, bias_parallel, permuted_probs):
+        # forward() passes unit probs (the routing prob is applied after post_expert_norm), so
+        # the eager glu's "* probs" is the identity: compile silu(a) * b alone.
+        if self._compiled_swiglu() and intermediate_parallel.is_cuda and bias_parallel is None:
+            kernels = _flydsl_swiglu_bwd(intermediate_parallel)
+            if kernels is not None and torch.is_grad_enabled() and intermediate_parallel.requires_grad:
+                return _SwiGLUFlyDSLBackward.apply(intermediate_parallel, kernels)
             return compiled(swiglu_math)(intermediate_parallel)
         return super().bias_act_func(intermediate_parallel, bias_parallel, permuted_probs)
 
@@ -267,7 +436,9 @@ class _PostExpertNormMixin:
         # Expert TP is rejected by MuseSparkTransformerConfig (ETP must be 1), so the
         # expert output rows here are complete and the norm sees the full row.
         output, output_bias = super().forward(
-            permuted_local_hidden_states, tokens_per_expert, torch.ones_like(permuted_probs)
+            permuted_local_hidden_states,
+            tokens_per_expert,
+            self._unit_probs(permuted_local_hidden_states, permuted_probs),
         )
         if output_bias is not None:
             raise RuntimeError("Muse Spark experts have no bias (add_bias_linear must be False)")
@@ -536,6 +707,10 @@ def _turbo_latent_linear_cls():
     return PrimusTurboLinear
 
 
+# Primus-Turbo's fused_mega_moe_dispatch_prologue, looked up at the first Mega MoE forward (None: not there)
+_mega_dispatch_prologue = False
+
+
 class MuseSparkMoELayer(MoELayer):
     """MoELayer with Muse Spark latent norms."""
 
@@ -578,6 +753,127 @@ class MuseSparkMoELayer(MoELayer):
             object.__setattr__(self.experts, "_muse_post_expert_norm", self.post_expert_norm)
         else:
             raise TypeError("Muse Spark MoE needs Muse Spark experts (see muse_spark_expert_cls)")
+        self.mega_moe = config_flag(config, "muse_spark_mega_moe", False)
+        self.mega_moe_post_norm_overlap = config_flag(config, "muse_spark_mega_moe_post_norm_overlap", True)
+        if self.mega_moe:
+            self._check_mega_moe(config)
+
+    def _check_mega_moe(self, config):
+        fc1 = getattr(self.experts, "linear_fc1", None)
+        fc2 = getattr(self.experts, "linear_fc2", None)
+        if not (
+            isinstance(getattr(fc1, "weights", None), torch.Tensor)
+            and isinstance(getattr(fc2, "weights", None), torch.Tensor)
+        ):
+            raise ValueError(
+                "muse_spark_mega_moe runs on the experts' stacked weights: it needs Primus-Turbo grouped GEMM "
+                "experts (use_turbo_grouped_gemm)"
+            )
+        if config.params_dtype != torch.bfloat16:
+            raise ValueError(f"muse_spark_mega_moe needs bf16 parameters, got {config.params_dtype}")
+        ep_size = self.ep_group.size()
+        if not 1 < ep_size <= 8:
+            raise ValueError(
+                f"muse_spark_mega_moe needs expert parallelism within one node (EP 2 to 8), got EP {ep_size}"
+            )
+        if not (config.gated_linear_unit and self.experts.activation_func is F.silu):
+            raise ValueError("muse_spark_mega_moe computes the experts' SiLU-SwiGLU only")
+        if config.activation_func_clamp_value is not None or config.glu_linear_offset:
+            raise ValueError("muse_spark_mega_moe computes the plain SiLU-SwiGLU (no clamp, no glu offset)")
+        if getattr(config, "overlap_moe_expert_parallel_comm", False):
+            # the a2a overlap's schedule plan runs the layer stage by stage, never this forward
+            raise ValueError(
+                "muse_spark_mega_moe does not run with overlap_moe_expert_parallel_comm: the a2a overlap "
+                "calls the MoE layer's stages, not the forward the Mega MoE replaces"
+            )
+        log_rank_0(
+            f"Muse Spark MoE: Primus-Turbo Mega MoE (EP {ep_size}, post-norm stage2) in place of "
+            f"{type(self.token_dispatcher).__name__} + {type(self.experts).__name__}"
+        )
+        _cap_wgrad_accum_merge(getattr(config, "muse_spark_mega_moe_wgrad_accum_merge", None))
+
+    def forward(self, hidden_states, intermediate_tensors=None, padding_mask=None):
+        if not self.mega_moe:
+            return super().forward(hidden_states, intermediate_tensors, padding_mask)
+        global _mega_dispatch_prologue
+        if _mega_dispatch_prologue is False:
+            try:
+                from primus_turbo.pytorch.ops.moe.fused_mega_moe import (
+                    fused_mega_moe_dispatch_prologue,
+                )
+            except ImportError:  # a Primus-Turbo without it: stage1 runs the prologue itself
+                fused_mega_moe_dispatch_prologue = None
+            _mega_dispatch_prologue = fused_mega_moe_dispatch_prologue
+        if intermediate_tensors is not None or padding_mask is not None:
+            raise NotImplementedError(
+                "muse_spark_mega_moe takes neither intermediate tensors nor a padding mask"
+            )
+        from primus_turbo.flydsl.utils.glu_activation import GLUActivation
+        from primus_turbo.pytorch.ops.moe.fused_mega_moe import (
+            fused_mega_moe_stage1,
+            fused_mega_moe_stage2,
+        )
+
+        from primus.backends.megatron.core.extensions.primus_turbo import (
+            _fuse_wgrad_accum_pattern,
+        )
+
+        shape = hidden_states.shape
+        probs, routing_map = self.route(hidden_states)
+        probs = probs.reshape(-1, probs.shape[-1])
+        # the routed experts of each token (exactly topk per row) and their probs: from the fused routing, or
+        # derived from the routing map
+        fused = getattr(routing_map, DISPATCH_TOPK_ATTR, None)
+        if fused is not None:
+            topk_idx, topk_weights = fused[1], fused[2]
+        else:
+            topk_idx = (
+                routing_map.reshape(probs.shape)
+                .to(probs.dtype)
+                .topk(self.config.moe_router_topk, dim=-1)
+                .indices
+            )
+            topk_weights = probs.gather(1, topk_idx).float()
+        fc1, fc2, norm = self.experts.linear_fc1, self.experts.linear_fc2, self.post_expert_norm
+        # The dispatch prologue needs the routing only: launched before the latent projection and norm, its host
+        # step (the wait for the pool row count) leaves them queued on the GPU. Same outputs either way.
+        prologue = None
+        if _mega_dispatch_prologue is not None:
+            prologue = _mega_dispatch_prologue(
+                topk_idx.shape[0], fc1.weights.shape[-1], topk_idx, topk_weights, fc1.weights, self.ep_group
+            )
+        x, _ = self.fc1_latent_proj(hidden_states)
+        x = self.pre_expert_norm(x)
+        x = x.reshape(-1, x.shape[-1])
+        # the expert wgrads go into main_grad (fp32 too) as the Turbo grouped GEMM experts' do
+        pattern = _fuse_wgrad_accum_pattern(self.config, fc1.weights, grouped=True)
+        accum = {"fuse_wgrad_accum_pattern": pattern, "wgrad_accum_fp32": True} if pattern else {}
+        # DDP's parameter all-gather (overlap_param_gather) waits in these modules' forward pre-hooks
+        x = _run_forward_pre_hooks(fc1, x)
+        if prologue is not None:
+            accum["prologue"] = prologue
+        l1_out, dispatch_weights, handle = fused_mega_moe_stage1(
+            x, topk_idx, topk_weights, fc1.weights, self.ep_group, **accum
+        )
+        accum.pop("prologue", None)
+        _run_forward_pre_hooks(fc2, l1_out)
+        _run_forward_pre_hooks(norm, l1_out)
+        y = fused_mega_moe_stage2(
+            l1_out,
+            dispatch_weights,
+            handle,
+            topk_idx,
+            topk_weights,
+            fc2.weights,
+            self.ep_group,
+            GLUActivation.swiglu(),
+            post_norm_weight=norm.weight,
+            post_norm_eps=norm.eps,
+            post_norm_overlap=self.mega_moe_post_norm_overlap,
+            **accum,
+        )
+        output, _ = self.fc2_latent_proj(y.view(*shape[:-1], y.shape[-1]))
+        return output, None
 
     @maybe_skip_or_early_return_by_cudagraph("preprocess")
     def preprocess(self, hidden_states: torch.Tensor, probs: torch.Tensor, routing_map: torch.Tensor):

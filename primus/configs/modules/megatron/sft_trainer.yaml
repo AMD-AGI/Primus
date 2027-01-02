@@ -82,6 +82,33 @@ sft_valid_dataset_name: null      # an image_qa validation file (null: no valida
 sft_chat_template_kwargs: null    # JSON object passed to the processor's chat template (pin its date inputs)
 sft_image_qa_question_suffix: ""   # appended to every question (training and evaluation), e.g. an answer-format instruction
 sft_image_max_tokens: null        # cap on an image's tokens (the processor resizes it down; null: its default)
+# Variable-length batches: 0 pads every sample to seq_length (and its image to sft_max_image_patches).
+# N > 0 pads a micro-batch to its longest sample rounded up to a multiple of N (64 for the gfx1250
+# FlyDSL attention), never above seq_length, and sends the patches without padding: the same
+# supervised tokens and loss, fewer tokens computed. Every new batch length compiles its
+# shape-specialized kernels once (a few seconds each at first use).
+sft_image_qa_pad_multiple: 0
+# Length buckets (with sft_image_qa_pad_multiple > 0 and dataloader_type: single): inside every
+# window of this many global batches the samples are regrouped by length, so that the samples of
+# one micro-batch on every data-parallel rank have similar lengths (less padding inside a
+# micro-batch, and ranks that wait for each other in the expert all-to-all run similar lengths).
+# A window serves the same samples as without buckets, in another order. 0: off.
+sft_image_qa_length_bucket: 0
+# The LM head and the cross entropy on the supervised positions only (sft/supervised_head.py): the
+# same loss values and, up to the rounding of the head's GEMMs, the same gradients, without the
+# vocabulary projection of the positions the loss mask drops. Not with sequence or context
+# parallelism, MTP, enable_fused_linear_ce or a model whose forward is not Megatron's GPTModel's
+# (DeepSeek-V4, Kimi K3, ...): the head then runs on every position, as without the switch.
+sft_supervised_rows_head: false
+# The batch goes to the GPU with copies the host does not wait for (pinned memory, non_blocking), and
+# a model that reads the token ids on the host (Muse Spark: the image placeholders' checks and the
+# image merge) gets the data loader's copy instead of reading them back from the device. A blocking
+# copy or read-back returns only when the GPU has run every kernel launched so far -- the first copy
+# of a step waits for the previous step's optimizer -- and the host launches nothing meanwhile.
+# Same batch, loss and gradients.
+sft_nonblocking_batch: false
+# mock_data: true with image_qa: synthetic rows (sft/image_qa_dataset.py, MockImageQADataset)
+sft_mock_image_qa_rows: 4096
 # image_qa evaluation by generation (patches/image_qa_eval_patches.py): after every evaluation,
 # greedy answers for the sft_valid_dataset_name rows and their TextVQA accuracy.
 sft_eval_generation: false

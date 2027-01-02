@@ -135,7 +135,7 @@ class MuseSparkRMSNorm(nn.RMSNorm):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if self.weight is None:
-            if self.compile and x.is_cuda:
+            if self.compile and self.training and x.is_cuda:
                 return compiled(weightless_rms_math)(x, self.eps)
             return weightless_rms(x, self.eps, self.fused)
         # with_scale: fp32 norm * fp32 weight, rounded once to x.dtype (deterministic in
@@ -195,7 +195,8 @@ class MuseSparkCenteredRMSNorm(_ZeroInitRMSNorm):
                 out = centered_norm_accum(x, self.weight, self.eps)
                 if out is not None:
                     return out
-            return compiled(centered_norm_math)(x, centered_gain(self.weight), self.eps)
+            if self.training:
+                return compiled(centered_norm_math)(x, centered_gain(self.weight), self.eps)
         return centered_rms_norm(x, self.weight, self.eps, self.fused)
 
 
@@ -306,11 +307,11 @@ class MuseSparkGatedResidual(nn.Module):
         return apply_keeping_fp32(self, "gate", fn, super()._apply, *args, **kwargs)
 
     def gated(self, branch: torch.Tensor, residual: torch.Tensor) -> torch.Tensor:
-        if self.compile and branch.is_cuda:
+        if self.compile and self.training and branch.is_cuda:
             post_weight = getattr(self.post_norm, "weight", None)
-            post_gain = None if post_weight is None else centered_gain(post_weight)
             nxt = self.__dict__.get("_next_norm")
             if nxt is not None and _next_norm_weight_ready(nxt, residual):
+                post_gain = None if post_weight is None else centered_gain(post_weight)
                 h, y = compiled(gated_residual_norm_math)(
                     branch,
                     residual,
@@ -329,6 +330,7 @@ class MuseSparkGatedResidual(nn.Module):
                 )
                 if out is not None:
                     return out
+            post_gain = None if post_weight is None else centered_gain(post_weight)
             return compiled(gated_residual_math)(
                 branch, residual, self.gate, post_gain, self.temperature, self.post_norm.eps
             )

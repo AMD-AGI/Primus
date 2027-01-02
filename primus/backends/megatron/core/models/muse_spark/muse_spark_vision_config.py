@@ -100,6 +100,26 @@ class MuseSparkVisionTransformerConfig(TransformerConfig):
     vision_fp32: bool = False
     """The tower stays fp32 through the model's bf16 cast and runs in fp32
     (``muse_spark_vision_fp32``; :class:`MuseSparkVisionEncoder`)."""
+    vision_fused_attention: bool = False
+    """With ``vision_flydsl_attention``: the QKV split, the RoPE and the FlyDSL kernels run as
+    one operation between the layer's two attention linears
+    (``muse_spark_vision_fused_attention``; ``vision_attention.MuseSparkVisionSelfAttention``)."""
+    vision_bf16x3_gemm: bool = False
+    """The layers' linears are ``vision_linear``'s: an fp32 GEMM runs as three bf16 GEMMs with
+    fp32 accumulation where that applies (``muse_spark_vision_bf16x3_gemm``; the ``local``
+    backend only)."""
+    vision_bf16x1_backward: bool = False
+    """With ``vision_bf16x3_gemm``: the linears' backward GEMMs from the leading bf16 pieces
+    alone, one GEMM each instead of three (``muse_spark_vision_bf16x1_backward``); the forward
+    is unchanged."""
+    vision_lean_layers: bool = False
+    """With ``vision_fused_attention``: the layers' operations run as one loop over the built
+    modules' weights instead of through Megatron's block, layer, attention, MLP and linear
+    modules where that applies (``muse_spark_vision_lean_layers``; ``vision_lean.lean_stack``):
+    the same operations and bits, without the host time between them."""
+    vision_flydsl_attention: bool = False
+    """The attention runs on Primus-Turbo's gfx1250 FlyDSL kernels
+    (``muse_spark_vision_flydsl_attention``; :class:`MuseSparkVisionCoreAttention`)."""
 
     def __post_init__(self):
         if self.vision_layer_types is None:
@@ -176,6 +196,11 @@ def vision_config_from_text_config(text_config, fields: Optional[dict] = None, *
         fields = cut_for_text_config(fields, text_config)  # the text model's width and eps
     kw.update(fields)
     kw["perception_norm_fused"] = config_flag(text_config, "muse_spark_fused_attn_norm", True)
+    kw["vision_fused_attention"] = config_flag(text_config, "muse_spark_vision_fused_attention", False)
+    kw["vision_bf16x3_gemm"] = config_flag(text_config, "muse_spark_vision_bf16x3_gemm", False)
+    kw["vision_bf16x1_backward"] = config_flag(text_config, "muse_spark_vision_bf16x1_backward", False)
+    kw["vision_lean_layers"] = config_flag(text_config, "muse_spark_vision_lean_layers", False)
+    kw["vision_flydsl_attention"] = config_flag(text_config, "muse_spark_vision_flydsl_attention", False)
     backend = getattr(text_config, "muse_spark_vision_linear_backend", None)
     if backend:
         kw["vision_linear_backend"] = backend

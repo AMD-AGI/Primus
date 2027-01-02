@@ -22,6 +22,7 @@ from primus.backends.megatron.core.models.muse_spark.vision_fields import (
     vision_fields_from_hf,
 )
 from tests.unit_tests.backends.megatron.muse_spark.test_muse_spark_vision import (  # noqa: F401 - a fixture
+    SMALL_FIELDS,
     _hf_model,
     _one_rank,
     _text_config,
@@ -171,6 +172,124 @@ def test_features_computed_beforehand_give_the_same_decoder_input(_one_rank, mon
     assert model.image_features_for_decoder(px, GRID)[0].dtype == torch.bfloat16
 
 
+class _TableEmbed(torch.nn.Module):
+    """A trainable token embedding in Megatron's [s, b, h] layout."""
+
+    def __init__(self, table):
+        super().__init__()
+        self.table = torch.nn.Parameter(table)
+
+    def forward(self, input_ids, position_ids=None):
+        return torch.nn.functional.embedding(input_ids, self.table).transpose(0, 1).contiguous()
+
+
+def _trainable_model(monkeypatch):
+    """The model with a trainable tower (a small one, no transformers needed; seeded weights) and
+    a trainable embedding table, and the pixels of IDS / GRID."""
+    model = _model(monkeypatch, dict(SMALL_FIELDS), trainable=True)
+    g = torch.Generator().manual_seed(11)
+    with torch.no_grad():
+        for p in model.vision.parameters():
+            p.copy_(torch.randn(p.shape, generator=g) * 0.1)
+    model.embedding = _TableEmbed(torch.randn(128, 32, generator=g))
+    model.train()
+    return model, torch.randn(int(GRID.prod(-1).sum()), 24, generator=g)
+
+
+def test_the_host_token_ids_give_the_same_decoder_input_and_gradients(_one_rank, monkeypatch):
+    model, px = _trainable_model(monkeypatch)
+    w = torch.randn(2, 6, 32, generator=torch.Generator().manual_seed(6))  # a fixed loss on [b, s, h]
+
+    def run(**kw):
+        for p in model.parameters():
+            p.grad = None
+        x = model._training_decoder_input(IDS, px, GRID, **kw)
+        (x.transpose(0, 1) * w).sum().backward()
+        return x.detach(), {n: p.grad.clone() for n, p in model.named_parameters() if p.grad is not None}
+
+    want, want_grads = run()
+    assert "embedding.table" in want_grads and any(n.startswith("vision.") for n in want_grads)
+
+    # with the host copy the features go in by row index: masked_scatter (whose backward runs
+    # nonzero on the device) is not called, and neither is a read-back of the device ids
+    def refused(*args, **kwargs):
+        pytest.fail("masked_scatter with host_input_ids")
+
+    with monkeypatch.context() as m:
+        m.setattr(torch.Tensor, "masked_scatter", refused)
+        got, got_grads = run(host_input_ids=IDS.clone())
+    assert got.shape == (6, 2, 32) and got.is_contiguous()
+    assert torch.equal(got, want)
+    assert set(got_grads) == set(want_grads)
+    for name, g in want_grads.items():
+        assert torch.equal(got_grads[name], g), name
+
+
+def test_the_host_token_ids_are_checked_as_the_device_ids_are(_one_rank, monkeypatch):
+    model, px = _trainable_model(monkeypatch)
+    video = IDS.clone()
+    video[0, 0] = VIDEO
+    with pytest.raises(NotImplementedError, match="video"):
+        model._training_decoder_input(video, px, GRID, host_input_ids=video.clone())
+    with pytest.raises(ValueError, match="host_input_ids has shape"):
+        model._training_decoder_input(IDS, px, GRID, host_input_ids=IDS[:, :-1])
+    fewer = IDS.clone()
+    fewer[1, 0] = 3  # one placeholder less than the features
+    with pytest.raises(ValueError, match="do not fit 3 image tokens"):
+        model._training_decoder_input(fewer, px, GRID, host_input_ids=fewer.clone())
+    none = torch.tensor([[5, 6, 7], [8, 9, 4]])
+    with pytest.raises(ValueError, match="no image placeholder"):
+        model._training_decoder_input(none, px, GRID, host_input_ids=none.clone())
+
+
+@pytest.mark.parametrize("nonblocking", [False, True])
+@pytest.mark.parametrize("takes", [False, True])
+def test_the_forward_step_hands_the_host_token_ids_to_a_model_that_takes_them(
+    monkeypatch, nonblocking, takes
+):
+    import sys
+    import types
+
+    from primus.backends.megatron.sft import forward_step as fs
+
+    # the forward step reads megatron.training.get_args only: a stand-in module, so the test does
+    # not depend on that package's import (it needs a GPU where Megatron's SSM extras are installed)
+    training = types.ModuleType("megatron.training")
+    training.get_args = lambda: SimpleNamespace(sft_nonblocking_batch=nonblocking)
+    monkeypatch.setitem(sys.modules, "megatron.training", training)
+    monkeypatch.setattr(fs, "_pre_forward_canary", lambda model: None)
+    monkeypatch.setattr(fs, "_sft_get_cp_group", lambda: None)
+    ids = torch.tensor([5, IMAGE, IMAGE, 6])  # one sample without the batch dimension
+    batch = {
+        "input_ids": ids,
+        "labels": torch.tensor([IMAGE, IMAGE, 6, 7]),
+        "loss_mask": torch.ones(4),
+        "pixel_values": torch.arange(48.0).view(1, 8, 6),
+        "image_patches": torch.tensor([4]),
+        "image_grid_thw": torch.tensor([[1, 2, 2]]),
+    }
+    seen = {}
+
+    class _Model:
+        takes_host_input_ids = takes
+        training = True
+
+        def __call__(self, tokens, position_ids, attention_mask, **kwargs):
+            seen.update(kwargs, tokens=tokens)
+            return torch.zeros(1, 4, device=tokens.device)
+
+    fs.create_sft_forward_step()(iter([batch]), _Model())
+    assert seen["tokens"].shape == (1, 4) and torch.equal(seen["tokens"].cpu(), ids.view(1, 4))
+    # the padding is dropped on either path
+    assert torch.equal(seen["pixel_values"].cpu(), torch.arange(24.0).view(4, 6))
+    assert torch.equal(seen["labels"].cpu(), batch["labels"].view(1, 4))
+    if nonblocking and takes:
+        host = seen["host_input_ids"]
+        assert host.device.type == "cpu" and host.shape == (1, 4) and torch.equal(host, ids.view(1, 4))
+    else:
+        assert "host_input_ids" not in seen
+
+
 @pytest.mark.parametrize("path", ["schedule_plan", "legacy"])
 def test_the_forward_step_refuses_images_on_paths_that_drop_them(monkeypatch, path):
     megatron_training = pytest.importorskip("megatron.training")
@@ -243,8 +362,39 @@ def test_the_config_refuses_a_trainable_tower_without_the_tower():
     )
 
 
-def test_the_forward_step_drops_the_image_padding():
-    from primus.backends.megatron.sft.forward_step import _image_inputs
+def test_the_config_refuses_a_vision_switch_without_the_one_it_runs_on():
+    pytest.importorskip("megatron.core")
+    from tests.unit_tests.backends.megatron.muse_spark.test_muse_spark_vision_fields import (
+        KW,
+        _config_cls,
+    )
+
+    cls = _config_cls()
+    chain = [
+        "muse_spark_vision",
+        "muse_spark_vision_flydsl_attention",
+        "muse_spark_vision_fused_attention",
+        "muse_spark_vision_lean_layers",
+    ]
+    gemm = ["muse_spark_vision", "muse_spark_vision_bf16x3_gemm", "muse_spark_vision_bf16x1_backward"]
+    for names in (chain, gemm):
+        for i, name in enumerate(names):
+            assert getattr(cls(**KW, **dict.fromkeys(names[: i + 1], True)), name) is True
+            if i:  # every switch below it on, the one it runs on off
+                on = dict.fromkeys(names[: i - 1] + [name], True)
+                with pytest.raises(ValueError, match=f"{name} needs {names[i - 1]}: true"):
+                    cls(**KW, **on)
+    # a bf16 tower (no muse_spark_vision_fp32) keeps the bf16x3 switch: its linears run as without it
+    assert cls(**KW, **dict.fromkeys(gemm, True)).muse_spark_vision_fp32 is False
+
+
+@pytest.mark.parametrize("nonblocking", [False, True])
+def test_the_forward_step_drops_the_image_padding(nonblocking):
+    from functools import partial
+
+    from primus.backends.megatron.sft import forward_step
+
+    _image_inputs = partial(forward_step._image_inputs, nonblocking=nonblocking)
 
     pv = torch.zeros(3, 10, 4)
     pv[0, :6] = 1.0
@@ -258,6 +408,9 @@ def test_the_forward_step_drops_the_image_padding():
     assert out["pixel_values"].shape == (10, 4)
     assert out["pixel_values"][:6].eq(1).all() and out["pixel_values"][6:].eq(3).all()
     assert out["image_grid_thw"].tolist() == [[1, 2, 3], [1, 2, 2]]
+    # the variable-length layout: the rows as they are
+    flat = _image_inputs({**batch, "pixel_values": torch.arange(40.0).view(10, 4)})
+    assert torch.equal(flat["pixel_values"].cpu(), torch.arange(40.0).view(10, 4))
     assert _image_inputs({"input_ids": torch.zeros(1)}) == {}
     none = _image_inputs(
         {"pixel_values": pv, "image_patches": torch.zeros(3), "image_grid_thw": torch.zeros(3, 3)}
