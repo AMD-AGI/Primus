@@ -71,6 +71,13 @@ def _fsync_file(path: str) -> None:
         os.close(fd)
 
 
+def _providers_file(local_path: str, dp_rank: int, pp_rank: int = 0) -> str:
+    """The provider-state file of one data-parallel group and pipeline stage. Stage 0, and every run without a
+    pipeline, keeps the name ``providers_dp<k>.pt`` checkpoints have always had; a later stage ``s`` adds ``_pp<s>``.
+    """
+    return os.path.join(local_path, f"providers_dp{dp_rank}{f'_pp{pp_rank}' if pp_rank else ''}.pt")
+
+
 def _fsync_dir(path: str) -> None:
     """Flush a directory's entries (the files created or renamed in it). Best effort: a few filesystems refuse it."""
     try:
@@ -1175,10 +1182,11 @@ class DiffusersEngine:
         # the loop step: without a caller-supplied step, applied updates plus skipped steps is that count
         step = self.global_step + self.skipped_steps if global_step is None else global_step
         os.makedirs(local_path, exist_ok=True)
-        if pm is not None and pm.dims.is_mp_src(pm.rank):
-            # provider state (noise generator, data position) differs per data-parallel rank; the ranks of a CP
-            # group share it, so one of them writes it
-            providers = os.path.join(local_path, f"providers_dp{pm.dp_rank}.pt")
+        if pm is not None and pm.dims.is_state_writer(pm.rank):
+            # provider state (noise generator, process-wide generators, data position) differs per data-parallel
+            # rank and, where a pipeline has stages that draw different amounts, per stage; the CP / TP peers of a
+            # stage share it, so one of them writes it
+            providers = _providers_file(local_path, pm.dp_rank, pm.pp_rank)
             torch.save(extra, providers)
             _fsync_file(providers)
         if not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0:
@@ -1188,6 +1196,9 @@ class DiffusersEngine:
                     "engine_step": self.global_step,
                     # data-parallel size of the writer: a rank at or above it has no state of its own on resume
                     "dp_size": 1 if pm is None else pm.dp_size,
+                    # one provider file per data-parallel group and pipeline stage (``providers_dp<k>[_pp<s>].pt``):
+                    # a stage's file missing from such a checkpoint is an error, not a fallback to stage 0's
+                    "providers_per_stage": pm is not None,
                     "skipped_steps": self.skipped_steps,
                     "scheduler": self.lr_scheduler.state_dict(),
                     "extra": extra,
@@ -1338,8 +1349,9 @@ class DiffusersEngine:
 
         reassert_impl(self.optimizer, self.optimizer_impl)
         pm = self._pmesh()
-        own = os.path.join(local_path, f"providers_dp{pm.dp_rank}.pt") if pm is not None else None
-        if own and os.path.exists(own):  # this data-parallel rank's own generator / data position
+        own = self._own_providers_file(local_path, pm, meta)
+        # this rank's own (data-parallel group, stage) generators / data position
+        if own and os.path.exists(own):
             meta["extra"] = torch.load(own, weights_only=True)
         elif own and self._no_state_of_its_own(meta, pm, local_path):
             # more data-parallel ranks than wrote this checkpoint: ``meta["extra"]`` is rank 0's, so taking its
@@ -1359,6 +1371,38 @@ class DiffusersEngine:
         self._dev_applied, self._dev_attempts, self.last_step_ok = None, 0, None
         self._compare_perf_policy(meta.get("perf_policy"))
         return meta
+
+    @staticmethod
+    def _own_providers_file(local_path: str, pm: Any, meta: Dict[str, Any]) -> Optional[str]:
+        """The provider-state file this rank loads: its pipeline stage's own.
+
+        A checkpoint written since each stage kept its own says so (``providers_per_stage`` in ``trainer_state.pt``):
+        a stage's file missing from it is an error, because the checkpoint is incomplete or was copied in part, and the
+        rank would otherwise continue another stage's stream. A checkpoint from before has only the data-parallel
+        rank's file (stage 0's state): a later stage then continues that stream, with a warning."""
+        if pm is None:
+            return None
+        staged = _providers_file(local_path, pm.dp_rank, pm.pp_rank)
+        base = _providers_file(local_path, pm.dp_rank)
+        if os.path.exists(staged):
+            return staged
+        if meta.get("providers_per_stage"):
+            if DiffusersEngine._no_state_of_its_own(meta, pm, local_path):
+                return staged  # more data-parallel ranks than wrote it: the caller keeps this rank's own generator
+            raise FileNotFoundError(
+                f"{local_path} records one provider state per data-parallel group and pipeline stage, and "
+                f"{os.path.basename(staged)} (data-parallel group {pm.dp_rank}, stage {pm.pp_rank}) is missing: the "
+                "checkpoint is incomplete or was copied in part. Restore the file or resume from another checkpoint"
+            )
+        if staged != base and os.path.exists(base):
+            _LOG.warning(
+                "%s has no provider state for pipeline stage %d (it was written before each stage kept its own): "
+                "this rank continues stage 0's process-wide random streams, so its draws after the resume are not "
+                "those of an uninterrupted run",
+                local_path, pm.pp_rank,
+            )  # fmt: skip
+            return base
+        return staged
 
     @staticmethod
     def _no_state_of_its_own(meta: Dict[str, Any], pm: Any, local_path: str) -> bool:

@@ -484,10 +484,15 @@ agree. After the engine is built, the trainer seeds the process-wide generators 
 between data-parallel ranks and is shared by the ranks of a model-parallel group (the ranks that share a data-parallel
 position: the context-parallel ranks, and any tensor- or pipeline-parallel ranks where those exist). The `rng` state of
 a checkpoint holds that stream (CPU, and CUDA once it is initialised) next to the noise generator, in the file of one
-rank of each model-parallel group, so after a resume every rank of the group continues from the writing rank's stream
-(the other ranks of the group load that rank's state). A pipeline stage that drew a different amount than the writing
-rank therefore does not continue its own stream bitwise. A checkpoint from before that holds the noise generator only
-and loads as it did, leaving the process-wide generators as they were seeded. A rollback reseeds the process-wide
+rank of each model-parallel group and pipeline stage (`providers_dp<k>.pt` for stage 0 and for a run without a
+pipeline, `providers_dp<k>_pp<s>.pt` for a later stage `s`), and the other ranks of that stage load it. After a resume
+every stage therefore continues its own stream, also when the stages draw different amounts; a resume under another
+pipeline size is refused, as for the weights. A checkpoint says that each stage kept its own (`providers_per_stage` in
+`trainer_state.pt`), and a stage's file missing from such a checkpoint is an error. A checkpoint from before, with no such
+record and stage 0's file only, still loads: a later stage reads that file, with a warning, and so does not continue its
+own stream bitwise. A checkpoint from before the
+process-wide generators were saved holds the noise generator only and loads as it did, leaving them as they were
+seeded. A rollback reseeds the process-wide
 generators together with the noise generator, so the replay does not draw the dropout masks of the window it replaces.
 The count of rollbacks that picks the new stream is saved in the checkpoint, so a resumed run continues it and its next
 rollback draws a new stream; an older checkpoint starts the count from 0.

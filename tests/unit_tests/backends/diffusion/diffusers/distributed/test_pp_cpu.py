@@ -141,6 +141,14 @@ def test_checkpoint_resumes_exactly_under_pp2_x_dp2():
         _spawn("ckpt", 4, d)
 
 
+def test_each_pipeline_stage_resumes_its_own_process_wide_random_stream():
+    """Stages that draw different amounts each save and load their own state; a stage's file missing from such a
+    checkpoint is refused, and a checkpoint from before, with stage 0's file only, still loads with a warning on the
+    later stages."""
+    with tempfile.TemporaryDirectory() as d:
+        _spawn("ckpt_rng", 4, d)
+
+
 def test_trainer_runs_pp2_end_to_end_with_final_export():
     with tempfile.TemporaryDirectory() as d:
         tm.TinyWan(**dict(tm.WAN_CONFIG, num_layers=pp_worker.LAYERS)).save_pretrained(d + "/model")

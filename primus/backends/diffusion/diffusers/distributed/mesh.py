@@ -100,6 +100,13 @@ class ParallelDims:
         the loss is on the last stage (:meth:`is_loss_holder`)."""
         return self._is_cp_tp_src(rank % self.stage_size) and self.pp_rank(rank) == 0
 
+    def is_state_writer(self, rank: int) -> bool:
+        """True on one rank per data-parallel group and pipeline stage: the stage's CP/TP source rank. It writes the
+        provider state (noise generator, the process-wide generators, data position) of its stage, which the other
+        ranks of the stage load. Stages draw different amounts from the process-wide generators, so each keeps its own
+        state; without pipeline parallelism this is :meth:`is_mp_src`."""
+        return self._is_cp_tp_src(rank % self.stage_size)
+
     def is_loss_holder(self, rank: int) -> bool:
         """True on one rank per model-parallel group that holds the step's outputs: the last pipeline stage's
         CP/TP source rank (the same rank as :meth:`is_mp_src` when ``pp == 1``)."""
