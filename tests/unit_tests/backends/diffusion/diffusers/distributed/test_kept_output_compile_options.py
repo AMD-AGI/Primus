@@ -9,7 +9,10 @@
 option logic, which needs no compiler: when the options are added, that a caller's value wins, which cases leave the arguments
 alone, the refusal of a compile mode, and that the compile hook and the trainer's setup call it."""
 
+import ast
+import inspect
 import types
+from pathlib import Path
 
 import pytest
 
@@ -39,6 +42,116 @@ def load(keep=None, lora=4, compile_cfg=None):
 
 def kwargs(**cfg):
     return CompileConfig(enable=True, **cfg).compile_kwargs()
+
+
+#: What ``selective_ac`` reads through ``options`` and does not keep an output with
+NOT_KEEP_OPTIONS = {f"{SEC}.activation_checkpointing", selective_ac.LORA_RANK_KEY}
+#: The readers of ``options``: its public functions that take an option path first (``flag``, ``get``, ``integer``, ...)
+OPTION_READERS = {
+    name
+    for name, fn in vars(options).items()
+    if inspect.isfunction(fn)
+    and not name.startswith("_")
+    and next(iter(inspect.signature(fn).parameters), None) == "path"
+}
+
+
+def _options_read_by_selective_ac():
+    """``(keys, unresolved)`` for what ``selective_ac`` reads through ``options``, from its source.
+
+    ``keys`` are the keys passed to a reader as a string literal, a module string constant, or an f-string made of those.
+    ``unresolved`` lists every read whose key this cannot work out (an attribute, a call, any other expression, an f-string
+    part that is not a module string) and every reader used other than by calling it (``read = options.flag``). A loop
+    variable over ``KEPT_OUTPUT_KEYS`` or ``KEEP_OPTIONS`` is the registry itself and is skipped."""
+    tree = ast.parse(Path(selective_ac.__file__).read_text())
+    constants = {name: value for name, value in vars(selective_ac).items() if isinstance(value, str)}
+    registry = {"KEPT_OUTPUT_KEYS", "KEEP_OPTIONS"}
+    from_registry = {
+        node.target.id
+        for node in ast.walk(tree)
+        if isinstance(node, (ast.comprehension, ast.For))
+        and isinstance(node.target, ast.Name)
+        and isinstance(node.iter, ast.Name)
+        and node.iter.id in registry
+    }
+
+    def resolve(node):
+        if isinstance(node, ast.Constant):
+            return node.value if isinstance(node.value, str) else None
+        if isinstance(node, ast.Name):
+            return constants.get(node.id)
+        if isinstance(node, ast.JoinedStr):
+            pieces = []
+            for part in node.values:
+                if isinstance(part, ast.FormattedValue):
+                    if part.conversion != -1 or part.format_spec is not None:
+                        return None
+                    part = part.value
+                piece = resolve(part)
+                if piece is None:
+                    return None
+                pieces.append(piece)
+            return "".join(pieces)
+        return None
+
+    calls = {id(node.func): node for node in ast.walk(tree) if isinstance(node, ast.Call)}
+    keys, unresolved = set(), []
+    for node in ast.walk(tree):
+        if not (
+            isinstance(node, ast.Attribute)
+            and isinstance(node.value, ast.Name)
+            and node.value.id == "options"
+            and node.attr in OPTION_READERS
+        ):
+            continue
+        call = calls.get(id(node))
+        if call is None:
+            unresolved.append(f"line {node.lineno}: options.{node.attr} is used without being called")
+            continue
+        path = (
+            call.args[0] if call.args else next((kw.value for kw in call.keywords if kw.arg == "path"), None)
+        )
+        if isinstance(path, ast.Name) and path.id in from_registry:
+            continue
+        key = resolve(path) if path is not None else None
+        if key is None:
+            unresolved.append(f"line {call.lineno}: {ast.unparse(call)}")
+        else:
+            keys.add(key)
+    return keys, unresolved
+
+
+def test_the_keep_set_is_derived_from_the_options_selective_ac_registers(fresh_options):
+    """Whether a key keeps an output of the compiled block is stated where the key is registered (``KEEP_OPTIONS``), and
+    ``KEPT_OUTPUT_KEYS`` is taken from it, whatever the key is called. The source of ``selective_ac`` is read: a key it passes
+    to a reader of ``options`` (``flag``, ``get``, ``integer``, ...) as a literal, a module constant or an f-string of those
+    has to be registered, or be one of the two listed in ``NOT_KEEP_OPTIONS``, and a registered key has to be read. A read
+    whose key the scan cannot work out fails too and names the line, so it cannot pass unseen. The scan does not see a key that
+    another module reads to keep an output."""
+    import primus.backends.diffusion.diffusers.distributed.fsdp  # noqa: F401 - declares the parallel keys
+    import primus.backends.diffusion.diffusers.models.wan.ffn_down_fused  # noqa: F401 - declares its key
+
+    read, unresolved = _options_read_by_selective_ac()
+    assert unresolved == [], "selective_ac reads an option this test cannot resolve to a key: " + "; ".join(
+        unresolved
+    )
+    unregistered = sorted(read - NOT_KEEP_OPTIONS - set(selective_ac.KEEP_OPTIONS))
+    unread = sorted(set(selective_ac.KEEP_OPTIONS) - read)
+    assert (unregistered, unread) == (
+        [],
+        [],
+    ), f"read and not in KEEP_OPTIONS: {unregistered}; in it and not read: {unread}"
+    assert selective_ac.KEPT_OUTPUT_KEYS == tuple(
+        k for k, middle in selective_ac.KEEP_OPTIONS.items() if middle
+    )
+    assert selective_ac.FFN_DOWN_FUSED_KEY in selective_ac.KEEP_OPTIONS
+    assert selective_ac.FFN_DOWN_FUSED_KEY not in selective_ac.KEPT_OUTPUT_KEYS  # the block's own output
+    for key in selective_ac.KEEP_OPTIONS:  # every registered key is a declared option
+        section, name = key.split(".", 1)
+        options.load({section: {name: True}})
+        assert options.undeclared() == [], key
+    declared = {f"{SEC}.{k}" for k in options.snapshot_declarations()[SEC] if k.startswith("keep_")}
+    assert declared <= set(selective_ac.KEEP_OPTIONS)  # a keep_* option that nothing here registers
 
 
 @pytest.mark.parametrize("keep", KEEP_KEYS)

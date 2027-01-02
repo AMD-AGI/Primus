@@ -86,11 +86,16 @@ def _warn(message: str) -> None:
         pass
 
 
-#: The keys that keep an output the block computes in the middle of its compiled graph. ``ffn_down_fused`` is not one of
-#: them: the output it keeps is the block's own output, which the compiled graph returns and never reuses. Setup refuses
-#: ``ffn_down_fused`` with LoRA, so the two never meet in a run; with that refusal bypassed on a GPU, no kept output was
-#: overwritten in the compiled block either.
-KEPT_OUTPUT_KEYS = (KEEP_ATTENTION_KEY, KEEP_FFN_UP_KEY)
+#: The options that keep an output of a checkpointed block, each with whether that output is one the block computes in the
+#: middle of its compiled graph. Every option this module reads to keep an output is listed, so that a new one has to say
+#: which it is (``test_kept_output_compile_options.py`` fails for an option read here and not listed). ``ffn_down_fused`` is
+#: not in the middle: the output it keeps is the block's own output, which the compiled graph returns and never reuses. Setup
+#: refuses ``ffn_down_fused`` with LoRA, so the two never meet in a run; with that refusal bypassed on a GPU, no kept output
+#: was overwritten in the compiled block either.
+KEEP_OPTIONS = {KEEP_ATTENTION_KEY: True, KEEP_FFN_UP_KEY: True, FFN_DOWN_FUSED_KEY: False}
+#: The keys that keep an output the block computes in the middle of its compiled graph: a compiled block can write over it,
+#: so with LoRA it needs the Inductor options of :func:`kept_output_compile_kwargs`.
+KEPT_OUTPUT_KEYS = tuple(key for key, in_the_middle in KEEP_OPTIONS.items() if in_the_middle)
 LORA_RANK_KEY = "primus_diffusion_lora.rank"
 #: Inductor settings that stop it from writing over a kept output, see :func:`kept_output_compile_kwargs`
 KEPT_OUTPUT_INDUCTOR_OPTIONS = {"inplace_buffers": False, "allow_buffer_reuse": False}
