@@ -13,11 +13,11 @@
 # Attention: `flash` (Primus-Turbo flash_attn_func on aiter FMHA v3, the "a16" kernels). The native submission ran its FlyDSL
 #          attention; this recipe does not select it. Both kernels are bf16.
 #
-# Status: this recipe has run only as a short 2-GPU smoke, at an earlier head, on a reduced Flux with synthetic latents on
-#         torch 2.15 (see the README note), not at full size, and FSDP2 has not run on more than one node with the A6W4
-#         forward. The smoke had the fused Flux keys, `torch.compile` (`combo_kernels` only) and `rccl_sdma` on and crossed
-#         the FP8 switch. It did not run in MLPerf mode, so the warm-up's second compile pass has not run on a GPU, and it
-#         did not set the other two Inductor options below or read the MLPerf data.
+# Status: this recipe has run only as a short 2-GPU smoke, at an earlier head of this branch, on a reduced Flux with
+#         synthetic latents on torch 2.15 (see the README note), not at full size, and FSDP2 has not run on more than one
+#         node with the A6W4 forward. The smoke had the fused Flux keys, `torch.compile` (`combo_kernels` only) and
+#         `rccl_sdma` on and crossed the FP8 switch. It did not run in MLPerf mode, so the warm-up's second compile pass
+#         has not run on a GPU, and it did not set the other two Inductor options below or read the MLPerf data.
 #
 # No checkpoint is written (the native recipe keeps none either): training.output_dir is unset.
 
