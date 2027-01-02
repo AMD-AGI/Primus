@@ -121,7 +121,12 @@ def _models():
         assert kept_linear.install(model, ffn_up=True, qkv=True, log_prefix="[test]") == 4
     helpers.apply_full_layer_checkpointing_to_layers(full, list(full.blocks))
     ac.apply_keeping_self_attention(
-        helpers, keep, ("blocks",), log_prefix="[test]", extra_ops=kept_linear.KEPT_LINEAR_OPS
+        helpers,
+        keep,
+        ("blocks",),
+        log_prefix="[test]",
+        extra_ops=kept_linear.KEPT_LINEAR_OPS,
+        reuse_safe_ops=kept_linear.REUSE_SAFE_OPS,
     )
     return reference, full, keep
 
