@@ -94,9 +94,9 @@ def assert_validation_split_carries_timesteps(args: Any) -> None:
     evaluation on a batch without a ``timestep`` (``mlperf_mode`` forces it); the caller decides
     whether evaluation is on. The split is resolved the way the loader resolves it
     (``WebdatasetMeta.from_config`` expands the brace patterns of ``split.yaml`` and honours
-    ``exclude``), and the first sample of its first shard is read with the parser the cookers use,
-    so a value the cookers refuse (a bool, a float, a null, out of range) is refused here with the
-    cooker's own error.
+    ``exclude``), and the first sample of the first shard that holds samples is read with the
+    parser the cookers use, so a value the cookers refuse (a bool, a float, a null, out of range)
+    is refused here with the cooker's own error.
 
     Only that one sample is read. A split that mixes shards ingested with and without the column,
     or carries a bad value further in, still stops at the first evaluation, where the collate
@@ -106,8 +106,8 @@ def assert_validation_split_carries_timesteps(args: Any) -> None:
     is skipped with a log line and left to the loader construction that follows, which raises or
     turns evaluation off as before. A first shard that cannot be read, or whose first sidecar is not
     valid JSON, raises ``EvalCoverageError`` naming the dataset and the shard: the first evaluation
-    would fail on it as well. The first shard that holds samples is the one read (the shard counts are
-    already loaded, so this costs no read).
+    would fail on it as well. Skipping the shards the index counts as empty costs no read: the
+    counts are already loaded.
     """
     if getattr(args, "eval_timestep_source", None) != DATASET_TIMESTEPS:
         return

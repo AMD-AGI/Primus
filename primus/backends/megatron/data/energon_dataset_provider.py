@@ -119,10 +119,11 @@ class EnergonDatasetProvider(DatasetProvider):
 
         args = get_args()
 
-        # The evaluation guards depend on the arguments alone, so every rank runs
-        # them, ahead of the rank gate: a refusal that only the dataloader ranks
-        # raise leaves the other ranks waiting in the next collective until it
-        # times out, instead of failing the run.
+        # Every rank runs the evaluation guards, ahead of the rank gate (all but
+        # the last depend on the arguments alone; the last can read a validation
+        # sample): a refusal that only the dataloader ranks raise leaves the
+        # other ranks waiting in the next collective until it times out, instead
+        # of failing the run.
         self._check_evaluation_config(args)
 
         # Check if we should create dataloaders on this rank
@@ -300,9 +301,9 @@ class EnergonDatasetProvider(DatasetProvider):
         The checks all run before anything is built and outside the block in
         ``create_dataloaders`` that turns validation construction errors into
         "evaluation disabled". All but the last are pure functions of the
-        arguments; the last reads one sample of the first validation shard.
-        The worker and timestep checks are skipped when evaluation is off, as
-        no loader is built.
+        arguments; the last can read the first sample of the first validation
+        shard that holds samples. The worker and timestep checks are skipped
+        when evaluation is off, as no loader is built.
 
         Reading every sample is not enough if they are read at timesteps the
         split never paired them with, hence the timestep checks: one on the
