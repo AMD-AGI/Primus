@@ -24,9 +24,6 @@ import pytest
 import primus.backends.megatron.data.diffusion.preprocessing.commands as commands
 import primus.backends.megatron.data.diffusion.preprocessing.finalize as finalize_module
 import primus.backends.megatron.data.diffusion.preprocessing.pipelines.ingest as ingest_module
-from primus.backends.megatron.data.diffusion.preprocessing.pipelines.ingest import (
-    _arrow_to_tar,
-)
 from tests.unit_tests.backends.megatron.diffusion.data.preprocessing.test_ingest import (
     _TENSOR_FEATURES,
     _read_tar,
@@ -319,7 +316,7 @@ class TestTheTimestepRangeIsCheckedAtIngest:
         arrow = tmp_path / "in.arrow"
         _write_arrow(arrow, keys=["a", "b"], timesteps=[value, 3])
 
-        _arrow_to_tar(arrow, tmp_path / "out.tar", 0)
+        ingest_module._arrow_to_tar(arrow, tmp_path / "out.tar", 0)
 
         assert json.loads(_read_tar(tmp_path / "out.tar")["a.json"]) == {"key": "a", "timestep": value}
 
@@ -341,7 +338,7 @@ class TestTheTimestepRangeIsCheckedAtIngest:
 
         message = re.escape(f"integer in [0, 7]; sample 'k{row}' (row {row}) carries {shown}")
         with pytest.raises(ValueError, match=message):
-            _arrow_to_tar(arrow, tmp_path / "out.tar", 0)
+            ingest_module._arrow_to_tar(arrow, tmp_path / "out.tar", 0)
 
     def test_a_refused_file_fails_the_ingest_through_the_command(self, tmp_path, remote, finalized):
         remote.publish("val.uri", {"f0.arrow": GOOD, "f1.arrow": [1, 9, 2]})

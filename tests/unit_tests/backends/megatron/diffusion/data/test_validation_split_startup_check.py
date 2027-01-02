@@ -265,8 +265,6 @@ class TestTheFirstSidecarDecides:
         ],
     )
     def test_a_value_the_cookers_refuse_is_refused_at_startup(self, tmp_path, first, message):
-        from megatron.energon.errors import FatalSampleError
-
         root = _write_split(tmp_path / "ds", [first, 1, 2, 3])
 
         with pytest.raises(FatalSampleError, match=message):
