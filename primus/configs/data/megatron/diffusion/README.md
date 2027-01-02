@@ -315,7 +315,7 @@ primus-cli direct -- data diffusion-ingest \
 
 ### [`mlperf_flux1_val.yaml`](preprocessing/mlperf_flux1_val.yaml)
 
-**Purpose**: the MLPerf Flux1 validation split only (COCO), without the CC12M train split. The val Arrow files carry a per-sample `timestep` column, and a split ingested without it fails under `eval_timestep_source: dataset`. Ingest just the val split into a fresh output directory, then move its `val/` into place and re-run `energon prepare` over the dataset: ingest skips shards that already exist in its output directory, so pointing it at the old dataset keeps the old sidecars.
+**Purpose**: the MLPerf Flux1 validation split only (COCO), without the CC12M train split. The val Arrow files carry a per-sample `timestep` column, and a split ingested without it fails under `eval_timestep_source: dataset`. Ingest just the val split into a fresh output directory: ingest skips shards that already exist in its output directory, so pointing it at the old dataset keeps the old sidecars. For an evaluation-only run, use that directory as `data_path`. To replace the val split of a train+val dataset, move the old `val/` out of the dataset directory, move the new `val/` in, and re-index the dataset as shown below.
 
 **Usage**:
 ```bash
@@ -323,6 +323,16 @@ primus-cli direct -- data diffusion-ingest \
   --config primus/configs/data/megatron/diffusion/preprocessing/mlperf_flux1_val.yaml \
   --output-dir /path/to/mlperf_flux1_val
 ```
+
+To re-index a train+val dataset after replacing its `val/`:
+
+```bash
+energon prepare /path/to/mlperf_flux1 \
+  --split-parts 'train:train/.*' --split-parts 'val:val/.*' \
+  --force-overwrite --skip-dataset-yaml
+```
+
+The old `val/` has to leave the dataset directory first: `energon prepare` indexes every `.tar` under it, and the old shards repeat the new keys, which it refuses. The patterns are the ones ingest indexes with, and `--skip-dataset-yaml` keeps the `dataset.yaml` ingest wrote. A plain `energon prepare` asks for a train/val/test ratio instead of using the `train/` and `val/` directories, and offers to rewrite `dataset.yaml` without the `encoding` subflavor the Flux task encoder needs.
 
 The manifest also lists dataset metadata (`dataset_info.json`, `state.json`) beside the Arrow data; ingest keeps only the `.arrow` files.
 
@@ -476,7 +486,7 @@ mlperf_flux1/
 - Bounded disk usage via semaphore (`prefetch_depth` Arrow files on disk at once)
 - Automatic retry with exponential backoff for HTTP 429/503 and MD5 mismatches
 - Resume support -- re-run to skip already-completed shards
-- Skip-and-log for individual file failures (`failed_files.json`)
+- Skip-and-log for individual file failures (`failed_files.json`): the other files are still converted, then the command exits non-zero without finalizing; re-run it to retry only the failed files, and a run over the whole manifest that fails nothing removes the old `failed_files.json` (a `--max-files` run keeps it)
 
 ---
 
