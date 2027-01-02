@@ -39,6 +39,20 @@ from primus.core.utils.module_utils import log_rank_0, warning_rank_0
 logger = logging.getLogger(__name__)
 
 
+class _NoopScheduler:
+    """Stands in for the LR scheduler in the warmup's ``train_step`` calls.
+
+    ``train_step`` calls ``opt_param_scheduler.step`` after the optimizer step, which would advance the
+    schedule and write its lr and weight decay into every param group, replacing the weight decay of 0
+    that ``_neuter_optimizer`` set (it also sets the betas and bias correction, and leaves the lr
+    alone). ``step`` accepts any arguments and does nothing. Nothing else of the scheduler is read
+    during a step; any other access raises.
+    """
+
+    def step(self, *args, **kwargs):
+        pass
+
+
 def _log(msg):
     log_rank_0(f"[MLPerf_WARMUP] {msg}")
 
@@ -229,14 +243,19 @@ def _restore_optimizer(optimizer, saved):
 
 
 def _restore_lr_scheduler(opt_param_scheduler, num_steps):
-    """Put the LR scheduler back at ``num_steps`` and rewrite the optimizer's lr and weight decay.
+    """Guard: put the LR scheduler back at ``num_steps`` and rewrite the optimizer's lr and weight decay.
 
-    Each warmup ``train_step`` advances the scheduler, which writes that step's lr and weight
-    decay into every ``param_group``. ``_restore_optimizer`` puts the weight decay back but
-    does not touch ``lr``, and restoring ``num_steps`` alone leaves the warmup's lr in place, so
-    the first real step would run at the lr of the last warmup step. ``step(0)`` recomputes both
-    from the restored count without advancing it.
+    The warmup passes ``_NoopScheduler`` to its ``train_step`` calls, so the count does not move. This
+    puts the saved count back and re-derives lr and weight decay from it with ``step(0)``, which does
+    not advance it, so the first real step starts from the schedule's values whatever touched the
+    param groups during the warmup.
     """
+    if opt_param_scheduler.num_steps != num_steps:
+        warning_rank_0(
+            f"[MLPerf_WARMUP] LR scheduler num_steps is {opt_param_scheduler.num_steps} after the warmup "
+            f"but was {num_steps} before it: something stepped the scheduler during the warmup. "
+            f"Restoring it to {num_steps}."
+        )
     opt_param_scheduler.num_steps = num_steps
     opt_param_scheduler.step(0)
 
@@ -504,10 +523,13 @@ def patch_mlperf_warmup(ctx: PatchContext):
         mt.training_log = lambda *a, **k: None
         mt.evaluate_and_print_results = lambda *a, **k: None
 
-        # ---- 3b. Save LR scheduler state (NeMo never steps the scheduler during warmup) ----
+        # ---- 3b. Save LR scheduler state, for the guard in _restore_lr_scheduler (NeMo never steps
+        # the scheduler during warmup, and the warmup here does not either) ----
         saved_lr_num_steps = opt_param_scheduler.num_steps
 
         # ---- 4. Run warmup steps with synthetic data ----
+        # The scheduler is not stepped (see _NoopScheduler); the real one only sees the first real step.
+        noop_scheduler = _NoopScheduler()
         for step_idx in range(warmup_steps):
             _log(f"Warmup step {step_idx + 1}/{warmup_steps}")
             _wrapped_chain(
@@ -515,7 +537,7 @@ def patch_mlperf_warmup(ctx: PatchContext):
                 synthetic_iter,
                 model,
                 optimizer,
-                opt_param_scheduler,
+                noop_scheduler,
                 config,
                 forward_backward_func,
                 iteration=iteration,

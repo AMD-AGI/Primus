@@ -179,6 +179,20 @@ def _lr_warmup_configured(args) -> bool:
     return (getattr(args, "lr_warmup_iters", 0) or 0) > 0 or (getattr(args, "lr_warmup_samples", 0) or 0) > 0
 
 
+def _patch_not_installed_causes(patch_id: str) -> str:
+    """The two ways a key's patch can be missing when the validators run, for the refusal text.
+
+    The patch failed (``run_patches`` only logs that), or it never ran because the ``PRIMUS_PATCHES``
+    allow-list keeps ``megatron.validate_args`` but leaves the patch out: nothing is logged as a
+    failure then, and the ``enabled_ids=`` of the ``[Patch] Executing patches`` line shows the list.
+    """
+    return (
+        "It failed (patch failures are only logged: look for its failure in the log) or it did not run "
+        f"(PRIMUS_PATCHES is an allow-list: check that it lists {patch_id}, see enabled_ids= in the "
+        "'[Patch] Executing patches' line)."
+    )
+
+
 def validate_reference_lr_warmup(args) -> None:
     """Refuse the settings ``reference_lr_warmup`` does not reproduce the reference under.
 
@@ -187,7 +201,8 @@ def validate_reference_lr_warmup(args) -> None:
     zero, and it only replaces the scheduler's warmup branch, which a run with no warmup never
     enters. Patch failures are only logged, so the checks have to stop the run here rather than in
     the patch: a refusal raised there leaves the run training on a schedule the recipe did not ask
-    for.
+    for. For the same reason it also refuses a run whose ``get_lr`` is not the patch's, which is
+    what a failed install of the patch looks like.
     """
     if not getattr(args, "reference_lr_warmup", False):
         return
@@ -214,6 +229,74 @@ def validate_reference_lr_warmup(args) -> None:
             "lr_warmup_fraction is positive (0 or null), so the scheduler has no warmup and the "
             "patched warmup branch would never run. Set lr_warmup_iters (or lr_warmup_samples or "
             "lr_warmup_fraction), or set reference_lr_warmup to false."
+        )
+    # The patches are installed (phase before_train) before Megatron's validate_args runs, but a
+    # patch that fails to install is only logged: the run would go on with the stock warmup.
+    from primus.backends.megatron.patches.lr_schedule_patches import (
+        reference_lr_warmup_installed,
+    )
+
+    if not reference_lr_warmup_installed():
+        raise RuntimeError(
+            "reference_lr_warmup is set, but OptimizerParamScheduler.get_lr is not the reference warmup: "
+            "the patch megatron.lr_schedule.reference_warmup did not install. "
+            f"{_patch_not_installed_causes('megatron.lr_schedule.reference_warmup')} In both cases the run "
+            "would train on Megatron's stock warmup and the key would silently do nothing. Fix that, or "
+            "set reference_lr_warmup to false."
+        )
+
+
+def validate_nemo_aligned_lr_warmup(args) -> None:
+    """Refuse ``nemo_aligned_lr_warmup`` when its patch did not install.
+
+    The patch (``lr_schedule_patches``) replaces ``OptimizerParamScheduler.get_lr``, and patch
+    failures are only logged (the runtime does not stop on them), so if a Megatron change makes the
+    patch body fail, the run would train on Megatron's stock warmup and the key would silently do
+    nothing. The patches of phase ``before_train`` are installed before the wrapped ``validate_args``
+    calls this, and a raise here stops the run. Setting it together with ``reference_lr_warmup`` is
+    refused by ``validate_reference_lr_warmup``, which runs first.
+    """
+    if not getattr(args, "nemo_aligned_lr_warmup", False):
+        return
+    from primus.backends.megatron.patches.lr_schedule_patches import (
+        nemo_aligned_lr_warmup_installed,
+    )
+
+    if not nemo_aligned_lr_warmup_installed():
+        raise RuntimeError(
+            "nemo_aligned_lr_warmup is set, but OptimizerParamScheduler.get_lr is not the NeMo-aligned "
+            "warmup: the patch megatron.lr_schedule.nemo_aligned did not install. "
+            f"{_patch_not_installed_causes('megatron.lr_schedule.nemo_aligned')} In both cases the run "
+            "would train on Megatron's stock warmup and the key would silently do nothing. Fix that, or "
+            "set nemo_aligned_lr_warmup to false."
+        )
+
+
+def validate_reference_weight_decay(args) -> None:
+    """Refuse ``reference_weight_decay`` when its patch did not install.
+
+    The patch wraps ``get_standard_config_overrides``, and its guard against being a no-op lives in
+    that wrapper. Patch failures are only logged (the runtime does not stop on them), so if a Megatron
+    change makes the patch body fail, the run would train with the stock ``wd_mult = 0`` skip for
+    biases and 1-D parameters and the guard would never run. The patches of phase ``before_train``
+    are installed before the wrapped ``validate_args`` calls this, and a raise here stops the run.
+    """
+    if not getattr(args, "reference_weight_decay", False):
+        return
+    from primus.backends.megatron.patches.reference_weight_decay_patches import (
+        bindings_without_wrapper,
+    )
+
+    missing = bindings_without_wrapper()
+    if missing:
+        verb = "is" if len(missing) == 1 else "are"
+        raise RuntimeError(
+            f"reference_weight_decay is set, but {' and '.join(missing)} {verb} not the reference "
+            "weight-decay wrapper: the patch megatron.optimizer.reference_weight_decay did not install. "
+            f"{_patch_not_installed_causes('megatron.optimizer.reference_weight_decay')} In both cases the "
+            "run would keep Megatron's skip of weight decay on biases and 1-D parameters, and the "
+            "wrapper's guard against that would never run: the key would silently do nothing. Fix that, "
+            "or set reference_weight_decay to false."
         )
 
 
@@ -700,6 +783,8 @@ def validate_args_on_rocm(args):
     validate_cross_entropy_exclusivity(args)
     validate_eval_micro_batch_size(args)
     validate_reference_lr_warmup(args)
+    validate_nemo_aligned_lr_warmup(args)
+    validate_reference_weight_decay(args)
 
     use_turbo_gemm = getattr(args, "use_turbo_gemm", False)
     # Turbo FP8 linear check

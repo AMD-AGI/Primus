@@ -109,6 +109,36 @@ def test_patch_replaces_the_overrides_where_training_and_core_read_them(monkeypa
         assert any("max_lr" in dict(v) for v in overrides.values())
 
 
+def test_the_install_is_recognised_in_both_bindings_only_after_the_patch_ran(monkeypatch):
+    """The validator refuses the key unless both places Megatron reads the function hold the wrapper."""
+    training_pkg = types.ModuleType("megatron.training")
+    training = types.ModuleType("megatron.training.training")
+    training.get_standard_config_overrides = get_standard_config_overrides
+    training_pkg.training = training
+    monkeypatch.setitem(sys.modules, "megatron.training", training_pkg)
+    monkeypatch.setitem(sys.modules, "megatron.training.training", training)
+    import megatron
+
+    monkeypatch.setattr(megatron, "training", training_pkg, raising=False)
+    monkeypatch.setattr(core_optimizer, "get_standard_config_overrides", get_standard_config_overrides)
+
+    assert rwd.bindings_without_wrapper() == [
+        "megatron.training.training.get_standard_config_overrides",
+        "megatron.core.optimizer.get_standard_config_overrides",
+    ]
+
+    rwd.patch_reference_weight_decay(_ctx(reference_weight_decay=True))
+    assert rwd.bindings_without_wrapper() == []
+
+    # a binding Megatron's own function has been put back on, or that was renamed away, is reported
+    monkeypatch.setattr(core_optimizer, "get_standard_config_overrides", get_standard_config_overrides)
+    del training.get_standard_config_overrides
+    assert rwd.bindings_without_wrapper() == [
+        "megatron.training.training.get_standard_config_overrides",
+        "megatron.core.optimizer.get_standard_config_overrides",
+    ]
+
+
 @pytest.fixture
 def one_rank_group():
     """Megatron builds its param groups with an all-gather across ranks; one gloo rank is enough."""

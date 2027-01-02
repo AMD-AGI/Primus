@@ -86,13 +86,16 @@ def _install_fake_megatron(monkeypatch, train_step):
 class _LinearWarmupScheduler:
     """Megatron's ``OptimizerParamScheduler`` contract: ``step`` writes lr and wd into every group."""
 
-    def __init__(self, optimizer):
+    def __init__(self, optimizer, init_lr=0.0):
         self.optimizer = optimizer
+        self.init_lr = init_lr
         self.num_steps = 0
         self.step(0)  # as the real scheduler's constructor does
 
     def get_lr(self):
-        return PEAK_LR * min(1.0, self.num_steps / (WARMUP_ITERS * SAMPLES_PER_STEP))
+        return self.init_lr + (PEAK_LR - self.init_lr) * min(
+            1.0, self.num_steps / (WARMUP_ITERS * SAMPLES_PER_STEP)
+        )
 
     def step(self, increment):
         self.num_steps += increment
@@ -140,13 +143,14 @@ class _Model(_FakeDdp):
 LOG = []
 
 
-def _run_hook(monkeypatch, groups=(), model=None):
+def _run_hook(monkeypatch, groups=(), model=None, init_lr=0.0):
     """Run the hook through its warmup and the first real step; return what each step saw.
 
     Without ``groups`` or ``model`` the chunk is FSDP-style: a DDP chunk without bucket groups is an error.
+    ``init_lr`` is the schedule's lr at step zero (the nemo-aligned warmup starts above zero).
     """
     optimizer = _Optimizer()
-    scheduler = _LinearWarmupScheduler(optimizer.optimizer)
+    scheduler = _LinearWarmupScheduler(optimizer.optimizer, init_lr)
     if model is None:
         model = _Model(list(groups)) if groups else _FsdpStyleChunk()
     seen = []
@@ -157,6 +161,9 @@ def _run_hook(monkeypatch, groups=(), model=None):
             {
                 "data": "real" if data_iterator == "real" else "synthetic",
                 "lr": group["lr"],
+                "weight_decay": group["weight_decay"],
+                "scheduler_num_steps": scheduler.num_steps,  # the real scheduler's, wherever the step's goes
+                "scheduler": sched,
                 "bucket_state": [
                     (g.is_first_batch, dict(g.golden_per_param_grad_ready_counts)) for g in groups
                 ],
@@ -217,13 +224,57 @@ def test_first_real_step_runs_at_the_lr_of_step_zero(monkeypatch):
 
     assert result == "result"
     assert [s["data"] for s in seen] == ["synthetic", "synthetic", "real"]
-    # the warmup's own steps advance the scheduler, so the lr in the param groups moves ...
-    assert seen[1]["lr"] > seen[0]["lr"]
-    # ... and the first real step must start from where an unwarmed run would: step 0
+    # the first real step must start from where an unwarmed run would: step 0
     assert seen[2]["lr"] == seen[0]["lr"] == 0.0
-    # the real step then advanced the scheduler from the restored count
+    # the real step then advanced the scheduler from step zero (the warmup never moved the count)
     assert scheduler.num_steps == SAMPLES_PER_STEP
     assert optimizer.optimizer.param_groups[0]["lr"] == PEAK_LR * 1 / WARMUP_ITERS
+
+
+def test_warmup_steps_keep_weight_decay_zero_and_the_pre_warmup_lr(monkeypatch):
+    """Megatron's train_step ends with ``opt_param_scheduler.step``, which writes the schedule's lr and
+    weight decay into every param group. Were that the real scheduler, decoupled weight decay would act
+    from warmup step 2 on, and an optimizer whose master params ``reload_model_params`` does not restore
+    (the precision-aware one) would keep it. The schedule starts at a nonzero lr, as the nemo-aligned
+    warmup does, so that "lr unchanged" differs from "lr forced to zero"."""
+    init_lr = 0.05  # not the schedule's weight decay (0.1), so a swap of the two is seen
+    _, seen, _, _, _ = _run_hook(monkeypatch, init_lr=init_lr)
+
+    warmup, real = seen[:2], seen[2]
+    assert [s["data"] for s in warmup] == ["synthetic", "synthetic"]
+    assert [s["weight_decay"] for s in warmup] == [0.0, 0.0]
+    # lr is not neutered; it must stay where it was before the warmup (the scheduler's value at step 0)
+    assert [s["lr"] for s in warmup] == [init_lr, init_lr]
+    # the first real step then runs at that lr and with the schedule's weight decay, as an unwarmed run does
+    assert real["lr"] == init_lr
+    assert real["weight_decay"] == 0.1
+    assert real["lr"] != real["weight_decay"]
+
+
+def test_the_warmup_steps_do_not_advance_the_scheduler(monkeypatch):
+    """NeMo's warmup never steps the scheduler; only the first real step does."""
+    _, seen, scheduler, _, _ = _run_hook(monkeypatch)
+
+    assert [s["scheduler_num_steps"] for s in seen] == [0, 0, 0]
+    assert scheduler.num_steps == SAMPLES_PER_STEP
+
+
+def test_every_warmup_step_gets_the_same_noop_scheduler_and_the_real_step_the_real_one(monkeypatch):
+    _, seen, scheduler, _, _ = _run_hook(monkeypatch)
+
+    assert isinstance(seen[0]["scheduler"], wp._NoopScheduler)
+    assert seen[0]["scheduler"] is seen[1]["scheduler"]
+    assert seen[2]["scheduler"] is scheduler
+
+
+def test_the_noop_scheduler_takes_any_step_call_and_refuses_any_other_access():
+    noop = wp._NoopScheduler()
+    assert noop.step(8) is None
+    assert noop.step() is None
+    assert noop.step(8, 1, increment=2) is None
+    for name in ("num_steps", "get_lr", "optimizer"):
+        with pytest.raises(AttributeError):
+            getattr(noop, name)
 
 
 def test_the_reset_log_line_reports_the_lr_the_first_real_step_runs_at(monkeypatch):

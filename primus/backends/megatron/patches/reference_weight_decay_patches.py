@@ -23,9 +23,32 @@ def _enabled(ctx: PatchContext) -> bool:
     return args is not None and getattr(args, "reference_weight_decay", False)
 
 
+# Attribute set on the wrapper this patch installs. ``functools.wraps`` copies it onto a wrapper put
+# around ours, so a name comparison is not needed to recognise the install.
+_WRAPPER_MARKER = "_primus_reference_weight_decay"
+
+
 def without_wd_skip(overrides):
     """``overrides`` without the entries whose only effect is wd_mult = 0."""
     return {key: value for key, value in overrides.items() if dict(value) != {"wd_mult": 0.0}}
+
+
+def bindings_without_wrapper():
+    """The names of the bindings of ``get_standard_config_overrides`` that are not this patch's wrapper.
+
+    Megatron reads the function through ``megatron.training.training`` (imported by name) and
+    ``megatron.core.optimizer`` (when no overrides are given), and the patch rebinds both. A binding
+    that is missing, because Megatron renamed the function, counts as not holding the wrapper. An empty
+    list means the patch installed.
+    """
+    import megatron.core.optimizer as core_optimizer
+    import megatron.training.training as training
+
+    return [
+        f"{module.__name__}.get_standard_config_overrides"
+        for module in (training, core_optimizer)
+        if not getattr(getattr(module, "get_standard_config_overrides", None), _WRAPPER_MARKER, False)
+    ]
 
 
 @register_patch(
@@ -58,6 +81,7 @@ def patch_reference_weight_decay(ctx: PatchContext):
         )
         return kept
 
+    setattr(get_standard_config_overrides, _WRAPPER_MARKER, True)
     # training.py imports the function by name; core.optimizer calls it when no overrides are given
     core_optimizer.get_standard_config_overrides = get_standard_config_overrides
     training.get_standard_config_overrides = get_standard_config_overrides

@@ -85,7 +85,8 @@ lr_warmup_init: 0.0
 # the reference by one step; nemo_aligned_lr_warmup is (step + 1) / (warmup + 1). Refused with
 # nemo_aligned_lr_warmup, with rampup_batch_size, with lr_warmup_init other than 0, and with no
 # warmup configured (lr_warmup_iters 0, lr_warmup_samples 0 and lr_warmup_fraction null or 0: the
-# patched warmup branch would never run). False keeps Megatron's warmup.
+# patched warmup branch would never run), and when the patch did not install (patch failures are
+# only logged). False keeps Megatron's warmup.
 reference_lr_warmup: false
 min_lr: 2.5e-5
 lr_wsd_decay_style: exponential
@@ -97,7 +98,8 @@ weight_decay: 0.01
 # single AdamW group does. Megatron's standard overrides skip biases and 1-D parameters (for
 # Flux: the linear, AdaLN-modulation and embedder biases and the QK-norm weights); this drops
 # that skip and keeps every other override (e.g. decoupled_lr). False keeps Megatron's skip.
-# No effect with the FSDP2 custom optimizers, which do not read those overrides.
+# No effect with the FSDP2 custom optimizers, which do not read those overrides. Refused at startup
+# when the patch did not install (patch failures are only logged).
 reference_weight_decay: false
 start_weight_decay: null
 end_weight_decay: null

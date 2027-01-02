@@ -177,12 +177,11 @@ def test_the_key_reaches_the_flux_config(value, expected):
     assert config.single_block_reference_init is expected
 
 
-@pytest.mark.parametrize("flag,calls", [(False, 0), (True, 1)])
-def test_init_weights_redraws_only_when_the_key_is_on(flag, calls):
+def _fake_for_init_weights(flag, redraw):
+    """Just enough of a Flux for ``Flux.init_weights`` to run on the CPU; ``redraw`` stands in for the redraw."""
     linear = lambda: torch.nn.Linear(4, 4)  # noqa: E731
     embedder = lambda: SimpleNamespace(in_layer=linear(), out_layer=linear())  # noqa: E731
-    seen = []
-    fake = SimpleNamespace(
+    return SimpleNamespace(
         config=SimpleNamespace(single_block_reference_init=flag, num_joint_layers=0),
         img_embed=linear(),
         txt_embed=linear(),
@@ -195,7 +194,29 @@ def test_init_weights_redraws_only_when_the_key_is_on(flag, calls):
             adaLN_modulation=[linear()], norm=SimpleNamespace(reset_parameters=lambda: None)
         ),
         _init_mlpembedder=Flux._init_mlpembedder,
-        _init_single_block_linears_as_reference=lambda: seen.append(1),
+        _init_single_block_linears_as_reference=redraw,
     )
-    Flux.init_weights(fake)
+
+
+@pytest.mark.parametrize("flag,calls", [(False, 0), (True, 1)])
+def test_init_weights_redraws_only_when_the_key_is_on(flag, calls):
+    seen = []
+    Flux.init_weights(_fake_for_init_weights(flag, lambda: seen.append(1)))
     assert len(seen) == calls
+
+
+@pytest.mark.parametrize("flag", [False, True])
+def test_init_weights_log_says_whether_the_draws_are_nemos(monkeypatch, flag):
+    """With the key on the single blocks are redrawn, so the line must not call the whole init NeMo-matched."""
+    lines = []
+    monkeypatch.setattr("primus.core.utils.module_utils.log_rank_0", lines.append)
+
+    Flux.init_weights(_fake_for_init_weights(flag, lambda: None))
+
+    (line,) = [entry for entry in lines if entry.startswith("Applied custom weight initialization")]
+    if flag:
+        assert "NeMo RNG-matched except the single blocks, which single_block_reference_init redraws" in line
+    else:
+        assert "NeMo RNG-matched" in line
+        # the redraw wording belongs to the key being on
+        assert "except" not in line and "redraw" not in line and "single_block_reference_init" not in line

@@ -299,7 +299,15 @@ class Flux(DiffusionModule):
         nn.init.constant_(self.norm_out.adaLN_modulation[-1].bias, 0)
         self.norm_out.norm.reset_parameters()
 
-        log_rank_0("Applied custom weight initialization (MLPerf v5.1 aligned, NeMo RNG-matched)")
+        if getattr(self.config, "single_block_reference_init", False):
+            # The redraw overwrites the single blocks' linears with draws that are not NeMo's; the
+            # embedders drawn above and the joint blocks drawn at construction stay NeMo's. Nothing in
+            # this method draws after the redraw (it does advance the default RNG stream for later
+            # users, see _init_single_block_linears_as_reference).
+            rng_match = "NeMo RNG-matched except the single blocks, which single_block_reference_init redraws"
+        else:
+            rng_match = "NeMo RNG-matched"
+        log_rank_0(f"Applied custom weight initialization (MLPerf v5.1 aligned, {rng_match})")
 
     def _init_single_block_linears_as_reference(self):
         """Re-draw the single blocks' split linears from the reference's fused distribution.
