@@ -521,6 +521,7 @@ class FluxSingleAttention(SelfAttention):
         inference_params=None,
         rotary_pos_emb=None,
         packed_seq_params=None,
+        skip_output_proj: bool = False,
     ) -> Tuple[Tensor, Optional[Tensor]]:
         """
         Forward pass: Self-attention on image tokens.
@@ -532,11 +533,14 @@ class FluxSingleAttention(SelfAttention):
             inference_params: Parameters for inference (e.g., KV cache)
             rotary_pos_emb: RoPE position embeddings
             packed_seq_params: Parameters for packed sequences
+            skip_output_proj: return the attention output before ``linear_proj`` (the caller projects it,
+                e.g. on a subset of the rows: ``flux_last_block_image_only``)
 
         Returns:
             Tuple of (output, bias):
                 - output: Projected attention output [seq, batch, hidden]
                 - bias: Projection bias (None when linear_proj has bias=False)
+            or with ``skip_output_proj`` the unprojected attention output [seq, batch, hidden].
         """
         # Ensure rotary_pos_emb is a tuple for Q and K
         if rotary_pos_emb is not None and not isinstance(rotary_pos_emb, tuple):
@@ -590,6 +594,9 @@ class FluxSingleAttention(SelfAttention):
         if packed_seq_params is not None:
             # Reshape: (t, np, hn) -> (t, b=1, h=np*hn)
             core_attn_out = core_attn_out.reshape(core_attn_out.size(0), 1, -1)
+
+        if skip_output_proj:
+            return core_attn_out
 
         # Project output (return both output and bias for skip_bias_add pattern)
         output, bias = self.linear_proj(core_attn_out)

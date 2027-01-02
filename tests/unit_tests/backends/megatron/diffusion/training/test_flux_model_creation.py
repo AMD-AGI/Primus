@@ -245,6 +245,128 @@ class TestFluxModelCreation:
         assert config.fp8_dot_product_attention is False
         assert config.fp8_multi_head_attention is False
 
+    # The opt-in AdaLN and last-block keys, each with what FluxConfig requires beside it: the sum pass needs the
+    # single-pass backward and torch.compile.
+    _OPT_IN_KEYS = {
+        "adaln_ln_modulate_strided": (True, {}),
+        "adaln_ln_modulate_single_pass_bwd": (True, {}),
+        "adaln_ln_modulate_bwd_fused_sum": (
+            True,
+            {"adaln_ln_modulate_single_pass_bwd": True, "torch_compile": SimpleNamespace(enable=True)},
+        ),
+        "adaln_gemm_backend": ("turbo", {}),
+        "adaln_wgrad_main_grad": (True, {}),
+        "flux_last_block_image_only": (True, {}),
+    }
+    _OPT_IN_DEFAULTS = {
+        "adaln_ln_modulate_strided": False,
+        "adaln_ln_modulate_single_pass_bwd": False,
+        "adaln_ln_modulate_bwd_fused_sum": False,
+        "adaln_gemm_backend": "hipblaslt",
+        "adaln_wgrad_main_grad": False,
+        "flux_last_block_image_only": False,
+    }
+
+    def test_build_flux_config_from_yaml_opt_in_keys_default_off(self, monkeypatch: pytest.MonkeyPatch):
+        """With the keys absent from backend_args the FluxConfig has them off (the AdaLN GEMM backend torch's)."""
+        trainer = _build_flux_trainer(monkeypatch, SimpleNamespace(mock_data=True))
+
+        config = trainer._build_flux_config_from_yaml()
+
+        for key, default in self._OPT_IN_DEFAULTS.items():
+            assert getattr(config, key) == default, key
+
+    def test_build_flux_config_from_yaml_carries_every_opt_in_key(self, monkeypatch: pytest.MonkeyPatch):
+        """All six keys set in backend_args reach the FluxConfig."""
+        backend_args = SimpleNamespace(
+            mock_data=True,
+            torch_compile=SimpleNamespace(enable=True),
+            **{key: value for key, (value, _) in self._OPT_IN_KEYS.items()},
+        )
+        trainer = _build_flux_trainer(monkeypatch, backend_args)
+
+        config = trainer._build_flux_config_from_yaml()
+
+        for key, (value, _) in self._OPT_IN_KEYS.items():
+            assert getattr(config, key) == value, key
+
+    @pytest.mark.parametrize("key", sorted(_OPT_IN_KEYS))
+    def test_build_flux_config_from_yaml_carries_each_opt_in_key_alone(
+        self, monkeypatch: pytest.MonkeyPatch, key: str
+    ):
+        """One key set (with what it needs) reaches the FluxConfig under its own name, and no other key changes."""
+        value, needs = self._OPT_IN_KEYS[key]
+        backend_args = SimpleNamespace(mock_data=True, **{key: value}, **needs)
+        trainer = _build_flux_trainer(monkeypatch, backend_args)
+
+        config = trainer._build_flux_config_from_yaml()
+
+        companions = {k for k in needs if k in self._OPT_IN_DEFAULTS}
+        for name, default in self._OPT_IN_DEFAULTS.items():
+            expected = value if name == key else needs[name] if name in companions else default
+            assert getattr(config, name) == expected, name
+
+    @pytest.mark.parametrize(
+        "given, expected_turbo, expected_plain",
+        [
+            ({}, None, False),
+            ({"enable_primus_turbo": True}, True, False),
+            ({"enable_primus_turbo": False}, False, True),
+        ],
+        ids=["unset", "true", "false"],
+    )
+    def test_build_flux_config_from_yaml_carries_enable_primus_turbo(
+        self, monkeypatch: pytest.MonkeyPatch, given, expected_turbo, expected_plain
+    ):
+        """``enable_primus_turbo`` reaches the FluxConfig; false selects AdaLN's plain ops, true or unset does not."""
+        import primus.core.utils.module_utils as module_utils
+
+        monkeypatch.setattr(module_utils, "warning_rank_0", lambda *args, **kwargs: None)
+        trainer = _build_flux_trainer(monkeypatch, SimpleNamespace(mock_data=True, **given))
+
+        config = trainer._build_flux_config_from_yaml()
+
+        assert config.enable_primus_turbo is expected_turbo
+        assert config.adaln_plain_ops is expected_plain
+
+    # The MI355X TE-spec Flux recipes that set enable_primus_turbo: false and no adaln_plain_ops: they build their
+    # AdaLN plain, on a Primus-Turbo without ln_modulate too.
+    _TE_SPEC_RECIPES = (
+        "flux_12b_ddp_energon_schnell_resample_te_spec.yaml",
+        "flux_12b_ddp_energon_schnell_resample_te_spec_fp8.yaml",
+        "flux_12b_ddp_energon_schnell_resample_te_spec_mxfp4.yaml",
+    )
+
+    @pytest.mark.parametrize("recipe", _TE_SPEC_RECIPES)
+    def test_the_te_spec_recipes_build_their_adaln_without_primus_turbo(
+        self, monkeypatch: pytest.MonkeyPatch, recipe: str
+    ):
+        from pathlib import Path
+
+        import primus.backends.megatron.core.models.diffusion.common.normalization as nm
+        import primus.core.utils.module_utils as module_utils
+        from primus.core.config.primus_config import load_primus_config
+        from primus.core.utils import file_utils
+
+        warnings = []
+        monkeypatch.setattr(module_utils, "warning_rank_0", lambda msg, *args, **kwargs: warnings.append(msg))
+        monkeypatch.setattr(file_utils, "create_path_if_not_exists", lambda *a, **kw: None)
+        monkeypatch.setattr(
+            nm, "turbo_ln_modulate_error", lambda: pytest.fail("Primus-Turbo's ln_modulate op was asked for")
+        )
+        path = Path(__file__).resolve().parents[6] / "examples/megatron/configs/MI355X/diffusion" / recipe
+        (pre_trainer,) = [m for m in load_primus_config(path, None).modules if m.name == "pre_trainer"]
+        assert pre_trainer.params.enable_primus_turbo is False
+        assert not getattr(pre_trainer.params, "adaln_plain_ops", False)
+        # the trainer's __init__ needs the dataset; only the config build is under test
+        trainer = FluxPretrainTrainer.__new__(FluxPretrainTrainer)
+        trainer.backend_args = pre_trainer.params
+
+        config = trainer._build_flux_config_from_yaml()
+
+        assert config.adaln_plain_ops is True and nm.fused_ln_modulate_enabled(config) is False
+        assert len(warnings) == 1 and "adaln_plain_ops: true" in warnings[0]
+
     def test_create_model_does_not_overwrite_existing_torch_compile_attrs(
         self, monkeypatch: pytest.MonkeyPatch
     ):
