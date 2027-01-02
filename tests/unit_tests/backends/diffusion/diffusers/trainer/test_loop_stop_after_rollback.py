@@ -318,14 +318,16 @@ def test_an_async_save_stages_with_the_stager_torch_builds_for_a_save_without_a_
     ``BlockingAsyncStager``) and builds nothing. The engine passes the stager torch builds for a call without a writer
     (a blocking copy to CPU memory, no pinned or shared memory): the staging does not depend on whether the writer is
     given. A stager that is passed belongs to the caller, so it is closed when the write ends."""
+    from torch.distributed.checkpoint import FileSystemWriter
     from torch.distributed.checkpoint.staging import (
         BlockingAsyncStager,
         DefaultStager,
         StagingOptions,
     )
 
-    built, staged_by_writer, closed = [], [], []
+    built, staged_by_writer, closed, writers = [], [], [], []
     init, stage, close = DefaultStager.__init__, BlockingAsyncStager.stage, DefaultStager.close
+    writer_init = FileSystemWriter.__init__
 
     def record_init(self, config=StagingOptions(), *args, **kwargs):
         built.append(config)
@@ -339,6 +341,11 @@ def test_an_async_save_stages_with_the_stager_torch_builds_for_a_save_without_a_
         closed.append(True)
         return close(self)
 
+    def record_writer(self, *args, **kwargs):
+        writers.append(self)
+        return writer_init(self, *args, **kwargs)
+
+    monkeypatch.setattr(FileSystemWriter, "__init__", record_writer)
     monkeypatch.setattr(DefaultStager, "__init__", record_init)
     monkeypatch.setattr(BlockingAsyncStager, "stage", record_stage)
     monkeypatch.setattr(DefaultStager, "close", record_close)
@@ -354,7 +361,56 @@ def test_an_async_save_stages_with_the_stager_torch_builds_for_a_save_without_a_
     assert len(built) == 2 and all(c == StagingOptions(False, False, False, False) for c in built), built
     assert staged_by_writer == []  # the writer stages nothing: the stager that was passed does
     assert len(closed) == 2  # one per save, each closed when its write ended
+    # the writer stages nothing, so its ``stage`` never set ``per_thread_copy_ahead = 0``; the engine sets it (with the
+    # default the write thread builds torch's ``_OverlappingCpuLoader`` on a GPU machine, which slows the next step)
+    copy_ahead = [w.per_thread_copy_ahead for w in writers]
+    assert len(writers) == 2 and copy_ahead == [0, 0], copy_ahead
     assert _resumed_position(tmp_path) == (2, 2)  # the checkpoint the async save wrote loads
+
+
+def test_an_async_save_is_written_without_torchs_copy_ahead_loader(tmp_path, monkeypatch):
+    """The write thread of ``FileSystemWriter`` builds ``_OverlappingCpuLoader`` (a copy-ahead of GPU tensors that
+    sorts the items by size and writes the smallest first) when ``per_thread_copy_ahead > 0`` and CUDA is
+    available. The state is on the CPU by then, and the next training step, which runs while the small items are
+    written, is slowed by that (most likely through contention for the GIL). The writer's own ``stage`` sets the
+    copy-ahead to 0; ``dcp.async_save`` does not call it when a stager is passed, so the engine sets it itself.
+    Here CUDA is reported available to ``filesystem`` only, so that a CPU run takes the branch a GPU run takes. A
+    control save with a copy-ahead of 1 under the same patch must build the loader: without it the test would
+    also pass if torch decided in another way whether to build it, and the branch was never reached.
+    """
+    import types
+
+    import torch
+    import torch.distributed.checkpoint as dcp
+    from torch.distributed.checkpoint import FileSystemWriter, filesystem
+
+    built = []
+
+    # stands in for the copy-ahead loader and reads like the serial one
+    class Recorder(filesystem._SerialCpuLoader):
+        def __init__(self, resolve_fun, stream=None, inflight_threshhold=0):
+            built.append(inflight_threshhold)
+            super().__init__(resolve_fun)
+
+    class TorchWithCuda:
+        cuda = types.SimpleNamespace(is_available=lambda: True)
+
+        def __getattr__(self, name):
+            return getattr(torch, name)
+
+    loop = _loop(tmp_path, ExtensionPoints(), SkippingSource(make_batch), steps=2)
+    loop.engine.async_checkpoint = True
+    loop.run(resume=False)
+    monkeypatch.setattr(filesystem, "_OverlappingCpuLoader", Recorder)
+    monkeypatch.setattr(filesystem, "torch", TorchWithCuda())
+    loop.save()
+    loop.engine.wait_for_checkpoint()
+    assert built == [], f"the write thread built the copy-ahead loader with a threshold of {built}"
+    assert _resumed_position(tmp_path) == (2, 2)
+    # control: a writer that keeps a copy-ahead builds the loader under the same patch, so the branch is reached
+    control = FileSystemWriter(str(tmp_path / "control"), per_thread_copy_ahead=1)
+    dcp.save({"t": torch.zeros(4)}, storage_writer=control)
+    assert built == [1], f"the control save did not build the copy-ahead loader: {built}"
 
 
 # ---------------------------------------------------------------------- the directory protocol on its own
