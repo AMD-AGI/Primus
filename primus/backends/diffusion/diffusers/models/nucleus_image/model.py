@@ -199,6 +199,14 @@ class PrimusNucleusMoEImageTransformer(PrimusDiffusionModel, NucleusMoEImageTran
     def fsdp_wrap_units(self):
         return list(self.transformer_blocks)
 
+    def ac_keep_self_attention_refusal(self):
+        """``primus_diffusion_parallel.keep_self_attention_outputs`` is refused for this model at setup (``fsdp.apply_activation_checkpointing``
+        asks this hook): the joint attention builds its key from the image tokens followed by the text tokens, and its query from the image
+        tokens only, so query and key never have the same shape. The selective-AC policy keeps an attention forward only when they do, so
+        it would keep none (a run with the key on recomputes every attention forward, as plain activation checkpointing does).
+        """
+        return "its attention keys hold the text tokens after the image tokens, so query and key differ in length"
+
     def grad_free_prefixes(self):
         """Modules no gradient reaches: the attention of every block builds a ``norm_added_q`` (a text-query norm) that the stock
         processor never applies (the text stream is keys and values only, ``norm_added_k`` is applied), so its ``.grad`` stays ``None``.
