@@ -158,6 +158,11 @@ class StreamingIngestPipeline(DatasetPipeline):
         self.max_workers = max_workers
         self.prefetch_depth = prefetch_depth
 
+    @property
+    def failed_files_path(self) -> Path:
+        """Where a run that fails some files records them, in the split directory."""
+        return self.output_dir / "failed_files.json"
+
     def run(self, **kwargs) -> Dict[str, int]:
         """Execute the streaming conversion pipeline.
 
@@ -331,23 +336,23 @@ class StreamingIngestPipeline(DatasetPipeline):
         if producer_error:
             raise RuntimeError(f"Download failed: {producer_error[0]}") from producer_error[0]
 
-        manifest_path = self.output_dir / "failed_files.json"
+        failed_files_path = self.failed_files_path
         if failed_files:
-            manifest_path.write_text(json.dumps(failed_files, indent=2))
-            logger.warning(f"{len(failed_files)} file(s) failed. " f"See {manifest_path}")
-        elif manifest_path.exists():
-            # The manifest is the record of an earlier run's failures, and a failed run's record is what
+            failed_files_path.write_text(json.dumps(failed_files, indent=2))
+            logger.warning(f"{len(failed_files)} file(s) failed. " f"See {failed_files_path}")
+        elif failed_files_path.exists():
+            # failed_files.json is the record of an earlier run's failures, and a failed run's record is what
             # a reader uses to tell an incomplete split from a complete one. A run over the whole manifest
             # that failed nothing has left every file with its shard, so the record is stale. A run
             # limited by max_files did not look at the rest, so it keeps the record.
             if self.max_files is None:
-                manifest_path.unlink()
+                failed_files_path.unlink()
                 logger.info(
-                    f"Removed {manifest_path} of an earlier run: every file of the manifest has its shard"
+                    f"Removed {failed_files_path} of an earlier run: every file of the manifest has its shard"
                 )
             else:
                 logger.info(
-                    f"Kept {manifest_path} of an earlier run: this run was limited by max_files, so it "
+                    f"Kept {failed_files_path} of an earlier run: this run was limited by max_files, so it "
                     "does not show that every file of the manifest has its shard"
                 )
 

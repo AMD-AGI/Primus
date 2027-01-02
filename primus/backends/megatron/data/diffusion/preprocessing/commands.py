@@ -581,7 +581,7 @@ def _prepare_ingest(args):
     logger.info("=" * 80)
 
     total_failed = 0
-    failed_manifests = []
+    failed_files_paths = []
     for ds in config["datasets"]:
         logger.info(f"Processing dataset: {ds['name']} (split: {ds['split_name']})")
         pipeline = StreamingIngestPipeline(
@@ -597,7 +597,7 @@ def _prepare_ingest(args):
         files_failed = result.get("files_failed", 0)
         if files_failed:
             total_failed += files_failed
-            failed_manifests.append(pipeline.output_dir / "failed_files.json")
+            failed_files_paths.append(pipeline.failed_files_path)
 
     if "empty_encodings" in config:
         logger.info("Downloading empty encodings...")
@@ -610,7 +610,7 @@ def _prepare_ingest(args):
     if total_failed:
         raise RuntimeError(
             f"{total_failed} file(s) failed to download or convert; see "
-            f"{', '.join(str(path) for path in failed_manifests)}. The dataset was not finalized. "
+            f"{', '.join(str(path) for path in failed_files_paths)}. The dataset was not finalized. "
             f"Re-running the same command keeps the shards already written and retries only the "
             f"failed files."
         )

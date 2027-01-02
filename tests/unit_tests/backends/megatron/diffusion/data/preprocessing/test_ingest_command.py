@@ -124,16 +124,16 @@ class TestAFailedFileFailsTheCommand:
         with pytest.raises(RuntimeError) as caught:
             commands._prepare_ingest(_args(config))
 
-        manifest = tmp_path / "ds" / "val" / "failed_files.json"
+        record = tmp_path / "ds" / "val" / "failed_files.json"
         message = str(caught.value)
         assert "1 file(s) failed to download or convert" in message
-        assert str(manifest) in message
+        assert str(record) in message
         assert "not finalized" in message
         assert "retries only the failed files" in message
         assert finalized == []
-        # The other files are kept, and the manifest names the failure.
+        # The other files are kept, and the record names the failure.
         assert _shards(tmp_path, "val") == ["shard_000000.tar", "shard_000002.tar"]
-        failures = json.loads(manifest.read_text())
+        failures = json.loads(record.read_text())
         assert [(f["filename"], f["stage"]) for f in failures] == [("f1.arrow", "conversion")]
 
     def test_a_file_that_fails_to_download_raises_and_nothing_is_finalized(
@@ -211,11 +211,11 @@ class TestAFailedFileFailsTheCommand:
     ):
         remote.publish("val.uri", {"f0.arrow": GOOD, "f1.arrow": [3, None, 5], "f2.arrow": [6, 7]})
         config = _config(tmp_path, ("val.uri", "val"))
-        manifest = tmp_path / "ds" / "val" / "failed_files.json"
+        record = tmp_path / "ds" / "val" / "failed_files.json"
         with pytest.raises(RuntimeError):
             commands._prepare_ingest(_args(config))
         assert sorted(remote.downloads) == ["f0.arrow", "f1.arrow", "f2.arrow"]
-        assert manifest.exists()
+        assert record.exists()
         remote.downloads.clear()
 
         remote.write("f1.arrow", [3, 4, 5])  # the file is corrected at the source
@@ -227,30 +227,30 @@ class TestAFailedFileFailsTheCommand:
         assert _shards(tmp_path, "val") == ["shard_000000.tar", "shard_000001.tar", "shard_000002.tar"]
         assert len(finalized) == 1
         # The record of the earlier failure is gone: "failed_files.json next to the shards" means incomplete.
-        assert not manifest.exists()
-        assert [m for m in messages if m.startswith(f"Removed {manifest} of an earlier run")]
+        assert not record.exists()
+        assert [m for m in messages if m.startswith(f"Removed {record} of an earlier run")]
 
-    def test_a_run_that_fails_again_keeps_a_manifest_of_its_own_failures(self, tmp_path, remote, finalized):
+    def test_a_run_that_fails_again_keeps_a_record_of_its_own_failures(self, tmp_path, remote, finalized):
         remote.publish("val.uri", {"f0.arrow": GOOD, "f1.arrow": [3, None, 5], "f2.arrow": [6, 9]})
         config = _config(tmp_path, ("val.uri", "val"))
-        manifest = tmp_path / "ds" / "val" / "failed_files.json"
+        record = tmp_path / "ds" / "val" / "failed_files.json"
         with pytest.raises(RuntimeError, match="2 file"):
             commands._prepare_ingest(_args(config))
-        assert [f["filename"] for f in json.loads(manifest.read_text())] == ["f1.arrow", "f2.arrow"]
+        assert [f["filename"] for f in json.loads(record.read_text())] == ["f1.arrow", "f2.arrow"]
         remote.write("f1.arrow", [3, 4, 5])  # one of the two is corrected
 
         with pytest.raises(RuntimeError, match="1 file"):
             commands._prepare_ingest(_args(config))
 
-        assert [f["filename"] for f in json.loads(manifest.read_text())] == ["f2.arrow"]
+        assert [f["filename"] for f in json.loads(record.read_text())] == ["f2.arrow"]
 
-    def test_a_limited_run_keeps_the_manifest_of_an_earlier_run_and_says_so(
+    def test_a_limited_run_keeps_the_failure_record_of_an_earlier_run_and_says_so(
         self, tmp_path, remote, finalized, monkeypatch
     ):
-        # max_files looks at the first files only, so it says nothing about the files the manifest names.
+        # max_files looks at the first files only, so it says nothing about the files it did not process.
         remote.publish("val.uri", {"f0.arrow": GOOD, "f1.arrow": [3, None, 5]})
         config = _config(tmp_path, ("val.uri", "val"))
-        manifest = tmp_path / "ds" / "val" / "failed_files.json"
+        record = tmp_path / "ds" / "val" / "failed_files.json"
         with pytest.raises(RuntimeError):
             commands._prepare_ingest(_args(config))
         messages = []
@@ -258,11 +258,11 @@ class TestAFailedFileFailsTheCommand:
 
         commands._prepare_ingest(_args(config, max_files=1))
 
-        assert manifest.exists()
-        assert [m for m in messages if m.startswith(f"Kept {manifest} of an earlier run")]
+        assert record.exists()
+        assert [m for m in messages if m.startswith(f"Kept {record} of an earlier run")]
         assert not [m for m in messages if m.startswith("Removed")]
 
-    def test_a_first_clean_run_has_no_manifest(self, tmp_path, remote, finalized):
+    def test_a_first_clean_run_leaves_no_failure_record(self, tmp_path, remote, finalized):
         remote.publish("val.uri", {"f0.arrow": GOOD})
 
         commands._prepare_ingest(_args(_config(tmp_path, ("val.uri", "val"))))
