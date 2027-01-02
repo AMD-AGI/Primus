@@ -17,29 +17,51 @@ import torch
 from primus.core.utils import logger
 
 
-@pytest.fixture(autouse=True, scope="session")
+@pytest.fixture(autouse=True)
 def setup_logger():
-    """Initialize the Primus logger for megatron tests that use log_rank_0.
+    """Give megatron tests a Primus logger for the ``*_rank_0`` helpers, and take it away afterwards.
 
-    The Primus ``_logger`` global is ``None`` until configured, so tests that
-    log (e.g. test_warmup_convergence.py) raise ``AttributeError`` when run
-    without a prior logger-init. This session-scoped autouse fixture removes
-    that ordering dependency. Subdirectories may override it with an identically
-    named fixture (see diffusion/training/conftest.py).
+    The Primus ``_logger`` global is ``None`` until configured. Without a
+    logger ``debug``, ``log``, ``log_kv``, ``info``, ``warning``, ``error``,
+    ``debug_with_caller`` and ``log_kv_with_caller`` raise ``AttributeError``
+    (so a test that reaches ``log_kv_rank_0``, e.g.
+    muse_spark/test_muse_spark_cpu.py::test_layer_patterns_patch_normalizes_backend_args_and_checks_them,
+    fails), while ``info_with_caller``, ``warning_with_caller`` and
+    ``error_with_caller`` degrade to stdout. This fixture removes that ordering
+    dependency without leaking. It sets the ``_logger`` global and leaves
+    loguru's sinks, the root logging handlers and the root level alone.
+    ``logger.setup_logger`` becomes a no-op for the test: the real one is a
+    once-per-process call that replaces the root handlers, sets the root level
+    to NOTSET and adds a loguru stderr sink and file sinks, so tests that read
+    ``capsys`` / ``caplog`` could fail when they run later in the same process,
+    and it asserts that ``_logger`` is None, which no longer holds here. Both
+    are put back after each test. They are patched through the fixture's own
+    ``MonkeyPatch``, so a test that calls ``monkeypatch.undo()`` does not remove
+    them. Do not call the real ``logger.setup_logger`` from this fixture or a
+    subdirectory override.
+
+    ``PrimusUT.setUpClass`` (tests/utils.py) runs before function-scoped
+    fixtures and still calls the real ``logger.setup_logger``, so a ``PrimusUT``
+    class leaves those handlers in place for the rest of its process.
     """
-    logger_cfg = logger.LoggerConfig(
-        exp_root_path=os.environ.get("UT_LOG_PATH", "ut_out"),
-        work_group="develop",
-        user_name="root",
-        exp_name="unittest",
-        module_name="UT-training",
-        file_sink_level="DEBUG",
-        stderr_sink_level="INFO",
-        node_ip="localhost",
-        rank=os.environ.get("RANK", 0),
-        world_size=os.environ.get("WORLD_SIZE", 1),
-    )
-    logger.setup_logger(logger_cfg, is_head=False)
+    from loguru import logger as loguru_logger
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(logger, "setup_logger", lambda *args, **kwargs: None)
+        mp.setattr(
+            logger,
+            "_logger",
+            loguru_logger.bind(
+                team="develop",
+                user="root",
+                exp="unittest",
+                module_name="UT-training",
+                node_ip="localhost",
+                rank=os.environ.get("RANK", 0),
+                world_size=os.environ.get("WORLD_SIZE", 1),
+            ),
+        )
+        yield
 
 
 def _is_mxfp4_supported():
