@@ -427,15 +427,22 @@ def _stager(rank, world, pm, result_dir, arg):
     """The async save of a zero1_flat checkpoint stages with the stager torch builds for a call without a writer (a
     blocking copy to CPU memory, no pinned or shared memory) and not through the writer, which is a
     ``BlockingAsyncStager`` that ``dcp.async_save`` would use if none was passed. The stager that was passed is closed
-    when the write ends."""
+    when the write ends. ``dcp.async_save`` does not call the writer's own ``stage`` then, so the engine sets the
+    writer's copy-ahead to 0 (the write thread then builds no ``_OverlappingCpuLoader``)."""
+    from torch.distributed.checkpoint import FileSystemWriter
     from torch.distributed.checkpoint.staging import (
         BlockingAsyncStager,
         DefaultStager,
         StagingOptions,
     )
 
-    built, staged_by_writer, closed = [], [], []
+    built, staged_by_writer, closed, writers = [], [], [], []
     init, stage, close = DefaultStager.__init__, BlockingAsyncStager.stage, DefaultStager.close
+    writer_init = FileSystemWriter.__init__
+
+    def record_writer(self, *args, **kwargs):
+        writers.append(self)
+        return writer_init(self, *args, **kwargs)
 
     def record_init(self, config=StagingOptions(), *args, **kwargs):
         built.append(config)
@@ -454,6 +461,7 @@ def _stager(rank, world, pm, result_dir, arg):
         record_stage,
         record_close,
     )
+    FileSystemWriter.__init__ = record_writer
     try:
         engine = _engine(pm)
         _train_step(engine, rank, world, 0)
@@ -465,8 +473,11 @@ def _stager(rank, world, pm, result_dir, arg):
             time.sleep(0.01)
     finally:
         DefaultStager.__init__, BlockingAsyncStager.stage, DefaultStager.close = init, stage, close
+        FileSystemWriter.__init__ = writer_init
     assert built == [StagingOptions(False, False, False, False)], built
     assert staged_by_writer == [] and closed == [True], (staged_by_writer, closed)
+    copy_ahead = [w.per_thread_copy_ahead for w in writers]
+    assert copy_ahead == [0], copy_ahead  # one writer, and no copy-ahead loader
     say(rank, f"stager world={world}: one DefaultStager, closed after the write, the writer staged nothing")
     dist.barrier()
 

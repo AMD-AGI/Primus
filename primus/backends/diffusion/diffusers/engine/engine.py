@@ -102,10 +102,21 @@ def _async_save(state: Dict[str, Any], path: str, writer: Any, group: Any):
     given. Without one it builds ``DefaultStager(StagingOptions(False, False, False, False))``: a blocking copy to CPU
     memory, no pinned or shared memory. That one is passed here. A stager that is passed belongs to the caller, so it is
     closed when the write ends (torch closes the one it builds itself). Checked in torch 2.14, 2.15 and 2.16: all have
-    the ``async_stager`` argument and ``DefaultStager`` with these options."""
+    the ``async_stager`` argument and ``DefaultStager`` with these options.
+
+    The writer stages nothing here: ``dcp.async_save`` does not call its ``stage`` when a stager is passed, and that is
+    where ``FileSystemWriter`` sets ``per_thread_copy_ahead = 0`` for a state that is already on the CPU. Without it
+    the write thread keeps the default copy-ahead size and, on a machine with a GPU, builds torch's
+    ``_OverlappingCpuLoader`` (a copy-ahead of GPU tensors) that sorts the items by size and writes the smallest
+    first. The next training step runs while those small items are written, and it is slowed by that, most likely
+    through contention for the GIL between the write thread and the training thread. With 0 the write thread builds
+    the serial loader and writes the items in plan order, as it does for a save that the writer stages. The setting,
+    the loader condition and the sort read the same in the sources of torch 2.12, 2.14, 2.15 and 2.16 (read in each;
+    the tests ran in 2.14 and 2.16)."""
     import torch.distributed.checkpoint as dcp
     from torch.distributed.checkpoint.staging import DefaultStager, StagingOptions
 
+    writer.per_thread_copy_ahead = 0
     stager = DefaultStager(
         StagingOptions(
             use_pinned_memory=False,
