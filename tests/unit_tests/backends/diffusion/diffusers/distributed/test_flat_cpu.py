@@ -64,6 +64,10 @@ def test_every_checkpoint_writer_of_a_flat_save_passes_overwrite():
     _spawn("overwrite", 2)
 
 
+def test_the_async_flat_save_stages_with_the_stager_torch_builds_for_a_save_without_a_writer():
+    _spawn("stager", 2)
+
+
 def test_small_gradients_copied_in_one_batch_per_bucket_leave_the_buckets_the_masters_and_the_weights_bit_equal():
     _spawn("smallgrad", 2)
 

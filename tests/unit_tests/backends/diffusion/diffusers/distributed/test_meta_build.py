@@ -680,6 +680,51 @@ def test_balance_cost_works_for_the_moe_model_through_its_own_costs():
     assert any("all-to-all" in line for line in model.pp_layout_report)
 
 
+@pytest.mark.parametrize("keeps_the_stock_capacity_attribute", [False, True])
+def test_a_token_choice_layer_in_a_block_is_costed_with_its_top_k(keeps_the_stock_capacity_attribute):
+    """Megatron-LM (``moe_router_topk``) and torchtitan (the router's ``top_k``) count the active experts of every MoE layer by
+    ``top_k``, whatever its router. The cost loop finds the layers of the token-choice kind as well as the stock expert-choice one,
+    and reads ``top_k`` before the capacity factor (a layer swapped to token choice keeps the stock ``capacity_factor`` attribute,
+    ``capacity_factors`` of the arch)."""
+    from primus.backends.diffusion.diffusers.distributed.ep_token_choice import (
+        TokenChoiceConfig,
+        TokenChoiceMoE,
+    )
+    from primus.backends.diffusion.diffusers.metrics.flops import layer_flops
+
+    model = PrimusNucleusMoEImageTransformer.load(dict(NUCLEUS), torch.float32, meta=True)
+    capacity = NUCLEUS_ARCH["capacity_factors"]
+    stock = model.transformer_blocks[1].img_mlp
+    low, high = 3, 5
+    assert capacity not in (low, high)
+
+    def costs_with(top_k):
+        with torch.device("meta"):
+            layer = TokenChoiceMoE(
+                stock.hidden_size,
+                stock.moe_intermediate_dim,
+                TokenChoiceConfig(num_experts=stock.num_experts, top_k=top_k),
+            )
+        if keeps_the_stock_capacity_attribute:
+            layer.capacity_factor = capacity
+        model.transformer_blocks[1].img_mlp = layer
+        return model.pp_block_costs(), layer
+
+    k_low, _ = costs_with(low)
+    k_high, layer = costs_with(high)
+    experts = layer.experts
+    per_expert = 2 * (experts.gate_up_proj[0].numel() + experts.down_proj[0].numel())
+    linear = sum(layer_flops(m, 1) for m in model.transformer_blocks[1].modules())
+    assert k_high.blocks[1] == linear + high * per_expert
+    assert k_high.blocks[1] - k_low.blocks[1] == (high - low) * per_expert
+    hidden = experts.gate_up_proj.shape[1]
+    assert k_low.a2a_bytes[1] == 2.0 * low * 2 * hidden and k_high.a2a_bytes[1] == 2.0 * high * 2 * hidden
+    assert (
+        k_low.blocks[2] > 0 and k_low.a2a_bytes[2] > 0
+    )  # the untouched expert-choice blocks keep their own term
+    assert k_low.blocks[0] == k_high.blocks[0] and k_low.a2a_bytes[0] == k_high.a2a_bytes[0] == 0
+
+
 def test_the_expert_shard_divides_the_expert_memory_in_the_report():
     from primus.backends.diffusion.diffusers.distributed.pp_layout import (
         PpCosts,
@@ -999,3 +1044,41 @@ def test_a_partial_checkpoint_snapshot_is_not_a_meta_build_source(tmp_path, monk
     with pytest.raises(ValueError, match="local safetensors checkpoint directory") as err:
         mb.pretrained_on_meta(cls, str(tmp_path), None, torch.float32, "meta")
     assert shards[-1].name in str(err.value)
+
+
+def test_two_slice_ranks_log_the_names_of_the_whole_models_moe_layers(fresh_options):
+    """The two stages of a 2-stage slice of the token-choice Nucleus model each run the load-balance callback on the gates they
+    hold: together they log the names the whole model logs, and no name twice (each stage numbered its layers from 0 before).
+    """
+    from primus.backends.diffusion.diffusers.distributed import ep_token_choice as tc
+    from tests.unit_tests.backends.diffusion.diffusers.distributed.test_ep_token_choice import (
+        _load,
+    )
+
+    _load(primus_diffusion_moe={"router": "token_choice", "metrics": "detailed"})
+    arch = dict(NUCLEUS_ARCH, num_layers=6)  # block 0 is dense: MoE layers 0..4 are blocks 1..5
+
+    def build(rank=None):
+        model = PrimusNucleusMoEImageTransformer.load({"arch": arch, "seed": SEED}, torch.float32, meta=True)
+        model.to_token_choice(top_k=2, shared_expert=True)
+        if rank is not None:
+            model = build_virtual_stage(model, 2, 1, rank)
+        return mb.materialize(model, "cpu").train()
+
+    def layer_names(model):
+        cb = tc.TokenChoiceCallback()
+        trainer = SimpleNamespace(engine=SimpleNamespace(module=model), grad_accum=1)
+        cb.on_train_begin(trainer)
+        cb.on_step_begin(trainer, 1)
+        for gate in cb._gates:
+            gate(torch.randn(30, gate.weight.shape[1], generator=torch.Generator().manual_seed(1)))
+        cb.on_optimizer_step(trainer, 1)
+        metrics = {}
+        cb.on_step_end(trainer, 1, metrics)
+        return sorted(n for n in metrics if n.endswith("/tokens"))
+
+    whole = layer_names(build())
+    first, second = layer_names(build(0)), layer_names(build(1))
+    assert whole == [f"moe/layer_{i}/tokens" for i in range(5)]
+    assert not set(first) & set(second), (first, second)
+    assert sorted(first + second) == whole

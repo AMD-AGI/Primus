@@ -199,6 +199,12 @@ BF16_AUTOCAST_ONLY = (
         "bf16 parameter storage computes in bf16 and runs no autocast, so fp32 compute cannot happen "
         "(fp32 compute needs param_dtype: float32)",
     ),
+    (
+        "primus_diffusion_parallel.sharding",
+        "zero1_flat",
+        "zero1_flat trains bf16 views of its flat buckets (the fp32 masters are sharded) and runs no autocast, so it "
+        "computes in bf16 and fp32 compute cannot happen (fp32 compute needs another sharding, such as zero1)",
+    ),
 )
 
 #: Every Turbo FP8 GEMM works on multiples of 16 (the MFMA tile); MXFP8 scales blocks of 32 along K.

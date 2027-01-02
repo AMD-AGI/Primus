@@ -36,11 +36,12 @@ from primus.backends.diffusion.diffusers.resilience.retention import (
 class _RngState:
     """The loop's noise generator and the process-wide generators. The latter feed what the forward pass draws (LoRA
     dropout, any module with dropout), so a resume continues that stream instead of starting it over. One rank of
-    each model-parallel group writes ``providers_dp*.pt`` and the other ranks of the group load that file, so after a
-    resume every rank of the group continues from the writing rank's stream: a rank that drew a different amount than
-    the writer (a pipeline stage, where the layout has stages) does not continue its own stream bitwise. A
-    checkpoint from before the global state was saved has only ``generator``; loading it leaves the global state as
-    it is.
+    each model-parallel group and pipeline stage writes its ``providers_dp*.pt`` file and the other ranks of that
+    stage load it, so after a resume every stage continues its own stream, also when stages draw different amounts.
+    A checkpoint records that (``providers_per_stage``), and a stage's file missing from such a checkpoint is an error.
+    A checkpoint from before, with no record and stage 0's file only, loads: a later stage reads that file, and does
+    not continue its own stream bitwise. A checkpoint from before the global state was saved has only
+    ``generator``; loading it leaves the global state as it is.
     """
 
     name = "rng"
@@ -275,8 +276,8 @@ class TrainerLoop:
         fires with a path that is complete only after :meth:`wait_for_saves`.
 
         ``resave``: ``step_N`` exists and is complete, and stays so while the new state is written beside it, into
-        ``step_N.resave`` (a name no loader, retention pass or wrapper matches). The caller waits for the save and then
-        calls :meth:`finish_resave`, which puts the new directory in place of the old one and then fires
+        ``step_N.resave`` (a name no loader, retention pass or wrapper takes for a checkpoint). The caller waits for the
+        save and then calls :meth:`finish_resave`, which puts the new directory in place of the old one and then fires
         ``on_checkpoint`` (a re-save fires it once, when ``step_N`` holds the new state, not here).
 
         Retention keeps ``keep_last_n`` complete checkpoints. A synchronous save is complete when it returns, so the
@@ -386,9 +387,9 @@ class TrainerLoop:
     def finish_resave(self) -> None:
         """Put the complete ``step_N.resave`` (see ``save(resave=True)``, after :meth:`wait_for_saves`) in the place of
         ``step_N``: the old directory is renamed aside, the new one renamed into place, the directory flushed, the old
-        one removed. A crash at any point leaves one complete checkpoint; the next start finishes the swap. Fires
-        ``on_checkpoint`` with ``step_N`` once the new directory is in place (the hook :meth:`save` holds back for a
-        re-save)."""
+        one removed. A crash at any point leaves one complete checkpoint; the next start that resumes (or the restart
+        wrapper) finishes the swap. Fires ``on_checkpoint`` with ``step_N`` once the new directory is in place (the hook
+        :meth:`save` holds back for a re-save)."""
         if self.output_dir:
             self._rank0_then_barrier(lambda: swap_resave(self.output_dir, self.step))
             self.ext.fire(

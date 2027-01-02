@@ -94,8 +94,10 @@ run without PP builds exactly the mesh of the other parallelism guides. `pp` is 
   innermost, consecutive ranks, and the few point-to-point hops between stages are the traffic that crosses nodes;
 * ranks of other stages in the PP group share the `dp_rank`, so they read the same samples and draw the same noise.
 
-`world = pp x dp_replicate x dp_shard x cp x tp`. The ranks that write provider state (data position, noise generator) are
-on stage 0; the rank that holds the loss is on the last stage, and every rank reports the same loss and metrics.
+`world = pp x dp_replicate x dp_shard x cp x tp`. Every stage keeps its own provider state (data position, noise generator, the
+process-wide generators that dropout draws from): one rank per data-parallel group and stage writes it, and a resume loads
+each stage's own (a stage's file missing from such a checkpoint is an error; a checkpoint from before, with stage 0's file
+only, loads with a warning). The rank that holds the loss is on the last stage, and every rank reports the same loss and metrics.
 
 ## Context parallelism
 

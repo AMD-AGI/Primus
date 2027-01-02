@@ -52,7 +52,8 @@ the mutant tests ran on CPU only.
 ``moe/bias_abs_max`` / ``moe/bias_std`` (with ``bias_update_factor``); ``detailed`` adds ``moe/layer_<i>/<stat>`` (``cv``, ``dead_expert_frac``,
 ``load_max_over_mean``, ...), ``moe/layer_<i>/tokens`` and the busiest / least
 busy ``DETAILED_K`` experts per layer (``moe/layer_<i>/top<j>_expert`` / ``_tokens``, ``.../bottom<j>_...``), a bounded key count
-``L * (7 + 4 * DETAILED_K)`` independent of the number of experts. Counts are tokens x top-k of the step, summed over micro-batches and over the dp x cp group (one packed
+``L * (7 + 4 * DETAILED_K)`` independent of the number of experts. ``<i>`` is the layer's index among the MoE layers of the whole model,
+so a slice of a pipeline, which holds only some of them, logs the names the whole model logs for them. Counts are tokens x top-k of the step, summed over micro-batches and over the dp x cp group (one packed
 all-reduce shared with the bias update); the aux value is averaged. One host read (``.tolist()``) per report step, in ``on_step_end``.
 
 **EP dispatch with variable counts.** Experts are placed contiguously (rank ``r`` owns ``[r*E/ep, (r+1)*E/ep)``), the expert weights
@@ -99,7 +100,7 @@ import inspect
 import logging
 import threading
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import torch
 import torch.distributed as dist
@@ -746,6 +747,13 @@ def token_choice_moes(model: nn.Module) -> List[TokenChoiceMoE]:
     return [m for m in model.modules() if isinstance(m, TokenChoiceMoE)]
 
 
+def global_layer_indices(moes: Sequence[TokenChoiceMoE]) -> List[int]:
+    """The index each layer has among the MoE layers of the whole model: the stamp ``meta_build.stamp_global_layers`` leaves on
+    its experts, which a pipeline stage or a slice that holds only some layers keeps. A layer without the stamp (a model not built
+    on ``meta``, which holds every layer) takes its position."""
+    return [int(getattr(getattr(m, "experts", None), "_global_layer", i)) for i, m in enumerate(moes)]
+
+
 def set_expert_backend(model: nn.Module, backend: str) -> nn.Module:
     """Set the expert compute backend (``EXPERT_COMPUTE`` key) of every ``TokenChoiceExperts`` of ``model``; ``grouped_mm`` needs Turbo."""
     if backend not in EXPERT_COMPUTE:
@@ -915,12 +923,20 @@ DETAILED_K = 3
 
 
 def metrics_vector(
-    stats: Dict[str, torch.Tensor], loads: torch.Tensor, mode: str
+    stats: Dict[str, torch.Tensor],
+    loads: torch.Tensor,
+    mode: str,
+    layer_ids: Optional[Sequence[int]] = None,
 ) -> Tuple[List[str], torch.Tensor]:
     """Names and one packed device vector (one host read at report steps) of the metrics of ``mode``: ``brief`` = ``moe/<stat>`` folded
     over layers; ``detailed`` adds, per layer ``i``, ``moe/layer_<i>/<stat>``, the layer's token total ``moe/layer_<i>/tokens`` and the
     ``DETAILED_K`` busiest / least busy experts ``moe/layer_<i>/top<j>_expert`` / ``_tokens`` and ``moe/layer_<i>/bottom<j>_expert`` / ``_tokens``.
+    ``layer_ids`` are the indices ``i`` of the rows of ``loads`` (default: their positions); a rank that holds only some of the model's
+    layers (a slice of a pipeline) passes the layers' indices in the whole model, so no two ranks log one name for different layers.
     """
+    ids = list(range(loads.shape[0])) if layer_ids is None else [int(i) for i in layer_ids]
+    if len(ids) != loads.shape[0]:
+        raise ValueError(f"{len(ids)} layer indices for the loads of {loads.shape[0]} layers")
     names: List[str] = []
     parts: List[torch.Tensor] = []
     for key, fold in _BRIEF_FOLD.items():
@@ -935,17 +951,17 @@ def metrics_vector(
         bot_v, bot_i = (-loads).topk(k, dim=1)
         bot_v = -bot_v
         total = loads.sum(dim=1)
-        for layer in range(loads.shape[0]):
+        for layer, layer_id in enumerate(ids):
             for key, v in stats.items():
-                names.append(layer_metric_name(layer, key))
+                names.append(layer_metric_name(layer_id, key))
                 parts.append(v[layer].reshape(1))
-            names.append(layer_metric_name(layer, "tokens"))
+            names.append(layer_metric_name(layer_id, "tokens"))
             parts.append(total[layer].reshape(1))
             for tag, vals, idx in (("top", top_v, top_i), ("bottom", bot_v, bot_i)):
                 for r in range(k):
-                    names.append(layer_metric_name(layer, f"{tag}{r}_expert"))
+                    names.append(layer_metric_name(layer_id, f"{tag}{r}_expert"))
                     parts.append(idx[layer, r].float().reshape(1))
-                    names.append(layer_metric_name(layer, f"{tag}{r}_tokens"))
+                    names.append(layer_metric_name(layer_id, f"{tag}{r}_tokens"))
                     parts.append(vals[layer, r].reshape(1))
     return names, torch.cat(parts)
 
@@ -1033,6 +1049,7 @@ class TokenChoiceCallback:
 
     def __init__(self) -> None:
         self._gates: List[TokenChoiceGate] = []
+        self._layer_ids: List[int] = []
         self.mode = "off"
         self.interval = 1
         self._pending: Optional[Tuple[List[str], torch.Tensor]] = None
@@ -1042,7 +1059,9 @@ class TokenChoiceCallback:
 
     def _find(self, trainer: Any) -> List[TokenChoiceGate]:
         module = getattr(getattr(trainer, "engine", None), "module", None)
-        return [m.gate for m in token_choice_moes(module)] if module is not None else []
+        moes = token_choice_moes(module) if module is not None else []
+        self._layer_ids = global_layer_indices(moes)  # the ``<i>`` of ``moe/layer_<i>/...`` of each gate
+        return [m.gate for m in moes]
 
     def on_train_begin(self, trainer: Any) -> None:
         self._gates = self._find(trainer)
@@ -1125,7 +1144,7 @@ class TokenChoiceCallback:
         if not report:
             return
         if pp_group is None:
-            self._pending = metrics_vector(stats, loads, self.mode)
+            self._pending = metrics_vector(stats, loads, self.mode, self._layer_ids)
         else:
             module = getattr(getattr(trainer, "engine", None), "module", None)
             device = next(module.parameters()).device

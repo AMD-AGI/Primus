@@ -114,9 +114,9 @@ def test_the_detailed_key_count_does_not_grow_with_the_number_of_experts():
 
 
 class _Net(torch.nn.Module):
-    def __init__(self, **kw):
+    def __init__(self, n=2, **kw):
         super().__init__()
-        self.layers = torch.nn.ModuleList([_moe(**kw) for _ in range(2)])
+        self.layers = torch.nn.ModuleList([_moe(**kw) for _ in range(n)])
         for i, layer in enumerate(self.layers):
             torch.nn.init.normal_(layer.gate.weight, std=0.5, generator=torch.Generator().manual_seed(10 + i))
 
@@ -204,6 +204,41 @@ def test_the_report_interval_and_the_detailed_keys(fresh_options):
     assert got["moe/layer_0/tokens"] == 2 * 30 * 2
     assert _step(cb, trainer, net, 3) == {}
     assert cb._pending is None  # nothing left to read between report steps
+
+
+def test_a_slice_logs_the_global_index_of_the_layers_it_holds(fresh_options):
+    """A rank that holds only some of the model's MoE layers (a slice of a pipeline) names them by their index in the whole model:
+    ``meta_build.stamp_global_layers`` leaves it on each layer's experts, and a layer without it takes its position.
+    """
+    _load(primus_diffusion_moe={"router": "token_choice", "metrics": "detailed"})
+    net = _Net(n=4)
+    for i, layer in enumerate(net.layers):
+        layer.experts._global_layer = i
+    net.layers = torch.nn.ModuleList(list(net.layers)[2:])  # the second stage of a 2-stage slice
+    cb, trainer = tc.TokenChoiceCallback(), _trainer(net)
+    cb.on_train_begin(trainer)
+    got = _step(cb, trainer, net, 1)
+    assert sorted({n.split("/")[1] for n in got if n.startswith("moe/layer_")}) == [
+        "layer_2",
+        "layer_3",
+    ], sorted(got)
+    assert got["moe/layer_2/tokens"] == got["moe/layer_3/tokens"] == 2 * 30 * 2
+    for layer in net.layers:  # no stamp: the position in the rank's own list
+        del layer.experts._global_layer
+    cb.on_train_begin(trainer)
+    assert sorted({n.split("/")[1] for n in _step(cb, trainer, net, 2) if n.startswith("moe/layer_")}) == [
+        "layer_0",
+        "layer_1",
+    ]
+
+
+def test_metric_names_follow_the_given_layer_indices_and_a_wrong_count_is_refused():
+    loads = torch.tensor([[4.0, 0.0], [2.0, 2.0]])
+    stats = tc.balance_stats(loads, None, None)
+    names, _ = tc.metrics_vector(stats, loads, "detailed", layer_ids=[5, 9])
+    assert "moe/layer_5/cv" in names and "moe/layer_9/tokens" in names and "moe/layer_0/cv" not in names
+    with pytest.raises(ValueError, match="3 layer indices for the loads of 2 layers"):
+        tc.metrics_vector(stats, loads, "detailed", layer_ids=[1, 2, 3])
 
 
 def test_the_callback_refuses_the_sync_free_loop(fresh_options):

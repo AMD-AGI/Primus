@@ -15,6 +15,7 @@ resume (the tests inject the crash with ``keep_last_n: 1``, where the old ``step
 
 import os
 import shutil
+import time
 
 import pytest
 
@@ -286,8 +287,14 @@ def test_a_re_save_that_finishes_leaves_one_directory_and_the_new_state(tmp_path
     assert _resumed_position(tmp_path, keep=1) == (4, 5)
 
 
-def test_a_save_into_a_directory_that_holds_one_passes_overwrite_to_the_writer(tmp_path, monkeypatch):
-    """torch plans to make ``overwrite`` default to False: the engine passes it, so the plan changes nothing here."""
+@pytest.mark.parametrize("async_checkpoint", [False, True])
+def test_a_save_into_a_directory_that_holds_one_passes_overwrite_to_the_writer(
+    tmp_path, monkeypatch, async_checkpoint
+):
+    """torch plans to make ``overwrite`` default to False: the engine passes it, so the plan changes nothing here. The
+    async save gets the writer too: without one, torch builds a writer from the path alone, without the ``overwrite``
+    argument, so it would take torch's default (True today).
+    """
     from torch.distributed.checkpoint import FileSystemWriter
 
     seen = []
@@ -299,9 +306,55 @@ def test_a_save_into_a_directory_that_holds_one_passes_overwrite_to_the_writer(t
 
     monkeypatch.setattr(FileSystemWriter, "__init__", record)
     loop = _loop(tmp_path, ExtensionPoints(), SkippingSource(make_batch), steps=2)
+    loop.engine.async_checkpoint = async_checkpoint
     loop.run(resume=False)
     loop.save()  # the same step again: a directory that holds an earlier save
+    loop.engine.wait_for_checkpoint()
     assert seen and all(flag is True for flag in seen)
+
+
+def test_an_async_save_stages_with_the_stager_torch_builds_for_a_save_without_a_writer(tmp_path, monkeypatch):
+    """Given a writer, ``dcp.async_save`` stages through it when it is an ``AsyncStager`` (``FileSystemWriter`` is a
+    ``BlockingAsyncStager``) and builds nothing. The engine passes the stager torch builds for a call without a writer
+    (a blocking copy to CPU memory, no pinned or shared memory): the staging does not depend on whether the writer is
+    given. A stager that is passed belongs to the caller, so it is closed when the write ends."""
+    from torch.distributed.checkpoint.staging import (
+        BlockingAsyncStager,
+        DefaultStager,
+        StagingOptions,
+    )
+
+    built, staged_by_writer, closed = [], [], []
+    init, stage, close = DefaultStager.__init__, BlockingAsyncStager.stage, DefaultStager.close
+
+    def record_init(self, config=StagingOptions(), *args, **kwargs):
+        built.append(config)
+        return init(self, config, *args, **kwargs)
+
+    def record_stage(self, state_dict, *args, **kwargs):
+        staged_by_writer.append(type(self).__name__)
+        return stage(self, state_dict, *args, **kwargs)
+
+    def record_close(self):
+        closed.append(True)
+        return close(self)
+
+    monkeypatch.setattr(DefaultStager, "__init__", record_init)
+    monkeypatch.setattr(BlockingAsyncStager, "stage", record_stage)
+    monkeypatch.setattr(DefaultStager, "close", record_close)
+    loop = _loop(tmp_path, ExtensionPoints(), SkippingSource(make_batch), steps=2)
+    loop.engine.async_checkpoint = True
+    loop.run(resume=False)
+    loop.save()
+    loop.engine.wait_for_checkpoint()
+    # the close is a done callback of the save's future, which ``Future`` runs after it has woken the waiters
+    deadline = time.monotonic() + 10
+    while len(closed) < 2 and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert len(built) == 2 and all(c == StagingOptions(False, False, False, False) for c in built), built
+    assert staged_by_writer == []  # the writer stages nothing: the stager that was passed does
+    assert len(closed) == 2  # one per save, each closed when its write ended
+    assert _resumed_position(tmp_path) == (2, 2)  # the checkpoint the async save wrote loads
 
 
 # ---------------------------------------------------------------------- the directory protocol on its own

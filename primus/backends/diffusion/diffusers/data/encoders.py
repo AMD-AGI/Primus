@@ -607,7 +607,13 @@ SOURCE_ROUTES = {"online": "wan", "flux_online": "flux"}
 
 def _check_options(cfg: DataConfig, route: Optional[str]) -> Tuple[Optional[OnlineEncoderConfig], bool]:
     """``(the parsed online section or None, whether an in-tree route serves some role)``; the checks that need no model
-    and no file: a bad section, a route the source cannot use, a Wan route without latent normalization."""
+    and no file: a bad section, a route the source cannot use, a Wan route without latent normalization, and a
+    ``prompt_dropout`` that the source would ignore."""
+    if route == SOURCE_ROUTES["online"] and (options.number(f"{SECTION}.prompt_dropout", 0.0) or 0.0) != 0:
+        raise ValueError(
+            f"{SECTION}.prompt_dropout is read by the flux_online source only, and the online source would ignore it "
+            f"(no sample would be dropped): use data.source: flux_online with {KEY}.route: flux, or remove it"
+        )
     enc = OnlineEncoderConfig.from_options()
     in_tree = enc is not None and not all(getattr(cfg, r) for r in ("reader", "vae", "text_encoder"))
     if in_tree and route is not None and enc.route != route:  # a route no role uses is not checked

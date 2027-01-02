@@ -1060,6 +1060,51 @@ def test_the_reason_a_parameter_without_a_gradient_is_not_kept_under_the_flat_bu
     assert plain.extra.weight.grad is None and torch.equal(plain.extra.weight, weight)
 
 
+class _ZeroGradNet(_Net):
+    """``_Net`` whose ``extra`` is in the graph but adds nothing to the output: its gradient is a zero tensor, not ``None``."""
+
+    def forward(self, x):
+        self.use_extra = False
+        out = super().forward(x)
+        return out + 0.0 * self.extra(out)
+
+
+def test_a_parameter_with_an_exactly_zero_gradient_keeps_its_bucket_and_decays_as_under_any_sharding(group):
+    """The other side of the refusal: a parameter in the graph whose gradient is exactly zero (not missing) gets that
+    gradient in the backward like any other, so its bucket completes there, and AdamW's decoupled weight decay shrinks it
+    by ``1 - lr * weight_decay`` per step, as a plain optimizer step does under ``zero3``, ``zero2``, ``zero1`` and ``ddp``.
+    """
+    torch.manual_seed(0)
+    net = _ZeroGradNet()
+    apply_flat(net, SimpleNamespace(dp_group=group, dp_rank=0, dp_size=1), bucket_mb=0.0003)
+    flat = flat_of(net)
+    flat_buckets.refuse_grad_free_parameters(net)  # nothing is declared without a gradient: not refused
+    lr, weight_decay = 1e-2, 0.5
+    opt = torch.optim.AdamW(flat.master_params(), lr=lr, weight_decay=weight_decay)
+    flat.attach_optimizer(opt)
+    before = {name: tensor.clone() for name, tensor in flat.full_masters().items()}
+    flat.zero_grad()
+    x = torch.randn(3, 4, generator=torch.Generator().manual_seed(2)).to(torch.bfloat16)
+    net(x).float().square().mean().backward()
+    assert all(
+        info.has_grad for info in flat.params
+    )  # the zero gradient arrived, the extra's bucket completed
+    flat.finish_grad_sync()
+    opt.step()
+    after = flat.full_masters()
+
+    plain = before["extra.weight"].clone().requires_grad_(True)
+    plain.grad = torch.zeros_like(plain)  # the gradient of a parameter in the graph under any other sharding
+    torch.optim.AdamW([plain], lr=lr, weight_decay=weight_decay).step()
+    assert torch.equal(after["extra.weight"], plain.detach())
+    assert torch.allclose(
+        after["extra.weight"], before["extra.weight"] * (1 - lr * weight_decay), rtol=1e-6, atol=0
+    )
+    assert not torch.equal(
+        after["head.weight"], before["head.weight"]
+    )  # the parameters with a gradient moved as well
+
+
 def test_a_model_that_declares_parameters_without_a_gradient_is_refused_at_build(group):
     net = _DeclaringNet()
     with pytest.raises(

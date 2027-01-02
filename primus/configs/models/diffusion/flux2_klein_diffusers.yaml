@@ -6,7 +6,9 @@
 # holding the VAE layout (in_channels // 4 channels, not normalized) is refused.
 # Context parallelism works with both attention backends; with fp32 blocks under bf16 autocast and the native sdpa backend the
 # backward has to run inside autocast (see docs/04-technical-guides/diffusion-models/diffusers/model_breadth.md).
-# `fp8` is declared (the FP8 linear check on a tiny model passed); `mx` is not.
+# `fp8` is declared (the FP8 linear check on a tiny model passed), and so is `mx` with `mx_formats=("mxfp8",)`: MXFP8
+# linears only (the same check through the real MXFP8 linear passed on that model). No check has run another MX format on
+# it, so a recipe that runs a GEMM in one (for example `linear: mxfp4`) is refused.
 # The default is the undistilled FLUX.2-klein-base-4B, the usual fine-tuning target; FLUX.2-klein-4B is step-distilled
 # (same transformer shape). Released Klein shape: 24 heads x 128, 5 double + 20 single blocks, joint_attention_dim 7680,
 # in_channels 128, guidance_embeds false. (The shape was read from the hub config.json; no weights were loaded here.)

@@ -70,12 +70,13 @@ def test_an_omitted_global_step_records_the_loop_step(tmp_path):
 
 
 # ------------------------------------------------------------------ resume on more data-parallel ranks
-def _pmesh(dp_rank, dp_size=2):
+def _pmesh(dp_rank, dp_size=2, pp_rank=0):
     return SimpleNamespace(
         dp_rank=dp_rank,
         rank=dp_rank,
         dp_size=dp_size,
-        dims=SimpleNamespace(cp=1, is_mp_src=lambda rank: True),
+        pp_rank=pp_rank,
+        dims=SimpleNamespace(cp=1, is_mp_src=lambda rank: True, is_state_writer=lambda rank: True),
         dp_group=None,
     )
 
@@ -116,6 +117,57 @@ def test_a_single_process_checkpoint_keeps_its_generator_state(tmp_path):
     )  # no parallel mesh: no providers_dp files, rank 0's extra is the only state
     meta = eng.load_checkpoint(str(ckpt))
     assert "rng" in meta["extra"]["providers"]
+
+
+# ------------------------------------------------------------------ one provider file per pipeline stage
+def _saved_under(eng, path, monkeypatch, pp_rank):
+    monkeypatch.setattr(
+        DiffusersEngine, "_pmesh", staticmethod(lambda: _pmesh(0, dp_size=1, pp_rank=pp_rank))
+    )
+    providers = {"rng": {"generator": torch.Generator().manual_seed(1).get_state()}, "data": {"position": 3}}
+    eng.save_checkpoint(str(path), global_step=2, extra_state={"providers": providers})
+
+
+def test_a_checkpoint_says_whether_each_stage_kept_its_own_provider_state(tmp_path, monkeypatch):
+    eng, ckpt = _trained(tmp_path / "run")  # no mesh: no provider files
+    assert torch.load(ckpt / "trainer_state.pt", weights_only=False)["providers_per_stage"] is False
+    _saved_under(eng, tmp_path / "staged", monkeypatch, pp_rank=1)
+    assert (tmp_path / "staged" / "providers_dp0_pp1.pt").exists()
+    assert (
+        torch.load(tmp_path / "staged" / "trainer_state.pt", weights_only=False)["providers_per_stage"]
+        is True
+    )
+
+
+def test_a_checkpoint_that_lost_a_stage_file_is_refused_and_not_read_from_stage_0(tmp_path, monkeypatch):
+    eng, _ = _trained(tmp_path / "run")
+    _saved_under(eng, tmp_path / "stage0", monkeypatch, pp_rank=0)
+    _saved_under(eng, tmp_path / "stage1", monkeypatch, pp_rank=1)
+    # the stage 1 file is gone from a checkpoint that has both stages' files: the stage 0 file is there to be read
+    os.replace(tmp_path / "stage0" / "providers_dp0.pt", tmp_path / "stage1" / "providers_dp0.pt")
+    os.remove(tmp_path / "stage1" / "providers_dp0_pp1.pt")
+    with pytest.raises(FileNotFoundError, match=r"providers_dp0_pp1\.pt"):
+        eng.load_checkpoint(str(tmp_path / "stage1"))
+    monkeypatch.setattr(DiffusersEngine, "_pmesh", staticmethod(lambda: _pmesh(0, dp_size=1, pp_rank=0)))
+    assert (
+        "rng" in eng.load_checkpoint(str(tmp_path / "stage1"))["extra"]["providers"]
+    )  # stage 0 loads its own
+
+
+def test_a_checkpoint_from_before_the_record_loads_on_a_later_stage_with_a_warning(
+    tmp_path, monkeypatch, caplog
+):
+    eng, _ = _trained(tmp_path / "run")
+    path = tmp_path / "old"
+    _saved_under(eng, path, monkeypatch, pp_rank=0)
+    state = torch.load(path / "trainer_state.pt", weights_only=False)
+    del state["providers_per_stage"]  # written before each stage kept its own
+    torch.save(state, path / "trainer_state.pt")
+    monkeypatch.setattr(DiffusersEngine, "_pmesh", staticmethod(lambda: _pmesh(0, dp_size=1, pp_rank=1)))
+    with caplog.at_level("WARNING"):
+        meta = eng.load_checkpoint(str(path))
+    assert "rng" in meta["extra"]["providers"]  # stage 0's state
+    assert [r for r in caplog.messages if "no provider state for pipeline stage 1" in r]
 
 
 # ------------------------------------------------------------------ zero1 resume re-asserts optimizer.impl
@@ -192,3 +244,13 @@ def test_a_stop_at_a_save_boundary_does_not_save_weights_a_late_rollback_rejects
     # the stop outranks the rollback: the run ends at the restored step and does not train on to ``steps``
     assert lp.stopped
     assert lp.step == 2
+
+
+# ------------------------------------------------------------------ a pipeline checkpoint without a pipeline
+def test_a_checkpoint_of_a_pipeline_run_is_refused_without_a_pipeline_with_the_layout_message(tmp_path):
+    eng, _ = _trained(tmp_path / "run")  # the keys match, so the load itself would not fail
+    layout = {"pp": 2, "split": [[0, 1], [2, 3]], "schedule": "1f1b", "stage_size": 2}
+    path = tmp_path / "pipeline"
+    eng.save_checkpoint(str(path), global_step=2, extra_state={"pp_layout": layout})
+    with pytest.raises(ValueError, match=r"another pipeline layout.*pp: checkpoint 2 vs this run 1"):
+        eng.load_checkpoint(str(path))

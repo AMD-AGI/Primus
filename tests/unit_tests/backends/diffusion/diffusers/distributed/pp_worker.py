@@ -73,7 +73,7 @@ CASES = {
 _DEVICE = "cpu"  #: set per worker process by ``run`` ("cpu": gloo, "cuda": nccl / RCCL)
 WORLDS = {  # processes of the cases that are not in CASES
     "mesh": 4, "replay": 2, "buffer": 2, "bf16": 2, "nonfinite": 2, "export": 4, "ckpt": 4, "exhaust": 2,
-    "trainer": 2, "trainer_shapes": 2, "shapes": 4, "fsdp_guard": 2, "ckpt_layout": 4,
+    "trainer": 2, "trainer_shapes": 2, "shapes": 4, "fsdp_guard": 2, "ckpt_layout": 4, "ckpt_rng": 4,
 }  # fmt: skip
 #: what the 4-GPU RCCL replay runs (the CPU equivalence cases, plus the collective counts; ``trainer`` is the one case that
 #: builds the model through the attention hook, with the backend key unset, so on a GPU the pipeline runs the default backend)
@@ -126,6 +126,7 @@ def run(rank, world, init_file, case, result_dir, device="cpu"):
                     "shapes": _shapes,
                     "fsdp_guard": _fsdp_guard,
                     "ckpt_layout": _ckpt_layout,
+                    "ckpt_rng": _ckpt_rng,
                 }[case](rank, world, result_dir)
         except BaseException:
             import traceback
@@ -915,8 +916,8 @@ def _loop(eng, pm, M, steps, out, save_steps=0, final_save=False):
 
 
 def _ckpt(rank, world, result_dir):
-    """save at step 2 from PP2 x DP2 (real loop, DCP of stage-local names, provider files from stage 0 only), resume
-    PP2 x DP2: steps 3.. equal the uninterrupted run exactly."""
+    """save at step 2 from PP2 x DP2 (real loop, DCP of stage-local names, one provider file per data-parallel group
+    and stage), resume PP2 x DP2: steps 3.. equal the uninterrupted run exactly."""
     M = 2
     spec = CASES["pp2_dp2"]
     pm = _mesh_for(world, 2, dp_shard=2)
@@ -933,10 +934,12 @@ def _ckpt(rank, world, result_dir):
     assert os.path.exists(os.path.join(step_dir, "COMPLETE"))
     dist.barrier()
     files = sorted(os.listdir(step_dir))
-    # one provider file per data-parallel rank, written by the stage-0 rank of each (loss holders do not write them)
+    # one provider file per data-parallel group and stage (stage 0 keeps the name without a stage suffix)
     assert [f for f in files if f.startswith("providers_dp")] == [
         "providers_dp0.pt",
+        "providers_dp0_pp1.pt",
         "providers_dp1.pt",
+        "providers_dp1_pp1.pt",
     ], files
 
     # The layout is recorded in trainer_state.pt
@@ -993,6 +996,104 @@ def _ckpt_layout(rank, world, result_dir):
         raise AssertionError("a checkpoint without a layout record must be refused")
     except ValueError as exc:
         assert "not written by a pipeline run" in str(exc), exc
+
+
+def _stage_draws(eng, pm):
+    """Make every call of the engine's forward-backward draw ``1 + 2 * stage`` values from the process-wide generator,
+    as a module with dropout on a stage would, so the stages draw different amounts. Returns the list the draws go to.
+    """
+    drawn = []
+    run = eng.forward_backward_batch
+
+    def forward_backward_batch(*args, **kwargs):
+        drawn.append(torch.rand(1 + 2 * pm.pp_rank))
+        return run(*args, **kwargs)
+
+    eng.forward_backward_batch = forward_backward_batch
+    return drawn
+
+
+def _ckpt_rng(rank, world, result_dir):
+    """Each pipeline stage resumes its own process-wide random stream. Stages draw different amounts per step, so a
+    stage that loaded another stage's state would draw other values after the resume: the values drawn in step 3 of
+    the resumed run equal those of the uninterrupted run on every rank, and so does the generator state at the end.
+    A stage's file missing from such a checkpoint is refused, on the later stages. A checkpoint written before each stage
+    kept its own (no record of it, stage 0's file only) still loads, with a warning on the later stages."""
+    import logging
+
+    M = 2
+    spec = CASES["pp2_dp2"]
+    pm = _mesh_for(world, 2, dp_shard=2)
+    out = os.path.join(result_dir, "out")
+
+    straight = _loop(_engine(pm, 2, spec), pm, M, 3, None)
+    drawn_straight = _stage_draws(straight.engine, pm)
+    straight.run(resume=False)
+    end_straight = torch.get_rng_state()
+
+    first = _loop(_engine(pm, 2, spec), pm, M, 2, out, save_steps=2)
+    _stage_draws(first.engine, pm)
+    first.run(resume=False)
+    first.engine.wait_for_checkpoint()
+    dist.barrier()
+    step_dir = os.path.join(out, "step_2")
+    # the stages do draw different amounts
+    assert [len(d) for d in drawn_straight[:2]] == [1 + 2 * pm.pp_rank] * 2
+
+    second = _loop(_engine(pm, 2, spec), pm, M, 3, out)
+    drawn_second = _stage_draws(second.engine, pm)
+    second.run(resume=True)
+    assert len(drawn_second) == M  # step 3 only
+    for got, want in zip(drawn_second, drawn_straight[2 * M :]):
+        assert torch.equal(got, want), (pm.pp_rank, got, want)
+    assert torch.equal(torch.get_rng_state(), end_straight), pm.pp_rank
+    dist.barrier()
+    assert [f for f in sorted(os.listdir(step_dir)) if f.startswith("providers_dp")] == [
+        "providers_dp0.pt", "providers_dp0_pp1.pt", "providers_dp1.pt", "providers_dp1_pp1.pt",
+    ], sorted(os.listdir(step_dir))  # fmt: skip
+
+    # a checkpoint that lost its stage files is refused on the later stages, which have no file of their own
+    assert (
+        torch.load(os.path.join(step_dir, "trainer_state.pt"), weights_only=False)["providers_per_stage"]
+        is True
+    )
+    dist.barrier()  # every rank has listed and read the directory before rank 0 takes files out of it
+    if rank == 0:
+        for name in os.listdir(step_dir):
+            if "_pp" in name:
+                os.remove(os.path.join(step_dir, name))
+    dist.barrier()
+    lost = _engine(pm, 2, spec)
+    try:
+        lost.load_checkpoint(step_dir)
+        refused = False
+    except FileNotFoundError as exc:
+        refused = "providers_dp" in str(exc) and f"_pp{pm.pp_rank}.pt" in str(exc)
+    assert refused == (pm.pp_rank > 0), pm.pp_rank
+    dist.barrier()
+    # an older checkpoint: no record of per-stage files, stage 0's state is all there is
+    if rank == 0:
+        state = torch.load(os.path.join(step_dir, "trainer_state.pt"), weights_only=False)
+        del state["providers_per_stage"]
+        torch.save(state, os.path.join(step_dir, "trainer_state.pt"))
+    dist.barrier()
+    records = []
+
+    class _Keep(logging.Handler):
+        def emit(self, record):
+            records.append(record.getMessage())
+
+    log = logging.getLogger("primus.backends.diffusion.diffusers.engine.engine")
+    handler = _Keep(level=logging.WARNING)
+    log.addHandler(handler)
+    try:
+        third = _loop(_engine(pm, 2, spec), pm, M, 3, out)
+        third.run(resume=True)
+    finally:
+        log.removeHandler(handler)
+    assert [h["loss"] for h in third.history] == [h["loss"] for h in straight.history][2:]
+    warned = [m for m in records if "no provider state for pipeline stage" in m]
+    assert bool(warned) == (pm.pp_rank > 0), (pm.pp_rank, records)
 
 
 def _export_full(eng):

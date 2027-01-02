@@ -18,15 +18,16 @@ Safety rules, in the order they matter:
 * Only checkpoints at or below the current step are candidates (``max_step``), so checkpoints of a newer trajectory
   in the same directory are left alone. One run per ``output_dir`` is the supported use; the directory must be one
   filesystem that every rank (and rank 0 in particular) sees, because rank 0 alone deletes.
-* A deleted directory is first renamed to ``step_N.deleting`` (which no loader or wrapper matches), then removed, so a
-  crash in the middle of the removal can never leave a half-deleted directory that still looks like a checkpoint.
-  Leftover ``*.deleting`` directories are swept on the next call.
+* A deleted directory is first renamed to ``step_N.deleting`` (which no loader or wrapper takes for a checkpoint), then
+  removed, so a crash in the middle of the removal can never leave a half-deleted directory that still looks like a
+  checkpoint. Leftover ``*.deleting`` directories are swept on the next call.
 * A checkpoint written again at the step of an existing one (a run that ends after a rollback, at the step the rollback
-  returned to) is written into ``step_N.resave``, which no loader, retention pass or wrapper matches, so the old
-  ``step_N`` stays complete until the new one is. The swap is ``step_N`` to ``step_N.deleting``, ``step_N.resave`` to
+  returned to) is written into ``step_N.resave``, so the old ``step_N`` stays complete until the new one is. No loader,
+  retention pass or wrapper takes ``.resave`` or ``.deleting`` for a checkpoint: the retention pass sweeps a leftover
+  ``.deleting``, and the wrapper settles both names. The swap is ``step_N`` to ``step_N.deleting``, ``step_N.resave`` to
   ``step_N``, a flush of the directory, then the removal of ``.deleting`` (:func:`swap_resave`); a crash anywhere in it
   leaves either the old or the new checkpoint, and :func:`settle_resaves` finishes or discards what is left at the next
-  start, before the newest checkpoint is chosen.
+  start that resumes (``checkpoint.resume`` on, or under the wrapper), before the newest checkpoint is chosen.
 
 Import-light (no torch): the loop calls :func:`prune` on rank 0 and synchronizes the ranks itself.
 """
@@ -73,7 +74,8 @@ def discard_resave(output_dir: str, step: int) -> None:
 
 def swap_resave(output_dir: str, step: int) -> None:
     """Put the complete ``step_<step>.resave`` in the place of ``step_<step>``. Rank 0 only, after the re-save is
-    complete. Every point of a crash leaves one complete checkpoint (see :func:`settle_resaves` for the next start).
+    complete. Every point of a crash leaves one complete checkpoint (see :func:`settle_resaves` for the next start that
+    resumes).
     """
     final = os.path.join(output_dir, f"step_{step}")
     side = resave_dir(output_dir, step)
@@ -106,8 +108,9 @@ def unsettled_resaves(output_dir: str) -> List[tuple]:
 
 
 def settle_resaves(output_dir: str) -> List[str]:
-    """Finish or discard what an interrupted re-save left in ``output_dir``. Rank 0 only, at the start of a run, before
-    the newest checkpoint is chosen and before any retention pass.
+    """Finish or discard what an interrupted re-save left in ``output_dir``. Rank 0 only, at a start that resumes
+    (``checkpoint.resume`` on) and before each launch of the restart wrapper, before the newest checkpoint is chosen and
+    before any retention pass.
 
     A complete ``step_N.resave`` with no ``step_N`` (:func:`unsettled_resaves`) is the crash between the two renames of
     :func:`swap_resave`: it is renamed into place. Every other ``.resave`` (a write that did not finish, or one whose
