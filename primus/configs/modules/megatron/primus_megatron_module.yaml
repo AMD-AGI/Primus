@@ -181,6 +181,29 @@ dataloader_concurrent_worker_start: false
 # validation always uses 0. 0 is Energon's default and the previous behaviour.
 energon_seed_offset: 0
 
+# ===== MLPerf logging: the claims a Flux log makes =====
+# With mlperf_mode and mlperf_benchmark flux1 (the default), the run states who submitted it, at what
+# precision it ran and how it was started, and the compliance checker judges those statements. None of these
+# keys has a default: the run refuses to start on every rank while one is null or empty, naming the keys.
+# Other benchmark names (the image-QA recipe) log the identity they always did and ignore these keys.
+mlperf_submission_org: null          # submitting organization
+mlperf_submission_division: null     # closed (the only division the Flux log can pass)
+mlperf_submission_platform: null     # the system the run was measured on
+mlperf_submission_status: null       # onprem, cloud or research: how the submission is hosted
+mlperf_cache_cleared: null           # true or false: whether the launcher dropped the page cache before this run
+mlperf_config_filename: null         # the submission's configuration file, as a reviewer finds it in the code package
+# lowest numerical precision the run uses in linear layers, attention and communication: fp64, fp32,
+# tf32, fp16, fp8, mxfp6, nvfp4, mxfp4, bfloat16, int8, uint8, int4, uint4 or "Graphcore FLOAT 16.16".
+# A claim that a switch of the same config contradicts is refused too (bfloat16 attention with
+# fp8_dot_product_attention on, fp8 linear layers with fp8 unset, ...); the list is in the parameter
+# reference (docs/03-configuration-reference/megatron-parameters.md, "MLPerf logging claims").
+mlperf_lowest_numerical_precision_in_linear: null
+mlperf_lowest_numerical_precision_in_attn: null
+mlperf_lowest_numerical_precision_in_comm: null
+# Where rank 0 writes the MLPerf log; the Flux MLPerf recipes set it from MLLOG_OUTPUT_FILE, the name the
+# native Flux launcher (examples/mlperf/flux1) uses for it.
+mlperf_output_file: null
+
 # ===== MoE token dedup / co-activation expert placement =====
 # (ported from ROCm/Megatron-LM PR #165 / #166; all-to-all dispatcher only, i.e.
 # moe_token_dispatcher_type: alltoall with use_turbo_deepep: false, dropless routing)
